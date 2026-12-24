@@ -572,8 +572,8 @@ impl View for Investigate {
                         Field::new("Collected by", if crate::util::actor() == "uid 0" { "root".into() } else { crate::util::actor() }, "who answers for this copy (the chain of custody starts here)"),
                         Field::new("Why", "", "in a line: what was noticed, and when"),
                         Field::new("Directory", evidence::DIR, "where the archive goes. Better on another disk or a share than on the machine itself: writing here can overwrite deleted files, and an intruder can read it"),
-                        Field::check("Logs and files", true, "also logs, /etc, start-up entries, temporary files and shell histories. Without them only what a restart would erase: processes, connections, the kernel's state"),
-                        Field::check("Secrets", false, "also password hashes, private host keys and the programs' environments. Leave them out unless the case needs them: then whoever gets the archive gets the passwords"),
+                        Field::check("Logs and files", true, "also logs, /etc, start-up entries, temporary files and shell histories, which are copied as they are and can hold a password somebody typed. Without them only what a restart would erase: processes, connections, the kernel's state"),
+                        Field::check("Secrets", false, "also password files, private keys and the programs' environments. Leave them out unless the case needs them: then whoever gets the archive gets the passwords. What is left out is listed"),
                     ],
                 }
             }
@@ -669,6 +669,9 @@ impl View for Investigate {
                             l.push(Line::from("  Nothing was left out."));
                         }
                         l.extend(d.missed.iter().take(200).map(|(w, why)| Line::from(vec![Span::styled(format!("  {}  ", sanitize(w)), fg(FG)), Span::styled(why.clone(), fg(MUTED))])));
+                        if d.missed.len() > 200 {
+                            l.push(Line::from(format!("  and {} more: not-collected.tsv in the archive has them all.", d.missed.len() - 200)));
+                        }
                         l.push(Line::from(""));
                         l.push(Line::from("It is readable by root only. Copy it to a machine you trust, check it there (`sha256sum -c`), and work on a copy. RFC 3227, SP 800-86."));
                         Ok(("Evidence collected".into(), l))

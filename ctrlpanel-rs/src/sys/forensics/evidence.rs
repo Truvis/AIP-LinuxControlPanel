@@ -10,6 +10,7 @@
 //! - `case.txt`: which machine, whose case, who collected it, with which program, and what its clock
 //!   said against UTC;
 //! - `collection.log`: every step with its start and end in UTC, its result, its size;
+//! - `not-collected.tsv`: what was left out, and why: too large, unreadable, a secret, no room;
 //! - `manifest.sha256`: the SHA-256 of every member, in the format `sha256sum -c` reads.
 //!
 //! The archive's own SHA-256 is written beside it, and shown: note it down elsewhere, since whoever can
@@ -21,9 +22,19 @@
 //! machine it examines (ss, ip, journalctl), and a rootkit can lie to those: what the kernel says through
 //! /proc is collected as well, so that the two can be compared. It isn't a memory image, nor an image of
 //! the disk.
+//!
+//! The machine is somebody else's as much as root's: whoever has an account chooses names, links and
+//! sizes in /tmp and in a home, also while this runs. So directories are walked through open descriptors
+//! ([`reach`]), names stay the bytes they are, each place has a share of its own ([`Share`]), and what is
+//! left out is said, never dropped.
 
-use std::io::{self, Read, Write};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ffi::{CStr, CString};
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, BufWriter, Read, Write};
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -31,8 +42,11 @@ use serde::Serialize;
 use sha1::Digest;
 
 use super::hash;
+use super::timeline::Timeline;
+use crate::fsys::{link_bytes, openat, untouched};
+use crate::progress::{CANCELLED, go_on};
 use crate::security::Ctx;
-use crate::util::{fmt_bytes, iso_utc, now_epoch, sanitize};
+use crate::util::{fmt_bytes, iso_utc, now_epoch, plain_io, sanitize};
 
 /// What to collect, and for whom.
 #[derive(Clone, Debug, Default)]
@@ -47,7 +61,7 @@ pub struct Order {
     pub note: String,
     /// Logs and configuration too, not only what would be gone after a reboot.
     pub files: bool,
-    /// Password hashes, private host keys and the processes' environments too.
+    /// Password files, private keys and the processes' environments too.
     pub secrets: bool,
 }
 
@@ -67,13 +81,75 @@ pub struct Done {
 
 /// Where archives go unless told otherwise.
 pub const DIR: &str = "/var/lib/ctrlpanel/evidence";
-/// The largest file copied, and the most in all.
-const FILE_MAX: u64 = 512 << 20;
-const TOTAL_MAX: u64 = 8 << 30;
-/// What a collection that was given up on says.
-const CANCELLED: &str = "cancelled";
-/// Copying stops when the target has less room left than this.
-const ROOM: u64 = 512 << 20;
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+/// The largest file copied.
+const FILE_MAX: u64 = 512 * MIB;
+/// No file is copied that would leave less room than this where the archive goes: the machine needs some to
+/// go on working, and the lists at the archive's end some to be written.
+const ROOM: u64 = 512 * MIB;
+/// The same for a program that is gone with its process: there will be no other copy of it.
+const ROOM_FLEETING: u64 = 64 * MIB;
+/// At most this many names are looked at in one place.
+const NAMES: usize = 100_000;
+/// The programs copied for one account, and what is read of its other ones for their checksums.
+const PROGRAMS_EACH: u64 = GIB;
+const HASHED_EACH: u64 = 4 * GIB;
+/// The most of one file of a process under /proc, and of all processes of one account.
+const PROC_FILE: usize = 4 << 20;
+const PROC_EACH: u64 = 512 * MIB;
+/// The most copied of one home, and of all homes together.
+const HOME_EACH: u64 = 256 * MIB;
+const HOMES_MAX: u64 = 4 * GIB;
+/// The largest of the start files in a home; a history can be any size up to [`FILE_MAX`].
+const DOT_FILE: u64 = 16 * MIB;
+/// How much of a file's start is looked at for a private key.
+const START: u64 = 16 << 10;
+
+/// The places of the disk that are copied: (what they are, directory, how many levels down, the most copied
+/// of it). The temporary files go first: they are the ones that get cleaned.
+const PLACES: &[(&str, &str, usize, u64)] = &[
+    ("temporary files", "/dev/shm", 100, GIB),
+    ("temporary files", "/tmp", 100, GIB),
+    ("temporary files", "/var/tmp", 100, GIB),
+    ("logs", "/run/log/journal", 3, GIB),
+    ("logs", "/var/log", 8, 6 * GIB),
+    ("scheduled jobs", "/var/spool/cron", 3, 256 * MIB),
+    ("scheduled jobs", "/var/spool/at", 2, 256 * MIB),
+    ("configuration", "/etc", 10, GIB),
+    ("units", "/run/systemd/system", 3, 256 * MIB),
+    ("local programs", "/usr/local/bin", 3, GIB),
+    ("local programs", "/usr/local/sbin", 3, GIB),
+    ("local programs", "/usr/local/lib", 10, GIB),
+    ("package records", "/var/lib/dpkg/info", 1, GIB),
+    ("the panel's own history", CHANGES, 2, 256 * MIB),
+];
+const CHANGES: &str = "/var/lib/ctrlpanel/changes";
+/// Where anybody can put a file, under any name.
+const TEMPORARY: [&str; 3] = ["/tmp/", "/var/tmp/", "/dev/shm/"];
+/// The directories of a home that are copied; of the home itself only the files that start with a dot.
+const HOME_DIRS: &[&str] = &[".ssh", ".config/systemd", ".config/autostart", ".local/share/fish"];
+
+/// A name as it is shown and listed: bytes that aren't text, and characters that a terminal would act on,
+/// as \xff, so that the name can still be told from another one.
+fn shown(name: &[u8]) -> String {
+    let mut s = String::new();
+    for c in name.utf8_chunks() {
+        let text = c.valid();
+        if sanitize(text) == text {
+            s.push_str(text);
+        } else {
+            for c in text.chars() {
+                let one = c.to_string();
+                if sanitize(&one) == one { s.push(c) } else { s.push_str(&format!("\\x{:02x}", c as u32)) }
+            }
+        }
+        for b in c.invalid() {
+            s.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    s
+}
 
 // ------------------------------------------------------------------------------- tar
 
@@ -104,7 +180,8 @@ fn header(name: &[u8], size: u64, mode: u32, (uid, gid): (u32, u32), mtime: i64,
     h
 }
 
-/// One record of an extended header (pax): "LEN key=value\n", its own length counted in.
+/// One record of an extended header (pax): "LEN key=value\n", its own length counted in. The value can be
+/// any bytes: a file name needn't be text.
 fn pax(key: &str, value: &[u8]) -> Vec<u8> {
     let rest = key.len() + value.len() + 3;
     let mut n = rest + 1;
@@ -117,12 +194,113 @@ fn pax(key: &str, value: &[u8]) -> Vec<u8> {
     v
 }
 
-/// The archive being written: through gzip where the machine has it.
+/// A line of the manifest, as sha256sum(1) writes it: a name with a line break or a backslash in it is
+/// escaped, and a backslash at the start of the line says so. A carriage return at the end of a name too,
+/// which sha256sum would take for the end of a line from Windows (coreutils 9; older ones can't read it).
+fn manifest_line(sum: &str, name: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(name.len() + 67);
+    if name.contains(&b'\n') || name.contains(&b'\\') || name.ends_with(b"\r") {
+        v.push(b'\\');
+        v.extend_from_slice(sum.as_bytes());
+        v.extend_from_slice(b"  ");
+        for (i, b) in name.iter().enumerate() {
+            match b {
+                b'\n' => v.extend_from_slice(b"\\n"),
+                b'\\' => v.extend_from_slice(b"\\\\"),
+                b'\r' if i + 1 == name.len() => v.extend_from_slice(b"\\r"),
+                b => v.push(*b),
+            }
+        }
+    } else {
+        v.extend_from_slice(sum.as_bytes());
+        v.extend_from_slice(b"  ");
+        v.extend_from_slice(name);
+    }
+    v.push(b'\n');
+    v
+}
+
+/// [`manifest_line`] read back, without its line break: (name, checksum); None for a line that is none.
+fn manifest_entry(line: &[u8]) -> Option<(Vec<u8>, String)> {
+    let (escaped, line) = line.strip_prefix(b"\\").map_or((false, line), |l| (true, l));
+    let (sum, name) = line.split_at_checked(64)?;
+    let sum = std::str::from_utf8(sum).ok().filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    let name = name.strip_prefix(b"  ")?;
+    if !escaped {
+        return Some((name.to_vec(), sum.to_string()));
+    }
+    let (mut v, mut it) = (Vec::with_capacity(name.len()), name.iter());
+    while let Some(b) = it.next() {
+        v.push(match b {
+            b'\\' => match it.next()? {
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b'\\' => b'\\',
+                _ => return None,
+            },
+            b => *b,
+        });
+    }
+    Some((v, sum.to_string()))
+}
+
+/// What one source may still give. One that anybody can fill (a temporary directory, a home, the programs an
+/// account runs) uses up its own share, and nothing else is left out for it.
+struct Share {
+    /// How many bytes are still copied.
+    bytes: u64,
+    /// How many names are still looked at. They stay in memory for the lists at the archive's end, so a long
+    /// one counts for several.
+    names: usize,
+}
+
+impl Share {
+    fn of(bytes: u64) -> Share {
+        Share { bytes, names: NAMES }
+    }
+
+    /// One name of this many bytes; false when there were too many.
+    fn name(&mut self, len: usize) -> bool {
+        let n = 1 + len / 256;
+        let fits = n <= self.names;
+        self.names = self.names.saturating_sub(n);
+        fits
+    }
+}
+
+/// Where a part of the archive began, for taking it back.
+struct Mark {
+    what: String,
+    /// The length of the file, of the manifest and of the log.
+    at: u64,
+    manifest: usize,
+    log: usize,
+    members: usize,
+    total: u64,
+}
+
+/// The archive being written, in parts: each goes through a gzip of its own where the machine has it (a gzip
+/// file can consist of several, RFC 1952, 2.2), so that the file is whole after each one. When the disk runs full in
+/// the middle of a part, that part is taken back, and the archive ends properly with what came before.
 struct Archive {
-    out: Box<dyn Write>,
+    /// The file, opened to append.
+    file: File,
+    /// Whether it goes through gzip.
+    packs: bool,
+    /// Where the part being written goes: the file, or its gzip.
+    out: Option<BufWriter<File>>,
     gzip: Option<Child>,
-    /// "hash  name" of every member.
-    manifest: String,
+    /// The parts begun, the last one last.
+    parts: Vec<Mark>,
+    /// The directory the archive is made in, and how it is called.
+    target: File,
+    dir: String,
+    /// Writing failed once: no more files are tried.
+    full: bool,
+    /// Whether secrets are copied too.
+    secrets: bool,
+    /// The checksum of every member.
+    manifest: Vec<u8>,
     /// The log of what was done.
     log: String,
     members: usize,
@@ -134,12 +312,78 @@ struct Archive {
 }
 
 impl Archive {
+    /// An archive with nothing in it, for the order `o`; all its members go below the directory `top`.
+    fn new(file: File, packs: bool, target: File, o: &Order, top: String) -> Archive {
+        let log = String::from("START (UTC)  END (UTC)  STEP: RESULT\n");
+        Archive { file, packs, out: None, gzip: None, parts: Vec::new(), target, dir: o.dir.clone(), full: false, secrets: o.secrets, manifest: Vec::new(), log, members: 0, total: 0, top, missed: Vec::new(), links: String::new() }
+    }
+
+    /// Write to the part begun, which starts its gzip.
+    fn put(&mut self, b: &[u8]) -> io::Result<()> {
+        if self.out.is_none() {
+            let mut to = self.file.try_clone()?;
+            if self.packs {
+                // fast rather than small: the machine is under examination, not on holiday. In a process group of
+                // its own: Ctrl-C would end it before this program has tidied up
+                let mut c = Command::new(crate::util::bin_path("gzip")).args(["-1", "-n", "-c"]).env("LC_ALL", "C").stdin(Stdio::piped()).stdout(Stdio::from(to)).stderr(Stdio::piped()).process_group(0).spawn().map_err(|e| io::Error::other(format!("gzip: {e}")))?;
+                to = File::from(OwnedFd::from(c.stdin.take().ok_or_else(|| io::Error::other("gzip has no input"))?));
+                self.gzip = Some(c);
+            }
+            self.out = Some(BufWriter::with_capacity(1 << 16, to));
+        }
+        self.out.as_mut().map_or(Ok(()), |o| o.write_all(b))
+    }
+
+    /// End what was written: after this the file holds all of it.
+    fn shut(&mut self) -> io::Result<()> {
+        let flushed = self.out.take().map_or(Ok(()), |mut o| o.flush());
+        if let Some(mut g) = self.gzip.take() {
+            let mut said = Vec::new();
+            if let Some(e) = g.stderr.take() {
+                let _ = e.take(4096).read_to_end(&mut said);
+            }
+            let s = g.wait()?;
+            if !s.success() {
+                let said = String::from_utf8_lossy(&said);
+                return Err(io::Error::other(if said.trim().is_empty() { format!("gzip: {s}") } else { sanitize(said.trim()) }));
+            }
+        }
+        flushed
+    }
+
+    /// One part of the collection. Where writing it fails, it is taken back and noted, and the collection goes
+    /// on; only when nothing came before it, or when the collection was given up on, that is an error.
+    fn part(&mut self, what: &str, f: impl FnOnce(&mut Archive) -> io::Result<()>) -> io::Result<()> {
+        go_on()?;
+        self.parts.push(Mark { what: what.to_string(), at: self.file.metadata()?.len(), manifest: self.manifest.len(), log: self.log.len(), members: self.members, total: self.total });
+        match f(self).and_then(|()| self.shut()) {
+            Err(e) => self.take_back(e),
+            ok => ok,
+        }
+    }
+
+    /// Take the last part back, for which `e` is why, and its room with it.
+    fn take_back(&mut self, e: io::Error) -> io::Result<()> {
+        // gzip knows better than its pipe what went wrong
+        let e = self.shut().err().unwrap_or(e);
+        go_on()?;
+        let Some(m) = self.parts.pop().filter(|_| !self.parts.is_empty()) else { return Err(e) };
+        self.file.set_len(m.at)?;
+        self.manifest.truncate(m.manifest);
+        self.log.truncate(m.log);
+        (self.members, self.total, self.full) = (m.members, m.total, true);
+        let why = format!("writing failed ({}): nothing of this part was kept", plain_io(&e.to_string()));
+        self.step(now_epoch(), &m.what, &why);
+        self.miss(&m.what, why);
+        Ok(())
+    }
+
     /// The headers of one member.
-    fn head(&mut self, name: &str, size: u64, mode: u32, ids: (u32, u32), mtime: i64) -> io::Result<()> {
-        let full = format!("{}/{name}", self.top);
+    fn head(&mut self, name: &[u8], size: u64, mode: u32, ids: (u32, u32), mtime: i64) -> io::Result<()> {
+        let full = [self.top.as_bytes(), b"/", name].concat();
         let mut ext = Vec::new();
         if full.len() > 100 || !full.is_ascii() {
-            ext.extend(pax("path", full.as_bytes()));
+            ext.extend(pax("path", &full));
         }
         for (k, v, max) in [("uid", u64::from(ids.0), 0o777_7777), ("gid", u64::from(ids.1), 0o777_7777), ("size", size, 0o777_7777_7777u64)] {
             if v > max {
@@ -147,27 +391,32 @@ impl Archive {
             }
         }
         if !ext.is_empty() {
-            self.out.write_all(&header(b"pax", ext.len() as u64, 0o600, (0, 0), 0, b'x'))?;
-            self.out.write_all(&ext)?;
+            self.put(&header(b"pax", ext.len() as u64, 0o600, (0, 0), 0, b'x'))?;
+            self.put(&ext)?;
             self.pad(ext.len() as u64)?;
         }
-        self.out.write_all(&header(full.as_bytes(), size, mode, ids, mtime, b'0'))
+        self.put(&header(&full, size, mode, ids, mtime, b'0'))
     }
 
     /// Fill the last block.
     fn pad(&mut self, size: u64) -> io::Result<()> {
         let n = (512 - size % 512) % 512;
-        self.out.write_all(&vec![0u8; n as usize])
+        self.put(&[0u8; 512][..n as usize])
+    }
+
+    /// The member just written, into the manifest.
+    fn listed(&mut self, sum: &str, name: &[u8], size: u64) {
+        self.manifest.extend(manifest_line(sum, name));
+        self.members += 1;
+        self.total += size;
     }
 
     /// A member with this text.
     fn text(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
-        self.head(name, data.len() as u64, 0o600, (0, 0), now_epoch() as i64)?;
-        self.out.write_all(data)?;
+        self.head(name.as_bytes(), data.len() as u64, 0o600, (0, 0), now_epoch() as i64)?;
+        self.put(data)?;
         self.pad(data.len() as u64)?;
-        self.manifest.push_str(&format!("{}  {name}\n", hash::hex(&sha2::Sha256::digest(data))));
-        self.members += 1;
-        self.total += data.len() as u64;
+        self.listed(&hash::hex(&sha2::Sha256::digest(data)), name.as_bytes(), data.len() as u64);
         Ok(())
     }
 
@@ -176,104 +425,294 @@ impl Archive {
         self.log.push_str(&format!("{}  {}  {what}: {result}\n", iso_utc(began), iso_utc(now_epoch())));
     }
 
+    /// Note what isn't in the archive, and why.
     fn miss(&mut self, what: &str, why: impl AsRef<str>) {
-        self.missed.push((what.to_string(), sanitize(why.as_ref())));
+        self.missed.push((sanitize(what), sanitize(&plain_io(why.as_ref()))));
     }
 
-    /// Copy one file of the machine to `name`; a link is written down. Only write errors come back: what can't be read is
-    /// noted, and the collection goes on.
-    fn file(&mut self, from: &Path, shown: &str, name: &str) -> io::Result<()> {
-        if crate::progress::cancelled() {
-            return Err(io::Error::other(CANCELLED));
+    /// Note what couldn't be read. (Root was refused: a share or a user's own file system, not a lack of rights.)
+    fn unread(&mut self, what: &str, e: &io::Error) {
+        self.miss(what, format!("can't be read: {e}"));
+    }
+
+    /// The room left where the archive goes.
+    fn room(&self) -> u64 {
+        if self.full { 0 } else { room(&self.target) }
+    }
+
+    /// That less than `spare` is left.
+    fn no_room(&self, spare: u64) -> String {
+        if self.full { "writing the archive failed before".into() } else { format!("less than {} are left in {}", fmt_bytes(spare), self.dir) }
+    }
+
+    /// Why a file of this size isn't copied: no more than `most` of one such file, than what is left of `share`,
+    /// and than leaves `spare` where the archive goes. It is asked before a file is begun, since its header names
+    /// its size.
+    fn over(&self, size: u64, most: u64, share: &Share, spare: u64) -> Option<String> {
+        let room = self.room();
+        if size > most {
+            Some(format!("{} is more than is copied of one such file ({})", fmt_bytes(size), fmt_bytes(most)))
+        } else if size > share.bytes {
+            Some(format!("{}, and of what is copied from there only {} are left", fmt_bytes(size), fmt_bytes(share.bytes)))
+        } else if room < spare {
+            Some(self.no_room(spare))
+        } else {
+            (room < spare + size).then(|| format!("{}, and {} has only {} left, of which {} stay free", fmt_bytes(size), self.dir, fmt_bytes(room), fmt_bytes(spare)))
         }
-        let began = now_epoch();
-        let m = match std::fs::symlink_metadata(from) {
-            Ok(m) => m,
-            Err(e) => { self.miss(shown, crate::util::unreadable(shown, &e)); return Ok(()) }
-        };
-        if m.file_type().is_symlink() {
-            // written down, not made again: unpacked, it would lead to a file of the analyst's own machine
-            let to = std::fs::read_link(from).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            self.links.push_str(&format!("{}\t{}\n", sanitize(shown), sanitize(&to)));
-            return Ok(());
-        }
-        if !m.is_file() {
-            return Ok(());
-        }
-        if m.len() > FILE_MAX || self.total + m.len() > TOTAL_MAX {
-            self.miss(shown, if m.len() > FILE_MAX { format!("{} is more than is copied of one file ({})", fmt_bytes(m.len()), fmt_bytes(FILE_MAX)) } else { format!("the archive already holds {}", fmt_bytes(self.total)) });
-            return Ok(());
-        }
-        let f = match hash::open_quietly(from) {
-            Ok(f) => f,
-            Err(e) => { self.miss(shown, crate::util::unreadable(shown, &e)); return Ok(()) }
-        };
-        let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    }
+
+    /// `f`, whose first bytes are in `buf` already, as the member `name`: its SHA-256, and why its end is missing
+    /// where it is. The member is as long as the file was when it was opened (`m`). Copying it stops when half of
+    /// `spare` is gone.
+    fn copy(&mut self, f: &mut File, m: &Metadata, mut buf: Vec<u8>, name: &[u8], spare: u64) -> io::Result<(String, Option<String>)> {
+        let size = m.len();
         self.head(name, size, m.mode(), (m.uid(), m.gid()), m.mtime())?;
         // exactly as many bytes as the header says: a log grows while it is read, and one can be cut
-        let (mut sum, mut left) = (sha2::Sha256::new(), size);
-        let mut r = f.take(size);
-        let mut buf = vec![0u8; 1 << 16];
-        while left > 0 {
-            let n = match r.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => { self.miss(shown, format!("reading stopped: {e}")); break }
-            };
+        buf.truncate(size.min(START) as usize);
+        let (mut sum, mut left, mut n, mut looked) = (sha2::Sha256::new(), size, buf.len(), 0u64);
+        buf.resize(1 << 16, 0);
+        let cut = loop {
             sum.update(&buf[..n]);
-            self.out.write_all(&buf[..n])?;
+            self.put(&buf[..n])?;
             left -= n as u64;
-        }
-        while left > 0 {
-            let n = left.min(buf.len() as u64) as usize;
-            buf[..n].fill(0);
-            sum.update(&buf[..n]);
-            self.out.write_all(&buf[..n])?;
-            if left == n as u64 {
-                self.miss(shown, "it became shorter while it was read: the rest is filled with zeroes");
+            if left == 0 {
+                break None;
             }
+            go_on()?;
+            // somebody else may be filling the same disk
+            looked += n as u64;
+            if looked >= 16 * MIB {
+                looked = 0;
+                if self.room() < spare / 2 {
+                    break Some(format!("{} ran full while it was copied", self.dir));
+                }
+            }
+            let max = left.min(buf.len() as u64) as usize;
+            n = match f.read(&mut buf[..max]) {
+                Ok(0) => break Some("it became shorter while it was read".into()),
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => 0,
+                Err(e) => break Some(format!("reading stopped: {e}")),
+            };
+        };
+        buf.fill(0);
+        while left > 0 {
+            go_on()?;
+            let n = left.min(buf.len() as u64) as usize;
+            sum.update(&buf[..n]);
+            self.put(&buf[..n])?;
             left -= n as u64;
         }
         self.pad(size)?;
-        self.manifest.push_str(&format!("{}  {name}\n", hash::hex(&sum.finalize())));
-        self.members += 1;
-        self.total += size;
-        self.step(began, &format!("copied {}", sanitize(shown)), &fmt_bytes(size));
-        Ok(())
+        let sum = hash::hex(&sum.finalize());
+        self.listed(&sum, name, size);
+        Ok((sum, cut.map(|c| format!("{c}: the rest of it is zeroes in the archive"))))
     }
 
-    /// A directory's files, `depth` levels down; `keep` says which paths are wanted.
-    fn tree(&mut self, ctx: &Ctx, dir: &str, depth: usize, keep: &dyn Fn(&str) -> bool) -> io::Result<()> {
-        let mut todo = vec![(dir.to_string(), depth)];
-        while let Some((d, depth)) = todo.pop() {
-            for n in ctx.root.list(&d) {
-                let p = format!("{}/{n}", d.trim_end_matches('/'));
-                let Ok(m) = std::fs::symlink_metadata(ctx.root.p(&p)) else { continue };
-                if m.is_dir() {
-                    if depth > 1 && keep(&p) {
-                        todo.push((p, depth - 1));
+    /// One regular file of the machine, as files/PATH. Only write errors come back: what can't be read or
+    /// mustn't be copied is noted, and the collection goes on. False: there is no room for any more files.
+    fn file(&mut self, f: io::Result<File>, path: &[u8], most: u64, share: &mut Share) -> io::Result<bool> {
+        if self.room() < ROOM {
+            return Ok(false);
+        }
+        let (began, what) = (now_epoch(), shown(path));
+        let start = |f: File| -> io::Result<(Metadata, Vec<u8>, File)> {
+            let (m, mut b) = (f.metadata()?, Vec::new());
+            (&f).take(START).read_to_end(&mut b)?;
+            Ok((m, b, f))
+        };
+        let (m, b, mut f) = match f.and_then(start) {
+            Ok(v) => v,
+            Err(e) => {
+                self.unread(&what, &e);
+                return Ok(true);
+            }
+        };
+        if let Some(why) = self.over(m.len(), most, share, ROOM) {
+            self.miss(&what, why);
+        } else if let Some(why) = secret(path, &b).filter(|_| !self.secrets) {
+            self.miss(&what, format!("{why}: only `secrets on` copies it"));
+        } else {
+            let (_, cut) = self.copy(&mut f, &m, b, &[b"files", path].concat(), ROOM)?;
+            share.bytes -= m.len();
+            self.step(began, &format!("copied {what}"), &fmt_bytes(m.len()));
+            if let Some(why) = cut {
+                self.miss(&what, why);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The files below the directory `dir`, `depth` levels down, the nearest first: what lies deep can't use up
+    /// the share before the rest had its turn. `want` says of each path below `dir`, and whether it is a
+    /// directory's, how large a file is copied; None: not at all.
+    fn tree(&mut self, ctx: &Ctx, dir: &str, depth: usize, share: &mut Share, want: &dyn Fn(&[u8], bool) -> Option<u64>) -> io::Result<()> {
+        let top = match ctx.root.open_dir(dir) {
+            Ok(d) => d,
+            Err(e) => {
+                // most machines don't have all of the places
+                if e.kind() != io::ErrorKind::NotFound {
+                    self.unread(dir, &e);
+                }
+                return Ok(());
+            }
+        };
+        let target = self.target.metadata().map(|m| (m.dev(), m.ino())).ok();
+        let mut todo = VecDeque::from([(Vec::new(), 1)]);
+        while let Some((below, level)) = todo.pop_front() {
+            let path = |rel: &[u8]| [dir.as_bytes(), if rel.is_empty() { b"" } else { b"/" }, rel].concat();
+            let here = shown(&path(&below));
+            let (d, names, stopped) = match reach(&top, &below).and_then(|d| names(&d, share.names).map(|(n, s)| (d, n, s))) {
+                Ok(v) => v,
+                Err(e) => {
+                    go_on()?;
+                    self.unread(&here, &e);
+                    continue;
+                }
+            };
+            let archives = d.metadata().map(|m| (m.dev(), m.ino())).ok() == target;
+            for name in names {
+                go_on()?;
+                let rel = if below.is_empty() { name.to_bytes().to_vec() } else { [&below, &b"/"[..], name.to_bytes()].concat() };
+                let p = path(&rel);
+                if !share.name(p.len()) {
+                    self.miss(&here, MANY);
+                    // what lies deeper had no turn at all
+                    for (d, _) in &todo {
+                        self.miss(&shown(&path(d)), format!("not entered: {MANY}"));
                     }
-                } else if keep(&p) {
-                    self.file(&ctx.root.p(&p), &p, &format!("files{p}"))?;
+                    return Ok(());
+                }
+                // the archive itself, and earlier ones
+                if archives && is_archive(name.to_bytes()) && want(&rel, false).is_some() {
+                    if name.to_bytes() != format!("{}.part", self.name()).as_bytes() {
+                        self.miss(&shown(&p), "an evidence archive isn't copied into another one");
+                    }
+                    continue;
+                }
+                let m = match openat(&d, &name, libc::O_PATH | libc::O_NOFOLLOW, 0).and_then(|f| f.metadata()) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        self.unread(&shown(&p), &e);
+                        continue;
+                    }
+                };
+                if m.is_symlink() {
+                    // written down, not made again: unpacked, it would lead to a file of the analyst's own machine
+                    if want(&rel, false).or_else(|| want(&rel, true)).is_some() {
+                        let to = link_bytes(&d, &name).unwrap_or_default();
+                        share.name(to.len());
+                        self.links.push_str(&format!("{}\t{}\n", shown(&p), shown(&to)));
+                    }
+                } else if m.is_dir() {
+                    if want(&rel, true).is_none() {
+                        continue;
+                    }
+                    if level < depth && p.len() < libc::PATH_MAX as usize {
+                        todo.push_back((rel, level + 1));
+                    } else {
+                        self.miss(&shown(&p), format!("deeper than {level} levels: not copied"));
+                    }
+                } else if let Some(most) = want(&rel, false) {
+                    if !m.is_file() {
+                        self.miss(&shown(&p), "a pipe, a socket or a device: it has no content to copy");
+                    } else if !self.file(hash::open_quietly_in(&d, &name), &p, most, share)? {
+                        let why = self.no_room(ROOM);
+                        self.miss(dir, format!("the rest of it isn't copied: {why}"));
+                        return Ok(());
+                    }
                 }
             }
+            if let Some(why) = stopped {
+                self.miss(&here, why);
+            }
         }
         Ok(())
     }
 
-    /// Close the archive: the end marker, and gzip's own end.
-    fn close(mut self) -> io::Result<()> {
-        self.out.write_all(&[0u8; 1024])?;
-        self.out.flush()?;
-        drop(self.out);
+    /// The archive's name when it is done.
+    fn name(&self) -> String {
+        format!("{}.tar{}", self.top, if self.packs { ".gz" } else { "" })
+    }
+}
+
+impl Drop for Archive {
+    /// A gzip that nobody waits for would stay as a zombie, and write on.
+    fn drop(&mut self) {
+        self.out = None;
         if let Some(mut g) = self.gzip.take() {
-            let s = g.wait()?;
-            if !s.success() {
-                return Err(io::Error::other(format!("gzip: {s}")));
-            }
+            let _ = g.kill();
+            let _ = g.wait();
         }
-        Ok(())
+    }
+}
+
+/// What is said of a place with more names than are looked at.
+const MANY: &str = "more files than are looked at in one place: the rest isn't copied";
+
+/// Whether this is the name of an evidence archive or of the checksum beside it.
+fn is_archive(name: &[u8]) -> bool {
+    name.starts_with(b"evidence-") && [".tar", ".tar.gz", ".part", ".sha256"].iter().any(|e| name.ends_with(e.as_bytes()))
+}
+
+/// The directory `below` the open one `top`, reached name by name: where a link has taken the place of a
+/// directory on the way, or takes it now, that is an error and leads nowhere.
+fn reach(top: &File, below: &[u8]) -> io::Result<File> {
+    let mut d = top.try_clone()?;
+    for name in below.split(|b| *b == b'/').filter(|n| !n.is_empty()) {
+        d = openat(&d, &CString::new(name)?, libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW, 0)?;
+    }
+    untouched(|quiet| openat(&d, c".", libc::O_RDONLY | libc::O_DIRECTORY | quiet, 0))
+}
+
+/// The names in an open directory, sorted, at most `max` of them; and why there aren't all of them, where that
+/// is so. Through the descriptor (fdopendir(3)), which was opened to leave the directory's access time alone.
+fn names(dir: &File, max: usize) -> io::Result<(Vec<CString>, Option<String>)> {
+    let own = dir.try_clone()?;
+    // SAFETY: an open directory; fdopendir owns the descriptor from here on, unless it fails.
+    let d = unsafe { libc::fdopendir(own.as_raw_fd()) };
+    if d.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let _ = own.into_raw_fd();
+    let mut v: Vec<CString> = Vec::new();
+    let stopped = loop {
+        if v.len() > max || crate::progress::cancelled() {
+            break Some(MANY.to_string());
+        }
+        // SAFETY: errno is this thread's; the directory stream is open.
+        let e = unsafe {
+            *libc::__errno_location() = 0;
+            libc::readdir(d)
+        };
+        if e.is_null() {
+            // the end, or an error, which only errno tells apart
+            let e = io::Error::last_os_error();
+            break (e.raw_os_error() != Some(0)).then(|| format!("it can't be listed to its end: {e}"));
+        }
+        // SAFETY: the entry is valid until the next readdir, and its name ends with a NUL.
+        let name = unsafe { CStr::from_ptr((*e).d_name.as_ptr()) };
+        if !matches!(name.to_bytes(), b"." | b"..") {
+            v.push(name.to_owned());
+        }
+    };
+    // SAFETY: opened above, and not used any more.
+    unsafe { libc::closedir(d) };
+    go_on()?;
+    v.sort_unstable();
+    Ok((v, stopped))
+}
+
+/// The room left on the disk with this directory.
+fn room(dir: &File) -> u64 {
+    #[cfg(test)]
+    if let Some(n) = tests::ROOM_LEFT.get() {
+        return n;
+    }
+    // SAFETY: an open descriptor and a zeroed statvfs for the answer.
+    unsafe {
+        let mut s: libc::statvfs = std::mem::zeroed();
+        if libc::fstatvfs(dir.as_raw_fd(), &mut s) != 0 { 0 } else { s.f_bavail as u64 * s.f_frsize as u64 }
     }
 }
 
@@ -311,6 +750,8 @@ const COMMANDS: &[(&str, &[&str])] = &[
     ("state/logins.txt", &["last", "-Fwx"]),
     ("state/refused-logins.txt", &["lastb", "-Fwx"]),
 ];
+/// Those whose answer has the command lines of processes and containers, with the passwords on them.
+const WITH_COMMAND_LINES: [&str; 3] = ["ps", "docker", "podman"];
 
 /// The kernel's own answers, for comparing with what the programs say: a rootkit has to lie in both.
 const KERNEL_FILES: &[&str] = &[
@@ -318,67 +759,262 @@ const KERNEL_FILES: &[&str] = &[
     "/proc/mounts", "/proc/cmdline", "/proc/version", "/proc/uptime", "/proc/loadavg", "/proc/meminfo", "/proc/swaps", "/proc/partitions", "/proc/interrupts", "/proc/sys/kernel/tainted", "/proc/sys/kernel/random/boot_id", "/sys/kernel/security/lsm",
 ];
 
-/// Whether a file holds secrets that a case rarely needs: password hashes and private keys.
-fn secret(p: &str) -> bool {
-    let n = p.rsplit('/').next().unwrap_or("");
-    p.starts_with("/etc/shadow") || p.starts_with("/etc/gshadow") || n.starts_with("ssh_host_") && !n.ends_with(".pub") || n.starts_with("id_") && !n.ends_with(".pub") || p.starts_with("/etc/ssl/private/") || p.starts_with("/etc/pki/tls/private/") || n.ends_with(".key") || p.starts_with("/etc/krb5.keytab") || p.starts_with("/etc/NetworkManager/system-connections/") || p.starts_with("/etc/wireguard/") || p.starts_with("/etc/sssd/sssd.conf")
+/// Password files by their names: hashes, or the passwords and tokens a program logs in with.
+const PASSWORDS: &[&str] = &[".pgpass", ".my.cnf", ".mylogin.cnf", ".netrc", ".git-credentials", ".npmrc", ".pypirc", ".s3cfg", ".smbcredentials", ".vault-token", "smbpasswd", "passdb.tdb", "chap-secrets", "pap-secrets", "ipsec.secrets", "debian.cnf", "sssd.conf"];
+/// The directories whose files are passwords or private keys.
+const SECRET_DIRS: &[&str] = &["/etc/ssl/private/", "/etc/pki/tls/private/", "/etc/letsencrypt/accounts/", "/etc/letsencrypt/keys/", "/etc/wireguard/", "/etc/NetworkManager/system-connections/"];
+/// How the hash in a line such as shadow(5)'s or .htpasswd's starts (crypt(5)).
+const HASHES: &[&str] = &["$1$", "$2a$", "$2b$", "$2y$", "$5$", "$6$", "$7$", "$y$", "$gy$", "$apr1$", "$argon2"];
+
+/// Why this file isn't copied unless secrets are asked for, by its path and by its first bytes; None for one
+/// that is. A name counts where programs look for passwords and keys, not in a temporary directory, where it
+/// would only keep a file out of the archive. What a file holds counts everywhere but in the logs and the
+/// histories: those record what others say, and a line in one mustn't keep it out.
+fn secret(path: &[u8], start: &[u8]) -> Option<&'static str> {
+    let p = String::from_utf8_lossy(path);
+    let (dir, n) = p.rsplit_once('/')?;
+    if !TEMPORARY.iter().any(|t| p.starts_with(t)) {
+        if dir == "/etc" && (n.starts_with("shadow") || n.starts_with("gshadow")) || dir == "/etc/security" && n.starts_with("opasswd") || n.contains("htpasswd") || n.starts_with("sasl_passwd") || PASSWORDS.contains(&n) {
+            return Some("a password file");
+        }
+        let private = n.starts_with("ssh_host_") || dir.ends_with("/.ssh") && n.starts_with("id_");
+        // a key named x.key can be a public one, which its first line says
+        let key = p.starts_with("/etc/") && n.ends_with(".key") && !start.starts_with(b"-----BEGIN ");
+        if private && !n.ends_with(".pub") || key || SECRET_DIRS.iter().any(|d| p.starts_with(d)) {
+            return Some("a private key or a password by its place and name");
+        }
+    }
+    // PKCS #12, Java's own key store, Kerberos keys: by their first byte too
+    if [".p12", ".pfx", ".jks", ".keytab"].iter().any(|e| n.ends_with(e)) && matches!(start.first(), Some(0x30 | 0xfe | 0x05)) {
+        return Some("a store of private keys");
+    }
+    if p.starts_with("/var/log/") || p.starts_with("/run/log/") || is_history(n) || start.starts_with(b"\x7fELF") {
+        return None;
+    }
+    let text = String::from_utf8_lossy(start);
+    if crate::engine::is_private_key(&text) || text.contains("PRIVATE KEY BLOCK-----") {
+        return Some("it holds a private key");
+    }
+    let account = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-@".contains(&b));
+    let hash = |l: &str| l.split_once(':').is_some_and(|(who, h)| account(who) && HASHES.iter().any(|k| h.starts_with(k)));
+    text.lines().any(hash).then_some("it holds password hashes")
 }
 
-/// Every process as the kernel shows it: a table, then the files of each.
-fn processes(a: &mut Archive, secrets: bool) -> io::Result<()> {
-    let began = now_epoch();
+/// Whether a file of a home is the history of a shell or a console by its name.
+fn is_history(name: &str) -> bool {
+    name.contains("history") || name == ".histfile"
+}
+
+/// Which files of a home are copied, by the path below it ([`Archive::tree`]).
+fn of_home(rel: &[u8], dir: bool) -> Option<u64> {
+    let below = |a: &[u8], b: &[u8]| a.strip_prefix(b).is_some_and(|r| r.is_empty() || r[0] == b'/');
+    if HOME_DIRS.iter().any(|d| below(rel, d.as_bytes()) || dir && below(d.as_bytes(), rel)) {
+        return Some(FILE_MAX);
+    }
+    let dot = !dir && rel.starts_with(b".") && !rel.contains(&b'/');
+    dot.then(|| if is_history(&String::from_utf8_lossy(rel)) { FILE_MAX } else { DOT_FILE })
+}
+
+/// What `f` answers, on a thread of its own: neither a program of the machine nor the reading of all its logs asks
+/// whether anybody still waits. Given up on, it is left behind, and ends by itself. None: it broke off, or there
+/// was no thread to be had, as on a machine that somebody has filled with processes.
+fn aside<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> io::Result<Option<T>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let job = crate::progress::job();
+    let started = std::thread::Builder::new().spawn(move || {
+        crate::progress::enter(job);
+        let _ = tx.send(f());
+    });
+    if started.is_err() {
+        return Ok(None);
+    }
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(v) => return Ok(Some(v)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => go_on()?,
+            Err(_) => return Ok(None),
+        }
+    }
+}
+
+/// [`aside`] for what needs the machine's context; scripted ones stay where they are.
+fn ask<T: Send + 'static>(ctx: &Ctx, f: impl FnOnce(&Ctx) -> T + Send + 'static) -> io::Result<Option<T>> {
+    if ctx.is_fake() {
+        return Ok(Some(f(ctx)));
+    }
+    let family = ctx.family;
+    aside(move || f(&Ctx::system(family)))
+}
+
+/// One running program, however many processes run it.
+#[derive(Default)]
+struct Program {
+    /// Its processes, and the account of the first.
+    pids: Vec<i32>,
+    uid: u32,
+    /// Where the kernel says it was started from.
+    exe: Vec<u8>,
+    /// Its device and inode, and its size.
+    id: (u64, u64),
+    size: u64,
+    /// Its file is gone, or it never had one.
+    gone: bool,
+    /// Its SHA-256, once it was read to its end.
+    sum: String,
+    /// What became of it: copied whole, cut or left out, and why.
+    fate: String,
+}
+
+impl Program {
+    /// Why it is copied whoever installed it: it is gone when its process ends, or when somebody tidies up.
+    fn fleeting(&self) -> Option<&'static str> {
+        if self.exe.starts_with(b"/memfd:") {
+            Some("it exists only in memory")
+        } else if self.gone {
+            Some("its file was deleted")
+        } else {
+            TEMPORARY.iter().any(|d| self.exe.starts_with(d.as_bytes())).then_some("it runs from a temporary directory")
+        }
+    }
+}
+
+/// The running program of a process, opened to read.
+fn exe_of(pid: i32) -> io::Result<File> {
+    hash::open_quietly(Path::new(&format!("/proc/{pid}/exe")))
+}
+
+/// Every process: its line of the table up to the program's checksum, which program, and its command line.
+type Row = (String, Option<usize>, String);
+
+/// The processes and the programs they run, from /proc.
+fn running(secrets: bool) -> io::Result<(Vec<Row>, Vec<Program>)> {
     let names = crate::sys::proc::user_names();
-    let mut t = String::from("PID\tPPID\tUSER\tSTATE\tSTARTED (UTC)\tPROGRAM\tDELETED\tSHA256\tCOMMAND\n");
     let boot = crate::util::read("/proc/stat").lines().find_map(|l| l.strip_prefix("btime ").and_then(|t| t.trim().parse::<u64>().ok())).unwrap_or(0);
     let tck = crate::sys::proc::clk_tck().max(1);
-    let mut sums: std::collections::HashMap<(u64, u64), String> = Default::default();
-    let mut keep: Vec<(i32, String)> = Vec::new();
-    let pids = crate::sys::proc::pids();
-    for pid in &pids {
-        let raw = crate::util::read(&format!("/proc/{pid}/stat"));
-        let Some(s) = crate::sys::proc::parse_stat(&raw) else { continue };
+    let (mut rows, mut programs) = (Vec::new(), Vec::<Program>::new());
+    let mut known: HashMap<(u64, u64), usize> = HashMap::new();
+    for pid in crate::sys::proc::pids() {
+        go_on()?;
+        let Some(s) = crate::sys::proc::stat(pid) else { continue };
         let uid = std::fs::metadata(format!("/proc/{pid}")).map(|m| m.uid()).unwrap_or(u32::MAX);
-        let p = format!("/proc/{pid}/exe");
-        let exe = std::fs::read_link(&p).map(|l| l.to_string_lossy().into_owned()).unwrap_or_default();
-        let gone = exe.ends_with(" (deleted)");
-        let sum = std::fs::metadata(&p).ok().map(|m| sums.entry((m.dev(), m.ino())).or_insert_with(|| std::fs::File::open(&p).ok().and_then(|mut f| hash::sums(&mut f, 1 << 30, |_| Ok(())).ok()).map(|s| s.sha256).unwrap_or_default()).clone()).unwrap_or_default();
-        if gone || exe.starts_with("/memfd:") || ["/tmp/", "/var/tmp/", "/dev/shm/"].iter().any(|d| exe.starts_with(d)) {
-            keep.push((*pid, exe.clone()));
-        }
+        let link = std::fs::read_link(format!("/proc/{pid}/exe")).map(|l| std::os::unix::ffi::OsStringExt::into_vec(l.into_os_string())).unwrap_or_default();
+        let (exe, deleted) = link.strip_suffix(b" (deleted)").map_or((&link[..], false), |e| (e, true));
+        let m = std::fs::metadata(format!("/proc/{pid}/exe")).ok();
+        let gone = deleted || m.as_ref().is_some_and(|m| m.nlink() == 0);
+        let at = m.map(|m| {
+            let i = *known.entry((m.dev(), m.ino())).or_insert_with(|| {
+                programs.push(Program { uid, exe: exe.to_vec(), id: (m.dev(), m.ino()), size: m.len(), gone, ..Program::default() });
+                programs.len() - 1
+            });
+            programs[i].pids.push(pid);
+            i
+        });
         let cmd = crate::sys::proc::command_line(pid);
         let cmd = if secrets { cmd } else { crate::report::process::line_without_secrets(&cmd) };
-        t.push_str(&format!("{pid}\t{}\t{}\t{}\t{}\t{}\t{}\t{sum}\t{}\n", s.2, names.get(&uid).cloned().unwrap_or_else(|| uid.to_string()), s.1, iso_utc(boot + s.6 / tck), sanitize(exe.trim_end_matches(" (deleted)")), if gone { "yes" } else { "" }, sanitize(&cmd)));
+        let user = names.get(&uid).cloned().unwrap_or_else(|| uid.to_string());
+        rows.push((format!("{pid}\t{}\t{user}\t{}\t{}\t{}\t{}", s.2, s.1, iso_utc(boot + s.6 / tck), shown(exe), if gone { "yes" } else { "" }), at, sanitize(&cmd)));
     }
-    a.text("volatile/processes/processes.tsv", t.as_bytes())?;
-    a.step(began, "listed the processes from /proc", &format!("{} processes", pids.len()));
-    // programs that exist only in memory or where they shouldn't: gone with the process
-    for (pid, exe) in keep.into_iter().take(50) {
-        let began = now_epoch();
-        let Ok(mut f) = std::fs::File::open(format!("/proc/{pid}/exe")) else { continue };
-        let mut b = Vec::new();
-        if (&mut f).take(FILE_MAX >> 2).read_to_end(&mut b).is_ok() {
-            a.text(&format!("volatile/programs/{pid}-{}", exe.trim_end_matches(" (deleted)").rsplit('/').next().unwrap_or("program").chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).take(60).collect::<String>()), &b)?;
-            a.step(began, &format!("saved the program of process {pid}, {}", sanitize(&exe)), &fmt_bytes(b.len() as u64));
+    Ok((rows, programs))
+}
+
+/// Copy the programs for which `why` has a reason, each once, from the first of its processes that still runs
+/// it (`open`). Every account has its own share: fifty copies started from /tmp don't keep another account's
+/// deleted program out.
+fn save_programs(a: &mut Archive, programs: &mut [Program], shares: &mut HashMap<u32, Share>, why: &dyn Fn(&Program) -> Option<String>, open: &dyn Fn(i32) -> io::Result<File>) -> io::Result<()> {
+    for p in programs.iter_mut().filter(|p| p.fate.is_empty()) {
+        go_on()?;
+        let Some(why) = why(p) else { continue };
+        let (began, what) = (now_epoch(), shown(&p.exe));
+        let same = |f: &File| f.metadata().is_ok_and(|m| (m.dev(), m.ino()) == p.id);
+        let Some((pid, mut f)) = p.pids.iter().find_map(|pid| open(*pid).ok().filter(same).map(|f| (*pid, f))) else {
+            p.fate = format!("not copied, {why}: none of its processes runs it any more");
+            a.miss(&what, "its processes ended before it was copied");
+            continue;
+        };
+        let m = f.metadata()?;
+        let share = shares.entry(p.uid).or_insert_with(|| Share::of(PROGRAMS_EACH));
+        let spare = if p.fleeting().is_some() { ROOM_FLEETING } else { ROOM };
+        if let Some(no) = a.over(m.len(), FILE_MAX, share, spare) {
+            p.fate = format!("not copied, {why}: {no}");
+            a.miss(&format!("the program of process {pid}, {what}"), no);
+            continue;
         }
-    }
-    let began = now_epoch();
-    let mut n = 0;
-    for pid in &pids {
-        let mut all = String::new();
-        for f in ["status", "cgroup", "maps", "mountinfo", "limits", "stack", "wchan"] {
-            let s = crate::sys::proc::text(format!("/proc/{pid}/{f}")).unwrap_or_default();
-            if !s.trim().is_empty() {
-                all.push_str(&format!("== {f}\n{s}\n"));
+        let file = p.exe.rsplit(|b| *b == b'/').next().unwrap_or_default();
+        let name = format!("volatile/programs/{pid}-{}", file.iter().take(60).map(|b| if b.is_ascii_alphanumeric() || b"._-".contains(b) { *b as char } else { '_' }).collect::<String>());
+        let (sum, cut) = a.copy(&mut f, &m, Vec::new(), name.as_bytes(), spare)?;
+        share.bytes -= m.len();
+        match cut {
+            None => {
+                a.step(began, &format!("copied the program of process {pid}, {what} ({why})"), &fmt_bytes(m.len()));
+                (p.sum, p.fate) = (sum, format!("copied whole as {name}: {why}"));
+            }
+            Some(c) => {
+                p.fate = format!("copied in part as {name}: {why}; {c}");
+                a.miss(&format!("the program of process {pid}, {what}"), c);
             }
         }
+    }
+    Ok(())
+}
+
+/// The table of the processes, with the checksum of each program: worked out here for the ones not copied yet.
+fn process_table(a: &mut Archive, rows: &[Row], programs: &mut [Program]) -> io::Result<()> {
+    let began = now_epoch();
+    let mut read: HashMap<u32, u64> = HashMap::new();
+    for p in programs.iter_mut().filter(|p| p.sum.is_empty()) {
+        let left = read.entry(p.uid).or_insert(HASHED_EACH);
+        if p.size > *left {
+            a.miss(&format!("the checksum of {}", shown(&p.exe)), format!("the programs of its account are larger than {} together", fmt_bytes(HASHED_EACH)));
+            continue;
+        }
+        *left -= p.size;
+        let sums = p.pids.iter().find_map(|pid| exe_of(*pid).ok()).map(|mut f| hash::sums_of(&mut f, p.size, [false, false, true], |_| Ok(())));
+        go_on()?;
+        match sums {
+            Some(Ok(s)) => p.sum = s.sha256,
+            Some(Err(e)) => a.miss(&format!("the checksum of {}", shown(&p.exe)), e.to_string()),
+            None => {}
+        }
+    }
+    let mut t = String::from("PID\tPPID\tUSER\tSTATE\tSTARTED (UTC)\tPROGRAM\tDELETED\tSHA256\tCOMMAND\n");
+    for (line, program, cmd) in rows {
+        t.push_str(&format!("{line}\t{}\t{cmd}\n", program.map_or("", |i| &programs[i].sum)));
+    }
+    a.text("volatile/processes/processes.tsv", t.as_bytes())?;
+    a.step(began, "listed the processes from /proc", &format!("{} processes", rows.len()));
+    Ok(())
+}
+
+/// What the kernel shows of each process, as text.
+fn process_files(a: &mut Archive, pids: &[i32], secrets: bool) -> io::Result<()> {
+    let began = now_epoch();
+    let mut shares: HashMap<u32, Share> = HashMap::new();
+    let mut n = 0;
+    for pid in pids {
+        go_on()?;
+        let Ok(m) = std::fs::metadata(format!("/proc/{pid}")) else { continue };
+        let share = shares.entry(m.uid()).or_insert_with(|| Share::of(PROC_EACH));
+        if share.bytes == 0 {
+            a.miss(&format!("the files of process {pid}"), format!("the processes of its account gave {} already", fmt_bytes(PROC_EACH)));
+            continue;
+        }
+        let mut all = String::new();
+        for f in ["status", "cgroup", "maps", "mountinfo", "limits", "stack", "wchan"] {
+            let (b, cut) = crate::sys::proc::strings(format!("/proc/{pid}/{f}"), PROC_FILE).unwrap_or_default();
+            if !b.trim_ascii().is_empty() {
+                all.push_str(&format!("== {f}{}\n{}\n", if cut { " (its start)" } else { "" }, String::from_utf8_lossy(&b)));
+            }
+        }
+        let to = |p: &str| std::fs::read_link(p).map(|p| shown(p.as_os_str().as_encoded_bytes())).unwrap_or_default();
         for l in ["exe", "cwd", "root"] {
-            all.push_str(&format!("== {l} -> {}\n", std::fs::read_link(format!("/proc/{pid}/{l}")).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()));
+            all.push_str(&format!("== {l} -> {}\n", to(&format!("/proc/{pid}/{l}"))));
         }
         all.push_str("== fd\n");
         for e in std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten() {
-            all.push_str(&format!("{} -> {}\n", e.file_name().to_string_lossy(), std::fs::read_link(e.path()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()));
+            let fd = e.file_name().to_string_lossy().into_owned();
+            all.push_str(&format!("{fd} -> {}\n", to(&format!("/proc/{pid}/fd/{fd}"))));
         }
-        if let Ok((env, _)) = crate::sys::proc::strings(format!("/proc/{pid}/environ"), 1 << 20) {
+        if let Ok((env, _)) = crate::sys::proc::strings(format!("/proc/{pid}/environ"), crate::sys::proc::ENV_MAX) {
             all.push_str(if secrets { "== environ\n" } else { "== environ (names only)\n" });
             for v in env.split(|b| *b == 0).filter(|v| !v.is_empty()) {
                 let v = String::from_utf8_lossy(v);
@@ -386,11 +1022,27 @@ fn processes(a: &mut Archive, secrets: bool) -> io::Result<()> {
                 all.push('\n');
             }
         }
+        share.bytes = share.bytes.saturating_sub(all.len() as u64);
         a.text(&format!("volatile/processes/{pid}.txt"), all.as_bytes())?;
         n += 1;
     }
     a.step(began, "copied each process's files from /proc", &format!("{n} processes"));
     Ok(())
+}
+
+/// Whose file a running program is, for what is said of one that isn't copied: Ok(package). Err: why it is copied,
+/// since it belongs to none. The file of that name has to be the one that runs: a container has a file of its own
+/// under the same name.
+fn package_of(ctx: &Ctx, exe: &[u8], id: (u64, u64)) -> Result<String, &'static str> {
+    let path = String::from_utf8_lossy(exe);
+    if !std::fs::metadata(ctx.root.p(&path)).is_ok_and(|m| (m.dev(), m.ino()) == id) {
+        return Err("it runs from another file system than this one's, as in a container, or its file was replaced");
+    }
+    match ctx.owner(&path) {
+        Some(Some(pkg)) => Ok(pkg),
+        Some(None) => Err("no package installed it"),
+        None => Err("there is no package database to ask about it"),
+    }
 }
 
 /// Collect as `o` says. `say` is told what is being done.
@@ -406,59 +1058,63 @@ pub fn collect(ctx: &Ctx, o: &Order, say: &dyn Fn(&str)) -> Result<Done, String>
         ctx.root.mkdir(DIR, 0o700).map_err(|e| format!("{DIR}: {e}"))?;
     }
     let dir = ctx.root.p(&o.dir);
-    if !dir.is_dir() {
-        return Err(format!("{} isn't a directory: mount the disk or make it first", o.dir));
-    }
+    let target = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(&dir).map_err(|_| format!("{} isn't a directory: mount the disk or make it first", o.dir))?;
+    // the directory held open, whatever its name leads to later
+    let held = PathBuf::from(format!("/proc/self/fd/{}", target.as_raw_fd()));
+    let dir = if held.exists() { held } else { dir };
     let host: String = crate::util::read_trim("/proc/sys/kernel/hostname").chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect();
     let top = format!("evidence-{host}-{}", crate::util::compact_utc(began));
-    let gz = crate::util::which("gzip");
-    let done = dir.join(format!("{top}.tar{}", if gz { ".gz" } else { "" }));
+    let packs = crate::util::which("gzip");
+    let name = format!("{top}.tar{}", if packs { ".gz" } else { "" });
     // under another name until it is whole: a collection cut off by a power cut isn't taken for one
-    let path = PathBuf::from(format!("{}.part", done.display()));
-    let shown = done.display().to_string();
-    let write = |e: io::Error| format!("writing {shown}: {}", crate::util::plain_io(&e.to_string()));
-    // a new file, for root's eyes only: never over another archive, never through a link
-    let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).map_err(write)?;
-    let (out, gzip): (Box<dyn Write>, Option<Child>) = if gz {
-        // fast rather than small: the machine is under examination, not on holiday
-        let mut c = Command::new(crate::util::bin_path("gzip")).args(["-1", "-n", "-c"]).stdin(Stdio::piped()).stdout(Stdio::from(file)).stderr(Stdio::null()).spawn().map_err(|e| format!("gzip: {e}"))?;
-        (Box::new(io::BufWriter::new(c.stdin.take().ok_or("gzip has no input")?)), Some(c))
-    } else {
-        (Box::new(io::BufWriter::new(file)), None)
+    let (done, part) = (dir.join(&name), dir.join(format!("{name}.part")));
+    let shown = format!("{}/{name}", o.dir.trim_end_matches('/'));
+    let write = |e: io::Error| match e.kind() {
+        io::ErrorKind::AlreadyExists => format!("{shown} is already there"),
+        _ if e.to_string() == CANCELLED => "cancelled: nothing was kept".into(),
+        _ => format!("writing {shown}: {}", plain_io(&e.to_string())),
     };
-    let mut a = Archive { out, gzip, manifest: String::new(), log: String::from("START (UTC)  END (UTC)  STEP: RESULT\n"), members: 0, total: 0, top, missed: Vec::new(), links: String::new() };
-    let r = fill(ctx, o, say, &mut a, began, &dir);
+    // a new file, for root's eyes only: never over another archive, never through a link
+    let file = OpenOptions::new().append(true).create_new(true).mode(0o600).open(&part).map_err(write)?;
+    let mut a = Archive::new(file, packs, target, o, top);
+    let mut finish = || -> io::Result<hash::Sums> {
+        fill(ctx, o, say, &mut a, began)?;
+        // on the disk before anybody is told that it is safe to go on
+        a.file.sync_all()?;
+        say("working out the archive's checksum");
+        let sums = hash::sums_of(&mut hash::open_quietly(&part)?, u64::MAX, [false, false, true], |_| Ok(()))?;
+        if done.exists() {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        }
+        std::fs::rename(&part, &done)?;
+        Ok(sums)
+    };
+    let sums = match finish() {
+        Ok(s) => s,
+        Err(e) => {
+            // half an archive looks like a whole one: take it away (by the directory that `a` holds open)
+            let _ = std::fs::remove_file(&part);
+            return Err(write(e));
+        }
+    };
+    // from here on there is an archive: whatever fails now, it and its checksum are told
+    let _ = a.target.sync_all();
+    let beside = dir.join(format!("{name}.sha256"));
+    let line = format!("{}  {name}\n", sums.sha256);
+    let r = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&beside).and_then(|mut f| f.write_all(line.as_bytes()).and_then(|()| f.sync_all()).inspect_err(|_| drop(std::fs::remove_file(&beside))));
     if let Err(e) = r {
-        // half an archive looks like a whole one: take it away
-        drop(a);
-        let _ = std::fs::remove_file(&path);
-        return Err(if e.to_string() == CANCELLED { "cancelled: nothing was kept".into() } else { write(e) });
+        a.miss(&format!("{name}.sha256"), format!("the file with the archive's checksum couldn't be written ({e}): note the checksum yourself"));
     }
-    let (members, missed) = (a.members, a.missed.clone());
-    a.close().map_err(write)?;
-    if done.exists() {
-        let _ = std::fs::remove_file(&path);
-        return Err(format!("{} is already there", done.display()));
-    }
-    std::fs::rename(&path, &done).map_err(write)?;
-    let path = done;
-    // on the disk before anybody is told that it is safe to go on
-    hash::open_quietly(&path).and_then(|f| f.sync_all()).map_err(write)?;
-    say("working out the archive's checksum");
-    let sums = hash::file_sums(&path, u64::MAX).map_err(write)?;
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let beside = PathBuf::from(format!("{}.sha256", path.display()));
-    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&beside).and_then(|mut f| f.write_all(format!("{}  {name}\n", sums.sha256).as_bytes())).map_err(write)?;
-    Ok(Done { archive: format!("{}/{name}", o.dir.trim_end_matches('/')), sha256: sums.sha256, bytes: sums.bytes, members, missed, seconds: now_epoch() - began })
+    Ok(Done { archive: shown, sha256: sums.sha256, bytes: sums.bytes, members: a.members, missed: std::mem::take(&mut a.missed), seconds: now_epoch() - began })
 }
 
-/// Everything into the archive, in order. An error is one of writing.
-fn fill(ctx: &Ctx, o: &Order, say: &dyn Fn(&str), a: &mut Archive, began: u64, target: &Path) -> io::Result<()> {
+/// Everything into the archive, in order. An error is one of writing, or that it was given up on.
+fn fill(ctx: &Ctx, o: &Order, say: &dyn Fn(&str), a: &mut Archive, began: u64) -> io::Result<()> {
     // whose, when, with what: before anything else is touched
-    let me = if ctx.root.is_real() { std::fs::File::open("/proc/self/exe").and_then(|mut f| hash::sums(&mut f, u64::MAX, |_| Ok(()))).map(|s| s.sha256).unwrap_or_default() } else { "not worked out in a test".into() };
+    let me = if ctx.root.is_real() { exe_of(std::process::id() as i32).and_then(|mut f| hash::sums_of(&mut f, u64::MAX, [false, false, true], |_| Ok(()))).map(|s| s.sha256).unwrap_or_default() } else { "not worked out in a test".into() };
     let line = |v: &str| if v.trim().is_empty() { "not given".to_string() } else { sanitize(v.trim()) };
     let case = format!(
-        "Case                {}\nCollected by        {}\nWhy                 {}\nAccount             {}\nMachine             {}\nMachine ID          {}\nBoot ID             {}\nSystem              {}\nKernel              {}\nStarted (UTC)       {}\nStarted (local)     {}\nUp for              {} s\nProgram             ctrlpanel {}\nIts SHA-256         {me}\nPassword hashes, private keys and environments: {}\n\nTimes in this archive are UTC unless they say otherwise. volatile/time has what the clock's own\nkeeper says about its error. collection.log has every step, manifest.sha256 every member's checksum:\nafter unpacking, `sha256sum -c manifest.sha256` in the archive's directory checks them all.\n",
+        "Case                {}\nCollected by        {}\nWhy                 {}\nAccount             {}\nMachine             {}\nMachine ID          {}\nBoot ID             {}\nSystem              {}\nKernel              {}\nStarted (UTC)       {}\nStarted (local)     {}\nUp for              {} s\nProgram             ctrlpanel {}\nIts SHA-256         {me}\nSecrets             {}\n\nShell histories and logs are copied as they are, and can hold passwords somebody typed.\nnot-collected.tsv says what isn't in the archive, and why.\n\nTimes in this archive are UTC unless they say otherwise. volatile/time has what the clock's own\nkeeper says about its error. collection.log has every step, manifest.sha256 every member's checksum:\nafter unpacking, `sha256sum -c manifest.sha256` in the archive's directory checks them all.\n",
         line(&o.case),
         line(&o.examiner),
         line(&o.note),
@@ -466,144 +1122,222 @@ fn fill(ctx: &Ctx, o: &Order, say: &dyn Fn(&str), a: &mut Archive, began: u64, t
         crate::util::read_trim("/proc/sys/kernel/hostname"),
         crate::util::read_trim("/etc/machine-id"),
         crate::util::read_trim("/proc/sys/kernel/random/boot_id"),
-        ctx.root.read_string("/etc/os-release").unwrap_or_default().lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).unwrap_or("").trim_matches('"'),
+        sanitize(ctx.root.read_string("/etc/os-release").unwrap_or_default().lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).unwrap_or("").trim_matches('"')),
         crate::util::read_trim("/proc/version"),
         iso_utc(began),
         crate::util::fmt_stamp(began as i64),
         crate::sys::proc::uptime_secs(),
         env!("CARGO_PKG_VERSION"),
-        if o.secrets { "included" } else { "left out" },
+        if o.secrets { "included: password files, private keys, environments" } else { "known password files, files with a private key, the values of environments and passwords on command lines are left out" },
     );
-    a.text("case.txt", case.as_bytes())?;
-
     say("network and processes");
-    let t = now_epoch();
-    for f in KERNEL_FILES {
-        if let Ok(b) = std::fs::read(f) {
-            a.text(&format!("volatile/kernel-files{f}"), &b)?;
+    a.part("the case and the kernel's own tables", |a| {
+        a.text("case.txt", case.as_bytes())?;
+        let t = now_epoch();
+        for f in KERNEL_FILES {
+            if let Ok(b) = std::fs::read(f) {
+                a.text(&format!("volatile/kernel-files{f}"), &b)?;
+            }
         }
-    }
-    a.step(t, "read the kernel's own tables", &format!("{} files", KERNEL_FILES.len()));
+        a.step(t, "read the kernel's own tables", &format!("{} files", KERNEL_FILES.len()));
+        Ok(())
+    })?;
+    let mut programs = Vec::new();
+    let mut shares = HashMap::new();
     if ctx.root.is_real() {
         // the network first: a connection lives for seconds
-        for (name, argv) in &COMMANDS[..10] {
-            command(ctx, a, name, argv)?;
+        a.part("what the machine says about its network", |a| COMMANDS[..10].iter().try_for_each(|(name, argv)| command(ctx, a, name, argv)))?;
+        let (rows, found) = running(o.secrets)?;
+        programs = found;
+        // programs that exist only in memory or where they shouldn't: gone with the process
+        let kept = a.parts.len();
+        a.part("the programs that would be gone with their processes", |a| save_programs(a, &mut programs, &mut shares, &|p| p.fleeting().map(String::from), &exe_of))?;
+        if a.parts.len() == kept {
+            programs.iter_mut().filter(|p| !p.fate.is_empty()).for_each(|p| p.fate = "not copied: writing it failed".into());
         }
-        processes(a, o.secrets)?;
-        for (name, argv) in &COMMANDS[10..] {
-            if crate::progress::cancelled() {
-                return Err(io::Error::other(CANCELLED));
-            }
-            say(&format!("asking {}", argv[0]));
-            command(ctx, a, name, argv)?;
-        }
+        a.part("the processes", |a| {
+            process_table(a, &rows, &mut programs)?;
+            process_files(a, &pids_of(&rows), o.secrets)
+        })?;
+        a.part("what the machine says about itself", |a| {
+            COMMANDS[10..].iter().try_for_each(|(name, argv)| {
+                say(&format!("asking {}", argv[0]));
+                command(ctx, a, name, argv)
+            })
+        })?;
     }
 
     say("the time line and what stands out");
-    let t = now_epoch();
-    let tl = super::timeline::collect(ctx, began as i64 - 30 * 86_400, began as i64);
-    a.text("findings/timeline-30-days.csv", super::timeline::csv(&tl).as_bytes())?;
-    let (files, _) = super::timeline::walk(&ctx.root);
-    a.text("findings/bodyfile.txt", super::timeline::bodyfile(&files).as_bytes())?;
-    let (cmds, notes) = super::history::collect(&ctx.root);
-    let mut h = String::new();
-    for (p, l, w) in &notes {
-        h.push_str(&format!("{}\t{p}\t{w}\n", l.label()));
+    // the times of the files before anything reads more of them
+    a.part("findings/bodyfile.txt", |a| {
+        let t = now_epoch();
+        let Some((files, cut)) = ask(ctx, |c| super::timeline::walk(&c.root))? else { a.miss("findings/bodyfile.txt", BROKE); return Ok(()) };
+        a.text("findings/bodyfile.txt", super::timeline::bodyfile(&files).as_bytes())?;
+        if cut {
+            a.miss("findings/bodyfile.txt", format!("it isn't complete: there are more files than the {} it lists", files.len()));
+        }
+        a.step(t, "listed the files with their times", &format!("{} files", files.len()));
+        Ok(())
+    })?;
+    if ctx.root.is_real() {
+        say("the running programs that no package installed");
+        a.part("the running programs that no package installed", |a| {
+            let asked: Vec<_> = programs.iter().filter(|p| p.fate.is_empty()).map(|p| (p.id, p.exe.clone())).collect();
+            let whose = ask(ctx, move |c| asked.into_iter().map(|(id, exe)| (id, package_of(c, &exe, id))).collect::<HashMap<_, _>>())?.unwrap_or_default();
+            save_programs(a, &mut programs, &mut shares, &|p| whose.get(&p.id).and_then(|w| w.as_ref().err()).map(|w| w.to_string()), &exe_of)?;
+            let mut t = String::from("PIDS\tPROGRAM\tSIZE\tSHA256\tIN THIS ARCHIVE\n");
+            for p in &programs {
+                let pids: Vec<String> = p.pids.iter().take(20).map(|p| p.to_string()).collect();
+                let more = if p.pids.len() > 20 { format!(" and {} more", p.pids.len() - 20) } else { String::new() };
+                let fate = match whose.get(&p.id) {
+                    _ if !p.fate.is_empty() => p.fate.clone(),
+                    Some(Ok(pkg)) => format!("not copied: a file of the package {pkg}"),
+                    _ => format!("not copied: {BROKE}"),
+                };
+                t.push_str(&format!("{}{more}\t{}\t{}\t{}\t{}\n", pids.join(" "), shown(&p.exe), p.size, p.sum, sanitize(&fate)));
+            }
+            a.text("volatile/programs/programs.tsv", t.as_bytes())
+        })?;
     }
-    for c in cmds.iter().filter(|c| !c.why.is_empty()) {
-        h.push_str(&format!("{}\t{}:{}\t{}\t{}\t{}\n", c.level.label(), c.file, c.line, c.user, c.text, c.why));
-    }
-    a.text("findings/commands-worth-a-look.tsv", h.as_bytes())?;
-    a.step(t, "put together the time line, the body file and the commands worth a look", &format!("{} events, {} files", tl.events.len(), files.len()));
+    a.part("the time line and the commands worth a look", |a| {
+        let t = now_epoch();
+        let (from, to) = (began as i64 - 30 * 86_400, began as i64);
+        if let Some(tl) = ask(ctx, move |c| super::timeline::collect(c, from, to))? {
+            a.text(CSV, super::timeline::csv(&tl).as_bytes())?;
+            gaps(a, &tl);
+            a.step(t, "put together the time line", &format!("{} events", tl.events.len()));
+        } else {
+            a.miss(CSV, BROKE);
+        }
+        let t = now_epoch();
+        let Some((cmds, notes)) = ask(ctx, |c| super::history::collect(&c.root))? else { a.miss("findings/commands-worth-a-look.tsv", BROKE); return Ok(()) };
+        let mut h = String::new();
+        for (p, l, w) in &notes {
+            h.push_str(&format!("{}\t{p}\t{w}\n", l.label()));
+        }
+        for c in cmds.iter().filter(|c| !c.why.is_empty()) {
+            h.push_str(&format!("{}\t{}:{}\t{}\t{}\t{}\n", c.level.label(), c.file, c.line, c.user, c.text, c.why));
+        }
+        a.text("findings/commands-worth-a-look.tsv", h.as_bytes())?;
+        a.step(t, "compared the commands of the histories", &format!("{} commands", cmds.len()));
+        Ok(())
+    })?;
 
     if o.files {
-        let mine = target.to_string_lossy().into_owned();
-        let keep = |p: &str| (o.secrets || !secret(p)) && !p.starts_with(&mine) && !p.starts_with("/var/lib/ctrlpanel/evidence");
-        let homes = crate::sys::preload::homes(&ctx.root);
-        // temporary files go first: they are the ones that get cleaned
-        for (what, dir, depth) in [
-            ("temporary files", "/dev/shm", 6), ("temporary files", "/tmp", 6), ("temporary files", "/var/tmp", 6), ("logs", "/run/log/journal", 3), ("logs", "/var/log", 5), ("scheduled jobs", "/var/spool/cron", 3), ("scheduled jobs", "/var/spool/at", 2), ("configuration", "/etc", 10),
-            ("units", "/run/systemd/system", 3), ("local programs", "/usr/local/bin", 3), ("local programs", "/usr/local/sbin", 3), ("local programs", "/usr/local/lib", 4), ("package records", "/var/lib/dpkg/info", 1), ("the panel's own history", "/var/lib/ctrlpanel/changes", 2),
-        ] {
+        for (what, dir, depth, bytes) in PLACES {
             say(what);
-            if room(target) < ROOM {
-                a.miss(dir, format!("less than {} are left in {}", fmt_bytes(ROOM), o.dir));
-                continue;
-            }
-            // of the package records only the lists of files and checksums
-            let some = |p: &str| keep(p) && (dir != "/var/lib/dpkg/info" || p.ends_with(".md5sums")) && (dir != "/var/lib/ctrlpanel/changes" || o.secrets || p.ends_with("manifest.json") || !p.contains('.'));
-            a.tree(ctx, dir, depth, &some)?;
+            let want = |rel: &[u8], _: bool| {
+                let some = match *dir {
+                    // of the package records only the lists of files and checksums
+                    "/var/lib/dpkg/info" => rel.ends_with(b".md5sums"),
+                    CHANGES => o.secrets || rel.ends_with(b"manifest.json") || !rel.contains(&b'.'),
+                    _ => true,
+                };
+                some.then_some(FILE_MAX)
+            };
+            a.part(dir, |a| a.tree(ctx, dir, *depth, &mut Share::of(*bytes), &want))?;
+        }
+        if !o.secrets && ctx.root.exists(CHANGES) {
+            a.miss(CHANGES, "only the list of each change: the copies of the files it changed can hold passwords, and only `secrets on` copies them");
         }
         say("the homes' start files and histories");
-        for h in homes {
-            for n in ctx.root.list(&h).into_iter().filter(|n| n.starts_with('.')) {
-                let p = format!("{h}/{n}");
-                if keep(&p) && ctx.root.stat(&p).is_some_and(|m| !m.is_dir && m.len < 16 << 20) {
-                    a.file(&ctx.root.p(&p), &p, &format!("files{p}"))?;
-                }
-            }
-            for d in [".ssh", ".config/systemd", ".config/autostart", ".local/share/fish"] {
-                a.tree(ctx, &format!("{h}/{d}"), 4, &keep)?;
-            }
+        let mut homes_left = HOMES_MAX;
+        for h in homes(ctx) {
+            let mut share = Share::of(HOME_EACH.min(homes_left));
+            let had = share.bytes;
+            a.part(&h, |a| a.tree(ctx, &h, 8, &mut share, &of_home))?;
+            homes_left -= had - share.bytes;
         }
         if ctx.root.is_real() {
             say("the installed packages");
-            let t = now_epoch();
-            match crate::sys::packages::installed(ctx.family) {
-                Ok(v) => {
-                    a.text("state/packages.txt", v.iter().map(|(n, v)| format!("{n}\t{v}\n")).collect::<String>().as_bytes())?;
-                    a.step(t, "listed the installed packages", &format!("{} packages", v.len()));
+            a.part("the installed packages", |a| {
+                let t = now_epoch();
+                match ask(ctx, |c| crate::sys::packages::installed(c.family))?.unwrap_or_else(|| Err(BROKE.into())) {
+                    Ok(v) => {
+                        a.text("state/packages.txt", v.iter().map(|(n, v)| format!("{n}\t{v}\n")).collect::<String>().as_bytes())?;
+                        a.step(t, "listed the installed packages", &format!("{} packages", v.len()));
+                    }
+                    Err(e) => a.miss("the installed packages", e),
                 }
-                Err(e) => a.miss("the installed packages", e),
-            }
+                Ok(())
+            })?;
         }
     }
-
-    let mut missed = String::new();
-    for (w, why) in &a.missed {
-        missed.push_str(&format!("{}\t{why}\n", sanitize(w)));
+    // with no room even for the lists, the last part makes room for them
+    while let Err(e) = lists(a, began).and_then(|()| a.shut()) {
+        a.take_back(e)?;
     }
-    a.text("not-collected.tsv", missed.as_bytes())?;
-    let links = std::mem::take(&mut a.links);
-    a.text("files/symbolic-links.tsv", links.as_bytes())?;
-    a.step(began, "finished", &format!("{} members, {}, {} not collected", a.members, fmt_bytes(a.total), a.missed.len()));
-    let log = std::mem::take(&mut a.log);
-    a.text("collection.log", log.as_bytes())?;
-    // the manifest is last, and can't hold its own checksum
-    let m = std::mem::take(&mut a.manifest);
-    a.text("manifest.sha256", m.as_bytes())?;
     a.members -= 2;
     Ok(())
 }
 
+/// The time line's place in the archive.
+const CSV: &str = "findings/timeline-30-days.csv";
+
+/// What the time line doesn't have: the sources that couldn't be read, and what came before the oldest event
+/// when there were too many. Whoever reads it later would take a silence for an answer.
+fn gaps(a: &mut Archive, tl: &Timeline) {
+    if tl.cut {
+        // of the first second in it a part can be missing
+        let from = tl.events.first().map_or(0, |e| e.at.max(0) as u64 + 1);
+        a.miss(CSV, format!("it holds only the newest {} events: it is complete from {} on, and what happened before isn't in it", tl.events.len(), iso_utc(from)));
+    }
+    for (name, why) in tl.read.iter().filter_map(|(n, r)| r.as_ref().err().map(|e| (n, e))) {
+        a.miss(&format!("{CSV}, from {name}"), why);
+    }
+}
+
+/// What is said where [`aside`] has no answer.
+const BROKE: &str = "working it out broke off without an answer";
+
+/// The PIDs of the table.
+fn pids_of(rows: &[Row]) -> Vec<i32> {
+    rows.iter().filter_map(|(l, ..)| l.split('\t').next()?.parse().ok()).collect()
+}
+
+/// The homes to copy from, each once, and none that lies in a place that is copied anyway: a file twice in the
+/// archive looks like one that was added.
+fn homes(ctx: &Ctx) -> BTreeSet<String> {
+    let copied = |h: &str| PLACES.iter().any(|(_, d, ..)| h.strip_prefix(d).is_some_and(|r| r.is_empty() || r.starts_with('/')));
+    crate::sys::preload::homes(&ctx.root).iter().map(|h| h.trim_end_matches('/').to_string()).filter(|h| !copied(h)).collect()
+}
+
+/// What the archive ends with: what isn't in it, the links, the log, and the manifest, which can't hold its own
+/// checksum.
+fn lists(a: &mut Archive, began: u64) -> io::Result<()> {
+    let missed: String = a.missed.iter().map(|(w, why)| format!("{w}\t{why}\n")).collect();
+    a.text("not-collected.tsv", missed.as_bytes())?;
+    let links = a.links.clone();
+    a.text("files/symbolic-links.tsv", links.as_bytes())?;
+    let mut log = a.log.clone();
+    log.push_str(&format!("{}  {}  finished: {} members, {}, {} not collected\n", iso_utc(began), iso_utc(now_epoch()), a.members, fmt_bytes(a.total), a.missed.len()));
+    a.text("collection.log", log.as_bytes())?;
+    let manifest = a.manifest.clone();
+    a.text("manifest.sha256", &manifest)?;
+    // the end of a tar archive
+    a.put(&[0u8; 1024])
+}
+
 /// One program's answer into the archive, with the command at its top in the log only: the member is what
-/// it printed and nothing else.
-fn command(ctx: &Ctx, a: &mut Archive, name: &str, argv: &[&str]) -> io::Result<()> {
+/// it printed and nothing else, but for the passwords on command lines.
+fn command(ctx: &Ctx, a: &mut Archive, name: &str, argv: &'static [&'static str]) -> io::Result<()> {
+    let what = argv.join(" ");
     if !ctx.have(argv[0]) {
-        a.miss(&argv.join(" "), format!("{} isn't installed", argv[0]));
+        a.miss(&what, format!("{} isn't installed", argv[0]));
         return Ok(());
     }
     let t = now_epoch();
-    let o = ctx.cmd(argv);
+    let Some(o) = ask(ctx, |c| c.cmd(argv))? else { a.miss(&what, BROKE); return Ok(()) };
     if o.out.trim().is_empty() && !o.ok() {
-        a.step(t, &format!("ran `{}`", argv.join(" ")), &format!("failed: {}", o.reason()));
-        a.miss(&argv.join(" "), o.reason());
+        a.step(t, &format!("ran `{what}`"), &format!("failed: {}", o.reason()));
+        a.miss(&what, o.reason());
         return Ok(());
     }
-    a.text(name, o.out.as_bytes())?;
-    a.step(t, &format!("ran `{}`", argv.join(" ")), &format!("{}{}", fmt_bytes(o.out.len() as u64), if o.ok() { String::new() } else { format!(", but it ended with an error: {}", o.reason()) }));
+    let mask = !a.secrets && WITH_COMMAND_LINES.contains(&argv[0]);
+    let out = if mask { o.out.lines().map(|l| crate::report::process::line_without_secrets(l) + "\n").collect() } else { o.out.clone() };
+    a.text(name, out.as_bytes())?;
+    a.step(t, &format!("ran `{what}`"), &format!("{}{}", fmt_bytes(out.len() as u64), if o.ok() { String::new() } else { format!(", but it ended with an error: {}", o.reason()) }));
     Ok(())
-}
-
-/// The room left where `p` is.
-fn room(p: &Path) -> u64 {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else { return 0 };
-    // SAFETY: a NUL-terminated path and a zeroed statvfs for the answer.
-    unsafe {
-        let mut s: libc::statvfs = std::mem::zeroed();
-        if libc::statvfs(c.as_ptr(), &mut s) != 0 { 0 } else { s.f_bavail as u64 * s.f_frsize as u64 }
-    }
 }
 
 // ------------------------------------------------------------------------------- checking one
@@ -634,10 +1368,11 @@ impl Checked {
 /// Check the archive at `path` against its own manifest and the checksum beside it.
 pub fn verify(path: &str) -> Result<Checked, String> {
     let p = Path::new(path);
-    let e = |e: io::Error| format!("{path}: {}", crate::util::plain_io(&e.to_string()));
-    let sums = hash::file_sums(p, u64::MAX).map_err(e)?;
+    let e = |e: io::Error| format!("{path}: {}", plain_io(&e.to_string()));
+    let sums = hash::sums_of(&mut hash::open_quietly(p).map_err(e)?, u64::MAX, [false, false, true], |_| Ok(())).map_err(e)?;
     let mut c = Checked { sha256: sums.sha256, ..Default::default() };
-    c.beside = crate::fsys::read_file(Path::new(&format!("{path}.sha256"))).ok().map(|t| String::from_utf8_lossy(&t).split_whitespace().next() == Some(c.sha256.as_str()));
+    // an empty one is what is left where writing it failed: it says nothing about the archive
+    c.beside = crate::fsys::read_file(Path::new(&format!("{path}.sha256"))).ok().and_then(|t| String::from_utf8_lossy(&t).split_whitespace().next().map(|w| w == c.sha256));
     let mut file = hash::open_quietly(p).map_err(e)?;
     let mut magic = [0u8; 2];
     file.read_exact(&mut magic).map_err(e)?;
@@ -656,85 +1391,114 @@ pub fn verify(path: &str) -> Result<Checked, String> {
     if let Some(mut g) = child {
         let _ = g.wait();
     }
-    let (found, manifest, case) = read.map_err(|e| format!("{path} can't be read to its end: {}", crate::util::plain_io(&e.to_string())))?;
-    let want: std::collections::BTreeMap<&str, &str> = manifest.lines().filter_map(|l| l.split_once("  ").map(|(h, n)| (n, h))).collect();
+    let (found, manifest, case) = read.map_err(|e| format!("{path} can't be read to its end: {}", plain_io(&e.to_string())))?;
+    let mut want: BTreeMap<Vec<u8>, String> = BTreeMap::new();
+    for l in manifest.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        match manifest_entry(l) {
+            None => c.bad.push(("manifest.sha256".into(), format!("a line of it can't be read: {}", crate::util::ellipsize(&shown(l), 200)))),
+            Some((name, _)) if want.contains_key(&name) => c.bad.push((shown(&name), "the manifest names it twice".into())),
+            Some((name, sum)) => drop(want.insert(name, sum)),
+        }
+    }
     if want.is_empty() {
         return Err(format!("{path} has no manifest.sha256: it isn't an archive made here, or its end is missing"));
     }
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen: BTreeSet<&[u8]> = BTreeSet::new();
     for (n, h) in &found {
-        if !seen.insert(n.as_str()) {
-            c.bad.push((n.clone(), "it is in the archive twice: unpacking keeps the last one".into()));
+        if !seen.insert(n) {
+            c.bad.push((shown(n), "it is in the archive twice: unpacking keeps the last one".into()));
             continue;
         }
-        if n == "manifest.sha256" {
+        if n == b"manifest.sha256" {
             continue;
         }
-        match want.get(n.as_str()) {
+        match want.get(n) {
             Some(w) if w == h => c.good += 1,
-            Some(_) => c.bad.push((n.clone(), "its content isn't what was collected".into())),
-            None => c.bad.push((n.clone(), "the manifest doesn't name it: it was added later".into())),
+            Some(_) => c.bad.push((shown(n), "its content isn't what was collected".into())),
+            None => c.bad.push((shown(n), "the manifest doesn't name it: it was added later".into())),
         }
     }
-    c.missing = want.keys().filter(|n| !seen.contains(**n)).map(|n| n.to_string()).collect();
+    c.missing = want.keys().filter(|n| !seen.contains(n.as_slice())).map(|n| shown(n)).collect();
     c.case = case;
     Ok(c)
 }
 
-/// The members of a tar stream: (name without the top directory, SHA-256) of every file, the manifest's
-/// text and the case's.
-fn members(r: &mut dyn Read) -> io::Result<(Vec<(String, String)>, String, String)> {
-    let mut out = Vec::new();
-    let (mut manifest, mut case) = (String::new(), String::new());
-    let (mut long, mut big): (Option<String>, Option<u64>) = (None, None);
+/// The most of an extended header that is read: names and numbers, which the archives made here keep far below.
+const HEADER_MAX: u64 = MIB;
+/// The most kept in memory of an archive's names, and of its manifest: ten times what the places can give.
+const NAMES_MAX: usize = 256 << 20;
+
+/// The members of a tar stream: (name without the top directory, SHA-256) of every file, the manifest
+/// and the case's text. The archive can come from anywhere, so nothing in it decides how much memory this takes.
+fn members(r: &mut dyn Read) -> io::Result<(Vec<(Vec<u8>, String)>, Vec<u8>, String)> {
+    let damaged = || io::Error::other("a member's header is damaged");
+    let mut out: Vec<(Vec<u8>, String)> = Vec::new();
+    let (mut manifest, mut case, mut held) = (Vec::new(), String::new(), 0);
+    let (mut long, mut big): (Option<Vec<u8>>, Option<u64>) = (None, None);
     loop {
         let mut h = [0u8; 512];
         r.read_exact(&mut h)?;
         if h.iter().all(|b| *b == 0) {
             return Ok((out, manifest, case));
         }
-        let text = |a: usize, n: usize| { let b = &h[a..a + n]; String::from_utf8_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(n)]).into_owned() };
+        let text = |a: usize, n: usize| { let b = &h[a..a + n]; &b[..b.iter().position(|c| *c == 0).unwrap_or(n)] };
+        let number = |a: usize, n: usize| std::str::from_utf8(text(a, n)).ok().and_then(|t| u64::from_str_radix(t.trim(), 8).ok());
         let sum: u64 = h.iter().enumerate().map(|(i, b)| if (148..156).contains(&i) { 32 } else { u64::from(*b) }).sum();
-        if u64::from_str_radix(text(148, 8).trim(), 8) != Ok(sum) {
-            return Err(io::Error::other("a member's header is damaged"));
+        if number(148, 8) != Some(sum) {
+            return Err(damaged());
         }
         let kind = h[156];
-        let size = if kind == b'x' { None } else { big.take() }.unwrap_or_else(|| u64::from_str_radix(text(124, 12).trim(), 8).unwrap_or(0));
+        let size = if kind == b'x' { None } else { big.take() }.or_else(|| number(124, 12)).unwrap_or(0);
+        if matches!(kind, b'x' | b'L') && size > HEADER_MAX {
+            return Err(damaged());
+        }
         let mut body = r.take(size);
         if kind == b'x' {
             let mut b = Vec::new();
             body.read_to_end(&mut b)?;
             let mut at = 0;
             while let Some(sp) = b[at..].iter().position(|c| *c == b' ') {
-                let Some(n) = std::str::from_utf8(&b[at..at + sp]).ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > sp + 1 && at + n <= b.len()) else { break };
-                let rec = String::from_utf8_lossy(&b[at + sp + 1..at + n - 1]).into_owned();
-                if let Some(p) = rec.strip_prefix("path=") {
-                    long = Some(p.to_string());
+                let Some(n) = std::str::from_utf8(&b[at..at + sp]).ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > sp + 1 && at.checked_add(*n).is_some_and(|e| e <= b.len())) else { break };
+                let rec = &b[at + sp + 1..at + n - 1];
+                if let Some(p) = rec.strip_prefix(b"path=") {
+                    long = Some(p.to_vec());
                 }
-                if let Some(s) = rec.strip_prefix("size=") {
-                    big = s.parse().ok();
+                if let Some(s) = rec.strip_prefix(b"size=") {
+                    big = std::str::from_utf8(s).ok().and_then(|s| s.parse().ok());
                 }
                 at += n;
             }
         } else if kind == b'L' {
             // GNU tar's own way to write a long name: an archive that was unpacked and packed again
             let mut b = Vec::new();
-            body.by_ref().take(1 << 16).read_to_end(&mut b)?;
-            io::copy(&mut body, &mut io::sink())?;
-            long = Some(String::from_utf8_lossy(&b).trim_end_matches('\0').to_string());
+            body.read_to_end(&mut b)?;
+            b.truncate(b.iter().position(|c| *c == 0).unwrap_or(b.len()));
+            long = Some(b);
         } else {
-            let full = long.take().unwrap_or_else(|| if &h[257..263] == b"ustar\0" && h[345] != 0 { format!("{}/{}", text(345, 155), text(0, 100)) } else { text(0, 100) });
-            let full = full.trim_start_matches("./").to_string();
-            let name = full.split_once('/').map_or(full.clone(), |(_, n)| n.to_string());
+            let full = long.take().unwrap_or_else(|| if &h[257..263] == b"ustar\0" && h[345] != 0 { [text(345, 155), b"/", text(0, 100)].concat() } else { text(0, 100).to_vec() });
+            let mut full = &full[..];
+            while let Some(rest) = full.strip_prefix(b"./") {
+                full = rest;
+            }
+            let name = full.iter().position(|b| *b == b'/').map_or(full, |i| &full[i + 1..]).to_vec();
+            let many = |held: usize| if held > NAMES_MAX { Err(io::Error::other("it has more members than any archive made here")) } else { Ok(()) };
+            held += name.len() + 100;
+            many(held)?;
             let mut kept = Vec::new();
-            let want = matches!(name.as_str(), "manifest.sha256" | "case.txt");
-            let s = hash::sums(&mut body, u64::MAX, |b| { if want && kept.len() < 64 << 20 { kept.extend_from_slice(b) } Ok(()) })?;
+            let want = matches!(&name[..], b"manifest.sha256" | b"case.txt");
+            let s = hash::sums_of(&mut body, u64::MAX, [false, false, true], |b| {
+                if want {
+                    held += b.len();
+                    kept.extend_from_slice(b);
+                }
+                many(held)
+            })?;
             if s.bytes != size {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
             }
-            if name == "manifest.sha256" {
-                manifest = String::from_utf8_lossy(&kept).into_owned();
-            } else if name == "case.txt" {
+            if name == b"manifest.sha256" {
+                manifest = kept;
+            } else if name == b"case.txt" {
                 case = String::from_utf8_lossy(&kept).into_owned();
             }
             match kind {
@@ -760,8 +1524,15 @@ pub fn archives(ctx: &Ctx, dir: &str) -> Vec<(String, u64, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
     use crate::distro::Family;
     use crate::fsys::Root;
+
+    thread_local! {
+        /// What [`room`] says on this thread, where a test decides it.
+        pub(super) static ROOM_LEFT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
 
     #[test]
     fn pax_records_count_themselves() {
@@ -773,39 +1544,110 @@ mod tests {
         }
     }
 
+    /// The root of a test, with everything below it gone at its end.
+    struct Tree(Root);
+
+    impl Tree {
+        fn new(tag: &str) -> Tree {
+            let root = Root(std::env::temp_dir().join(format!("ctrlpanel-evidence-{tag}-{}", std::process::id())));
+            let _ = std::fs::remove_dir_all(&root.0);
+            std::fs::create_dir_all(root.p("/out")).unwrap();
+            Tree(root)
+        }
+
+        /// A file, under a name that needn't be text.
+        fn put(&self, p: impl AsRef<[u8]>, b: impl AsRef<[u8]>) {
+            let p = self.0.0.join(std::ffi::OsStr::from_bytes(p.as_ref().strip_prefix(b"/").unwrap()));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b).unwrap();
+        }
+
+        /// One that is `size` bytes long and takes no room.
+        fn sparse(&self, p: &str, size: u64) {
+            self.put(p, "");
+            OpenOptions::new().write(true).open(self.0.p(p)).unwrap().set_len(size).unwrap();
+        }
+
+        fn link(&self, to: &str, p: &str) {
+            std::fs::create_dir_all(self.0.p(p).parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(to, self.0.p(p)).unwrap();
+        }
+
+        /// Collect into `dir`: the archive has to be whole. What came of it, and the directory it unpacks to.
+        fn collect(&self, dir: &str, secrets: bool) -> (Done, PathBuf) {
+            let ctx = Ctx::fake(self.0.clone(), Family::Debian, &[]);
+            // the one before it could have the same name: they have the time in seconds
+            for n in self.0.list(dir).iter().filter(|n| n.starts_with("evidence-") && !n.contains("web01")) {
+                std::fs::remove_file(self.0.p(&format!("{dir}/{n}"))).unwrap();
+            }
+            let d = collect(&ctx, &Order { dir: dir.into(), files: true, secrets, ..Order::default() }, &|_| {}).unwrap();
+            let real = self.0.p(&d.archive);
+            let c = verify(&real.to_string_lossy()).unwrap();
+            assert!(c.whole() && c.beside == Some(true) && c.sha256 == d.sha256, "{c:?}");
+            let top = self.unpack(&real);
+            (d, top)
+        }
+
+        /// An archive made by hand, for one step of the collection.
+        fn archive(&self) -> Archive {
+            let file = OpenOptions::new().append(true).create_new(true).open(self.0.p("/out/evidence-x.tar.gz")).unwrap();
+            Archive::new(file, true, File::open(self.0.p("/out")).unwrap(), &Order { dir: "/out".into(), ..Order::default() }, "evidence-x".into())
+        }
+
+        /// End it, and unpack it.
+        fn end(&self, mut a: Archive) -> PathBuf {
+            lists(&mut a, 0).and_then(|()| a.shut()).unwrap();
+            self.unpack(&self.0.p("/out/evidence-x.tar.gz"))
+        }
+
+        /// What tar makes of an archive.
+        fn unpack(&self, archive: &Path) -> PathBuf {
+            let x = self.0.p(&format!("/unpacked/{}", now_epoch() as usize + self.0.list("/unpacked").len()));
+            std::fs::create_dir_all(&x).unwrap();
+            assert!(Command::new("tar").arg("-xzf").arg(archive).arg("-C").arg(&x).status().unwrap().success(), "tar reads it");
+            std::fs::read_dir(&x).unwrap().next().unwrap().unwrap().path()
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0.0);
+        }
+    }
+
+    /// What `missed` says of `what`.
+    fn why<'a>(missed: &'a [(String, String)], what: &str) -> Vec<&'a str> {
+        missed.iter().filter(|(w, _)| w == what).map(|(_, y)| y.as_str()).collect()
+    }
+
+    const KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
+
     #[test]
     fn an_archive_is_collected_checked_and_a_change_is_noticed() {
-        let root = Root(std::env::temp_dir().join(format!("ctrlpanel-evidence-{}", std::process::id())));
-        let _ = std::fs::remove_dir_all(&root.0);
-        let put = |p: &str, b: &[u8]| {
-            std::fs::create_dir_all(root.p(p).parent().unwrap()).unwrap();
-            std::fs::write(root.p(p), b).unwrap();
-        };
-        put("/etc/passwd", b"root:x:0:0:root:/root:/bin/bash\n");
-        put("/etc/shadow", b"root:$y$secret:1::::::\n");
-        put("/etc/ssh/ssh_host_ed25519_key", b"PRIVATE");
+        let t = Tree::new("whole");
+        let root = &t.0;
+        t.put("/etc/passwd", "root:x:0:0:root:/root:/bin/bash\n");
+        t.put("/etc/shadow", "root:$y$secret:1::::::\n");
+        t.put("/etc/ssh/ssh_host_ed25519_key", "PRIVATE");
         let deep = format!("/etc/{}/{}", "d".repeat(80), "ü".repeat(40));
-        put(&deep, b"long name");
-        put("/var/log/auth.log", &vec![b'l'; 5000]);
-        put("/root/.bash_history", b"history -c\n");
-        std::os::unix::fs::symlink("/etc/passwd", root.p("/etc/link")).unwrap();
-        std::fs::create_dir_all(root.p("/out")).unwrap();
+        t.put(&deep, "long name");
+        t.put("/var/log/auth.log", vec![b'l'; 5000]);
+        t.put("/root/.bash_history", "history -c\n");
+        t.link("/etc/passwd", "/etc/link");
         let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
         let o = Order { dir: "/out".into(), case: "IR-7".into(), examiner: "al".into(), note: "x\u{1b}[31m".into(), files: true, secrets: false };
         let d = collect(&ctx, &o, &|_| {}).unwrap();
         let real = root.p(&d.archive).to_string_lossy().into_owned();
         let c = verify(&real).unwrap();
-        assert!(c.whole() && c.beside == Some(true) && c.sha256 == d.sha256, "{c:?}");
+        assert!(c.whole() && c.beside == Some(true) && c.sha256 == d.sha256 && c.good == d.members + 1, "{c:?}");
         assert!(c.case.contains("IR-7") && !c.case.contains('\u{1b}'));
         // what tar itself makes of it
         let list = Command::new("tar").args(["-tzf", &real]).output().unwrap();
         let names = String::from_utf8_lossy(&list.stdout).into_owned();
         assert!(list.status.success() && names.contains("files/etc/passwd") && names.contains("files/var/log/auth.log") && names.contains("files/root/.bash_history") && names.contains("collection.log"), "{names}");
         assert!(!names.contains("shadow") && !names.contains("ssh_host_ed25519_key"), "{names}");
-        let x = root.p("/x");
-        std::fs::create_dir_all(&x).unwrap();
-        assert!(Command::new("tar").args(["-xzf", &real, "-C"]).arg(&x).status().unwrap().success());
-        let top = std::fs::read_dir(&x).unwrap().next().unwrap().unwrap().path();
+        let top = t.unpack(Path::new(&real));
+        let x = top.parent().unwrap().to_path_buf();
         assert!(Command::new("sha256sum").args(["-c", "--quiet", "manifest.sha256"]).current_dir(&top).status().unwrap().success(), "sha256sum reads the manifest");
         assert_eq!(std::fs::read(top.join(format!("files{deep}"))).unwrap(), b"long name");
         assert_eq!(std::fs::read_to_string(top.join("files/symbolic-links.tsv")).unwrap(), "/etc/link\t/etc/passwd\n");
@@ -836,6 +1678,438 @@ mod tests {
         for (dir, why) in [("/nowhere", "isn't a directory"), ("out", "whole path")] {
             assert!(collect(&ctx, &Order { dir: dir.into(), ..o.clone() }, &|_| {}).unwrap_err().contains(why));
         }
-        let _ = std::fs::remove_dir_all(&root.0);
+    }
+
+    /// Whoever owns a home chooses what ~/.ssh, ~/.config or a directory below them is: a link there isn't
+    /// followed, one level higher as little, and is written down. A link that root made is.
+    #[test]
+    fn a_link_in_place_of_a_directory_leads_nowhere() {
+        let t = Tree::new("links");
+        t.put("/etc/shadow", "root:$y$hash:1::::::\n");
+        t.put("/etc/app/token", "geheim");
+        t.put("/var/lib/systemd/credential.secret", "geheim");
+        t.link("/etc", "/home/bo/.ssh");
+        t.link("/var/lib", "/home/al/.config");
+        t.link("../../../../etc/app", "/home/cy/.config/systemd/user");
+        t.put("/home/cy/.config/autostart/x.desktop", "x");
+        t.put("/home/dd/.ssh/authorized_keys", "ssh-ed25519 AAAA");
+        // a disk of its own for the logs
+        t.put("/data/log/auth.log", "x");
+        t.link("data/log", "/var/log");
+        std::fs::rename(t.0.p("/var/log"), t.0.p("/var/log2")).unwrap();
+        t.link("../data/log", "/var/log");
+        let (_, top) = t.collect("/out", false);
+        let links = std::fs::read_to_string(top.join("files/symbolic-links.tsv")).unwrap();
+        for l in ["/home/bo/.ssh\t/etc\n", "/home/al/.config\t/var/lib\n", "/home/cy/.config/systemd/user\t../../../../etc/app\n"] {
+            assert!(links.contains(l), "{l}: {links}");
+        }
+        for (p, there) in [("home/bo", false), ("home/al", false), ("home/cy/.config/systemd", false), ("home/cy/.config/autostart/x.desktop", true), ("home/dd/.ssh/authorized_keys", true), ("var/log/auth.log", true), ("etc/app/token", true)] {
+            assert_eq!(top.join("files").join(p).exists(), there, "{p}");
+        }
+    }
+
+    /// A directory that is swapped for a link after it was seen: the way to it is walked again, name by name,
+    /// and ends there.
+    #[test]
+    fn a_directory_swapped_for_a_link_leads_nowhere() {
+        let t = Tree::new("swap");
+        t.put("/etc/shadow", "x");
+        t.put("/tmp/a/b/file", "x");
+        let top = t.0.open_dir("/tmp").unwrap();
+        let (n, stopped) = names(&reach(&top, b"a/b").unwrap(), 10).unwrap();
+        assert_eq!((n, stopped), (vec![CString::new("file").unwrap()], None));
+        for (gone, to) in [("/tmp/a/b", "/etc"), ("/tmp/a", "/")] {
+            std::fs::rename(t.0.p(gone), t.0.p("/moved")).unwrap();
+            t.link(&t.0.p(to).to_string_lossy(), gone);
+            assert!(reach(&top, b"a/b").is_err() && reach(&top, b"a/etc").is_err(), "{gone}");
+            std::fs::remove_file(t.0.p(gone)).unwrap();
+            std::fs::rename(t.0.p("/moved"), t.0.p(gone)).unwrap();
+        }
+        assert!(reach(&top, b"a/b").is_ok());
+    }
+
+    /// Password files and private keys stay out by their names and by what is in them, and each is listed; what
+    /// is only named like one isn't kept out where anybody can choose the name.
+    #[test]
+    fn secrets_stay_out_and_are_listed() {
+        let t = Tree::new("secrets");
+        let cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        let out = [
+            ("/etc/shadow-", "root:$y$hash:1::::::\n"),
+            ("/etc/security/opasswd", "al:1000:1:x\n"),
+            ("/etc/nginx/.htpasswd", "al:x\n"),
+            ("/etc/letsencrypt/archive/shop/privkey1.pem", "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n"),
+            ("/etc/haproxy/site.pem", &format!("{cert}{cert}{KEY}")),
+            ("/etc/app/server.key", "0\u{2}der"),
+            ("/etc/app/store.p12", "0\u{2}der"),
+            ("/root/.pgpass", "db:5432:*:al:geheim\n"),
+            ("/root/.ssh/deploy_ed25519", KEY),
+            ("/root/.ssh/work.ppk", "PuTTY-User-Key-File-3: ssh-ed25519\n"),
+            ("/tmp/copy", "daemon:*:1::::::\nal:$6$salt$hash:1::::::\n"),
+            ("/tmp/id_x", KEY),
+        ];
+        let within = [
+            ("/etc/letsencrypt/archive/shop/cert1.pem", cert),
+            ("/etc/apt/keyrings/shop.key", "-----BEGIN PGP PUBLIC KEY BLOCK-----\n"),
+            ("/etc/shadowsocks/config.json", "{}"),
+            ("/root/.ssh/id_ed25519.pub", "ssh-ed25519 AAAA"),
+            ("/root/.ssh/known_hosts", "h ssh-ed25519 AAAA"),
+            ("/tmp/id_tools/implant", "x"),
+            ("/tmp/loot.key", "x"),
+            ("/tmp/.netrc", "x"),
+            ("/tmp/tool", &format!("\u{7f}ELF{KEY}")),
+            // what others say in a log, or typed, mustn't keep it out
+            ("/var/log/app.log", KEY),
+            ("/root/.bash_history", KEY),
+        ];
+        for (p, b) in out.iter().chain(&within) {
+            t.put(p, b);
+        }
+        let (d, top) = t.collect("/out", false);
+        let there = |p: &str| top.join(format!("files{p}")).exists();
+        let list = std::fs::read_to_string(top.join("not-collected.tsv")).unwrap();
+        for (p, _) in out {
+            assert!(!there(p) && list.contains(&format!("{p}\t")) && why(&d.missed, p).iter().any(|w| w.contains("`secrets on`")), "{p}: {:?}", why(&d.missed, p));
+        }
+        for (p, _) in within {
+            assert!(there(p) && why(&d.missed, p).is_empty(), "{p}: {:?}", why(&d.missed, p));
+        }
+        let case = std::fs::read_to_string(top.join("case.txt")).unwrap();
+        assert!(case.contains("known password files") && case.contains("histories and logs are copied as they are"), "{case}");
+        let (d, top) = t.collect("/out", true);
+        for (p, b) in out.iter().chain(&within) {
+            assert!(std::fs::read(top.join(format!("files{p}"))).unwrap() == b.as_bytes() && why(&d.missed, p).is_empty(), "{p}");
+        }
+    }
+
+    /// The directory the archive goes to is copied like any other, but for the archives in it, wherever it is.
+    #[test]
+    fn the_target_s_own_files_are_collected() {
+        for dir in ["/tmp", "/root", "/", "/var/log"] {
+            let t = Tree::new("target");
+            for p in ["/tmp/implant", "/root/.bash_history", "/root2/x", "/etc/passwd", "/var/log/auth.log"] {
+                t.put(p, "x");
+            }
+            let earlier = format!("{}/evidence-web01-20260101T000000Z.tar.gz", dir.trim_end_matches('/'));
+            t.put(&earlier, "x");
+            let (d, top) = t.collect(dir, false);
+            for p in ["tmp/implant", "root/.bash_history", "etc/passwd", "var/log/auth.log"] {
+                assert!(top.join("files").join(p).exists(), "into {dir}: {p}");
+            }
+            assert!(!top.join(format!("files{earlier}")).exists());
+            assert_eq!(why(&d.missed, &earlier).len(), usize::from(dir.starts_with("/tmp") || dir.starts_with("/var")), "{:?}", d.missed);
+            assert!(!d.missed.iter().any(|(w, _)| w.ends_with(".part")), "{:?}", d.missed);
+        }
+    }
+
+    /// Names are bytes: with a line break, a backslash or something that is no text in them, files are copied
+    /// under their own names, and neither `verify` nor sha256sum takes one line of the manifest for two.
+    #[test]
+    fn any_name_is_collected_and_verified() {
+        let t = Tree::new("names");
+        let zeros = "0".repeat(64);
+        let names: Vec<Vec<u8>> = vec![b"/tmp/a\nb".into(), b"/tmp/evil\xff".into(), b"/tmp/d\xff/inner".into(), format!("/tmp/x\n{zeros}  findings/timeline-30-days.csv").into(), b"/tmp/back\\slash\\n".into(), b"/tmp/\x1b[31m".into(), [b"/tmp/".to_vec(), vec![0xe9; 200]].concat()];
+        for n in &names {
+            t.put(n, n);
+        }
+        let (d, top) = t.collect("/out", false);
+        for n in &names {
+            assert_eq!(&std::fs::read(top.join("files").join(std::ffi::OsStr::from_bytes(&n[1..]))).unwrap(), n, "{}", shown(n));
+        }
+        assert!(Command::new("sha256sum").args(["-c", "--quiet", "manifest.sha256"]).current_dir(&top).status().unwrap().success(), "sha256sum reads the manifest");
+        assert!(!d.missed.iter().any(|(w, _)| w.starts_with("/tmp")), "{:?}", d.missed);
+        let log = std::fs::read_to_string(top.join("collection.log")).unwrap();
+        assert!(log.contains("copied /tmp/evil\\xff:") && log.contains("copied /tmp/a\\x0ab:") && !log.contains('\u{1b}'), "{log}");
+        assert_eq!(shown("grün \u{202e}x".as_bytes()), "grün \\x202ex");
+    }
+
+    /// The lines of a manifest and back.
+    #[test]
+    fn a_manifest_line_as_sha256sum_writes_it() {
+        let sum = "a".repeat(64);
+        for (name, line) in [(&b"etc/passwd"[..], format!("{sum}  etc/passwd\n")), (b"a\nb\\c", format!("\\{sum}  a\\nb\\\\c\n")), (b"a\rb", format!("{sum}  a\rb\n")), (b"end\r", format!("\\{sum}  end\\r\n")), (b" two  spaces", format!("{sum}   two  spaces\n"))] {
+            assert_eq!(manifest_line(&sum, name), line.as_bytes());
+            assert_eq!(manifest_entry(line.as_bytes().strip_suffix(b"\n").unwrap()), Some((name.to_vec(), sum.clone())));
+        }
+        for bad in ["", "x", &sum, &format!("{sum} a"), &format!("\\{sum}  a\\x"), &format!("\\{sum}  a\\"), &format!("{}  a", "g".repeat(64)), &format!("{}  a", "ü".repeat(40))] {
+            assert_eq!(manifest_entry(bad.as_bytes()), None, "{bad}");
+        }
+    }
+
+    /// One place that somebody filled gives no more than its share, with the reason, and the next has its own. The
+    /// nearest files come first, whatever lies deeper under an earlier name.
+    #[test]
+    fn each_place_has_its_own_share() {
+        let t = Tree::new("shares");
+        for i in 0..8 {
+            t.put(format!("/tmp/a/filler{i}"), "x");
+        }
+        t.put("/tmp/z/later", "x");
+        t.put("/tmp/implant", "x");
+        t.put("/etc/big", vec![b'x'; 3000]);
+        t.put("/etc/small", "x");
+        let ctx = Ctx::fake(t.0.clone(), Family::Debian, &[]);
+        let mut a = t.archive();
+        a.tree(&ctx, "/tmp", 5, &mut Share { bytes: 1000, names: 6 }, &|_, _| Some(FILE_MAX)).unwrap();
+        a.tree(&ctx, "/etc", 5, &mut Share { bytes: 1000, names: 5 }, &|_, _| Some(FILE_MAX)).unwrap();
+        a.tree(&ctx, "/etc", 5, &mut Share { bytes: 5000, names: 5 }, &|rel, _| (rel == b"big").then_some(2000)).unwrap();
+        let missed = a.missed.clone();
+        let top = t.end(a);
+        // (the directories a and z and the file implant were three of the six names)
+        assert_eq!((std::fs::read_dir(top.join("files/tmp/a")).unwrap().count(), top.join("files/tmp/implant").exists(), top.join("files/etc/small").exists()), (3, true, true));
+        assert_eq!((why(&missed, "/tmp/a"), why(&missed, "/tmp/z")), (vec![MANY], vec![&format!("not entered: {MANY}")[..]]));
+        assert!(matches!(&why(&missed, "/etc/big")[..], [a, b] if a.contains("only 1000 B are left") && b.contains("more than is copied of one such file")), "{missed:?}");
+        // names count for the memory they take
+        let mut s = Share { bytes: 0, names: 10 };
+        assert!(s.name(2000) && !s.name(2000) && !s.name(1));
+    }
+
+    /// Nothing is dropped without a word: what lies too deep, what has no content, what is too large. A history
+    /// can have any size a file can; the temporary directories are copied as deep as they go.
+    #[test]
+    fn what_is_left_out_is_said() {
+        let t = Tree::new("said");
+        t.put("/tmp/1/2/3/4/5/6/7/8/9/10/11/implant", "x");
+        t.put("/etc/1/2/3/4/5/6/7/8/9/10/x", "x");
+        t.sparse("/root/.node_repl_history", 17 * MIB);
+        t.sparse("/root/.xsession-errors", 17 * MIB);
+        let _socket = std::os::unix::net::UnixListener::bind(t.0.p("/tmp/s"));
+        let (d, top) = t.collect("/out", false);
+        assert!(top.join("files/tmp/1/2/3/4/5/6/7/8/9/10/11/implant").exists());
+        assert_eq!(why(&d.missed, "/etc/1/2/3/4/5/6/7/8/9/10"), ["deeper than 10 levels: not copied"]);
+        assert_eq!(std::fs::metadata(top.join("files/root/.node_repl_history")).unwrap().len(), 17 * MIB);
+        assert!(why(&d.missed, "/root/.xsession-errors")[0].contains("more than is copied"), "{:?}", d.missed);
+        assert!(why(&d.missed, "/tmp/s").iter().all(|w| w.contains("no content")));
+        // the time line: how far it goes back, and what it couldn't read
+        let mut a = t.archive();
+        gaps(&mut a, &Timeline { cut: true, events: vec![crate::sys::forensics::timeline::Event::new(1_700_000_000, crate::sys::forensics::timeline::Source::Login, "", "x", "")], read: vec![("journal".into(), Err("no rights".into())), ("wtmp".into(), Ok(3))], ..Timeline::default() });
+        assert!(matches!(&a.missed[..], [(csv, cut), (journal, no)] if csv == CSV && cut.contains("complete from 2023-11-14T22:13:21Z on") && journal.ends_with("from journal") && no == "no rights"), "{:?}", a.missed);
+    }
+
+    /// Only what leaves enough room is copied; with too little to begin with, what would be gone after a restart
+    /// is there all the same, in an archive that is whole.
+    #[test]
+    fn a_nearly_full_disk_gets_a_whole_archive() {
+        let t = Tree::new("room");
+        t.put("/etc/small", "x");
+        t.put("/etc/passwd", "root:x:0:0:root:/root:/bin/bash\n");
+        t.put("/var/log/large", vec![b'x'; 5000]);
+        t.put("/var/log/small", "x");
+        ROOM_LEFT.set(Some(ROOM + 3000));
+        let (d, top) = t.collect("/out", false);
+        assert!(top.join("files/var/log/small").exists() && !top.join("files/var/log/large").exists());
+        assert!(why(&d.missed, "/var/log/large")[0].contains("stay free"), "{:?}", d.missed);
+        ROOM_LEFT.set(Some(ROOM - 1));
+        let (d, top) = t.collect("/out", false);
+        assert!(top.join("case.txt").exists() && top.join("findings/bodyfile.txt").exists() && !top.join("files/etc").exists());
+        assert!(["/etc", "/var/log"].iter().all(|p| why(&d.missed, p)[0].contains("less than 512.0 MiB are left in /out")), "{:?}", d.missed);
+        // somebody else fills it while a file is copied: the member ends with zeroes, and that is said
+        ROOM_LEFT.set(Some(ROOM / 2 - 1));
+        t.sparse("/var/log/large", 17 * MIB);
+        let mut a = t.archive();
+        let mut f = File::open(t.0.p("/var/log/large")).unwrap();
+        let m = f.metadata().unwrap();
+        let (_, cut) = a.copy(&mut f, &m, Vec::new(), b"large", ROOM).unwrap();
+        assert!(cut.is_some_and(|c| c.contains("ran full") && c.contains("zeroes")));
+        assert_eq!(std::fs::metadata(t.end(a).join("large")).unwrap().len(), 17 * MIB);
+    }
+
+    /// Writing fails in the middle of a part: it is taken back, what came before stays, the archive is whole.
+    #[test]
+    fn a_part_that_fails_is_taken_back() {
+        let t = Tree::new("back");
+        let noise = noise(300_000);
+        let mut a = t.archive();
+        a.part("one", |a| a.text("one.txt", b"1")).unwrap();
+        a.part("two", |a| {
+            a.text("two.txt", &noise)?;
+            a.gzip.as_mut().unwrap().kill().unwrap();
+            a.gzip.as_mut().unwrap().wait().unwrap();
+            a.text("more.txt", &noise)
+        })
+        .unwrap();
+        assert!(a.full && a.members == 1 && why(&a.missed, "two")[0].contains("nothing of this part was kept"), "{:?}", a.missed);
+        a.part("three", |a| a.text("three.txt", b"3")).unwrap();
+        // no room for the lists: the last part goes
+        a.take_back(io::Error::other("full")).unwrap();
+        let top = t.end(a);
+        let there: Vec<bool> = ["one.txt", "two.txt", "more.txt", "three.txt", "manifest.sha256"].iter().map(|n| top.join(n).exists()).collect();
+        assert_eq!(there, [true, false, false, false, true]);
+        assert!(verify(&t.0.p("/out/evidence-x.tar.gz").to_string_lossy()).unwrap().whole());
+        let _ = std::fs::remove_file(t.0.p("/out/evidence-x.tar.gz"));
+        // the first part has nothing before it
+        assert!(t.archive().part("one", |_| Err(io::Error::other("full"))).unwrap_err().to_string().contains("full"));
+    }
+
+    /// Bytes that don't get smaller.
+    fn noise(n: usize) -> Vec<u8> {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        std::iter::repeat_with(|| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).take(n).collect()
+    }
+
+    /// A disk that really runs full, with the logs: a small tmpfs in a mount namespace of this thread's own.
+    #[test]
+    fn a_disk_that_runs_full_keeps_what_came_before() {
+        let t = Tree::new("tmpfs");
+        t.put("/tmp/implant", "x");
+        t.put("/var/log/journal", noise(12 << 20));
+        t.put("/etc/passwd", "root:x:0:0:root:/root:/bin/bash\n");
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let out = CString::new(t.0.p("/out").to_string_lossy().as_bytes()).unwrap();
+                // SAFETY: unshare(2) for this thread alone, which ends with the test; NUL-terminated strings.
+                let ready = unsafe { libc::unshare(libc::CLONE_NEWNS) == 0 && libc::mount(c"none".as_ptr(), c"/".as_ptr(), std::ptr::null(), libc::MS_REC | libc::MS_PRIVATE, std::ptr::null()) == 0 && libc::mount(c"tmpfs".as_ptr(), out.as_ptr(), c"tmpfs".as_ptr(), 0, c"size=8m".as_ptr().cast()) == 0 };
+                if !ready {
+                    eprintln!("skipped: mounting a small file system needs root ({})", io::Error::last_os_error());
+                    return;
+                }
+                ROOM_LEFT.set(Some(u64::MAX / 2));
+                let (d, top) = t.collect("/out", false);
+                assert!(why(&d.missed, "/var/log")[0].contains("No space left on device"), "{:?}", d.missed);
+                assert!(top.join("files/tmp/implant").exists() && !top.join("files/var/log").exists() && top.join("findings/bodyfile.txt").exists());
+                assert!(why(&d.missed, "/etc")[0].contains("failed before"), "{:?}", d.missed);
+                assert_eq!(t.0.list("/out").len(), 2, "the archive and its checksum");
+            });
+        });
+    }
+
+    /// With secrets off the passwords on the command lines that programs print stay out too, line by line.
+    #[test]
+    fn command_lines_are_printed_without_passwords() {
+        let t = Tree::new("ps");
+        let ps = COMMANDS.iter().find(|(n, _)| n.ends_with("ps.txt")).unwrap();
+        let ctx = Ctx::fake(t.0.clone(), Family::Debian, &[(&ps.1.join(" "), 0, "  1  0 init  /sbin/init\n 40  1 tool  backup-tool --password=GEHEIM1\n 41  1 mysql mysql -h db -uroot -pGEHEIM2 app\n")]);
+        for secrets in [false, true] {
+            let _ = std::fs::remove_file(t.0.p("/out/evidence-x.tar.gz"));
+            let mut a = t.archive();
+            a.secrets = secrets;
+            command(&ctx, &mut a, ps.0, ps.1).unwrap();
+            let text = std::fs::read_to_string(t.end(a).join(ps.0)).unwrap();
+            assert_eq!((text.contains("GEHEIM"), text.lines().count()), (secrets, 3), "{text}");
+            assert!(text.starts_with("  1  0 init  /sbin/init\n") && text.contains("backup-tool --password="), "{text}");
+        }
+    }
+
+    /// Every program that would be gone, once, however many processes run it and other accounts started; each
+    /// with what became of it.
+    #[test]
+    fn running_programs_are_copied_whole_or_said_not_to_be() {
+        let t = Tree::new("programs");
+        let mut programs = Vec::new();
+        let mut add = |uid, exe: &str, size: u64, gone, pids: &[i32]| {
+            t.sparse(&format!("/exe/{}", programs.len()), size);
+            let m = std::fs::metadata(t.0.p(&format!("/exe/{}", programs.len()))).unwrap();
+            programs.push(Program { pids: pids.to_vec(), uid, exe: exe.into(), id: (m.dev(), m.ino()), size, gone, ..Program::default() });
+        };
+        for i in 0..60 {
+            add(1000, &format!("/tmp/sleep{i}"), 100, false, &[100 + i]);
+        }
+        add(33, "/usr/lib/.x/im\u{1b}plant", 200_000, true, &[7, 8]);
+        add(0, "/memfd:x", 300, true, &[9]);
+        add(0, "/usr/sbin/sshd", 400, false, &[10]);
+        add(0, "/opt/huge", FILE_MAX + 1, true, &[11]);
+        add(0, "/tmp/ended", 100, true, &[12]);
+        let ids: Vec<(u64, u64)> = programs.iter().map(|p| p.id).collect();
+        let last = programs.len() - 1;
+        // the process with the PID 7 is another one by now
+        let open = |pid: i32| {
+            let n = match pid { 100.. => pid as usize - 100, 7 => 0, 8 => 60, 9 => 61, 10 => 62, 11 => 63, _ => return Err(io::Error::from(io::ErrorKind::NotFound)) };
+            let f = File::open(t.0.p(&format!("/exe/{n}")))?;
+            assert_eq!(f.metadata().map(|m| (m.dev(), m.ino()))?, ids[n]);
+            Ok(f)
+        };
+        let mut a = t.archive();
+        save_programs(&mut a, &mut programs, &mut HashMap::new(), &|p| p.fleeting().map(String::from), &open).unwrap();
+        let missed = a.missed.clone();
+        let top = t.end(a);
+        let saved = t.0.list(&format!("/{}", top.join("volatile/programs").strip_prefix(&t.0.0).unwrap().display()));
+        assert_eq!(saved.len(), 62, "{saved:?}");
+        assert!(saved.contains(&"8-im_plant".to_string()) && saved.contains(&"9-memfd_x".to_string()), "{saved:?}");
+        assert!(programs[60].fate == "copied whole as volatile/programs/8-im_plant: its file was deleted" && programs[60].sum == hash::hex(&sha2::Sha256::digest(vec![0; 200_000])), "{}", programs[60].fate);
+        assert!(programs[62].fate.is_empty() && programs[63].fate.contains("more than is copied") && programs[last].fate.contains("none of its processes"));
+        assert!(missed.iter().any(|(w, _)| w.contains("/opt/huge")) && missed.iter().any(|(w, _)| w == "/tmp/ended"), "{missed:?}");
+    }
+
+    /// Given up on, a collection stops soon, also while something runs that never asks, and leaves nothing.
+    #[test]
+    fn a_collection_given_up_on_leaves_nothing() {
+        let t = Tree::new("cancel");
+        t.put("/etc/passwd", "root:x:0:0:root:/root:/bin/bash\n");
+        std::thread::scope(|s| {
+            for when in ["network and processes", "logs", "working out the archive's checksum"] {
+                let t = &t;
+                s.spawn(move || {
+                    let ctx = Ctx::fake(t.0.clone(), Family::Debian, &[]);
+                    // (a job nobody waits for)
+                    let e = collect(&ctx, &Order { dir: "/out".into(), files: true, ..Order::default() }, &|s| if s == when { crate::progress::enter(u64::MAX) }).unwrap_err();
+                    assert_eq!(e, "cancelled: nothing was kept", "{when}");
+                    let began = std::time::Instant::now();
+                    assert!(aside(|| std::thread::sleep(std::time::Duration::from_secs(60))).is_err() && began.elapsed().as_secs() < 30);
+                })
+                .join()
+                .unwrap();
+                assert!(t.0.list("/out").is_empty(), "{when}: {:?}", t.0.list("/out"));
+            }
+        });
+        assert_eq!(aside(|| 7).unwrap(), Some(7));
+    }
+
+    /// The access times are what they were, in the machine and in the body file.
+    #[test]
+    fn access_times_are_kept_and_recorded() {
+        let t = Tree::new("atime");
+        let old = 1_700_000_000;
+        for p in ["/root/.bash_history", "/tmp/implant", "/var/log/auth.log", "/etc/passwd"] {
+            t.put(p, "root:x:0:0:root:/root:/bin/bash\n");
+            File::open(t.0.p(p)).unwrap().set_times(std::fs::FileTimes::new().set_accessed(std::time::UNIX_EPOCH + std::time::Duration::from_secs(old))).unwrap();
+        }
+        let (_, top) = t.collect("/out", false);
+        let body = std::fs::read_to_string(top.join("findings/bodyfile.txt")).unwrap();
+        for p in ["/root/.bash_history", "/tmp/implant", "/var/log/auth.log", "/etc/passwd"] {
+            assert_eq!(std::fs::metadata(t.0.p(p)).unwrap().atime(), old as i64, "{p}");
+            let line = body.lines().find(|l| l.split('|').nth(1) == Some(p));
+            assert!(p.starts_with("/var/log") || line.is_some_and(|l| l.split('|').nth(7) == Some("1700000000")), "{p}: {line:?}");
+        }
+    }
+
+    /// Once the archive is there, it and its checksum are told, whatever happens to the file beside it; and an
+    /// empty one says nothing about the archive.
+    #[test]
+    fn a_checksum_file_that_fails_hides_nothing() {
+        let t = Tree::new("beside");
+        t.put("/etc/passwd", "root:x:0:0:root:/root:/bin/bash\n");
+        let first = t.collect("/out", false).0.archive;
+        std::fs::remove_file(t.0.p(&first)).unwrap();
+        let host = first.trim_start_matches("/out/").rsplit_once('-').unwrap().0;
+        let now = now_epoch();
+        for s in now..now + 120 {
+            t.put(format!("/out/{host}-{}.tar.gz.sha256", crate::util::compact_utc(s)), "");
+        }
+        let ctx = Ctx::fake(t.0.clone(), Family::Debian, &[]);
+        let d = collect(&ctx, &Order { dir: "/out".into(), ..Order::default() }, &|_| {}).unwrap();
+        assert!(d.sha256.len() == 64 && d.missed.iter().any(|(w, y)| w.ends_with(".sha256") && y.contains("note the checksum")), "{:?}", d.missed);
+        let c = verify(&t.0.p(&d.archive).to_string_lossy()).unwrap();
+        assert!(c.whole() && c.beside.is_none() && c.sha256 == d.sha256, "{c:?}");
+    }
+
+    /// What an archive from somewhere else can hold: headers that ask for gigabytes, a manifest with a name
+    /// twice or a line that is none.
+    #[test]
+    fn an_archive_made_to_harm_is_refused() {
+        let t = Tree::new("hostile");
+        for kind in [b'x', b'L'] {
+            let mut b = header(b"pax", HEADER_MAX + 1, 0o600, (0, 0), 0, kind);
+            b.resize(4 << 20, b'1');
+            t.put("/x.tar", &b);
+            assert!(verify(&t.0.p("/x.tar").to_string_lossy()).unwrap_err().contains("header is damaged"));
+        }
+        let mut a = t.archive();
+        a.text("case.txt", b"x").unwrap();
+        let line = a.manifest.clone();
+        a.manifest.extend(line);
+        a.manifest.extend(b"no line\x1b\n");
+        a.text("manifest.sha256", &a.manifest.clone()).and_then(|()| a.put(&[0; 1024])).and_then(|()| a.shut()).unwrap();
+        let c = verify(&t.0.p("/out/evidence-x.tar.gz").to_string_lossy()).unwrap();
+        assert!(!c.whole() && c.good == 1 && matches!(&c.bad[..], [(a, twice), (_, line)] if a == "case.txt" && twice.contains("twice") && line.ends_with("no line\\x1b")), "{c:?}");
     }
 }

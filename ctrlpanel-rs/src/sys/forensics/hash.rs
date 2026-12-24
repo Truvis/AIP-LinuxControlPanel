@@ -7,12 +7,15 @@
 //! is read once. MD5 (RFC 1321) and SHA-1 can be forged and prove nothing; they are here because lists
 //! of known files still use them. What the panel records as evidence is SHA-256.
 
+use std::ffi::CStr;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use sha1::Digest;
+
+use crate::fsys::untouched;
 
 /// A file's checksums, in lower-case hex.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -100,8 +103,17 @@ pub fn hex(b: &[u8]) -> String {
 /// and root may ask for), a link at the end isn't followed, and a pipe in its place doesn't hang.
 /// /proc/PID/exe is no ordinary link: opened, it is the program itself, also when its file is gone.
 pub fn open_quietly(p: &Path) -> io::Result<File> {
-    let open = |extra| std::fs::OpenOptions::new().read(true).custom_flags(if running(p).is_some() { 0 } else { libc::O_NOFOLLOW } | libc::O_NONBLOCK | extra).open(p);
-    let f = open(libc::O_NOATIME).or_else(|e| if e.raw_os_error() == Some(libc::EPERM) { open(0) } else { Err(e) })?;
+    let f = untouched(|quiet| std::fs::OpenOptions::new().read(true).custom_flags(if running(p).is_some() { 0 } else { libc::O_NOFOLLOW } | libc::O_NONBLOCK | quiet).open(p))?;
+    regular(f)
+}
+
+/// The same for `name` in a directory held open, so that nobody can send it elsewhere on the way.
+pub fn open_quietly_in(dir: &File, name: &CStr) -> io::Result<File> {
+    regular(untouched(|quiet| crate::fsys::openat(dir, name, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | quiet, 0))?)
+}
+
+/// `f`, if it is a regular file.
+fn regular(f: File) -> io::Result<File> {
     if !f.metadata()?.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
@@ -117,7 +129,8 @@ pub fn running(p: &Path) -> Option<i32> {
 pub type Which = [bool; 3];
 
 /// The checksums of what `r` gives, up to `max` bytes; `see` gets every piece on its way. With more than
-/// `max`, an error: a checksum of a part is the checksum of nothing.
+/// `max`, an error: a checksum of a part is the checksum of nothing. A job that was given up on stops here
+/// too.
 pub fn sums(r: &mut dyn Read, max: u64, see: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<Sums> {
     sums_of(r, max, [true; 3], see)
 }
@@ -128,6 +141,7 @@ pub fn sums_of(r: &mut dyn Read, max: u64, which: Which, mut see: impl FnMut(&[u
     let mut buf = vec![0u8; 1 << 16];
     let mut n = 0u64;
     loop {
+        crate::progress::go_on()?;
         let k = match r.read(&mut buf) {
             Ok(0) => break,
             Ok(k) => k,
@@ -151,11 +165,6 @@ pub fn sums_of(r: &mut dyn Read, max: u64, which: Which, mut see: impl FnMut(&[u
     }
     let done = |on: bool, sum: String| if on { sum } else { String::new() };
     Ok(Sums { md5: done(which[0], md5.finish()), sha1: done(which[1], hex(&s1.finalize())), sha256: done(which[2], hex(&s2.finalize())), bytes: n })
-}
-
-/// The checksums of the file at `p`.
-pub fn file_sums(p: &Path, max: u64) -> io::Result<Sums> {
-    sums(&mut open_quietly(p)?, max, |_| Ok(()))
 }
 
 #[cfg(test)]
@@ -194,6 +203,17 @@ mod tests {
         assert_eq!((s.md5.as_str(), s.sha1.as_str(), s.bytes), ("900150983cd24fb0d6963f7d28e17f72", "a9993e364706816aba3e25717850c26c9cd0d89d", 3));
         assert_eq!(s.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         assert!(sums(&mut &b"abc"[..], 2, |_| Ok(())).is_err(), "a part has no checksum");
-        assert!(file_sums(Path::new("/dev/null"), 10).is_err() && file_sums(Path::new("/"), 10).is_err());
+        assert!(open_quietly(Path::new("/dev/null")).is_err() && open_quietly(Path::new("/")).is_err());
+    }
+
+    /// A checksum of something that never ends stops soon after nobody waits for it any more. (The job here
+    /// is one that nobody ever waited for.)
+    #[test]
+    fn hashing_stops_when_it_is_given_up_on() {
+        let e = std::thread::spawn(|| {
+            crate::progress::enter(u64::MAX);
+            sums(&mut io::repeat(0), u64::MAX, |_| Ok(())).unwrap_err().to_string()
+        });
+        assert_eq!(e.join().unwrap(), crate::progress::CANCELLED);
     }
 }
