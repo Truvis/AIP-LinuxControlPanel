@@ -241,6 +241,9 @@ impl ProcTree {
         match k.code {
             KeyCode::Char(' ') => {
                 let pid = self.selected_pid()?;
+                if !self.tracker.rows.iter().any(|r| r.s.ppid == pid) {
+                    return Some(Act::info("it started nothing that still runs: there is nothing to fold"));
+                }
                 if !self.folded.remove(&pid) {
                     self.folded.insert(pid);
                 }
@@ -257,7 +260,7 @@ impl ProcTree {
             KeyCode::Char(']') => {
                 self.folded.clear();
                 self.rebuild();
-                Some(Act::None)
+                Some(Act::info("unfolded: every process shows"))
             }
             KeyCode::Char('t') => {
                 self.kernel = !self.kernel;
@@ -306,6 +309,23 @@ pub fn export(pid: i32, start: Option<u64>) -> Act {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Folding a process that started nothing, or unfolding a tree with nothing folded, says so rather than
+    /// look like a dead key.
+    #[test]
+    fn folding_nothing_says_so() {
+        let s = |pid: i32, ppid: i32| Sample { pid, ppid, comm: format!("p{pid}"), state: 'S', ..Default::default() };
+        let mut t = ProcTree::new(Scope::All);
+        t.tracker.update(vec![s(1, 0), s(2, 1)], Instant::now());
+        t.rebuild();
+        let press = |t: &mut ProcTree, c| t.key(KeyEvent::from(KeyCode::Char(c)));
+        assert!(matches!(press(&mut t, ']'), Some(Act::Status(..))));
+        t.table.select_pos(1);
+        assert!(matches!(press(&mut t, ' '), Some(Act::Status(..))) && t.folded.is_empty());
+        t.table.select_pos(0);
+        assert!(matches!(press(&mut t, ' '), Some(Act::None)) && t.folded.contains(&1));
+        assert!(matches!(press(&mut t, ' '), Some(Act::None)) && t.folded.is_empty());
+    }
 
     /// Kernel threads are hidden until asked for; in a container, where PID 2 is an ordinary
     /// program, it and what it started are shown, and on a host so is a program the kernel started.

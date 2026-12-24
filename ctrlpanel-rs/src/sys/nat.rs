@@ -31,6 +31,7 @@
 
 use serde::Serialize;
 
+use crate::distro::Family;
 use crate::engine::{owned, Plan, Step};
 use crate::security::Ctx;
 use crate::sys::firewall::{self, Manager};
@@ -82,6 +83,16 @@ impl Nat {
     /// The comment on its rules.
     fn tag(&self) -> String {
         format!("{}{}", firewall::TAG, self.text())
+    }
+}
+
+/// What saves iptables rules for the next boot on this family, where nothing does.
+pub fn saver_hint(family: Family) -> &'static str {
+    match family {
+        Family::Debian => "the iptables-persistent package does",
+        Family::Rhel => "the iptables-services package does, with iptables.service enabled",
+        Family::Arch => "iptables.service does once it is enabled: it loads /etc/iptables/iptables.rules",
+        Family::Other => "iptables-save and a service that loads its output at boot do",
     }
 }
 
@@ -400,21 +411,33 @@ pub fn ip_forward_plan(ctx: &Ctx, st: &State, on: bool) -> Result<Plan, String> 
 
 /// The steps that set IPv4 forwarding (see [`ip_forward_plan`]).
 fn ip_forward_steps(ctx: &Ctx, st: &State, on: bool, p: &mut Plan) {
-    let v = |b: bool| format!("net.ipv4.ip_forward={}", u8::from(b));
     if st.tool == "ufw" {
         p.steps.push(Step::Write { path: UFW_SYSCTL.into(), content: ufw_sysctl(&ctx.file(UFW_SYSCTL).unwrap_or_default(), on), mode: 0o644 });
     } else if on {
-        p.steps.push(Step::Write { path: SYSCTL_FILE.into(), content: format!("# IPv4 forwarding, for port forwards and masquerading (ctrlpanel)\n{}\n", v(true).replace('=', " = ")), mode: 0o644 });
+        p.steps.push(Step::Write { path: SYSCTL_FILE.into(), content: "# IPv4 forwarding, for port forwards and masquerading (ctrlpanel)\nnet.ipv4.ip_forward = 1\n".into(), mode: 0o644 });
     } else if ctx.exists(SYSCTL_FILE) {
         p.steps.push(Step::Remove { path: SYSCTL_FILE.into() });
     }
-    p.steps.push(Step::run_undo(&["sysctl", "-w", &v(on)], &["sysctl", "-w", &v(!on)]));
+    // the engine's step: it leaves ICMP redirects and single interfaces as they are
+    p.steps.push(Step::Sysctl { key: "net.ipv4.ip_forward".into(), value: u8::from(on).to_string() });
     if !on && st.tool != "ufw" {
         let others: Vec<String> = ctx.glob("/etc/sysctl.d/*.conf").into_iter().filter(|f| f != SYSCTL_FILE && ctx.file(f).is_some_and(|t| t.lines().any(|l| l.split('#').next().unwrap_or("").replace(' ', "") == "net.ipv4.ip_forward=1"))).collect();
         if !others.is_empty() {
             p.notes.push(format!("{} also turn it on at boot", others.join(", ")));
         }
     }
+}
+
+/// The keep timer's command that turns IPv4 forwarding off again, as the rollback of the engine's step
+/// does: the kernel turns accepting ICMP redirects on with it (inet_forward_change in
+/// net/ipv4/devinet.c), and takes the interfaces along that forward on their own.
+fn forward_off(ctx: &Ctx) -> String {
+    let dir = "/proc/sys/net/ipv4/conf";
+    let mut s = format!("r=$(cat {dir}/all/accept_redirects); sysctl -w net.ipv4.ip_forward=0; echo \"$r\" > {dir}/all/accept_redirects");
+    for i in ctx.list(dir).into_iter().filter(|i| i != "all" && ctx.file(&format!("{dir}/{i}/forwarding")).is_some_and(|v| v.trim() == "1")) {
+        s.push_str(&format!("; echo 1 > {}", keep::sq(&format!("{dir}/{i}/forwarding"))));
+    }
+    s
 }
 
 /// The plan that sets ctrlpanel's NAT entries to `new` (an entry added, or taken away), through
@@ -498,7 +521,7 @@ pub fn plan(ctx: &Ctx, fw: &firewall::State, st: &State, new: &[Nat], systemd: b
             p.steps.extend(cmds.into_iter().map(|(go, back)| Step::Run { argv: go, undo: Some(back) }));
             if forwarding {
                 ip_forward_steps(ctx, st, true, &mut p);
-                revert.push("sysctl -w net.ipv4.ip_forward=0".into());
+                revert.push(forward_off(ctx));
             }
             let mut all = ctx.cmd(&["iptables", "-S"]).out;
             all.push_str(&ctx.cmd(&["iptables", "-t", "nat", "-S"]).out);
@@ -511,7 +534,7 @@ pub fn plan(ctx: &Ctx, fw: &firewall::State, st: &State, new: &[Nat], systemd: b
                     p.notes.push("saved, so it is loaded again at boot".into());
                 }
                 Some(_) => p.notes.push(format!("not saved for the next boot: saving would also make the rules of {} permanent", foreign.join(", "))),
-                None => p.notes.push("nothing saves iptables rules here (iptables-persistent or iptables-services does): it lasts until the next reboot".into()),
+                None => p.notes.push(format!("nothing saves iptables rules here ({}): it lasts until the next reboot", saver_hint(ctx.family))),
             }
             // the sysctl file, when forwarding is turned on with it
             let touched = firewall::touched(ctx, &p.steps);
@@ -554,7 +577,7 @@ pub fn plan(ctx: &Ctx, fw: &firewall::State, st: &State, new: &[Nat], systemd: b
             p.steps.push(Step::Run { argv: owned(&["true"]), undo: Some([owned(&["sh"]), owned(&stop)].concat()) });
             if forwarding {
                 ip_forward_steps(ctx, st, true, &mut p);
-                revert.push("sysctl -w net.ipv4.ip_forward=0".into());
+                revert.push(forward_off(ctx));
             }
             p.steps.push(Step::check(&["sh", "-n", UFW_AFTER_INIT]));
             if active {
@@ -589,7 +612,7 @@ pub fn plan(ctx: &Ctx, fw: &firewall::State, st: &State, new: &[Nat], systemd: b
             let mut revert = vec![load];
             if forwarding {
                 ip_forward_steps(ctx, st, true, &mut p);
-                revert.push("sysctl -w net.ipv4.ip_forward=0".into());
+                revert.push(forward_off(ctx));
             }
             // the main configuration too: an include line left for a file that is gone makes nft refuse
             // the whole ruleset at the next boot
@@ -617,6 +640,16 @@ pub fn plan(ctx: &Ctx, fw: &firewall::State, st: &State, new: &[Nat], systemd: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What would save iptables rules is named as this distribution has it: Arch has neither of the two
+    /// packages the note named.
+    #[test]
+    fn what_saves_iptables_rules() {
+        assert!(saver_hint(Family::Debian).contains("iptables-persistent"));
+        assert!(saver_hint(Family::Rhel).contains("iptables-services"));
+        let arch = saver_hint(Family::Arch);
+        assert!(arch.contains("iptables.service") && !arch.contains("iptables-persistent"), "{arch}");
+    }
     use crate::distro::Family;
     use crate::fsys::Root;
 
@@ -786,7 +819,9 @@ mod tests {
         let cmds: Vec<String> = p.steps.iter().filter_map(|s| if let Step::Run { argv, .. } = s { Some(argv.join(" ")) } else { None }).collect();
         assert!(cmds.contains(&"iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 8081 -m comment --comment ctrlpanel: forward tcp 8081 in eth0 to 10.0.0.5:80 -j DNAT --to-destination 10.0.0.5:80".to_string()), "{cmds:?}");
         assert!(cmds.iter().any(|c| c.starts_with("iptables -I FORWARD -p tcp -m conntrack --ctstate DNAT --ctproto tcp --ctorigdstport 8081 --ctreplsrc 10.0.0.5 --ctreplsrcport 80 ")), "{cmds:?}");
-        assert!(cmds.contains(&"sysctl -w net.ipv4.ip_forward=1".to_string()) && cmds.last().unwrap() == "netfilter-persistent save");
+        // the engine's own step, which puts back what the kernel changes along with it
+        assert!(p.steps.iter().any(|s| matches!(s, Step::Sysctl { key, value } if key == "net.ipv4.ip_forward" && value == "1")) && cmds.last().unwrap() == "netfilter-persistent save");
+        assert!(!cmds.iter().any(|c| c.starts_with("sysctl")), "{cmds:?}");
         assert!(p.steps.iter().any(|s| matches!(s, Step::Write { path, .. } if path == SYSCTL_FILE)));
         assert!(p.notes.iter().any(|n| n.contains("masquerade")), "a DNAT without masquerading: the return path is said");
         // ufw: after.init written executable, the route rule, sysctl.conf; a stub of the admin's refused
@@ -808,6 +843,9 @@ mod tests {
         let t = timer(&p);
         assert!(t.find("sh /etc/ufw/after.init stop") < t.find("rm -f -- '/etc/ufw/after.init'") && t.contains("rm -f -- '/etc/ufw/after.init'"), "{t}");
         assert!(t.contains("sysctl -w net.ipv4.ip_forward=0") && t.contains("/etc/ufw/sysctl.conf"), "{t}");
+        // the kernel turns ICMP redirects on with it: the timer puts them back as they are
+        let (was, off, back) = (t.find("r=$(cat /proc/sys/net/ipv4/conf/all/accept_redirects)"), t.find("sysctl -w net.ipv4.ip_forward=0"), t.find("echo \"$r\" > /proc/sys/net/ipv4/conf/all/accept_redirects"));
+        assert!(was.is_some() && was < off && off < back, "{t}");
         // a route rule the administrator has already isn't added, so a rollback leaves it
         let c2 = ctx(Family::Debian, &[(UFW_SYSCTL, "")], &[("ufw status", 0, "Status: active\n"), ("ufw show added", 0, "ufw route allow to 10.0.0.5 port 80 proto tcp\n"), ("systemd-run", 0, "")]);
         let p2 = plan(&c2, &fw, &ust, &[fwd("tcp", 8081, "", "10.0.0.5", 80)], true).unwrap();
@@ -824,7 +862,7 @@ mod tests {
         assert!(p.steps.iter().any(|s| matches!(s, Step::Write { path, content, .. } if path == "/etc/nftables.conf" && content.ends_with("include \"/etc/nftables.d/ctrlpanel-nat.nft\"\n"))));
         assert!(p.steps.iter().any(|s| matches!(s, Step::Check { argv } if argv.join(" ") == "nft -c -f /etc/nftables.conf")));
         assert!(p.after[0][2].starts_with("if [ -e '/etc/nftables.d/ctrlpanel-nat.nft' ]; then nft -f"));
-        assert!(!p.steps.iter().any(|s| matches!(s, Step::Run { argv, .. } if argv[0] == "sysctl")), "forwarding on already; a local redirect doesn't need it");
+        assert!(!p.steps.iter().any(|s| matches!(s, Step::Sysctl { .. }) || matches!(s, Step::Run { argv, .. } if argv[0] == "sysctl")), "forwarding on already; a local redirect doesn't need it");
         // the timer puts back every file the change writes: an include line left for a file that is
         // gone, and nft loads nothing at the next boot
         let p = plan(&c, &fw, &State { ip_forward: false, ..nst.clone() }, &[fwd("tcp", 8080, "", "10.0.0.5", 80)], true).unwrap();

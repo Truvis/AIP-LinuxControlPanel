@@ -86,8 +86,8 @@ date +"  info  stopped waiting at %T"
 fw_active && bad "$TOOL still active after 200s" || ok "the timer turned $TOOL off by itself"
 kill $HOLD 2>/dev/null; rm -f /tmp/fw.fifo
 # The history calls a change "not confirmed" only after the timer plus a grace period, so
-# wait out the rest of those 4 minutes before checking it.
-left=$((T0 + 265 - $(date +%s))); [ "$left" -gt 0 ] && sleep "$left"   # 180 s guard + 60 s grace, and a margin for a slow apply
+# wait out the rest of those 4 to 5 minutes before checking it.
+left=$((T0 + 285 - $(date +%s))); [ "$left" -gt 0 ] && sleep "$left"   # 180 s + 75 s grace, and a margin for a slow apply
 $CP history | head -1 | grep -q "not confirmed: its safety timer undid it" && ok "the history says the timer undid it, not that it is applied" || bad "history: $($CP history | head -1)"
 $CP rollback latest --yes > $O/fw-rollback-after-timer.txt 2>&1 && ok "rollback still works after the timer reverted" || { bad "rollback after timer failed"; cat $O/fw-rollback-after-timer.txt; }
 [ $TOOL = ufw ] && { ufw show added | grep -q "22/tcp" && bad "SSH rule left after rollback" || ok "SSH rule removed by the rollback"; }

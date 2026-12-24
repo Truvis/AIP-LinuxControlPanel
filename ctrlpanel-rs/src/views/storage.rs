@@ -205,7 +205,7 @@ impl Storage {
                 .fstab
                 .iter()
                 .map(|e| {
-                    TRow::new(e.line.to_string(), vec![e.spec.clone(), e.target.clone(), e.fstype.clone(), e.options.clone(), e.dump.clone(), e.pass.clone(), if e.mounted { "yes".into() } else { "no".into() }])
+                    TRow::new(e.line.to_string(), vec![e.spec.clone(), e.target.clone(), e.fstype.clone(), crate::engine::hide_passwords(&e.options), e.dump.clone(), e.pass.clone(), if e.mounted { "yes".into() } else { "no".into() }])
                         .color(6, if e.mounted { GREEN } else { DIM })
                 })
                 .collect(),
@@ -758,6 +758,7 @@ impl Storage {
                 }
             }
             (KeyCode::Enter, Some((kind, i))) => self.share_detail(kind, i),
+            (KeyCode::Enter, None) => Act::info("nothing is shared or mounted here: n, s and m add one"),
             _ => return None,
         })
     }
@@ -818,7 +819,7 @@ impl Storage {
                         (None, _) => "-".to_string(),
                         (Some(a), up) => format!("{}{}", a.label(), match up { Some(true) => "; its server's port answers", Some(false) => "; its server's port doesn't answer either", None => "" }),
                     }, if matches!(m.answer, Some(crate::sys::storage::Answer::Yes) | None) { FG } else { RED }),
-                    kv("Options", m.options.clone(), MUTED),
+                    kv("Options", crate::engine::hide_passwords(&m.options), MUTED),
                 ];
                 if !m.credentials.is_empty() {
                     l.push(kv("Credentials", format!("{} (the password is kept there, not in fstab)", m.credentials), FG));
@@ -997,7 +998,7 @@ impl Storage {
             KeyCode::Char('x') => match self.af_selected() {
                 (_, Some(e)) => Act::plan(autofs::remove_entry_plan(&ctx, &self.autofs, &e)),
                 (Some(p), None) => Act::plan(autofs::remove_point_plan(&ctx, &self.autofs, &p)),
-                _ => Act::None,
+                _ => Act::info("select a mount point or one of its shares to remove"),
             },
             KeyCode::Char('e') => match self.af_selected() {
                 (_, Some(e)) => Act::Edit { path: e.map, initial: None },
@@ -1006,6 +1007,7 @@ impl Storage {
                 _ => Act::Edit { path: autofs::MASTER.into(), initial: None },
             },
             KeyCode::Char('s') if self.autofs.installed => Act::plan(autofs::service_plan(&self.autofs)),
+            KeyCode::Char('n' | 'a' | 'd' | 's') => Act::info("autofs isn't installed: Enter installs it"),
             _ => return None,
         })
     }

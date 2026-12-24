@@ -1627,7 +1627,11 @@ pub fn history_path() -> Option<std::path::PathBuf> {
 }
 
 /// Add a run to the history (mode 0600, never through a symbolic link), keeping the newest 500.
+/// A dry run leaves the history as it is.
 pub fn record(e: &Entry) -> Result<(), String> {
+    if crate::util::dry_run() {
+        return Ok(());
+    }
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let p = history_path().ok_or("no folder for the history (no HOME)")?;

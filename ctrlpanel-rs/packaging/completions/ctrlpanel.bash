@@ -65,8 +65,9 @@ _ctrlpanel() {
         cand=(-n --dry-run -y --yes -h --help -V --version --)
         case $cmd in
             audit) cand+=(--json --fail-only) ;;
-            fix) cand+=(--failed) ;;
-            history | cleanup) cand+=(--json) ;;
+            fix) [[ -z $sub ]] && cand+=(--failed) ;;
+            history) cand+=(--json) ;;
+            cleanup) [[ -z $sub ]] && cand+=(--json) ;;
             tune) [[ -z $sub || $sub == suggest || $sub == check || $sub == profiles ]] && cand+=(--json) ;;
             mac | container) [[ -z $sub || ($cmd == mac && $n == 2 && $sub =~ ^(summary|port|fcontext|permissive|module|lsm)$) ]] && cand+=(--json) ;;
             disk) [[ -z $sub ]] && cand+=(--json); [[ $sub == mount ]] && cand+=(--boot) ;;
@@ -75,16 +76,16 @@ _ctrlpanel() {
             preload) [[ -z $sub ]] && cand+=(--json) ;;
             temps) cand+=(--json) ;;
             smart) [[ -z $sub || ! $sub =~ ^(test|abort|on)$ ]] && cand+=(--json --wake) ;;
-            troubleshoot) [[ $sub != history || n -le 3 ]] && cand+=(--json) ;;
-            controls) [[ $sub != install ]] && cand+=(--json) ;;
+            troubleshoot) [[ $sub != history || ! ${args[2]-} =~ ^(on|off|every|keep)$ ]] && cand+=(--json) ;;
+            controls) [[ $sub != install && ${args[2]-} =~ ^(|summary|rules|mine|files|samples|jails|check)$ ]] && cand+=(--json) ;;
             autostart) [[ -z $sub || $sub == status ]] && cand+=(--json) ;;
             scan) cand+=(--json) ;;
             modules) [[ -z $sub || $sub == idle ]] && cand+=(--all --json); [[ $sub == tree ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now --boot) ;;
             apps) [[ -z $sub || $sub == show || $sub == stats ]] && cand+=(--json) ;;
-            net) [[ -z $sub || $sub == list || $sub == show || $sub == diagnose || $sub == speed || $sub == path || $sub == compare || $sub == lan || $sub == tcp || $sub == history || $sub == usage || $sub == alerts || $sub == monitor || $sub == sample || $sub == egress || $sub == capture || $sub == geoip || $sub == whois ]] && cand+=(--json) ;;
+            net) [[ ! "$sub ${args[2]-}" =~ ^(alerts\ (add|remove)|monitor\ (on|off|keep|prometheus|textfile)|geoip\ (update|remove))$ ]] && [[ -z $sub || $sub == list || $sub == show || $sub == diagnose || $sub == speed || $sub == path || $sub == compare || $sub == lan || $sub == tcp || $sub == history || $sub == usage || $sub == alerts || $sub == monitor || $sub == sample || $sub == egress || $sub == capture || $sub == geoip || $sub == whois ]] && cand+=(--json) ;;
             fstab) [[ -z $sub || $sub == list ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now) ;;
             fw) [[ -z $sub || $sub == list || $sub == bans || $sub == status || $sub == nat || $sub == rules ]] && cand+=(--json) ;;
-            pkg) [[ $sub == search || $sub == repos || $sub == recommended ]] && cand+=(--json) ;;
+            pkg) [[ $sub == search || $sub == repos || ($sub == recommended && $n -eq 2) ]] && cand+=(--json) ;;
             flatpak) [[ -z $sub || $sub == list || $sub == available ]] && cand+=(--json) ;;
             autofs) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
             raid) [[ -z $sub || $sub == list ]] && cand+=(--json) ;;
@@ -288,7 +289,7 @@ _ctrlpanel() {
                     # command ends in an absolute path gets through as well and offers its state word.
                     mapfile -t cand < <(_ctrlpanel_run apps show "${args[2]}" | awk '$NF ~ /^\// && $1 != "listening:" { print $2 }')
                 elif ((n == 3)) && [[ $sub == act ]]; then
-                    cand=(kill-query kill cancel terminate drain maint ready flush deliver hold release delete flush-cache unban kick)
+                    cand=(kill-query kill cancel terminate drain maint ready flush deliver hold release delete freeze thaw flush-cache reload sick auto unban kick close-share stop start purge)
                 elif ((n == 3)) && [[ $sub == setup ]]; then
                     cand=(status-page control)
                 fi

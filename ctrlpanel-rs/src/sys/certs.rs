@@ -12,7 +12,7 @@
 //! | nginx `ssl_certificate`, Apache `SSLCertificateFile`, Postfix `smtpd_tls_cert_file`, HAProxy `crt`, Dovecot `ssl_cert = <` | the configuration files under /etc | each server's documentation |
 //! | Let's Encrypt | /etc/letsencrypt/live/NAME/fullchain.pem | certbot(1) |
 //! | a TLS port listening here | `openssl s_client -connect 127.0.0.1:PORT -showcerts` | openssl-s_client(1) |
-//! | CAs added to the trust store | /usr/local/share/ca-certificates (Debian), /etc/pki/ca-trust/source/anchors (RHEL, Arch) | update-ca-certificates(8), update-ca-trust(8) |
+//! | CAs added to the trust store | /usr/local/share/ca-certificates (Debian), /etc/pki/ca-trust/source/anchors (RHEL), /etc/ca-certificates/trust-source/anchors (Arch) | update-ca-certificates(8), update-ca-trust(8) |
 //!
 //! Each certificate is read with `openssl x509 -text`; nothing here parses ASN.1 itself.
 //! Private keys are never read.
@@ -215,6 +215,8 @@ fn conf_files(dir: &str) -> Vec<String> {
 pub fn trust_dir(fam: crate::distro::Family) -> (&'static str, Vec<String>) {
     match fam {
         crate::distro::Family::Debian => ("/usr/local/share/ca-certificates", vec!["update-ca-certificates".into()]),
+        // (update-ca-trust(8) reads another directory there: a CA in the RHEL family's was never trusted)
+        crate::distro::Family::Arch => ("/etc/ca-certificates/trust-source/anchors", vec!["update-ca-trust".into(), "extract".into()]),
         _ => ("/etc/pki/ca-trust/source/anchors", vec!["update-ca-trust".into(), "extract".into()]),
     }
 }
@@ -320,6 +322,15 @@ mod tests {
                 DNS:www.example.test, DNS:example.test
 sha256 Fingerprint=C0:C9:CB:16:B1:29:73:5B:72:07:A1:36:AB:74:47:6A:63:1A:D7:B3:6D:74:18:87:46:E6:EB:EF:16:3A:83:91
 ";
+
+    /// Each family's own directory: update-ca-trust reads another one on Arch, where a CA in the RHEL
+    /// family's was called trusted and wasn't.
+    #[test]
+    fn each_familys_trust_store() {
+        use crate::distro::Family;
+        let dirs = [Family::Debian, Family::Rhel, Family::Arch].map(|f| trust_dir(f).0);
+        assert_eq!(dirs, ["/usr/local/share/ca-certificates", "/etc/pki/ca-trust/source/anchors", "/etc/ca-certificates/trust-source/anchors"]);
+    }
 
     /// Reading openssl's text.
     #[test]

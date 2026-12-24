@@ -62,6 +62,14 @@ def click(x, y, wait=0.9):
     pump(wait)
 
 
+moving = set()  # the rows that change by themselves (a clock, a rate, an age), found by settle()
+
+
+def changed(before, now):
+    """Whether anything but the rows that change by themselves is different."""
+    return any(a != b for i, (a, b) in enumerate(zip(before, now)) if i not in moving)
+
+
 def until_changed(before, limit=2.0):
     """Read the panel's output until the screen differs from `before` and has been the same for
     0.15 s, or `limit` seconds have passed: an action is given time on a busy machine, and one
@@ -73,7 +81,7 @@ def until_changed(before, limit=2.0):
         now = snap()
         if now != last:
             last, same_since = now, time.time()
-        elif now != before and time.time() - same_since >= 0.15:
+        elif changed(before, now) and time.time() - same_since >= 0.15:
             return
 
 
@@ -123,14 +131,31 @@ def reset(terminal=False):
 results = []  # (where, control, how, reacted, what)
 
 
+def settle():
+    """The screen before an action, and which of its rows change with no action at all: those don't
+    count as its reaction. First what the last action set off is let finish: a list still being read
+    would look like rows that change by themselves."""
+    for _ in range(6):
+        a = snap()
+        pump(0.4)
+        if snap() == a:
+            break
+    a = snap()
+    pump(1.2)
+    b = snap()
+    moving.clear()
+    moving.update(i for i, (p, q) in enumerate(zip(a, b)) if p != q)
+    return b
+
+
 def reaction(before):
     after = snap()
-    if after == before:
+    if not changed(before, after):
         return False, ""
     status = text(ROWS - 2).strip()
     # what changed, briefly: the status line, or the first changed row
-    for a, b in zip(before, after):
-        if a != b:
+    for i, (a, b) in enumerate(zip(before, after)):
+        if a != b and i not in moving:
             return True, status or b.strip()[:70]
     return True, status
 
@@ -144,9 +169,12 @@ def report(r):
 def try_control(where, label, keyname, x, y, restore):
     """The control by click, then (when it has a key) by keyboard; restore() puts the section
     and tab back when the action moved away from them."""
-    home = snap()
-    # on the control itself: a key cap is as wide as its key, not as its label here
-    click(x + max(1, len(label.replace("hint ", "")) // 2), y, 0)
+    home = settle()
+    # on the control itself: a key cap is as wide as its key, not as its label here; on the last of the
+    # keys that share a cap ("l L m f s", the pages of a list), as the first is the page shown
+    cap = label.replace("hint ", "")
+    shared = " " in cap and all(len(w) == 1 for w in cap.split())
+    click(x + len(cap) if shared else x + max(1, len(cap) // 2), y, 0)
     until_changed(home)
     ok, what = reaction(home)
     report((where, label, "click", ok, what))
@@ -154,10 +182,11 @@ def try_control(where, label, keyname, x, y, restore):
     if snap() != home:
         restore()
     # a key the bar no longer shows (the click moved the focus, say) isn't one to press here
-    if keyname and not any(label.replace("hint ", "").split("/")[0] in text(y) for y in range(ROWS - 4, ROWS)):
+    # (the managed list of Rules has no i or a), whole caps compared: every letter is somewhere in the text
+    if keyname and not any(cap == t for y in range(ROWS - 4, ROWS) for _, t in runs(y, ACCENT) + runs(y, MUTED)):
         keyname = ""
     if keyname:
-        before = snap()
+        before = settle()
         k = {"Enter": "\r", "Esc": "\x1b", "space": " ", "Space": " ", "Tab": "\t", "Backspace": "\x7f", "F2": "\x1bOQ", "F12": "\x1b[24~", "→": "\x1b[C", "←": "\x1b[D"}.get(keyname, keyname)
         key(k, 0)
         until_changed(before)
@@ -203,6 +232,11 @@ for sec in SECTIONS:
                 click(tx[0] + 1, tx[1], 1.5)
             elif tx is not None:
                 click(tx + 2, tab_row, 1.5)
+            # The keyboard into the section, on a row of its list: a click on a tab leaves it in the
+            # sidebar, and then the focus moving in was taken for the key's reaction, so a key that
+            # did nothing passed.
+            key("\x1b[C", 0.6)
+            key("\x1b[B", 0.4)
         restore()
         where = f"{sec} {tname.strip('▸ ').strip()}" if tname else f"{sec}"
         # toolbar buttons (cyan) and toggles (accent when on, panel otherwise, marked ○/●)

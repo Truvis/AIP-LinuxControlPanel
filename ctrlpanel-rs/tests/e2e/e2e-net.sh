@@ -21,7 +21,8 @@ ok() { pass=$((pass + 1)); echo "  ok    $1"; }
 bad() { fail=$((fail + 1)); echo "  FAIL  $1"; }
 # check DESCRIPTION COMMAND...: the command decides. keep and nokeep answer the timer prompt;
 # owner asks ctrlpanel which tool configures an interface; timers counts pending keep timers;
-# wait_addr and wait_same wait up to 10 s for an address or for two files to match.
+# wait_addr waits up to 2 minutes for an address (an emulated guest takes 40 s for netplan apply), wait_same
+# up to 10 s for two files to match.
 check() { d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
 section() { echo; echo "== $1"; }
 has_addr() { ip -4 -o address show dev "$1" | grep -q " $2/"; }
@@ -31,7 +32,7 @@ owner() { "$CP" net show "$1" --json | python3 -c 'import json,sys; print(json.l
 timers() { systemctl list-timers --all --no-legend 'ctrlpanel-keep-*' 2>/dev/null | grep -c ctrlpanel-keep; }
 # the peer of tnp0 is xnp0: no interface name is part of another, so filters find just one
 link() { ip link show "$1" >/dev/null 2>&1 || { ip link add "$1" type veth peer name "x${1#t}"; ip link set "x${1#t}" up; }; }
-wait_addr() { i=0; while ! has_addr "$1" "$2" && [ $i -lt 40 ]; do sleep 0.25; i=$((i + 1)); done; has_addr "$1" "$2"; }
+wait_addr() { i=0; while ! has_addr "$1" "$2" && [ $i -lt 480 ]; do sleep 0.25; i=$((i + 1)); done; has_addr "$1" "$2"; }
 wait_same() { i=0; while ! cmp -s "$1" "$2" && [ $i -lt 40 ]; do sleep 0.25; i=$((i + 1)); done; cmp -s "$1" "$2"; }
 
 if command -v netplan >/dev/null; then
@@ -80,7 +81,7 @@ if command -v netplan >/dev/null; then
     check "the address is back" wait_addr tnd0 10.10.2.9
     check "no keep timer is left after the rollback" [ "$(timers)" = 0 ]
     SUDO_EDITOR="sed -i s#10.10.2.9/24#10.10.2.11/24#" keep edit tnd0 >/tmp/n3 2>&1
-    check "edit: applied" grep -q kept /tmp/n3
+    check "edit: applied" grep -q kept..the.automatic /tmp/n3
     check "edit: the interface has the edited address" wait_addr tnd0 10.10.2.11
     keep down tnd0 >/tmp/n4 2>&1
     check "down: the link is down" sh -c 'ip -br link show tnd0 | grep -q DOWN'
@@ -89,7 +90,7 @@ if command -v netplan >/dev/null; then
 
     section "netplan"
     keep set tnp0 static 10.10.1.5/24 gw 10.10.1.1 mtu 1400 >/tmp/n6 2>&1
-    check "set: applied and kept" grep -q kept /tmp/n6
+    check "set: applied and kept" grep -q kept..the.automatic /tmp/n6
     check "set: the definition stays in its own file" grep -q '10.10.1.5/24' /etc/netplan/50-test.yaml
     check "set: the address is replaced, not added to" sh -c '! grep -q 10.10.1.2/24 /etc/netplan/50-test.yaml'
     check "set: one default route" [ "$(grep -c 'to: "default"' /etc/netplan/50-test.yaml)" = 1 ]
@@ -101,7 +102,8 @@ if command -v netplan >/dev/null; then
     # stdin is a FIFO a sleeping writer holds open: no answer ever comes
     mkfifo /tmp/never 2>/dev/null
     ( sleep 600 > /tmp/never & "$CP" net set tnp0 static 10.10.1.6/24 --yes < /tmp/never > /tmp/n7 2>&1 ) &
-    i=0; while [ "$(timers)" = 0 ] && [ $i -lt 60 ]; do sleep 0.5; i=$((i + 1)); done
+    i=0; while [ "$(timers)" = 0 ] && [ $i -lt 240 ]; do  # (an emulated guest plans for a minute)
+        sleep 0.5; i=$((i + 1)); done
     check "applied without an answer: the keep timer waits" wait_addr tnp0 10.10.1.6
     unit=$(systemctl list-timers --all --no-legend 'ctrlpanel-keep-*' | grep -o 'ctrlpanel-keep-[^ ]*\.timer' | head -1)
     pkill -9 -f "net set tnp0 static 10.10.1.6" ; pkill -f 'sleep 600'
@@ -119,7 +121,7 @@ if command -v netplan >/dev/null; then
 
     section "NetworkManager"
     keep set tnm0 static 10.10.3.8/24 gw 10.10.3.1 dns 10.10.3.53 >/tmp/n9 2>&1
-    check "set: applied and kept" grep -q kept /tmp/n9
+    check "set: applied and kept" grep -q kept..the.automatic /tmp/n9
     check "nmcli has the new address" sh -c 'nmcli -g ipv4.addresses connection show tnm0 | grep -qx 10.10.3.8/24'
     check "and the DNS server" sh -c 'nmcli -g ipv4.dns connection show tnm0 | grep -qx 10.10.3.53'
     check "the interface has it" wait_addr tnm0 10.10.3.8
@@ -130,12 +132,12 @@ if command -v netplan >/dev/null; then
 
     section "add and remove (netplan)"
     keep add tnx0 static 10.10.6.2/24 >/tmp/n11 2>&1
-    check "add: kept" grep -q kept /tmp/n11
+    check "add: kept" grep -q kept..the.automatic /tmp/n11
     check "add: a file of its own, private" [ "$(stat -c %a /etc/netplan/60-ctrlpanel-tnx0.yaml 2>/dev/null)" = 600 ]
     check "add: the interface has the address" wait_addr tnx0 10.10.6.2
     check "add: now netplan configures it" [ "$(owner tnx0)" = Netplan ]
     keep remove tnx0 >/tmp/n12 2>&1
-    check "remove: kept" grep -q kept /tmp/n12
+    check "remove: kept" grep -q kept..the.automatic /tmp/n12
     check "remove: the file is gone" [ ! -e /etc/netplan/60-ctrlpanel-tnx0.yaml ]
     check "remove: nothing configures it" [ "$(owner tnx0)" = None ]
     check "no keep timer is left" [ "$(timers)" = 0 ]
@@ -150,7 +152,7 @@ if command -v ifquery >/dev/null && ! command -v ifreload >/dev/null; then
     ifup tif0 >/dev/null 2>&1
     check "tif0: ifupdown" [ "$(owner tif0)" = Ifupdown ]
     keep set tif0 static 10.10.4.20/24 gw 10.10.4.1 dns 10.10.4.53 >/tmp/i1 2>&1
-    check "set: kept" grep -q kept /tmp/i1
+    check "set: kept" grep -q kept..the.automatic /tmp/i1
     check "set: the stanza has the new address, other options stay" sh -c 'grep -q "address 10.10.4.20/24" /etc/network/interfaces.d/tif0 && grep -q "post-up true" /etc/network/interfaces.d/tif0 && grep -q "# local" /etc/network/interfaces.d/tif0'
     check "set: the interface has it, and only it" sh -c 'ip -4 -o a show dev tif0 | grep -q 10.10.4.20/ && ! ip -4 -o a show dev tif0 | grep -q 10.10.4.2/'
     nokeep set tif0 static 10.10.4.21/24 >/tmp/i2 2>&1; rc=$?

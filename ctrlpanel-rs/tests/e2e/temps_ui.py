@@ -59,6 +59,13 @@ def wait_for(*words, t=90):
     return False
 
 
+def wait_gone(word, t=30):
+    end = time.time() + t
+    while word in text() and time.time() < end:
+        pump(0.5)
+    return word not in text()
+
+
 def line(word):
     return next((l for l in screen.display if word in l), "")
 
@@ -72,19 +79,21 @@ check("90 °C, next: crit 100, inside the box", "90.0°C" in line("acpitz temp3"
 check("the title still says Temperatures", "Temperatures" in text())
 check("c is in the hints", "temperatures, limits" in text())
 key("c", 2)
-check("c opens the detail", wait_for("Temperatures and their limits", t=10))
+check("c opens the detail", wait_for("Temperatures and their limits", t=30))
 check("its levels explained", "Hot: the hardware throttles here" in text() and "Critical: it shuts down here," in text())
-check("the hot zone and its state", "acpitz temp3" in text() and "90.0 °C  hot" in text())
+# (an emulated guest at full load draws a frame in pieces)
+check("the hot zone and its state", wait_for("acpitz temp3", "90.0 °C  hot", t=30))
 check("each limit's source", "the firmware's hot trip point" in text() and "the kernel shuts the machine down here (critical trip point" in text())
 check("ctrlpanel's margin marked ~", "~  75 °C" in text() or "~ 75 °C" in text())
 key("\x1b", 1.5)
-check("Esc closes it", "Temperatures and their limits" not in text())
+check("Esc closes it", wait_gone("Temperatures and their limits"))
+wait_for("acpitz temp3", t=30)
 # a click on the panel (SGR mouse: button 0 press and release at the zone's row)
 r = next((i for i, l in enumerate(screen.display) if "acpitz temp3" in l), None)
 c = line("acpitz temp3").find("acpitz temp3")
 if r is not None:
     key(f"\x1b[<0;{c + 3};{r + 1}M\x1b[<0;{c + 3};{r + 1}m", 2)
-check("a click on the panel opens the detail", wait_for("Temperatures and their limits", t=10))
+check("a click on the panel opens the detail", wait_for("Temperatures and their limits", t=30))
 key("\x1b", 1)
 key("q", 1)
 print(f"\npassed {passed}, failed {failed}")

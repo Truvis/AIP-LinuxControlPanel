@@ -89,7 +89,11 @@ impl Settings {
             Some(w) if w.all => "everyone".to_string(),
             Some(w) => w.describe(),
         };
-        let profiles = crate::sysprofile::list(crate::sysprofile::DIR).len();
+        let (profiles, pcol) = match crate::sysprofile::list(crate::sysprofile::DIR) {
+            Err(_) => ("root needed".to_string(), YELLOW),
+            Ok(l) if l.is_empty() => ("none saved yet".to_string(), MUTED),
+            Ok(l) => (format!("{} saved", l.len()), ACCENT),
+        };
         let missing = crate::sys::recommend::missing(sh.distro.family);
         let file = crate::app::config_dir().map(|d| d.join("config").display().to_string()).unwrap_or_else(|| "(no HOME: not kept)".into());
         let onoff = |b: bool| (if b { "on" } else { "off" }.to_string(), if b { GREEN } else { MUTED });
@@ -115,7 +119,7 @@ impl Settings {
                 if missing.is_empty() { "the tools the panel reads more with".into() } else { format!("{}: each lets the panel show more; installed as a previewed change", missing.join(", ")) },
             ),
             ("export", "", "Export a system profile", (format!("to {}", crate::sysprofile::DIR), MUTED), "chosen areas of this machine's configuration, in a file another machine can load".into()),
-            ("load", "", "Load a system profile", (if profiles == 0 { "none saved yet".into() } else { format!("{profiles} saved") }, if profiles == 0 { MUTED } else { ACCENT }), "a profile's settings, checks, modules, holds and limits: previewed, one change".into()),
+            ("load", "", "Load a system profile", (profiles, pcol), "a profile's settings, checks, modules, holds and limits: previewed, one change".into()),
             ("file", "Files", "Settings file", (file, MUTED), "where the settings above are kept (key=value lines); Enter opens it".into()),
         ];
         rows.into_iter().map(|(key, group, what, (value, col), about)| TRow::new(key, vec![group.into(), what.into(), value, about]).color(0, PURPLE).color(2, col)).collect()

@@ -136,7 +136,8 @@ USAGE
                                               CPU, memory, load, the busiest disk and the network, with
                                               peaks and restarts; DAY: the newest (default), today,
                                               yesterday, -N (days back) or YYYY-MM-DD
-  ctrlpanel troubleshoot history days         the days recorded
+  ctrlpanel troubleshoot history days [--json]
+                                              the days recorded
   ctrlpanel troubleshoot history on|off       start or stop recording (sysstat's timers; ENABLED in
                                               /etc/default/sysstat on Debian and Ubuntu)
   ctrlpanel troubleshoot history every MIN    a sample every MIN minutes: 1 2 5 10 15 20 30 60
@@ -213,7 +214,8 @@ USAGE
                                               sessions, servers or queue (exit 2 on a critical finding)
   ctrlpanel apps act APP ACTION [ROW]         an app's action on a row of `apps stats`: kill-query, kill,
                                               cancel, terminate, drain, maint, ready, flush, deliver,
-                                              hold, release, delete, flush-cache, reload, unban, kick
+                                              hold, release, delete, freeze, thaw, flush-cache, reload,
+                                              sick, auto, unban, kick, close-share, stop, start, purge
   ctrlpanel apps setup APP status-page|control
                                               turn on what `apps stats` offers: nginx's or Apache's
                                               status page (local only), Unbound's control socket
@@ -617,6 +619,7 @@ OPTIONS
   -h, --help      this help
   -V, --version   version
   --              end of options: what follows is an argument even if it starts with -
+                  (a negative number is one without it: proc set PID nice -5)
 
 EXIT STATUS
   0 done; 1 refused, failed, cancelled, rolled back or a usage error; 2 something was found:
@@ -681,6 +684,46 @@ struct Opts {
     http: bool,
 }
 
+/// Whether an argument is an option: it starts with a dash, and is neither a dash alone nor a negative
+/// number (a nice value, `troubleshoot history -1` for yesterday).
+fn is_option(a: &str) -> bool {
+    a.len() > 1 && a.strip_prefix('-').is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Whether the command `words` has option `opt`, for the options that not every command has (--yes
+/// and --dry-run are taken anywhere).
+fn takes(opt: &str, words: &[&str]) -> bool {
+    match (opt, words) {
+        ("--json", ["audit" | "history" | "cleanup" | "temps" | "scan" | "system" | "preload" | "pv" | "vg" | "lv" | "container" | "disk" | "mac" | "tune" | "startup" | "apps" | "net" | "fstab" | "fw" | "flatpak" | "autofs" | "raid" | "btrfs" | "backups" | "shares" | "netdisk" | "ldap" | "controls" | "autostart" | "modules" | "troubleshoot" | "smart"])
+        | ("--json", ["startup" | "apps" | "net" | "fstab" | "fw" | "flatpak" | "autofs" | "raid" | "btrfs" | "backups" | "shares" | "netdisk" | "controls" | "preload" | "modules" | "disk", "list"])
+        | ("--json", ["scan", "deep"] | ["tune", "suggest" | "check" | "profiles"] | ["proc", _] | ["ldap", "show"] | ["autostart", "status"])
+        | ("--json", ["mac", "summary" | "port" | "fcontext" | "permissive" | "module" | "lsm"])
+        | ("--json", ["startup", "boot" | "entries" | "guests"] | ["apps", "show" | "stats", ..] | ["flatpak", "available", _])
+        | ("--json", ["pkg", "search", ..] | ["pkg", "repos" | "recommended"] | ["logs", "forward"] | ["logs", "forward", "list"])
+        | ("--json", ["fw", "status" | "nat" | "bans"] | ["fw", "rules", ..] | ["modules", "idle"] | ["modules", "tree", _])
+        | ("--json", ["controls", "auditd"] | ["controls", "auditd", "summary" | "rules" | "mine" | "files" | "samples"])
+        | ("--json", ["controls", "fail2ban"] | ["controls", "fail2ban", "jails"] | ["controls", "aide"] | ["controls", "aide", "rules" | "check"])
+        | ("--json", ["net", "show" | "diagnose" | "speed" | "path" | "compare" | "lan" | "tcp" | "history" | "usage" | "sample" | "egress" | "capture" | "whois", ..])
+        | ("--json", ["net", "alerts" | "monitor"] | ["net", "alerts", "log"] | ["net", "monitor", "status"])
+        | ("--fail-only", ["audit"])
+        | ("--failed", ["fix"])
+        | ("--markdown", ["checks"])
+        | ("--now", ["startup", "enable" | "disable", ..] | ["modules", "add", ..] | ["fstab", "add", ..])
+        | ("--all", ["startup" | "modules"] | ["startup" | "modules", "list"] | ["modules", "idle"])
+        | ("--boot", ["modules", "add", ..] | ["disk", "mount", ..])
+        | ("--wake", ["smart"])
+        | ("--http", ["net", "metrics"]) => true,
+        // where addresses are, but not the download or its removal
+        ("--json", ["net", "geoip", rest @ ..]) => !matches!(rest, ["update" | "remove"]),
+        // a user's keys, and a drive: anything but the words that change something
+        ("--json", ["sshkey", what, ..]) => !matches!(*what, "add" | "remove" | "fix" | "new" | "import" | "export" | "passphrase" | "delete"),
+        ("--json" | "--wake", ["smart", drive]) => !matches!(*drive, "test" | "abort" | "on"),
+        // a day, or a sample's length
+        ("--json", ["troubleshoot", what, rest @ ..]) => *what != "history" || !matches!(rest, ["on" | "off" | "every" | "keep", ..]),
+        _ => false,
+    }
+}
+
 /// Parse the options, refuse control characters in arguments, detect the distribution, and
 /// run the command (or the panel when there is none).
 fn main() -> ExitCode {
@@ -728,8 +771,7 @@ fn main() -> ExitCode {
                 println!("ctrlpanel {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
-            // Any other word that starts with - is an unknown option; a lone "-" is an argument.
-            s if s.starts_with('-') && s.len() > 1 => {
+            s if is_option(s) => {
                 eprintln!("unknown option {}; see `ctrlpanel --help` (put arguments that start with - after --)", util::sanitize(s));
                 return ExitCode::from(1);
             }
@@ -741,6 +783,18 @@ fn main() -> ExitCode {
     if let Some(a) = pos.iter().find(|a| a.chars().any(char::is_control)) {
         eprintln!("arguments can't contain control characters (newlines, tabs, escape sequences): {}", util::sanitize(a));
         return ExitCode::from(1);
+    }
+    // An option the command doesn't have is refused, not left out: a script that asks for --json and
+    // gets text, with exit status 0, takes it for the answer.
+    let words: Vec<&str> = pos.iter().map(String::as_str).collect();
+    let given = [("--json", o.json), ("--fail-only", o.fail_only), ("--failed", o.failed), ("--markdown", o.markdown), ("--now", o.now), ("--all", o.all), ("--boot", o.boot), ("--wake", o.wake), ("--http", o.http)];
+    if let Some((opt, _)) = given.iter().find(|(opt, on)| *on && !takes(opt, &words)) {
+        let what = if words.is_empty() { "the panel".to_string() } else { format!("`ctrlpanel {}`", util::sanitize(&words[..words.len().min(2)].join(" "))) };
+        eprintln!("{opt} isn't an option of {what}; see `ctrlpanel --help`");
+        return ExitCode::from(1);
+    }
+    if o.dry {
+        util::set_dry_run();
     }
     let d = distro::detect();
     // The first word left is the command, the rest are its arguments.
@@ -967,6 +1021,14 @@ fn ask(q: &str) -> bool {
     io::stdin().lock().read_line(&mut s).is_ok() && matches!(s.trim(), "y" | "Y" | "yes")
 }
 
+/// What a command without a plan would do, in a dry run: what sends traffic, waits, or writes a file
+/// of its own.
+fn dry(what: &str) -> ExitCode {
+    println!("would {what}");
+    println!("{}", paint("dry run: nothing was changed", "33"));
+    ExitCode::SUCCESS
+}
+
 /// Apply with confirmation; handle the firewall keep-or-revert prompt.
 ///
 /// The plan is snapshotted first, so the apply refuses if a file changes while the person
@@ -995,6 +1057,10 @@ fn apply(engine: &Engine, plan: &Plan, o: &Opts) -> ExitCode {
             for w in &rec.warnings {
                 println!("{} {w}", paint("warning:", "33;1"));
             }
+            // the panel offers to restart what reads the file; here it is said, --yes or not
+            for u in &plan.restart {
+                println!("{} {u} runs with what it read before: ctrlpanel service restart {u}", paint("note:", "33"));
+            }
             // a command that needs the terminal (passwd, smbpasswd): run it now, as the panel does
             if let Some((cmd, args)) = plan.then_run.split_first() {
                 let ok = std::process::Command::new(cmd).args(args).status().is_ok_and(|s| s.success());
@@ -1005,6 +1071,15 @@ fn apply(engine: &Engine, plan: &Plan, o: &Opts) -> ExitCode {
                 }
             }
             if let Some(k) = &plan.keep {
+                use sys::keep;
+                if !keep::rearm(&k.unit) {
+                    println!("{}", paint(&format!("the change took longer than its {}s: the safety timer has undone it, rolling back the rest", k.secs), "33"));
+                    keep::wait_out(&k.unit);
+                    if let Err(e) = engine.rollback(&rec.id) {
+                        eprintln!("rollback: {e}");
+                    }
+                    return ExitCode::from(1);
+                }
                 println!("{}", paint(&format!("Open a NEW session and check that you can still connect. Type 'keep' within {}s or the change is rolled back.", k.secs), "33;1"));
                 print!("> ");
                 let _ = io::stdout().flush();
@@ -1016,18 +1091,20 @@ fn apply(engine: &Engine, plan: &Plan, o: &Opts) -> ExitCode {
                     let _ = io::stdin().lock().read_line(&mut s);
                     let _ = tx.send(s);
                 });
-                let kept = rx.recv_timeout(Duration::from_secs(k.secs)).is_ok_and(|s| matches!(s.trim(), "keep" | "k" | "y" | "yes"));
-                // Kept: stop the timer that would undo it, then note the confirmation in the history.
-                if kept {
-                    let r = if k.unit.is_empty() { util::Output::default() } else { util::run(&["systemctl", "stop", &k.unit]) };
-                    println!("{}", if r.ok() { paint("kept; the automatic revert is cancelled", "32") } else { format!("kept, but stopping {} failed: {}", k.unit, r.reason()) });
+                let yes = rx.recv_timeout(Duration::from_secs(k.secs)).is_ok_and(|s| matches!(s.trim(), "keep" | "k" | "y" | "yes"));
+                let cancelled = if yes { keep::cancel(&k.unit) } else { Ok(()) };
+                let late = cancelled == Err(keep::NotKept::Undone);
+                // Kept: the timer that would undo it is stopped; note the confirmation in the history.
+                if yes && !late {
+                    println!("{}", if let Err(keep::NotKept::StillArmed(why)) = cancelled { format!("kept, but stopping {} failed: {why}", k.unit) } else { paint("kept; the automatic revert is cancelled", "32") });
                     if let Err(e) = engine.confirm(&rec.id) {
                         eprintln!("the change stays, but the history doesn't record that it was kept: {e}");
                     }
                 } else {
                     // Not confirmed: roll back now, then stop the timer, which stays armed until the rollback
                     // has run.
-                    println!("{}", paint("not confirmed: rolling back", "33"));
+                    println!("{}", paint(if late { keep::TOO_LATE } else { "not confirmed: rolling back" }, "33"));
+                    keep::wait_out(&k.unit);
                     let r = engine.rollback(&rec.id);
                     if !k.unit.is_empty() {
                         let _ = util::run(&["systemctl", "stop", &k.unit]);
@@ -1264,7 +1341,10 @@ fn profile_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     }
     match rest.first().map(String::as_str) {
         Some("list") => {
-            let l = sysprofile::list(sysprofile::DIR);
+            let l = match sysprofile::list(sysprofile::DIR) {
+                Ok(l) => l,
+                Err(e) => return fail(e),
+            };
             if l.is_empty() {
                 println!("no profiles in {}; save one with: ctrlpanel profile export NAME", sysprofile::DIR);
             }
@@ -1514,7 +1594,7 @@ fn find_app(d: &Distro, id: Option<&String>) -> Result<sys::apps::App, String> {
     let id = id.ok_or("name an app: `ctrlpanel apps` lists them")?;
     let apps = sys::apps::discover(&Ctx::system(d.family));
     apps.iter()
-        .find(|a| &a.id == id || a.package == *id || a.units.iter().any(|u| u.name == *id || u.name.trim_end_matches(".service") == id))
+        .find(|a| &a.id == id || a.package.split(", ").any(|p| p == id) || a.units.iter().any(|u| u.name == *id || u.name.trim_end_matches(".service") == id))
         .cloned()
         .ok_or_else(|| format!("no app {}: `ctrlpanel apps` lists them ({})", util::sanitize(id), apps.iter().map(|a| a.id.as_str()).collect::<Vec<_>>().join(", ")))
 }
@@ -1592,7 +1672,7 @@ fn apps_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                     s => paint(&format!("{s:<9}"), "2"),
                 };
                 let changed = a.confs.iter().filter(|c| c.changed == Some(true)).count();
-                let check = a.check_argv().map(|v| v.join(" ")).unwrap_or_else(|| "-".into());
+                let check = Some(a.checks().iter().map(|v| v.join(" ")).collect::<Vec<_>>().join(", ")).filter(|c| !c.is_empty()).unwrap_or_else(|| "-".into());
                 println!("{:<20} {:<26} {}  {} {}  {} files ({changed} changed)  check: {check}", paint(&a.id, "36"), a.title, state, a.package, a.version, a.confs.len());
             }
             ExitCode::SUCCESS
@@ -1672,14 +1752,24 @@ fn apps_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 Ok(a) => a,
                 Err(e) => return fail(e),
             };
-            let Some(argv) = a.check_argv() else { return fail(format!("{} has no configuration check command", a.title)) };
+            let checks = a.checks();
+            if checks.is_empty() {
+                return fail(format!("{} has no configuration check command", a.title));
+            }
+            if o.dry {
+                return dry(&format!("run {}", checks.iter().map(|c| c.join(" ")).collect::<Vec<_>>().join(", then ")));
+            }
             // Some checks need runtime state to exist first (sshd -t needs /run/sshd).
             sys::apps::prepare(&a);
-            let r = util::run(&argv.iter().map(String::as_str).collect::<Vec<_>>());
-            print!("{}", r.out);
-            eprint!("{}", r.err);
-            println!("{}: {}", argv.join(" "), if r.ok() { "OK" } else { "FAILED" });
-            if r.ok() { ExitCode::SUCCESS } else { ExitCode::from(1) }
+            let mut ok = true;
+            for argv in checks {
+                let r = util::run_owned(&argv);
+                print!("{}", r.out);
+                eprint!("{}", r.err);
+                println!("{}: {}", argv.join(" "), if r.ok() { "OK" } else { "FAILED" });
+                ok &= r.ok();
+            }
+            if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
         }
         Some("reload") => {
             let a = match find_app(d, rest.get(1)) {
@@ -1745,7 +1835,7 @@ fn autofs_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
         return fail(format!("ctrlpanel autofs {} needs root (try --dry-run to preview)", util::sanitize(verb.unwrap_or(""))));
     }
     if !st.installed && !matches!(verb, None | Some("list")) {
-        return fail("autofs isn't installed (ctrlpanel pkg install autofs)".into());
+        return fail(if d.family == Family::Arch { "autofs isn't installed: on Arch it is only in the AUR, which pacman doesn't use" } else { "autofs isn't installed (ctrlpanel pkg install autofs)" }.into());
     }
     let point = |m: &str| st.points.iter().find(|p| p.mount == m.trim_end_matches('/')).cloned().ok_or_else(|| format!("{} isn't an automount point; `ctrlpanel autofs` lists them", util::sanitize(m)));
     let plan = match verb {
@@ -1953,6 +2043,7 @@ fn logs_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
+        ["test"] if o.dry => return dry("log a test message (user.notice, tag ctrlpanel), which goes wherever the logs are sent"),
         ["test"] => {
             return match logfwd::send_test() {
                 Ok(m) => {
@@ -2888,6 +2979,7 @@ fn controls_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             [w @ ("on" | "off"), jail] => controls::jail_plan(&ctx, jail, *w == "on"),
+            ["unban", ..] if !ctx.have("fail2ban-client") => Err("fail2ban isn't installed".into()),
             ["unban", jail, ip] => controls::unban_plan(jail, ip),
             _ => return fail("usage: ctrlpanel controls fail2ban [jails | on JAIL | off JAIL | unban JAIL IP]".into()),
         },
@@ -2917,6 +3009,8 @@ fn controls_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 }
                 return ExitCode::SUCCESS;
             }
+            // aide's own configuration can have it write its report to a log
+            ["check"] if o.dry && ctx.have("aide") => return dry("run aide --check, which reads every file it watches (minutes on a large system) and compares them with its database"),
             ["check"] => {
                 return match controls::aide_check(&ctx) {
                     Ok(r) => {
@@ -2990,6 +3084,10 @@ fn autostart_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             let home = std::env::var("HOME").unwrap_or_default();
             if home.is_empty() {
                 return fail("HOME isn't set".into());
+            }
+            if o.dry {
+                let file = format!("{}/{}", home.trim_end_matches('/'), autostart::OPT_OUT);
+                return dry(&if *w == "on" { format!("remove {file}: the panel opens again when you log in over SSH") } else { format!("write {file}: the panel no longer opens when you log in over SSH") });
             }
             return match autostart::me(&home, *w == "on") {
                 Ok(m) => {
@@ -3087,6 +3185,13 @@ fn ldap_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     }
 }
 
+/// Whether a user, group, fstab, pkg or fw command only lists or searches; everything else they do
+/// needs root.
+fn manage_reads(cmd: &str, rest: &[String]) -> bool {
+    let sub = rest.first().map(String::as_str);
+    matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list") | Some("bans") | Some("status") | Some("nat") | Some("rules")) | ("pkg", Some("search" | "repos"))) || (cmd == "pkg" && sub == Some("recommended") && rest.get(1).is_none()) || (cmd == "fw" && sub == Some("preset") && rest.len() == 1)
+}
+
 /// The user, group, fstab, pkg and fw subcommands. Each builds a plan that goes through
 /// `apply`; the listing and searching ones print and return instead.
 fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
@@ -3099,9 +3204,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     let engine = || Engine::new(fsys::Root::default(), o.dry);
     let sub = rest.first().map(String::as_str);
     let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
-    // Listing and searching only read; everything else needs root.
-    let reads = matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list") | Some("bans") | Some("status") | Some("nat") | Some("rules")) | ("pkg", Some("search"))) || (cmd == "pkg" && sub == Some("recommended") && rest.get(1).is_none()) || (cmd == "fw" && sub == Some("preset") && rest.len() == 1);
-    if !reads && !util::is_root() && !o.dry {
+    if !manage_reads(cmd, rest) && !util::is_root() && !o.dry {
         return fail(format!("ctrlpanel {cmd} {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
     }
     let plan: Result<Plan, String> = match (cmd, sub) {
@@ -3125,7 +3228,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             } else if !util::which("faillock") {
                 Err("faillock isn't installed: failed logins aren't counted here".into())
             } else {
-                Ok(sys::aging::faillock_plan(&arg(1)))
+                m::known_names(&ctx, &[&arg(1)]).map(|()| sys::aging::faillock_plan(&arg(1)))
             }
         }
         ("group", Some("add")) => m::add_group(&ctx, &arg(1)),
@@ -3136,7 +3239,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                 println!("{}", serde_json::to_string_pretty(&e).unwrap_or_default());
             } else {
                 for x in &e {
-                    println!("{:<36} {:<20} {:<8} {:<30} {} {}  {}", x.spec, x.target, x.fstype, x.options, x.dump, x.pass, if x.mounted { paint("mounted", "32") } else { paint("not mounted", "2") });
+                    println!("{:<36} {:<20} {:<8} {:<30} {} {}  {}", x.spec, x.target, x.fstype, engine::hide_passwords(&x.options), x.dump, x.pass, if x.mounted { paint("mounted", "32") } else { paint("not mounted", "2") });
                 }
             }
             return ExitCode::SUCCESS;
@@ -3428,6 +3531,10 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             use sys::fwrules::{Dir, on_tab};
             let s = sys::fwrules::read(&ctx);
             let tab = rest.get(1).filter(|t| *t != "all").cloned();
+            // one some rule names, or that is here
+            if let Some(t) = tab.as_ref().filter(|t| !s.tabs.contains(t) && !sys::netdiag::links().iter().any(|l| l.name == **t)) {
+                return fail(format!("no interface {} here, and no rule names it", util::sanitize(t)));
+            }
             let shown = on_tab(&s.placed, tab.as_deref());
             if o.json {
                 println!("{}", serde_json::to_string_pretty(&serde_json::json!({"interface": tab, "interfaces": s.tabs, "sources": s.sources, "notes": s.notes, "rules": shown, "policies": s.policies})).unwrap_or_default());
@@ -3458,12 +3565,14 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                     };
                     let ports = if r.dport.is_empty() { String::new() } else { format!(" port {}", r.dport) };
                     let state = if r.state.is_empty() { String::new() } else { format!(" {}", r.state) };
+                    // what else it matches on (-m recent, a limit), or it reads as a wider rule than it is
+                    let other = if r.other.is_empty() { String::new() } else { format!("  {}", util::sanitize(r.other.trim())) };
                     let ip = match r.family.as_str() {
                         "ipv4" => "4",
                         "ipv6" => "6",
                         _ => "4+6",
                     };
-                    println!("  {}{:<16} {ip:<3} {} {} -> {}{ports}{ifs}{state}  [{}]  {} hits{}", "  ".repeat(p.depth), r.action, w(&r.proto), w(&r.src), w(&r.dst), p.owner, r.packets, if r.comment.is_empty() { String::new() } else { format!("  # {}", r.comment) });
+                    println!("  {}{:<16} {ip:<3} {} {} -> {}{ports}{ifs}{state}{other}  [{}]  {} hits{}", "  ".repeat(p.depth), r.verdict(), w(&r.proto), w(&r.src), w(&r.dst), p.owner, r.packets, if r.comment.is_empty() { String::new() } else { format!("  # {}", r.comment) });
                 }
                 if tab.is_none() {
                     for x in pol {
@@ -3487,6 +3596,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
+        ("fw", Some("unban")) if !ctx.have("fail2ban-client") => Err("fail2ban isn't installed".into()),
         ("fw", Some("unban")) => sys::diag::unban_plan(&arg(1), &arg(2)),
         ("fw", Some("preset")) if rest.len() == 1 => {
             use sys::fwpresets;
@@ -3557,7 +3667,19 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
         _ => Err(format!("unknown command: ctrlpanel {cmd} {}; see `ctrlpanel --help`", util::sanitize(sub.unwrap_or("")))),
     };
     match plan {
-        Ok(p) => apply(&engine(), &p, o),
+        Ok(mut p) => {
+            // the interface a new firewall rule names: `on IFACE`, `in IFACE`, `masquerade add IFACE`
+            let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+            let after = |w: &str| words.windows(2).find(|x| x[0] == w).map(|x| x[1]);
+            let iface = match (cmd, words.as_slice()) {
+                ("fw", ["add" | "edit", ..]) => after("on"),
+                ("fw", ["forward", "add", ..]) => after("in"),
+                ("fw", ["masquerade", "add", i]) => Some(*i),
+                _ => None,
+            };
+            p.notes.extend(iface.filter(|i| *i != "any").and_then(|i| m::iface_note(&ctx, i)));
+            apply(&engine(), &p, o)
+        }
         Err(e) => fail(e),
     }
 }
@@ -4183,6 +4305,9 @@ fn capture_cmd(rest: &[String], o: &Opts) -> ExitCode {
     if read.is_none() && !util::is_root() {
         return fail("capturing packets needs root (CAP_NET_RAW); `ctrlpanel net capture read FILE` reads a capture file as anyone".into());
     }
+    if let (Some(f), true) = (&s.write, o.dry) {
+        return dry(&format!("capture on {} and write the packets to {}", s.iface.as_deref().unwrap_or("every interface"), util::sanitize(&f.display().to_string())));
+    }
     // SAFETY: setting a signal disposition to a handler that only stores to an atomic.
     unsafe { libc::signal(libc::SIGINT, capture_sigint as *const () as libc::sighandler_t) };
     let iface_names: std::collections::BTreeMap<i32, String> = ifs.iter().map(|(i, (n, _))| (*i, n.clone())).collect();
@@ -4343,6 +4468,11 @@ fn netdiag_cmd(verb: &str, rest: &[String], o: &Opts) -> ExitCode {
     {
         return fail(format!("{} isn't an interface name", util::sanitize(n)));
     }
+    // a word too many is an interface that isn't here: left out, the test ran over another one
+    let hosts = usize::from(verb == "path" || (verb == "lan" && !flags.iter().any(|f| f == "serve")));
+    if let Some(w) = free.get(hosts) {
+        return fail(format!("no interface {}; `ctrlpanel net` lists them", util::sanitize(w)));
+    }
     let num = |k: &str, d: u32, lo: u32, hi: u32| -> Result<u32, String> {
         match kv.get(k) {
             None => Ok(d),
@@ -4362,9 +4492,6 @@ fn netdiag_cmd(verb: &str, rest: &[String], o: &Opts) -> ExitCode {
     };
     match verb {
         "diagnose" => {
-            if let Some(w) = free.first() {
-                return fail(format!("no interface {}; `ctrlpanel net` lists them", util::sanitize(w)));
-            }
             let Some(name) = iface.or_else(|| nd::default_iface(&links)) else {
                 return fail("no interface has a default route: name one".into());
             };
@@ -4387,9 +4514,6 @@ fn netdiag_cmd(verb: &str, rest: &[String], o: &Opts) -> ExitCode {
             if checks.iter().any(|c| c.st == nd::St::Fail) { ExitCode::from(2) } else { ExitCode::SUCCESS }
         }
         "speed" => {
-            if let Some(w) = free.first() {
-                return fail(format!("no interface {}; `ctrlpanel net` lists them", util::sanitize(w)));
-            }
             let server = match sp::Server::parse(kv.get("server").map(String::as_str).unwrap_or("")) {
                 Ok(s) => s,
                 Err(e) => return fail(e),
@@ -4399,6 +4523,9 @@ fn netdiag_cmd(verb: &str, rest: &[String], o: &Opts) -> ExitCode {
                 Ok(n) => n,
                 Err(e) => return fail(e),
             };
+            if o.dry {
+                return dry(&format!("test the speed against {}, out of {}: {}", server.label(), iface.unwrap_or_else(|| "the default route".into()), size.note()));
+            }
             if !o.json {
                 eprintln!("speed test against {}, out of {}: {}", server.label(), iface.clone().unwrap_or_else(|| "the default route".into()), size.note());
             }
@@ -4479,6 +4606,9 @@ fn netdiag_cmd(verb: &str, rest: &[String], o: &Opts) -> ExitCode {
                 (Ok(p), Ok(s), Ok(n)) => (p as u16, s, n),
                 (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return fail(e),
             };
+            if o.dry {
+                return dry(&if serve { format!("wait for one iperf3 test on port {port}") } else { format!("send as much as the link takes to iperf3 on {host}, port {port}, for {secs} s over {streams} connection(s)") });
+            }
             if serve && !o.json {
                 eprintln!("waiting for one iperf3 test on port {port} (ctrl-c stops): on the other machine run  iperf3 -c THIS-ADDRESS -p {port}");
             }
@@ -4768,6 +4898,12 @@ fn preload_cmd(rest: &[String], o: &Opts) -> ExitCode {
 /// (--all: every module); block and unblock edit ctrlpanel's own modprobe.d file.
 fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     let root = fsys::Root::default();
+    // why there is no such module: not in the kernel, loaded or built in, and modinfo finds no file
+    let no_module = |n: &str| {
+        let m = sys::modules::norm(n);
+        let here = !sys::modules::valid_name(&m) || root.exists(&format!("/sys/module/{m}")) || util::run(&["modinfo", "--", &m]).ok();
+        (!here).then(|| format!("this kernel has no module {m} (modinfo can't find it)"))
+    };
     match rest.first().map(String::as_str) {
         None | Some("list") => {
             let inv = sys::modules::with_provenance(&root, d.family, sys::modules::inventory(&root));
@@ -4890,12 +5026,14 @@ fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 eprintln!("loading or unloading a module needs root (try --dry-run to preview)");
                 return ExitCode::from(1);
             }
-            let plan = if verb == "load" {
-                sys::modules::load_many_plan(&names, &|m| sys::modules::proc_modules(&fsys::Root::default()).contains(m))
+            let plan = if let Some(e) = names.iter().filter(|_| verb == "load").find_map(|n| no_module(n)) {
+                Err(e)
+            } else if verb == "load" {
+                sys::modules::load_many_plan(&names, &|m| sys::modules::proc_modules(&fsys::Root::default()).contains(m), &sys::modules::requires)
             } else {
                 let dir = sys::modules::module_dir(&root, &sys::modules::release(&root)).unwrap_or_default();
                 let ifs = sys::modules::system_ifaces(&root, &dir);
-                sys::modules::unload_tree_plan(&names, &|m| sys::modules::holders(&root, m), &|m| sys::modules::refcnt(&root, m), &|m| ifs.get(m).cloned().unwrap_or_default())
+                sys::modules::unload_tree_plan(&names, &|m| sys::modules::holders(&root, m), &|m| sys::modules::refcnt(&root, m), &|m| ifs.get(m).cloned().unwrap_or_default(), &|m| sys::modules::system_devices(&root, m), &sys::modules::requires)
             };
             plan_or_fail(plan, o)
         }
@@ -4905,6 +5043,10 @@ fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 return ExitCode::from(1);
             };
             let loaded = sys::modules::proc_modules(&root);
+            if let Some(e) = no_module(name) {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
             let state = |m: &str| if loaded.contains(m) { "loaded".to_string() } else { String::new() };
             let req = sys::modules::dep_tree(name, &sys::modules::requires, 6);
             let users = sys::modules::dep_tree(name, &|m| sys::modules::holders(&root, m), 6);
@@ -5243,6 +5385,13 @@ fn sshkey_pairs(hosts_only: bool, user: Option<&str>, o: &Opts) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Whether a sshkey, mac, container or LVM command only lists; every other form changes something.
+fn admin_reads(cmd: &str, rest: &[String]) -> bool {
+    let sub = rest.first().map(String::as_str);
+    matches!((cmd, sub), ("mac" | "container" | "pv" | "vg" | "lv", None) | ("sshkey", Some(_)) if !matches!(sub, Some("add" | "remove" | "fix" | "new" | "import" | "passphrase" | "delete")) && !(sub == Some("export") && rest.len() > 3))
+        || (cmd == "mac" && matches!(sub, Some("summary" | "port" | "fcontext" | "permissive" | "module" | "lsm")) && rest.get(1).is_none_or(String::is_empty))
+}
+
 fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     let fail = |e: String| {
         eprintln!("{e}");
@@ -5250,10 +5399,7 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     };
     let sub = rest.first().map(String::as_str);
     let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
-    // the listings only read; every other form changes something
-    let reads = matches!((cmd, sub), ("mac" | "container" | "pv" | "vg" | "lv", None) | ("sshkey", Some(_)) if !matches!(sub, Some("add" | "remove" | "fix" | "new" | "import" | "passphrase" | "delete")) && !(sub == Some("export") && rest.len() > 3))
-        || (cmd == "mac" && matches!(sub, Some("port" | "fcontext" | "permissive" | "module" | "lsm")) && arg(1).is_empty());
-    if !reads && !util::is_root() && !o.dry {
+    if !admin_reads(cmd, rest) && !util::is_root() && !o.dry {
         return fail(format!("ctrlpanel {cmd} {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
     }
     let plan: Result<Plan, String> = match (cmd, sub) {
@@ -5261,7 +5407,7 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             let user = arg(1);
             let line = rest.get(2..).unwrap_or(&[]).join(" ");
             sys::sshkeys::owner(&user).ok_or_else(|| format!("no account named {}", util::sanitize(&user))).and_then(|(uid, gid, home)| {
-                let existing = util::read_text(&sys::sshkeys::path_for(&home)).ok();
+                let existing = sys::sshkeys::read(&sys::sshkeys::path_for(&home))?;
                 sys::sshkeys::add_plan(&user, uid, gid, &home, existing.as_deref(), line.trim())
             })
         }
@@ -5319,7 +5465,10 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
         ("sshkey", Some(user)) => {
             let Some((_, _, home)) = sys::sshkeys::owner(user) else { return fail(format!("no account named {}", util::sanitize(user))) };
             let path = sys::sshkeys::path_for(&home);
-            let text = util::read(&path);
+            let text = match sys::sshkeys::read(&path) {
+                Ok(t) => t.unwrap_or_default(),
+                Err(e) => return fail(e),
+            };
             let keys = sys::sshkeys::keys(&text);
             // on stderr, as --json is a list of keys: a line that isn't understood may still let someone in
             for (n, l) in sys::sshkeys::unrecognised(&text) {
@@ -5399,7 +5548,7 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         ("mac", Some("bool")) => match arg(2).as_str() {
-            v @ ("on" | "off") => sys::mac::boolean_plan(&arg(1), v == "on"),
+            v @ ("on" | "off") => sys::mac::boolean_plan(&arg(1), v == "on").and_then(|p| sys::mac::boolean_here(sys::mac::BOOLEANS, &arg(1)).map(|()| p)),
             _ => Err("usage: ctrlpanel mac bool NAME on|off".into()),
         },
         ("mac", Some("mode")) => {
@@ -5791,7 +5940,7 @@ fn system_cmd(rest: &[String], o: &Opts) -> ExitCode {
         Some("hostname") => need("NAME").and_then(|v| systemd::hostname_plan(&util::read_trim("/proc/sys/kernel/hostname"), &v)),
         Some("timezone") => need("ZONE").and_then(|v| systemd::timezone_plan(&systemd::time_settings().timezone, &v, &systemd::timezones())),
         Some("ntp") => match value {
-            Some(v @ ("on" | "off")) => systemd::ntp_plan(&systemd::time_settings().ntp, v == "on"),
+            Some(v @ ("on" | "off")) => systemd::ntp_plan(&systemd::time_settings(), v == "on"),
             _ => Err("usage: ctrlpanel system ntp on|off".into()),
         },
         Some("locale") => need("LANG").and_then(|v| sys::locale::plan(&sys::locale::current(), &v, "")),
@@ -5917,7 +6066,7 @@ fn service_cmd(rest: &[String], o: &Opts) -> ExitCode {
             return fail(format!("ctrlpanel service {verb} needs root (try --dry-run to preview)"));
         }
         let unit = if unit.contains('.') { unit.clone() } else { format!("{unit}.service") };
-        return match sys::systemd::unit_action_plan(verb, &unit, sys::systemd::unit_now(&util::run, &unit).active) {
+        return match sys::systemd::unit_here(&util::run, &unit).and_then(|()| sys::systemd::unit_action_plan(verb, &unit, sys::systemd::unit_now(&util::run, &unit).active)) {
             Ok(p) => apply(&Engine::new(fsys::Root::default(), o.dry), &p, o),
             Err(e) => fail(e),
         };
@@ -5928,6 +6077,9 @@ fn service_cmd(rest: &[String], o: &Opts) -> ExitCode {
     let unit = if unit.contains('.') { unit.clone() } else { format!("{unit}.service") };
     if !unit.ends_with(".service") || unit.contains("@.") || !unit.chars().all(|c| c.is_ascii_alphanumeric() || "-_.@:".contains(c)) {
         return fail(format!("{} isn't a service unit", util::sanitize(&unit)));
+    }
+    if let Err(e) = sys::systemd::unit_here(&util::run, &unit) {
+        return fail(e);
     }
     if !util::is_root() && !o.dry {
         return fail("writing a drop-in needs root (try --dry-run to preview)".into());

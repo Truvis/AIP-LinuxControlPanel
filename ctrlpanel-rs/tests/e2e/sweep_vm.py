@@ -65,6 +65,11 @@ def groups(fam):
                              (f"python3 /work/netdisk_ui.py {B}", 1200)]),
         "shares": ("", "", [(f"bash /work/e2e-shares-vm.sh {B} /work/tty_answer.py", 2400), (f"python3 /work/shares_ui.py {B}", 1200),
                             (f"bash /work/e2e-share-health.sh {B}", 1500), (f"python3 /work/share_health_ui.py {B}", 900)]),
+        # containers have the host's kernel, often without IPv6 or the bonding driver: this one has both
+        "net": ("", "", [("sh /work/net-vm-tools.sh", 900), (f"sh /work/e2e-net.sh {B}", 2400), (f"sh /work/e2e-net6.sh {B}", 1800),
+                         (f"sh /work/e2e-bridges.sh {B}", 2400), (f"sh /work/e2e-routes.sh {B}", 1800), (f"sh /work/e2e-nat.sh {B} {'firewalld' if fam == 'rpm' else 'ufw'}", 1800)]),
+        # a console, and (unlike the containers) a package mirror
+        "system": ("", "", [(f"sh /work/e2e-keyboard.sh {B}", 1200), (f"sh /work/e2e-manage.sh {B}", 2400)]),
         # AIDE builds and checks its database: well over an hour under emulation (TCG)
         "controls": ("", "", [(f"bash /work/e2e-controls.sh {B}" + (" --stig" if fam == "rpm" else ""), 10800),
                               (f"python3 /work/controls_ui.py {B}", 900),

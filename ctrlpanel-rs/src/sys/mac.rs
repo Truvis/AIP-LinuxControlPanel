@@ -235,6 +235,18 @@ pub fn read() -> Mac {
     Mac::default()
 }
 
+/// Where the kernel shows the policy's booleans, a file each.
+pub const BOOLEANS: &str = "/sys/fs/selinux/booleans";
+
+/// Err when the policy has no boolean `name` (a file in `dir`), or SELinux isn't active.
+pub fn boolean_here(dir: &str, name: &str) -> Result<(), String> {
+    let dir = std::path::Path::new(dir);
+    if !dir.is_dir() {
+        return Err("SELinux isn't active here".into());
+    }
+    if dir.join(name).is_file() { Ok(()) } else { Err(format!("no SELinux boolean {name} here (getsebool -a lists them)")) }
+}
+
 /// The plan that turns SELinux boolean `name` on or off, for good (-P), undone by the other.
 pub fn boolean_plan(name: &str, on: bool) -> Result<Plan, String> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -287,11 +299,15 @@ fn aa_link(file: &str, sub: &str) -> String {
     format!("{dir}/{sub}/{name}")
 }
 
+/// The sed script that makes a profile in complain mode an unconfined one, on the lines that open one.
+const UNCONFINED_AGAIN: &str = r"/\{[[:space:]]*$/ { /unconfined/! s/\bcomplain\b/unconfined/; s/,[[:space:]]*complain\b|\bcomplain[[:space:]]*,[[:space:]]*// }";
+
 /// The steps that run `tool` (aa-complain, aa-enforce, aa-disable) on the file of profile `r` such
 /// that a rollback puts back exactly what was there. The tools rewrite the file's flags and take the
 /// links in disable/ and force-complain/ away, and none of them undoes another: aa-enforce makes a
 /// confined profile out of one that allowed everything. So the file is saved, the links are removed
-/// as steps of their own, and last, once those are back, the kernel gets the profile again.
+/// as steps of their own, and last, once those are back, the kernel gets the profile again. A profile
+/// edited since (aa-logprof writes what complain mode taught it there) only gets its mode back.
 fn aa_steps(r: &Rule, tool: &str) -> Vec<Step> {
     let linked = |p: &str| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
     let loaded = r.state != "disabled";
@@ -306,9 +322,16 @@ fn aa_steps(r: &Rule, tool: &str) -> Vec<Step> {
         v.push(Step::run_undo(&[tool, &r.file], &undo));
         return v;
     }
-    v.push(Step::Snapshot { path: r.file.clone() });
+    v.push(Step::SnapshotExact { path: r.file.clone() });
     v.extend([disable].into_iter().chain((tool == "aa-enforce").then(|| aa_link(&r.file, "force-complain"))).filter(|l| linked(l)).map(|path| Step::Unlink { path }));
-    let undo: Vec<&str> = if loaded { vec!["true"] } else { vec!["apparmor_parser", "-R", &r.file] };
+    let undo: Vec<&str> = match r.state.as_str() {
+        "disabled" => vec!["apparmor_parser", "-R", &r.file],
+        "enforce" => vec!["aa-enforce", &r.file],
+        "complain" => vec!["aa-complain", &r.file],
+        // no tool sets that mode: the flag aa-complain wrote becomes the one that was there again
+        _ if tool == "aa-complain" => vec!["sed", "-i", "-E", UNCONFINED_AGAIN, &r.file],
+        _ => vec!["true"],
+    };
     v.push(Step::run_undo(&[tool, &r.file], &undo));
     v
 }
@@ -969,6 +992,15 @@ mod tests {
         let p = boolean_plan("httpd_can_network_connect", true).unwrap();
         assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "setsebool -P httpd_can_network_connect on" && u.join(" ") == "setsebool -P httpd_can_network_connect off"));
         assert!(boolean_plan("x; rm", true).is_err());
+        // one the policy doesn't have, and a system without SELinux
+        let on = std::env::temp_dir().join(format!("cp-booleans-{}", std::process::id()));
+        std::fs::create_dir_all(&on).unwrap();
+        std::fs::write(on.join("httpd_can_network_connect"), "0 0").unwrap();
+        let dir = on.to_str().unwrap();
+        assert!(boolean_here(dir, "httpd_can_network_connect").is_ok());
+        assert!(boolean_here(dir, "httpd_can_netwrok_connect").unwrap_err().contains("no SELinux boolean httpd_can_netwrok_connect"));
+        assert!(boolean_here(&format!("{dir}/none"), "httpd_can_network_connect").unwrap_err().contains("isn't active"));
+        std::fs::remove_dir_all(&on).unwrap();
         let r = Rule { name: "/usr/sbin/cupsd".into(), state: "enforce".into(), file: "/etc/apparmor.d/usr.sbin.cupsd".into() };
         assert!(profile_plan_for(&r, false).unwrap().steps.iter().any(|s| matches!(s, Step::Run { argv, .. } if argv.join(" ") == "aa-complain /etc/apparmor.d/usr.sbin.cupsd")));
         assert!(profile_plan_for(&Rule { file: String::new(), ..r.clone() }, false).is_err());
@@ -1092,7 +1124,7 @@ mod tests {
         // the kernel may say another mode (a profile changed and not loaded yet): the file decides too
         assert!(profile_plan_for(&rule("runc", "complain"), true).is_err());
         let p = profile_plan_for(&rule("runc", "unconfined"), false).unwrap();
-        assert_eq!(p.steps, [reload("runc"), Step::Snapshot { path: f("runc") }, run(&["aa-complain", &f("runc")], &["true"])]);
+        assert_eq!(p.steps, [reload("runc"), Step::SnapshotExact { path: f("runc") }, run(&["aa-complain", &f("runc")], &["sed", "-i", "-E", UNCONFINED_AGAIN, &f("runc")])]);
         let p = disable_plan_for(&rule("runc", "unconfined"), true).unwrap();
         assert_eq!(p.steps, [reload("runc"), run(&["aa-disable", &f("runc")], &["rm", "-f", "--", &f("disable/runc")])]);
 
@@ -1104,19 +1136,62 @@ mod tests {
         // both links, as Debian's packages use them: aa-enforce takes them away
         symlink(f("man"), f("force-complain/man")).unwrap();
         let p = profile_plan_for(&rule("man", "complain"), true).unwrap();
-        assert_eq!(p.steps, [reload("man"), Step::Snapshot { path: f("man") }, Step::Unlink { path: f("force-complain/man") }, run(&["aa-enforce", &f("man")], &["true"])]);
+        assert_eq!(p.steps, [reload("man"), Step::SnapshotExact { path: f("man") }, Step::Unlink { path: f("force-complain/man") }, run(&["aa-enforce", &f("man")], &["aa-complain", &f("man")])]);
         symlink(f("man"), f("disable/man")).unwrap();
         let p = disable_plan_for(&rule("man", "disabled"), false).unwrap();
-        assert_eq!(p.steps, [Step::Snapshot { path: f("man") }, Step::Unlink { path: f("disable/man") }, Step::Unlink { path: f("force-complain/man") }, run(&["aa-enforce", &f("man")], &["apparmor_parser", "-R", &f("man")])]);
+        assert_eq!(p.steps, [Step::SnapshotExact { path: f("man") }, Step::Unlink { path: f("disable/man") }, Step::Unlink { path: f("force-complain/man") }, run(&["aa-enforce", &f("man")], &["apparmor_parser", "-R", &f("man")])]);
         // aa-complain leaves force-complain/ alone; aa-disable leaves a link that is there
         let p = profile_plan_for(&rule("man", "enforce"), false).unwrap();
-        assert_eq!(p.steps, [reload("man"), Step::Snapshot { path: f("man") }, Step::Unlink { path: f("disable/man") }, run(&["aa-complain", &f("man")], &["true"])]);
+        assert_eq!(p.steps, [reload("man"), Step::SnapshotExact { path: f("man") }, Step::Unlink { path: f("disable/man") }, run(&["aa-complain", &f("man")], &["aa-enforce", &f("man")])]);
         assert_eq!(disable_plan_for(&rule("man", "enforce"), true).unwrap().steps.last(), Some(&run(&["aa-disable", &f("man")], &["true"])));
 
         for (t, yes) in [("profile x flags = (attach_disconnected,unconfined) {", true), ("/usr/bin/x (default_allow) {", true), ("  profile x /usr/bin/x {  # unconfined (unconfined)", false), ("# profile x flags=(unconfined) {", false), ("profile \"a b\" flags=(complain) {", false), ("  change_profile -> unconfined,", false)] {
             assert_eq!(allows_everything(t), yes, "{t}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Complain mode is for finding out what a profile is missing, and aa-logprof writes what it learned
+    /// into the profile itself: rolled back after that, the profile has the mode it had and keeps the
+    /// rules. With nothing changed since, it is as it was to the byte.
+    #[test]
+    fn rules_learned_in_complain_mode_survive_the_rollback() {
+        let root = crate::fsys::Root(std::env::temp_dir().join(format!("ctrlpanel-aa-learned-{}", std::process::id())));
+        // what the tools do to the file: aa-complain sets the flag, aa-enforce takes flags out
+        let tools = "case $1 in aa-complain) sed -i -E '/\\{$/{s/ *flags=\\([^)]*\\)//; s/ *\\{$/ flags=(complain) {/}' \"$2\" ;; aa-enforce) sed -i -E '/\\{$/s/ *flags=\\([^)]*\\)//' \"$2\" ;; esac";
+        for (state, header, enforce) in [("enforce", "/usr/sbin/app {", false), ("complain", "/usr/sbin/app  flags=(complain) {", true), ("unconfined", "profile app /usr/sbin/app flags=(unconfined) {", false)] {
+            for learned in [false, true] {
+                let _ = std::fs::remove_dir_all(&root.0);
+                let before = format!("{header}\n  /etc/app.conf r,\n}}\n");
+                root.write_atomic("/app", before.as_bytes(), 0o644, None).unwrap();
+                let file = root.p("/app").to_string_lossy().into_owned();
+                let mut plan = profile_plan_for(&Rule { name: "app".into(), state: state.into(), file: file.clone() }, enforce).unwrap();
+                let stand_in = |a: &mut Vec<String>| if a[0].starts_with("aa-") { *a = crate::engine::owned(&["sh", "-c", tools, "sh", &a[0], &a[1]]) } else if a[0] == "apparmor_parser" { *a = crate::engine::owned(&["true"]) };
+                for s in &mut plan.steps {
+                    match s {
+                        Step::Run { argv, undo } => { stand_in(argv); undo.iter_mut().for_each(stand_in) }
+                        Step::SnapshotExact { path } => *path = "/app".into(),
+                        _ => {}
+                    }
+                }
+                let e = crate::engine::Engine::new(root.clone(), false);
+                let rec = e.apply(&plan).unwrap();
+                let now = root.read_string("/app").unwrap();
+                assert_ne!(now, before, "{state}: the stand-in changes the mode");
+                if learned {
+                    root.write_atomic("/app", now.replace("}\n", "  /var/lib/app/** rwk,\n}\n").as_bytes(), 0o644, None).unwrap();
+                }
+                e.rollback(&rec.id).unwrap();
+                let back = root.read_string("/app").unwrap();
+                if learned {
+                    let word = |t: &str| ["complain", "unconfined"].iter().find(|w| t.contains(*w)).copied();
+                    assert_eq!((word(&back), back.contains("rwk,")), (word(&before), true), "{state}: {back}");
+                } else {
+                    assert_eq!(back, before, "{state}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root.0);
     }
 
     /// AppArmor: disable (undone to the mode it had), enable, a new profile, removing only

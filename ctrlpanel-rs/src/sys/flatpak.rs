@@ -71,6 +71,9 @@ pub struct State {
     pub remotes: Vec<Remote>,
     /// Installed apps, then runtimes.
     pub refs: Vec<Ref>,
+    /// The system-wide installation's configuration, which has the remotes' own.
+    #[serde(skip)]
+    pub config: String,
 }
 
 /// The fields of a tab-separated line (flatpak puts a no-break space in sizes: kept as a space).
@@ -111,7 +114,7 @@ pub fn read(ctx: &Ctx) -> Option<State> {
             runtime,
         }));
     }
-    Some(State { remotes, refs })
+    Some(State { remotes, refs, config: ctx.file(&format!("{SYSTEM_REPO}/config")).unwrap_or_default() })
 }
 
 /// The apps a remote offers (`flatpak remote-ls --app`), from its summary.
@@ -194,8 +197,23 @@ pub fn remote_add_plan(st: &State, name: &str, location: &str, unsigned: bool) -
     Ok(plan)
 }
 
-/// Delete a remote nothing is installed from (flatpak would orphan those apps' updates). Its
-/// configuration and key are saved first, so a rollback brings it back exactly.
+/// One remote's section of the installation's configuration (a key file, as ostree.repo-config(5)
+/// describes), from its header to the next one, without the blank lines after it.
+fn section(config: &str, name: &str) -> Option<String> {
+    let head = format!("[remote \"{name}\"]");
+    let mut lines = config.lines().skip_while(|l| l.trim() != head);
+    let first = lines.next()?;
+    let body: Vec<&str> = std::iter::once(first).chain(lines.take_while(|l| !l.trim_start().starts_with('['))).collect();
+    Some(body.join("\n").trim_end().to_string())
+}
+
+/// Adds a section ($2) at the end of a key file ($1), unless it has one of that name already.
+const ADD_SECTION: &str = "h=$(printf '%s\\n' \"$2\" | head -n 1); grep -qxF -- \"$h\" \"$1\" || printf '\\n%s\\n' \"$2\" >> \"$1\"";
+
+/// Delete a remote nothing is installed from (flatpak would orphan those apps' updates). Its own
+/// section of the configuration and its key are saved first, and a rollback puts those two back:
+/// the rest of the configuration is what it is by then, remotes added since included. With nothing
+/// changed since, the file is as it was, the order of its remotes too.
 pub fn remote_remove_plan(st: &State, name: &str) -> Result<Plan, String> {
     let r = st.remotes.iter().find(|r| r.name == name).ok_or_else(|| format!("there is no remote called {name}"))?;
     let used: Vec<String> = st.refs.iter().filter(|x| x.origin == r.name && x.installation == r.installation).map(|x| x.id.clone()).collect();
@@ -205,11 +223,14 @@ pub fn remote_remove_plan(st: &State, name: &str) -> Result<Plan, String> {
     if r.installation != "system" {
         return Err(format!("{name} is in the {} installation: remove it with flatpak {} remote-delete {name}", r.installation, inst_flag(&r.installation)));
     }
+    let config = format!("{SYSTEM_REPO}/config");
+    let undo = section(&st.config, name).map(|s| owned(&["sh", "-c", ADD_SECTION, "sh", &config, &s]));
+    let note = if undo.is_some() { "a rollback puts the remote's configuration and signing key back" } else { "its configuration can't be read here, so a rollback can't bring it back" };
     Ok(Plan::new(format!("Delete the Flatpak remote {name}"), "packages")
-        .step(Step::Snapshot { path: format!("{SYSTEM_REPO}/config") })
         .step(Step::Snapshot { path: format!("{SYSTEM_REPO}/{name}.trustedkeys.gpg") })
-        .step(Step::run(&["flatpak", "remote-delete", "--system", name]))
-        .note("a rollback puts the remote's configuration and signing key back"))
+        .step(Step::SnapshotExact { path: config })
+        .step(Step::Run { argv: owned(&["flatpak", "remote-delete", "--system", name]), undo })
+        .note(note))
 }
 
 /// Install an app (and the runtime it needs) from a remote. The undo uninstalls the app; a
@@ -333,17 +354,52 @@ mod tests {
         assert!(remote_add_plan(&st, "-x", FLATHUB.1, false).is_err());
     }
 
-    /// Deleting: refused while something is installed from it; else the configuration and key
-    /// are saved first.
+    /// Deleting: refused while something is installed from it; else its key is saved first, and the
+    /// undo has its part of the configuration.
     #[test]
     fn remote_remove() {
         let st = read(&ctx()).unwrap();
         assert!(remote_remove_plan(&st, "ctest").unwrap_err().contains("org.ctrlpanel.Test.Hello"));
         let p = remote_remove_plan(&st, "flathub").unwrap();
-        assert!(matches!(&p.steps[0], Step::Snapshot { path } if path == "/var/lib/flatpak/repo/config"));
-        assert!(matches!(&p.steps[1], Step::Snapshot { path } if path == "/var/lib/flatpak/repo/flathub.trustedkeys.gpg"));
-        assert!(matches!(&p.steps[2], Step::Run { argv, undo: None } if argv.join(" ") == "flatpak remote-delete --system flathub"));
+        assert!(matches!(&p.steps[0], Step::Snapshot { path } if path == "/var/lib/flatpak/repo/flathub.trustedkeys.gpg"));
+        assert!(matches!(&p.steps[1], Step::SnapshotExact { path } if path == "/var/lib/flatpak/repo/config"));
+        assert!(matches!(&p.steps[2], Step::Run { argv, undo: None } if argv.join(" ") == "flatpak remote-delete --system flathub"), "no configuration to read here");
+        let st = State { config: "[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/\n".into(), ..st };
+        let p = remote_remove_plan(&st, "flathub").unwrap();
+        assert!(matches!(&p.steps[2], Step::Run { undo: Some(u), .. } if u[4] == "/var/lib/flatpak/repo/config" && u[5] == "[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/"));
         assert!(remote_remove_plan(&st, "nope").is_err());
+    }
+
+    /// Bringing a deleted remote back put the whole configuration back as it was then, so the remotes
+    /// added since were gone: only its own section goes back, and only while it isn't there.
+    #[test]
+    fn a_remote_comes_back_alone() {
+        let conf = "[core]\nrepo_version=1\nmode=bare-user-only\n\n[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/\nxa.title=Flathub's 100% ${x}\ngpg-verify=true\n\n[remote \"ctest\"]\nurl=file:///srv/fp/repo\n";
+        let mut st = read(&ctx()).unwrap();
+        st.config = conf.into();
+        let p = remote_remove_plan(&st, "flathub").unwrap();
+        assert!(!p.steps.iter().any(|s| matches!(s, Step::Snapshot { path } if path.ends_with("/config"))), "{:?}", p.steps);
+        let Some(Step::Run { argv, undo: Some(undo) }) = p.steps.last() else { panic!("{:?}", p.steps) };
+        assert_eq!(argv.join(" "), "flatpak remote-delete --system flathub");
+        // the undo, run on a copy where another remote was added since
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-flatpak-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config");
+        let since = "[core]\nrepo_version=1\nmode=bare-user-only\n\n[remote \"ctest\"]\nurl=file:///srv/fp/repo\n\n[remote \"new\"]\nurl=https://new.example/\n";
+        std::fs::write(&file, since).unwrap();
+        let run = || {
+            let a: Vec<String> = undo.iter().map(|a| a.replace("/var/lib/flatpak/repo/config", file.to_str().unwrap())).collect();
+            assert!(crate::util::run_owned(&a).ok(), "{a:?}");
+            std::fs::read_to_string(&file).unwrap()
+        };
+        let back = format!("{since}\n[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/\nxa.title=Flathub's 100% ${{x}}\ngpg-verify=true\n");
+        assert_eq!(run(), back);
+        assert_eq!(run(), back, "there already: left as it is");
+        let _ = std::fs::remove_dir_all(&dir);
+        // its section couldn't be read: one-way, and said so
+        st.config.clear();
+        let p = remote_remove_plan(&st, "flathub").unwrap();
+        assert!(!p.reversible() && p.notes.iter().any(|n| n.contains("can't")), "{:?}", p.notes);
     }
 
     /// Installing and removing, with the undo of each; the branch when given.

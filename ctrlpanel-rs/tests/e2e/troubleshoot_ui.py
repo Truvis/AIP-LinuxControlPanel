@@ -11,7 +11,10 @@ import os, pty, select, subprocess, sys, time, fcntl, termios, struct, pyte
 ROWS, COLS = 50, 220
 # the failed unit exists before the panel's first run
 subprocess.run(['systemd-run', '--quiet', '--unit=cpts-ui-fail', '-p', 'Restart=no', '/bin/false'])
-time.sleep(1)
+for _ in range(60):  # (a busy guest needs a while)
+    if subprocess.run(['systemctl', 'is-failed', '--quiet', 'cpts-ui-fail']).returncode == 0:
+        break
+    time.sleep(0.5)
 os.environ.update(TERM="xterm-256color", LANG="C.UTF-8", CTRLPANEL_THEME="Night")
 pid, fd = pty.fork()
 if pid == 0:

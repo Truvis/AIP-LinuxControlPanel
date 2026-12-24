@@ -180,7 +180,7 @@ fn rule_rows(s: &crate::sys::fwrules::Snapshot, tab: Option<String>, auto: bool)
                 ("", b) => format!("out {b}"),
                 (a, b) => format!("in {a} → out {b}"),
             };
-            let action = format!("{}{}{}", "  ".repeat(p.depth), if p.depth > 0 { "↳ " } else { "" }, r.action);
+            let action = format!("{}{}{}", "  ".repeat(p.depth), if p.depth > 0 { "↳ " } else { "" }, r.verdict());
             let note = [r.comment.as_str(), r.other.as_str()].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
             let colour = match r.action.as_str() {
                 "accept" => GREEN,
@@ -961,13 +961,13 @@ impl View for Network {
             if let Some(t) = moved {
                 self.fw_tab = t;
                 self.rebuild();
-                return Act::None;
+                return if tabs == 0 { Act::info("no interface to show the rules of") } else { Act::None };
             }
             match k.code {
                 KeyCode::Char('a') if !self.fw_managed => {
                     self.fw_auto = !self.fw_auto;
                     self.rebuild();
-                    return Act::None;
+                    return Act::info(if self.fw_auto { "the firewall's housekeeping rules shown, if it has any" } else { "the firewall's housekeeping rules hidden" });
                 }
                 KeyCode::Char('m') => {
                     self.fw_managed = !self.fw_managed;
@@ -1469,6 +1469,17 @@ impl Network {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The keys of Rules say what they did where nothing on screen changes: no interface has rules of its own
+    /// to step to, or no automatic rule to show.
+    #[test]
+    fn the_keys_of_rules_always_answer() {
+        let sh = Shared { distro: crate::distro::detect(), is_root: false, dry_run: true, summary: Default::default(), notice: None };
+        let mut n = Network { sub: 5, ..Default::default() };
+        for c in ['i', 'I', 'a', 'a'] {
+            assert!(matches!(n.key(KeyEvent::from(KeyCode::Char(c)), &sh), Act::Status(..)), "{c} does nothing");
+        }
+    }
 
     /// The refresh of Interfaces, which reads neither the sockets nor the firewall, leaves both as
     /// they were: it used to turn Forwarding to "IPv4 forwarding off" on a machine that forwards.

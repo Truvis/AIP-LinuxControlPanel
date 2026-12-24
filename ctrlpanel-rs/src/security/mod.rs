@@ -28,6 +28,8 @@ pub mod extra;
 pub mod baseline;
 /// Persistence and tampering checks grounded in real intrusions, with package ownership.
 pub mod persist;
+/// What a shell script runs, read as a shell reads it, and whether that looks like an intruder's.
+pub mod script;
 /// Sudoers as sudo reads it: includes followed, continued lines joined.
 pub mod sudoers;
 /// Who is certain to become root when root itself can't log in.
@@ -590,7 +592,14 @@ pub struct Ctx {
     /// Which package owns each file the package manager installed (path -> package), read on
     /// first use; None where there is no package database to read.
     owners: OnceCell<Option<HashMap<String, String>>>,
+    /// Files of regular accounts too large to be read (see [`Ctx::file`]), since they were last asked
+    /// for.
+    large: RefCell<BTreeSet<String>>,
 }
+
+/// The largest file read that a regular account put there. A file with a hole of 256 MB in it costs
+/// nobody anything, and a home has room for any number of them; the checks read each again.
+const THEIRS_LARGEST: u64 = 16 << 20;
 
 impl Ctx {
     /// The context for the running system: real files and commands.
@@ -625,6 +634,7 @@ impl Ctx {
             sshd: OnceCell::new(),
             scan: OnceCell::new(),
             owners: OnceCell::new(),
+            large: Default::default(),
         }
     }
 
@@ -690,10 +700,19 @@ impl Ctx {
         }
     }
 
-    /// A file's content as the fixes planned so far would leave it, else as it is on disk.
+    /// A file's content as the fixes planned so far would leave it, else as it is on disk. One of a
+    /// regular account's (its own, or a link in a folder of its) larger than [`THEIRS_LARGEST`] isn't
+    /// read, and the check that asked for it is no pass then ([`evaluate`]).
     pub fn file(&self, path: &str) -> Option<String> {
         if let Some(c) = self.overlay.borrow().get(path) {
             return Some(c.clone());
+        }
+        if let Some(m) = self.root.stat(path).filter(|m| m.len > THEIRS_LARGEST) {
+            let folder = path.rsplit_once('/').map_or("/", |(d, _)| if d.is_empty() { "/" } else { d });
+            if m.uid != 0 || self.root.stat(folder).is_some_and(|d| d.uid != 0) {
+                self.large.borrow_mut().insert(path.to_string());
+                return None;
+            }
         }
         self.root.read_string(path)
     }
@@ -843,7 +862,8 @@ pub fn evaluate(ctx: &Ctx, c: &Check) -> Finding {
     {
         return Finding::na(why);
     }
-    match c.kind {
+    ctx.large.borrow_mut().clear();
+    let mut f = match c.kind {
         Kind::Sysctl { keys, want, .. } => detect_sysctl(ctx, keys, want),
         Kind::Sshd { key, want, .. } => detect_sshd(ctx, key, want),
         Kind::SshdAlgos { key, weak } => detect_algos(ctx, key, weak),
@@ -853,7 +873,16 @@ pub fn evaluate(ctx: &Ctx, c: &Check) -> Finding {
         Kind::PkgAbsent { debian, rhel, arch } => detect_pkgs_absent(ctx, pkg_names(ctx.family, debian, rhel, arch)),
         Kind::LoginDefs { key, want, .. } => detect_login_defs(ctx, key, want),
         Kind::Custom { detect, .. } => detect(ctx, c),
+    };
+    let large = ctx.large.borrow();
+    if !large.is_empty() {
+        let what = format!("not read, larger than {} MB: {}{}", THEIRS_LARGEST >> 20, sanitize(&large.iter().take(3).cloned().collect::<Vec<_>>().join(", ")), if large.len() > 3 { format!(" and {} more", large.len() - 3) } else { String::new() });
+        if f.status == Status::Pass {
+            return Finding::error(format!("{what}; nothing found in the rest"));
+        }
+        f.items.push(what);
     }
+    f
 }
 
 /// Run every check of the catalog, in order; the findings line up with the checks.
@@ -1035,6 +1064,21 @@ pub const SYSCTL_FILE: &str = "/etc/sysctl.d/99-zz-ctrlpanel-hardening.conf";
 const SYSCTL_DIRS: [&str; 5] = ["/etc/sysctl.d", "/run/sysctl.d", "/usr/local/lib/sysctl.d", "/usr/lib/sysctl.d", "/lib/sysctl.d"];
 /// Settings the kernel won't switch back without a reboot.
 const ONE_WAY: [&str; 3] = ["kernel.kexec_load_disabled", "kernel.unprivileged_bpf_disabled", "kernel.modules_disabled"];
+
+/// Whether setting `key` to `value` is one the kernel won't switch back without a reboot
+/// (unprivileged_bpf_disabled can go from 2 back to 0, admin-guide/sysctl/kernel).
+fn one_way(key: &str, value: &str) -> bool {
+    ONE_WAY.contains(&key) && (key, value) != ("kernel.unprivileged_bpf_disabled", "2")
+}
+
+/// Settings as the lines of a sysctl.d file, forwarding first: turning it off switches
+/// accept_redirects back on, so a line for that has to come after (`sysctl --system` applies them in
+/// order, one file after the other).
+fn sysctl_lines(entries: &BTreeMap<String, String>) -> String {
+    let forwarding = |k: &str| k.ends_with(".ip_forward") || k.ends_with(".forwarding");
+    let (first, rest): (Vec<_>, Vec<_>) = entries.iter().partition(|(k, _)| forwarding(k));
+    first.iter().chain(&rest).map(|(k, v)| format!("{k} = {v}\n")).collect()
+}
 
 /// The value in effect now, from /proc/sys, with runs of whitespace (the tabs between several
 /// numbers) as single spaces; None when this kernel doesn't have the parameter.
@@ -1329,7 +1373,7 @@ fn fix_sysctl(ctx: &Ctx, keys: &[&str], want: Want, set: &str) -> Result<Plan, S
         }
         if !writable {
             plan.notes.push(format!("{key}: /proc/sys is read-only here, so only the boot-time value changes"));
-        } else if ONE_WAY.contains(key) {
+        } else if one_way(key, set) {
             plan.steps.push(Step::Run { argv: owned(&[&ctx.bin("sysctl"), "-w", &format!("{key}={set}")]), undo: None });
             plan.notes.push(format!("{key} = {set} can't be switched back until the next reboot; a rollback restores only the file"));
         } else {
@@ -1344,9 +1388,7 @@ fn fix_sysctl(ctx: &Ctx, keys: &[&str], want: Want, set: &str) -> Result<Plan, S
          # The name sorts after the distro defaults (99-zz-), so these values win at boot.\n\
          # Delete a line, or roll the change back in ctrlpanel, to return to the default.\n",
     );
-    for (k, v) in &entries {
-        content.push_str(&format!("{k} = {v}\n"));
-    }
+    content.push_str(&sysctl_lines(&entries));
     plan.steps.insert(0, Step::Write { path: SYSCTL_FILE.into(), content: content.clone(), mode: 0o644 });
     // Make sure nothing applied later at boot overrides the new file.
     ctx.overlay.borrow_mut().insert(SYSCTL_FILE.into(), content);
@@ -1378,7 +1420,7 @@ pub fn set_sysctl_plan(ctx: &Ctx, key: &str, value: &str, persist: bool) -> Resu
     if now.split_whitespace().collect::<Vec<_>>().join(" ") != value {
         if !proc_sys_writable(ctx, key) {
             plan.notes.push(format!("{key}: /proc/sys is read-only here, so only the boot-time value changes"));
-        } else if ONE_WAY.contains(&key) {
+        } else if one_way(key, &value) {
             plan.steps.push(Step::Run { argv: owned(&[&ctx.bin("sysctl"), "-w", &format!("{key}={value}")]), undo: None });
             plan.notes.push(format!("{key} = {value} can't be switched back until the next reboot; a rollback restores only the file"));
         } else {
@@ -1393,9 +1435,7 @@ pub fn set_sysctl_plan(ctx: &Ctx, key: &str, value: &str, persist: bool) -> Resu
              # The name sorts last (99-zzz-), so these values win at boot.\n\
              # Delete a line, or roll the change back in ctrlpanel, to return to the default.\n",
         );
-        for (k, v) in &entries {
-            content.push_str(&format!("{k} = {v}\n"));
-        }
+        content.push_str(&sysctl_lines(&entries));
         plan.steps.insert(0, Step::Write { path: SYSCTL_CUSTOM.into(), content, mode: 0o644 });
     } else if let Some((v, f)) = sysctl_persisted(ctx, key) {
         plan.notes.push(format!("{f} sets {key} = {v} at boot, so this lasts until the next reboot"));
@@ -2268,9 +2308,10 @@ fn fix_services_off(ctx: &Ctx, units: &[&str]) -> Result<Plan, String> {
     // sockets and paths first, so they can't start the service again
     st.sort_by_key(|u| !(u.name.ends_with(".socket") || u.name.ends_with(".path")));
     for u in st {
+        let active = matches!(u.active.as_str(), "active" | "activating" | "reloading");
         if is_enabled(&u.enabled) {
-            plan.steps.push(Step::run_undo(&["systemctl", "disable", "--now", &u.name], &["systemctl", "enable", "--now", &u.name]));
-        } else if matches!(u.active.as_str(), "active" | "activating" | "reloading") {
+            plan.steps.push(crate::sys::systemd::stop_step(&u.name, crate::sys::systemd::Now { enabled: true, active }));
+        } else if active {
             plan.steps.push(Step::run_undo(&["systemctl", "stop", &u.name], &["systemctl", "start", &u.name]));
         }
     }

@@ -310,14 +310,7 @@ pub fn endpoint_plan(ctx: &Ctx, listen: &str, allow: &[String]) -> Result<Plan, 
         return Err(format!("the endpoint is on already, at http://{listen}/metrics"));
     }
     let mut plan = Plan::new(format!("Serve the network metrics for Prometheus at http://{listen}/metrics"), "netmon");
-    plan.steps.push(Step::Write { path: SOCKET.into(), content: sock, mode: 0o644 });
-    plan.steps.push(Step::Write { path: SERVICE.into(), content: svc, mode: 0o644 });
-    plan.steps.push(Step::Run { argv: owned(&["systemctl", "daemon-reload"]), undo: None });
-    if cur.active {
-        plan.steps.push(Step::run_undo(&["systemctl", "restart", SOCKET_UNIT], &["systemctl", "restart", SOCKET_UNIT]));
-    } else {
-        plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", SOCKET_UNIT], &["systemctl", "disable", "--now", SOCKET_UNIT]));
-    }
+    plan.steps = endpoint_steps(&cur, sock, svc);
     plan.after.push(owned(&["systemctl", "daemon-reload"]));
     plan.notes.push(format!("each scrape starts `{exe} net metrics --http` as a dynamic user with no capabilities; no program stays running"));
     plan.notes.push(if local && allow.is_empty() {
@@ -332,6 +325,25 @@ pub fn endpoint_plan(ctx: &Ctx, listen: &str, allow: &[String]) -> Result<Plan, 
     Ok(plan)
 }
 
+/// The steps that write the socket and its service and have the socket listen as they say. A rollback
+/// runs last to first, so the restart that brings the old address back is the undo of a step before the
+/// writes: it comes once the files are back, and once systemd has read them.
+fn endpoint_steps(cur: &Endpoint, sock: String, svc: String) -> Vec<Step> {
+    let mut v = Vec::new();
+    if cur.active {
+        v.push(Step::run_undo(&["true"], &["sh", "-c", &format!("systemctl daemon-reload && systemctl restart {SOCKET_UNIT}")]));
+    }
+    v.push(Step::Write { path: SOCKET.into(), content: sock, mode: 0o644 });
+    v.push(Step::Write { path: SERVICE.into(), content: svc, mode: 0o644 });
+    v.push(Step::run_undo(&["systemctl", "daemon-reload"], &["true"]));
+    v.push(if cur.active {
+        Step::run_undo(&["systemctl", "restart", SOCKET_UNIT], &["true"])
+    } else {
+        crate::sys::systemd::start_step(SOCKET_UNIT, crate::sys::systemd::Now { enabled: cur.enabled, active: false })
+    });
+    v
+}
+
 /// Take the endpoint away.
 pub fn endpoint_off_plan(ctx: &Ctx) -> Result<Plan, String> {
     let cur = endpoint(ctx);
@@ -340,7 +352,7 @@ pub fn endpoint_off_plan(ctx: &Ctx) -> Result<Plan, String> {
     }
     let mut plan = Plan::new("Stop serving the network metrics for Prometheus", "netmon");
     if cur.enabled || cur.active {
-        plan.steps.push(Step::run_undo(&["systemctl", "disable", "--now", SOCKET_UNIT], &["systemctl", "enable", "--now", SOCKET_UNIT]));
+        plan.steps.push(crate::sys::systemd::stop_step(SOCKET_UNIT, crate::sys::systemd::Now { enabled: cur.enabled, active: cur.active }));
     }
     plan.steps.push(Step::Remove { path: SOCKET.into() });
     plan.steps.push(Step::Remove { path: SERVICE.into() });
@@ -496,5 +508,27 @@ mod tests {
         assert!(s.contains("\nListenStream=0.0.0.0:19100\nAccept=yes\n") && s.contains("\nIPAddressDeny=any\nIPAddressAllow=localhost 192.0.2.0/24\n"));
         let v = service_text("/usr/bin/ctrlpanel");
         assert!(v.contains("\nExecStart=/usr/bin/ctrlpanel net metrics --http\n") && v.contains("\nDynamicUser=yes\n") && v.contains("\nCapabilityBoundingSet=\n"));
+    }
+
+    /// Rolled back, a changed address: the socket was restarted before its file was back, and went on
+    /// listening on the new one (0.0.0.0) while the panel showed the old (127.0.0.1).
+    #[test]
+    fn a_rollback_restarts_the_socket_once_its_file_is_back() {
+        let on = Endpoint { installed: true, enabled: true, active: true, ..Default::default() };
+        let steps = endpoint_steps(&on, "[Socket]\n".into(), "[Service]\n".into());
+        // an undo runs last to first
+        let undone: Vec<String> = steps.iter().rev().filter_map(|s| match s {
+            Step::Write { path, .. } => Some(path.clone()),
+            Step::Run { undo: Some(u), .. } if u.join(" ") != "true" => Some(u.join(" ")),
+            _ => None,
+        }).collect();
+        assert_eq!(undone[..2], [SERVICE.to_string(), SOCKET.to_string()], "{undone:?}");
+        assert!(undone.len() == 3 && undone[2].find("daemon-reload") < undone[2].find(&format!("restart {SOCKET_UNIT}")) && undone[2].contains("daemon-reload"), "{undone:?}");
+        // and the change itself: written, read by systemd, restarted
+        let done: Vec<String> = steps.iter().map(Step::describe).filter(|d| d != "true").collect();
+        assert_eq!(done, [format!("write {SOCKET}"), format!("write {SERVICE}"), "systemctl daemon-reload".into(), format!("systemctl restart {SOCKET_UNIT}")]);
+        // the first time there is nothing to restart: started, and stopped again
+        let first = endpoint_steps(&Endpoint::default(), "[Socket]\n".into(), "[Service]\n".into());
+        assert!(matches!(first.last(), Some(Step::Run { argv, .. }) if argv.join(" ") == format!("systemctl enable --now {SOCKET_UNIT}")));
     }
 }

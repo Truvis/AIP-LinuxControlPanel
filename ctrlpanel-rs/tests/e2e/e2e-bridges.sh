@@ -58,7 +58,7 @@ t "tb2 configured with 10.91.0.2/24" 'wait_for "has_addr tb2 10.91.0.2/24"'
 
 echo "-- bridge br7 of tb1 and tb2, static, kept"
 keep bridge br7 tb1 tb2 static 10.91.0.5/24 >/tmp/b1 2>&1
-t "kept" 'grep -q kept /tmp/b1'
+t "kept" 'grep -q kept..the.automatic /tmp/b1'
 t "br7 has tb1 and tb2 as ports" 'wait_for "[ \"\$(ports br7)\" = \"tb1 tb2\" ]"'
 t "br7 has 10.91.0.5/24" 'wait_for "has_addr br7 10.91.0.5/24"'
 t "tb2 lost its own address" 'wait_for "no_addr tb2"'
@@ -85,7 +85,7 @@ t "br7 is back with both ports and its address" 'wait_for "[ \"\$(ports br7)\" =
 
 echo "-- removing br7, kept"
 keep remove br7 >/tmp/b6 2>&1
-t "kept" 'grep -q kept /tmp/b6'
+t "kept" 'grep -q kept..the.automatic /tmp/b6'
 t "br7 is gone" 'wait_for "gone br7"'
 t "tb1 and tb2 are free" 'wait_for "free tb1 && free tb2"'
 t "the plan said the members are left unconfigured" 'grep -q "tb1, tb2 are left without a configuration" /tmp/b6'
@@ -101,9 +101,9 @@ if [ "$tool" = ifupdown2 ] && ! { ip link add e2evf type bridge vlan_filtering 0
     t "this kernel has no bridge VLAN filtering: refused by ifreload, rolled back" '[ $rc != 0 ] && wait_for "gone br9"'
 else
 keep bridge br9 none >/tmp/b7 2>&1
-t "br9 exists, with no ports and no IPv4 address" 'grep -q kept /tmp/b7 && wait_for "[ -d /sys/class/net/br9/bridge ]" && [ -z "$(ports br9)" ] && no_addr br9'
+t "br9 exists, with no ports and no IPv4 address" 'grep -q kept..the.automatic /tmp/b7 && wait_for "[ -d /sys/class/net/br9/bridge ]" && [ -z "$(ports br9)" ] && no_addr br9'
 keep remove br9 >/tmp/b8 2>&1
-t "removed" 'grep -q kept /tmp/b8 && wait_for "gone br9"'
+t "removed" 'grep -q kept..the.automatic /tmp/b8 && wait_for "gone br9"'
 fi
 
 echo "-- refusals"
@@ -119,7 +119,7 @@ t "a name already in use" '[ $rc != 0 ] && grep -q "already an interface tb3" /t
 if [ $BOND = 1 ]; then
     echo "-- bond bond7 of tb1 and tb3, active-backup, kept"
     keep bond bond7 tb1 tb3 mode active-backup static 10.92.0.5/24 >/tmp/c1 2>&1
-    t "kept" 'grep -q kept /tmp/c1'
+    t "kept" 'grep -q kept..the.automatic /tmp/c1'
     t "bond7 has tb1 and tb3" 'wait_for "[ \"\$(slaves bond7)\" = \"tb1 tb3\" ] || [ \"\$(slaves bond7)\" = \"tb3 tb1\" ]"'
     t "mode active-backup, MII monitoring every 100 ms" 'grep -q "^active-backup" /sys/class/net/bond7/bonding/mode && [ "$(cat /sys/class/net/bond7/bonding/miimon)" = 100 ]'
     t "bond7 has 10.92.0.5/24" 'wait_for "has_addr bond7 10.92.0.5/24"'
@@ -127,7 +127,7 @@ if [ $BOND = 1 ]; then
     nokeep remove bond7 >/tmp/c2 2>&1; rc=$?
     t "removing it, not kept: rolled back, bond7 back with its members" '[ $rc = 1 ] && wait_for "[ -n \"\$(slaves bond7)\" ] && has_addr bond7 10.92.0.5/24"'
     keep remove bond7 >/tmp/c3 2>&1
-    t "removing it, kept: gone, members free" 'grep -q kept /tmp/c3 && wait_for "gone bond7" && wait_for "free tb1 && free tb3"'
+    t "removing it, kept: gone, members free" 'grep -q kept..the.automatic /tmp/c3 && wait_for "gone bond7" && wait_for "free tb1 && free tb3"'
     nokeep bond bond8 tb3 mode 802.3ad static 10.93.0.9/24 >/tmp/c4 2>&1; rc=$?
     t "bond8 (802.3ad), not kept: rolled back, gone" '[ $rc = 1 ] && wait_for "gone bond8" && free tb3'
 else

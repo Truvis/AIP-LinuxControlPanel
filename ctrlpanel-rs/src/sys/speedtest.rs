@@ -300,6 +300,23 @@ fn binding(iface: &Option<String>, url: &str, notes: &mut Vec<String>) -> Option
     Some(a)
 }
 
+/// Start a program that ends when the thread starting it does, the panel's end included, however that
+/// comes (prctl(2), PR_SET_PDEATHSIG): killed, the panel can't stop what it started, and iperf3 kept its
+/// port open to the network.
+fn spawn_tied(c: &mut Command) -> std::io::Result<Child> {
+    use std::os::unix::process::CommandExt;
+    let parent = std::process::id();
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        c.pre_exec(move || {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            // the parent may have gone before that was asked for
+            if libc::getppid() as u32 != parent { Err(std::io::Error::from_raw_os_error(libc::ESRCH)) } else { Ok(()) }
+        });
+    }
+    c.spawn()
+}
+
 /// Kill and reap children when dropped (a cancelled or panicking test leaves none behind).
 struct Kids(Vec<Child>);
 impl Drop for Kids {
@@ -480,7 +497,7 @@ fn round(srv: &Server, bind: &Option<String>, up: bool, streams: u32, each: u64,
         } else {
             a.extend(["%{size_download} %{time_starttransfer} %{time_total} %{http_code}\n".into(), srv.down(each)]);
         }
-        match Command::new(&a[0]).args(&a[1..]).env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+        match spawn_tied(Command::new(&a[0]).args(&a[1..]).env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())) {
             Ok(c) => {
                 spawned.push(t0.elapsed().as_secs_f64());
                 kids.0.push(c);
@@ -798,7 +815,13 @@ pub fn lan(o: &LanOpts) -> Result<LanResult, String> {
     // port above 1024 and binding to an interface need nothing more on Linux 5.7 and later), so
     // a flaw in iperf3 can't be used against root.
     if server && crate::util::is_root() && which("setpriv") {
-        a.extend([bin_path("setpriv"), "--reuid=65534".into(), "--regid=65534".into(), "--clear-groups".into(), "--".into()]);
+        a.extend([bin_path("setpriv"), "--reuid=65534".into(), "--regid=65534".into(), "--clear-groups".into()]);
+        // it ends with the panel, also when that is killed: a change of user clears what `spawn_tied`
+        // asks for, so setpriv asks again (util-linux 2.33 and later, and AlmaLinux 8's)
+        if crate::util::run(&["setpriv", "--help"]).out.contains("--pdeathsig") {
+            a.push("--pdeathsig=TERM".into());
+        }
+        a.push("--".into());
         notes.push("the server ran as nobody".into());
     }
     a.extend([bin_path("iperf3"), "-J".into(), "-p".into(), o.port.to_string()]);
@@ -814,7 +837,7 @@ pub fn lan(o: &LanOpts) -> Result<LanResult, String> {
         a.extend(["--bind-dev".into(), i.clone()]);
     }
     let attempt = |a: &[String]| -> Result<String, String> {
-        let mut c = Kids(vec![Command::new(&a[0]).args(&a[1..]).env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("iperf3 didn't start: {e}"))?]);
+        let mut c = Kids(vec![spawn_tied(Command::new(&a[0]).args(&a[1..]).env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(|e| format!("iperf3 didn't start: {e}"))?]);
         // read both pipes while it runs: a long test's JSON is more than a pipe holds, and
         // iperf3 would wait on the write forever
         let drain = |p: Option<Box<dyn std::io::Read + Send>>| {

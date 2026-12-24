@@ -50,14 +50,14 @@ if command -v nmcli >/dev/null && systemctl is-active -q NetworkManager; then
     nmcli connection add type ethernet ifname tnm6 con-name tnm6 ipv4.method manual ipv4.addresses 10.10.3.2/24 ipv6.method auto >/dev/null
     nmcli --wait 20 connection up tnm6 >/dev/null
     keep set tnm6 static ipv6 static 2001:db8:3::2/64 gw6 fe80::1 >/tmp/m1 2>&1
-    check "static: applied and kept" grep -q kept /tmp/m1
+    check "static: applied and kept" grep -q kept..the.automatic /tmp/m1
     check "ipv6.method manual" [ "$(nm6 tnm6 method)" = manual ]
     check "ipv6.addresses has the address" sh -c "nmcli -g ipv6.addresses connection show tnm6 | grep -q '2001\\\\:db8\\\\:3\\\\:\\\\:2/64'"
     check "ipv6.gateway is the link-local router" sh -c "nmcli -g ipv6.gateway connection show tnm6 | grep -q 'fe80\\\\:\\\\:1'"
     check "IPv4 is as it was" sh -c "nmcli -g ipv4.addresses connection show tnm6 | grep -qx 10.10.3.2/24"
     live6 "the link has the address" has6 tnm6 2001:db8:3::2
     keep set tnm6 static ipv6 off >/tmp/m2 2>&1
-    check "off: kept" grep -q kept /tmp/m2
+    check "off: kept" grep -q kept..the.automatic /tmp/m2
     check "ipv6.method disabled, no addresses or gateway" sh -c "[ \"\$(nmcli -g ipv6.method connection show tnm6)\" = disabled ] && [ -z \"\$(nmcli -g ipv6.addresses connection show tnm6)\" ] && [ -z \"\$(nmcli -g ipv6.gateway connection show tnm6)\" ]"
     live6 "the link has no IPv6 address" sh -c '! ip -6 -o address show dev tnm6 | grep -q inet6'
     nokeep set tnm6 static ipv6 auto >/tmp/m3 2>&1; rc=$?
@@ -66,7 +66,7 @@ if command -v nmcli >/dev/null && systemctl is-active -q NetworkManager; then
     keep set tnm6 static ipv6 auto >/tmp/m4 2>&1
     check "auto: ipv6.method auto" [ "$(nm6 tnm6 method)" = auto ]
     keep set tnm6 static 10.10.3.9/24 >/tmp/m5 2>&1
-    check "IPv4 change: kept" grep -q kept /tmp/m5
+    check "IPv4 change: kept" grep -q kept..the.automatic /tmp/m5
     check "IPv4 change: ipv6.method stays auto" [ "$(nm6 tnm6 method)" = auto ]
     "$CP" net set tnm6 static ipv6 static fe80::5/64 --dry-run >/tmp/m6 2>&1
     check "dry run: nothing changes" [ "$(nm6 tnm6 method)" = auto ]
@@ -87,7 +87,7 @@ apply6() { o=$1; shift; if [ $KV6 = 1 ]; then keep "$@" >"$o" 2>&1; else "$CP" n
 in6() { if [ $KV6 = 1 ]; then grep -qxF -- "$1" "$2"; else grep -qxF -e "  + $1" -e "    $1" "$3"; fi; }
 # all6 FILE OUT LINE...: every line, as in6
 all6() { f=$1 o=$2; shift 2; for l in "$@"; do in6 "$l" "$f" "$o" || return 1; done; }
-applied6() { if [ $KV6 = 1 ]; then grep -q kept "$1"; else grep -q 'dry run: nothing was changed' "$1"; fi; }
+applied6() { if [ $KV6 = 1 ]; then grep -q kept..the.automatic "$1"; else grep -q 'dry run: nothing was changed' "$1"; fi; }
 
 if command -v netplan >/dev/null && systemctl is-active -q systemd-networkd; then
     section "netplan $(dpkg-query -W -f '${Version}' netplan.io 2>/dev/null) in front of systemd-networkd"
@@ -110,7 +110,7 @@ if command -v netplan >/dev/null && systemctl is-active -q systemd-networkd; the
         live6 "the link has the address" has6 tnp6 2001:db8:1::2
     fi
     keep set tnp6 static ipv6 off >/tmp/p2 2>&1
-    check "off: kept" grep -q kept /tmp/p2
+    check "off: kept" grep -q kept..the.automatic /tmp/p2
     check "off: link-local: [], dhcp6 and accept-ra off, no IPv6 address" sh -c "grep -q 'link-local: \[\]' $Y && grep -q 'accept-ra: false' $Y && ! grep -q 2001 $Y"
     check "rendered: LinkLocalAddressing=no, IPv6AcceptRA=no" sh -c "grep -qx 'LinkLocalAddressing=no' $R && grep -qx 'IPv6AcceptRA=no' $R"
     check "one IPv4 default route" [ "$(grep -c 'to: "default"' $Y)" = 1 ]
@@ -120,11 +120,11 @@ if command -v netplan >/dev/null && systemctl is-active -q systemd-networkd; the
     check "auto, not kept: rolled back, exit 1" [ $rc = 1 ]
     check "the YAML is back" cmp -s $Y /tmp/p.before
     keep set tnp6 static ipv6 auto >/tmp/p4 2>&1
-    check "auto: kept" grep -q kept /tmp/p4
+    check "auto: kept" grep -q kept..the.automatic /tmp/p4
     check "auto: dhcp6 and accept-ra on, link-local back to the default" sh -c "grep -q 'dhcp6: true' $Y && grep -q 'accept-ra: true' $Y && ! grep -q link-local $Y"
     check "rendered: DHCP=ipv6, IPv6AcceptRA=yes, LinkLocalAddressing=ipv6" sh -c "grep -qx 'DHCP=ipv6' $R && grep -qx 'IPv6AcceptRA=yes' $R && grep -qx 'LinkLocalAddressing=ipv6' $R"
     keep set tnp6 static 10.10.1.5/24 >/tmp/p5 2>&1
-    check "IPv4 change: kept, dhcp6 stays on" sh -c "grep -q kept /tmp/p5 && grep -q 10.10.1.5/24 $Y && grep -q 'dhcp6: true' $Y"
+    check "IPv4 change: kept, dhcp6 stays on" sh -c "grep -q kept..the.automatic /tmp/p5 && grep -q 10.10.1.5/24 $Y && grep -q 'dhcp6: true' $Y"
     check "the file stays private (0600)" [ "$(stat -c %a $Y)" = 600 ]
     check "no keep timer is left" [ "$(timers)" = 0 ]
 fi
@@ -139,12 +139,12 @@ if systemctl is-active -q systemd-networkd 2>/dev/null; then
     networkctl reload; sleep 1
     since=$(date '+%Y-%m-%d %H:%M:%S')
     keep set tnd6 static 10.10.2.9/24 gw 10.10.2.1 >/tmp/d1 2>&1
-    check "IPv4 change: kept" grep -q kept /tmp/d1
+    check "IPv4 change: kept" grep -q kept..the.automatic /tmp/d1
     if [ $KV6 = 1 ]; then
         check "IPv4 change: the IPv6 address stays" sh -c "grep -qx 'Address=2001:db8:2::2/64' $F && grep -qx 'Address=10.10.2.9/24' $F"
     fi
     keep set tnd6 static ipv6 off >/tmp/d2 2>&1
-    check "off: kept" grep -q kept /tmp/d2
+    check "off: kept" grep -q kept..the.automatic /tmp/d2
     check "off: LinkLocalAddressing=no, IPv6AcceptRA=no, no IPv6 address" sh -c "grep -qx 'LinkLocalAddressing=no' $F && grep -qx 'IPv6AcceptRA=no' $F && ! grep -q 2001 $F"
     check "the file stays readable by all, writable by root (0644)" [ "$(stat -c %a $F)" = 644 ]
     live6 "the link has no IPv6 address" sh -c '! ip -6 -o address show dev tnd6 | grep -q inet6'
@@ -157,7 +157,7 @@ if systemctl is-active -q systemd-networkd 2>/dev/null; then
     check "auto, not kept: rolled back, exit 1" [ $rc = 1 ]
     check "the file is back" cmp -s $F /tmp/d.before
     keep set tnd6 static ipv6 auto >/tmp/d5 2>&1
-    check "auto: kept, IPv6AcceptRA=yes, link-local back" sh -c "grep -q kept /tmp/d5 && grep -qx 'IPv6AcceptRA=yes' $F && grep -qx 'LinkLocalAddressing=ipv6' $F"
+    check "auto: kept, IPv6AcceptRA=yes, link-local back" sh -c "grep -q kept..the.automatic /tmp/d5 && grep -qx 'IPv6AcceptRA=yes' $F && grep -qx 'LinkLocalAddressing=ipv6' $F"
     check "networkd took every key (no warnings in its journal)" sh -c "! journalctl -u systemd-networkd --since '$since' --no-pager | grep -E 'tnd6.network.*(Unknown|Failed to parse|Invalid)'"
     check "networkctl: the file in use, configured" sh -c "networkctl status tnd6 | grep -q 50-tnd6.network && networkctl list --no-legend | grep -q 'tnd6 .*configured'"
     check "no keep timer is left" [ "$(timers)" = 0 ]
@@ -180,7 +180,7 @@ if command -v ifquery >/dev/null; then
     if [ $KV6 = 1 ] || [ $two = 0 ]; then
         ifup tif6 >/dev/null 2>&1
         keep set tif6 static 10.10.4.20/24 >/tmp/f1 2>&1
-        check "IPv4 change: kept" grep -q kept /tmp/f1
+        check "IPv4 change: kept" grep -q kept..the.automatic /tmp/f1
     else
         # ifupdown2 can't give the link an IPv6 address here: the IPv4 change is a dry run
         "$CP" net set tif6 static 10.10.4.20/24 --dry-run >/tmp/f1 2>&1
@@ -202,7 +202,7 @@ if command -v ifquery >/dev/null; then
     [ $KV6 = 1 ] && check "ifquery reads it" sh -c "ifquery tif6 | grep -q 2001:db8:4::7"
     live6 "the link has the address" has6 tif6 2001:db8:4::7
     keep set tif6 static ipv6 off >/tmp/f3 2>&1
-    check "off: kept" grep -q kept /tmp/f3
+    check "off: kept" grep -q kept..the.automatic /tmp/f3
     check "off: the disable_ipv6 hook, no inet6 stanza" sh -c "grep -q 'pre-up test ! -e /proc/sys/net/ipv6/conf/\$IFACE/disable_ipv6 || echo 1 >' $F && ! grep -q inet6 $F"
     check "ifupdown's own check passes" sh -c "if [ $two = 1 ]; then ifup -a -s; else ifquery --list; fi"
     live6 "disable_ipv6 is 1" sh -c '[ "$(cat /proc/sys/net/ipv6/conf/tif6/disable_ipv6)" = 1 ]'
@@ -212,7 +212,7 @@ if command -v ifquery >/dev/null; then
     check "auto, not kept: rolled back, exit 1" [ $rc = 1 ]
     check "the file is back" cmp -s $F /tmp/f.before
     keep set tif6 static ipv6 auto >/tmp/f5 2>&1
-    check "auto: kept" grep -q kept /tmp/f5
+    check "auto: kept" grep -q kept..the.automatic /tmp/f5
     if [ $two = 1 ]; then
         check "auto: no IPv6 lines (ifupdown2 leaves SLAAC to the kernel), no hook" sh -c "! grep -q -e 2001 -e disable_ipv6 -e inet6 $F"
     else

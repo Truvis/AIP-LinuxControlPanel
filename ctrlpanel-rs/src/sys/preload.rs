@@ -359,8 +359,15 @@ fn scan_text(root: &Root, hits: &mut Vec<Hit>, path: &str, text: &str, system: b
     env_files
 }
 
+/// The largest file of a user's that is looked through; a start file has a few KB.
+const THEIRS_LARGEST: u64 = 4 << 20;
+
 /// `scan_text` on a file, if it can be read.
 fn scan_file(root: &Root, hits: &mut Vec<Hit>, path: &str, system: bool, note: &str) -> Vec<String> {
+    if let Some(m) = root.stat(path).filter(|m| !system && !m.is_dir && m.len > THEIRS_LARGEST) {
+        hits.push(Hit::new(Level::Review, "setting", path, format!("{} MB large, and not looked through", m.len >> 20), "Nobody's start file is this large: what it sets isn't known."));
+        return vec![];
+    }
     match root.read_string(path) {
         Some(text) => scan_text(root, hits, path, &text, system, note),
         None => vec![],
@@ -1049,6 +1056,17 @@ mod tests {
         let hits = settings(&root, None);
         assert!(t.elapsed().as_secs() < 30, "{:?}", t.elapsed());
         assert!(hits.len() == 1 && hits[0].level == Level::Alert && hits[0].note.starts_with("/tmp/evil.so is in a temporary directory. ") && hits[0].note.contains("and 149998 more") && hits[0].note.len() < 1000, "{}", crate::util::ellipsize(&hits[0].note, 300));
+        let _ = std::fs::remove_dir_all(&root.0);
+    }
+
+    /// A user's start file of any size (a hole costs nobody anything) isn't read into memory, and
+    /// is said not to be.
+    #[test]
+    fn a_huge_start_file_is_not_read() {
+        let root = tree("huge", &[("/home/u/.bashrc", "")]);
+        std::fs::File::options().write(true).open(root.p("/home/u/.bashrc")).unwrap().set_len(200 << 20).unwrap();
+        let hits = settings(&root, None);
+        assert!(hits.len() == 1 && hits[0].level == Level::Review && hits[0].what.starts_with("200 MB large"), "{hits:?}");
         let _ = std::fs::remove_dir_all(&root.0);
     }
 

@@ -123,7 +123,7 @@ impl View for Containers {
                 Ok((format!("{} ({})", i.name, i.engine), pairs.into_iter().map(|(k, v)| kvw(&k, v, w, FG)).collect()))
             }),
             KeyCode::Char('p') if i.engine == "docker" => {
-                let cur = if i.restart.is_empty() { "no".to_string() } else { i.restart.clone() };
+                let cur = i.restart.split(':').next().filter(|p| !p.is_empty()).unwrap_or("no").to_string();
                 self.target = Some(i);
                 Act::Form { title: " Restart policy ".into(), tag: "restart", fields: vec![Field::choice("Policy", &cur, &["no", "always", "unless-stopped", "on-failure"], "when Docker starts it again by itself (at boot too, for always and unless-stopped)")] }
             }

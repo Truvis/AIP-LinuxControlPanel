@@ -339,9 +339,13 @@ impl Answer {
     }
 }
 
-/// The cache directory: the panel's state directory as root, else the user's cache.
+/// The cache directory: the panel's state directory as root, else the user's cache. None in a dry
+/// run, which looks everything up afresh rather than make it.
 fn cache_dir() -> Option<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
+    if crate::util::dry_run() {
+        return None;
+    }
     let d = if crate::util::is_root() {
         return crate::sys::netmon::state_subdir("rdap", 0o700).ok();
     } else if let Some(x) = std::env::var_os("XDG_CACHE_HOME").filter(|x| x.as_encoded_bytes().starts_with(b"/")) {

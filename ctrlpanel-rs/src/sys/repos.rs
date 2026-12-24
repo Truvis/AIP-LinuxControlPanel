@@ -341,13 +341,18 @@ pub fn pacman_ignore(text: &str, pkg: &str, hold: bool) -> Result<String, String
 
 /// Packages held at their version now.
 pub fn holds(fam: Family) -> Vec<String> {
+    holds_read(fam).unwrap_or_default()
+}
+
+/// [`holds`], or None where the list can't be had (no versionlock plugin, say).
+fn holds_read(fam: Family) -> Option<Vec<String>> {
     let o = match fam {
         Family::Debian => crate::util::run(&["apt-mark", "showhold"]),
         Family::Rhel => crate::util::run(&["dnf", "-q", "versionlock", "list"]),
         Family::Arch => crate::util::run(&["pacman-conf", "IgnorePkg"]),
-        _ => return Vec::new(),
+        _ => return None,
     };
-    parse_holds(fam, &o.out)
+    o.ok().then(|| parse_holds(fam, &o.out))
 }
 
 /// The held package names: one per line from apt-mark; dnf 4's versionlock prints
@@ -372,10 +377,32 @@ pub fn parse_holds(fam: Family, out: &str) -> Vec<String> {
     }
 }
 
-/// The plan that holds `pkg` at its version, or lets it be updated again.
+/// The plan that holds `pkg` at its version, or lets it be updated again. Refused where it is so
+/// already: nothing would change, but the rollback would do the opposite.
 pub fn hold_plan(fam: Family, pkg: &str, hold: bool) -> Result<Plan, String> {
+    if hold && crate::sys::manage::valid_package(pkg) {
+        crate::sys::manage::not_installed(&crate::security::Ctx::system(fam), pkg)?;
+    }
+    if fam == Family::Rhel && !crate::util::run(&["dnf", "versionlock", "--help"]).ok() {
+        return Err("holding a package needs dnf's versionlock plugin: dnf install 'dnf-command(versionlock)' (or Packages › Recommended)".into());
+    }
+    hold_plan_of(fam, pkg, hold, holds_read(fam).as_deref())
+}
+
+/// [`hold_plan`] where these packages are held now (None: not known).
+fn hold_plan_of(fam: Family, pkg: &str, hold: bool, held: Option<&[String]>) -> Result<Plan, String> {
     if !crate::sys::manage::valid_package(pkg) {
         return Err(format!("{pkg:?} isn't a package name"));
+    }
+    if let Some(held) = held.filter(|_| fam != Family::Arch) {
+        let is = |p: &str| held.iter().any(|h| h == p);
+        if hold && is(pkg) {
+            return Err(format!("{pkg} is held already"));
+        }
+        // apt-mark lists libc6:amd64 as libc6 where that is the machine's own architecture
+        if !hold && !is(pkg) && !is(pkg.split(':').next().unwrap_or(pkg)) {
+            return Err(format!("{pkg} isn't held"));
+        }
     }
     let (a, b): (Vec<&str>, Vec<&str>) = match (fam, hold) {
         (Family::Debian, true) => (vec!["apt-mark", "hold", pkg], vec!["apt-mark", "unhold", pkg]),
@@ -395,11 +422,11 @@ pub fn hold_plan(fam: Family, pkg: &str, hold: bool) -> Result<Plan, String> {
         _ => return Err("holding packages isn't supported here".into()),
     };
     let mut p = Plan::new(format!("{} {pkg}", if hold { "Hold" } else { "Release the hold on" }), "packages").step(Step::run_undo(&a, &b));
+    if held.is_none() {
+        p.notes.push(format!("which packages are held can't be read here, so whether {pkg} is already {} isn't known", if hold { "one of them" } else { "free" }));
+    }
     if hold {
         p.notes.push(format!("{pkg} stays at its version through upgrades, security fixes included, until the hold is released"));
-    }
-    if fam == Family::Rhel && !crate::util::run(&["dnf", "versionlock", "--help"]).ok() {
-        p.notes.push("needs the versionlock plugin: dnf install 'dnf-command(versionlock)'".into());
     }
     Ok(p)
 }
@@ -417,6 +444,24 @@ mod tests {
         let dnf5 = "# Added by 'versionlock add' command on 2026-12-09 04:20:45\nPackage name: bash\nevr = 5.2.32-1.fc41\n\n# Added by 'versionlock add' command on 2026-12-09 04:21:00\nPackage name: python3-libs\nevr = 3.13.0-1.fc41\n";
         assert_eq!(parse_holds(Family::Rhel, dnf5), ["bash", "python3-libs"]);
         assert_eq!(parse_holds(Family::Debian, "vim\nopenssl\n"), ["vim", "openssl"]);
+    }
+
+    /// Holding what is held already changed nothing, but its rollback released the hold; and a release of
+    /// what wasn't held ended in a hold, with no more security updates.
+    #[test]
+    fn a_hold_that_is_there_already() {
+        assert!(hold_plan_of(Family::Debian, "openssl:amd64", false, Some(&["openssl".to_string()])).is_ok());
+        let list = ["openssl".to_string()];
+        let held = Some(&list[..]);
+        for fam in [Family::Debian, Family::Rhel] {
+            assert!(hold_plan_of(fam, "openssl", true, held).unwrap_err().contains("held already"));
+            assert!(hold_plan_of(fam, "bash", false, held).unwrap_err().contains("isn't held"));
+            assert!(hold_plan_of(fam, "bash", true, held).is_ok() && hold_plan_of(fam, "openssl", false, held).is_ok());
+            // the list couldn't be read: nothing is refused on a guess
+            let p = hold_plan_of(fam, "bash", false, None).unwrap();
+            assert!(p.notes.iter().any(|n| n.contains("can't be read here")), "{:?}", p.notes);
+            assert!(!hold_plan_of(fam, "bash", true, held).unwrap().notes.iter().any(|n| n.contains("can't be read")));
+        }
     }
 
     /// Each format read, on and off.

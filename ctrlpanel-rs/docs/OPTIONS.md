@@ -35,7 +35,7 @@ clean-up tasks work without it.
 
 | Command | What it does | Options | Root |
 |---|---|---|---|
-| `audit` | Run the 146 hardening checks; exit 2 if any fails | `--json`, `--fail-only` | no (checks that read root-only files report ERROR) |
+| `audit` | Run the 191 hardening checks; exit 2 if any fails | `--json`, `--fail-only` | no (checks that read root-only files report ERROR) |
 | `fix ID...` | Preview, confirm, apply the fixes for the given checks | `--yes`, `--dry-run` | yes, previews too |
 | `fix --failed` | The same for every failing check that is safe to fix in bulk; one that can't be fixed on this system (no separate /home, a PAM stack to edit by hand) is left out and named in the preview instead of stopping the rest | `--yes`, `--dry-run` | yes |
 | `checks` | Every check with its risk and references | `--markdown` | no |
@@ -54,8 +54,8 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 
 | Command | What it does | Options | Root |
 |---|---|---|---|
-| `profile list` | The profiles saved in `/etc/ctrlpanel/system-profiles` | | no |
-| `profile show FILE` | What a profile holds (its JSON) | | no |
+| `profile list` | The profiles saved in `/etc/ctrlpanel/system-profiles` (a directory only root can read) | | yes |
+| `profile show FILE` | What a profile holds (its JSON) | | for those saved |
 | `profile export NAME [AREA...]` | Save areas of this machine's configuration (tuning, checks, modules, holds, limits, firewall; all by default) as `/etc/ctrlpanel/system-profiles/NAME.json`; also Settings > System profile | `--yes`, `--dry-run` | yes |
 | `profile load FILE [firewall]` | Bring this machine to the profile as one change (tuning set, failing checks fixed, modules blocked, holds, limits); `firewall` loads its firewall rules as a change that waits to be kept | `--yes`, `--dry-run` | yes |
 
@@ -113,7 +113,7 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 | `mac lsm set ORDER`, `mac lsm reset` | Set or remove the `lsm=` kernel parameter | `--yes`, `--dry-run` | yes |
 | `swap add PATH SIZE` | A swap file, on now and in `/etc/fstab` | `--yes`, `--dry-run` | yes |
 | `disk` | Disks: tables, partitions, free space, what is in use and why | `--json` | no (root reads more) |
-| `disk table DISK gpt\|dos` | A new, empty partition table; the rollback writes the old one back (a blank disk's wipes it); asks for the disk's name | `--yes`, `--dry-run` | yes |
+| `disk table DISK gpt\|dos` | A new, empty partition table; the rollback writes the old one back (or wipes the new one, where there was none); refused while the disk itself holds a file system, LUKS, LVM, RAID or swap, with the command that clears it; asks for the disk's name | `--yes`, `--dry-run` | yes |
 | `disk part DISK SIZE\|all [linux\|swap\|efi]` | A partition in the first free stretch that holds SIZE (all: the largest); refused on the system's disk and past four on dos | `--yes`, `--dry-run` | yes |
 | `disk format PART ext4\|xfs\|btrfs\|vfat\|swap [LABEL]` | A file system on a partition nothing uses: one-way; asks for the partition's name | `--yes`, `--dry-run` | yes |
 | `disk delete PART` | Delete a partition nothing uses; the rollback writes the old table back; asks for its name | `--yes`, `--dry-run` | yes |
@@ -134,7 +134,7 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 | `system hostname NAME` | Set the host name (`hostnamectl`); the rollback sets the old one | `--yes`, `--dry-run` | yes |
 | `system timezone ZONE` | Set the time zone, one `timedatectl list-timezones` lists | `--yes`, `--dry-run` | yes |
 | `system ntp on\|off` | Network time synchronization on or off | `--yes`, `--dry-run` | yes |
-| `system locale LANG`, `system keymap MAP` | The system language (if generated here) and the console keyboard layout (`localectl`) | `--yes`, `--dry-run` | yes |
+| `system locale LANG`, `system keymap MAP` | The system language (if generated here) and the console keyboard layout (`localectl`; on Debian and Ubuntu `/etc/default/keyboard`) | `--yes`, `--dry-run` | yes |
 | `system restart-services` | Restart the services that still run files a package update replaced (`systemctl try-restart`) | `--yes`, `--dry-run` | yes |
 | `proc PID [--json]` | A process's nice value, policy and realtime priority, I/O class and level, CPUs, OOM adjustment and open-files limit | `--json` | no |
 | `proc signal PID SIGNAL` | Send a signal (TERM, KILL, HUP, STOP, CONT, a name or a number); the PID is checked to still name the same process; not PID 1 or ctrlpanel | `--yes`, `--dry-run` | for another user's process |
@@ -188,7 +188,7 @@ guest ids like `pve-lxc:101` or `docker:web`; both are printed by the listing co
 | `apps edit APP FILE` | Edit a configuration file (or a new one in the app's directories) in `$SUDO_EDITOR`/`$VISUAL`/`$EDITOR` as the sudo user on a private copy, then preview, write, check, reload; any failure undoes it; sshd changes need confirmation within 180 s | `--yes`, `--dry-run` | yes |
 | `apps reload APP` | Check, then reload (or restart) the running units | `--yes`, `--dry-run` | yes |
 | `apps stats APP [SECONDS]` | What the app is doing, from its own interfaces (stub_status and access logs, mod_status, the HAProxy socket, GLOBAL STATUS, pg_stat views, Redis INFO, Memcached stats, postqueue, doveadm, unbound-control, rndc, fail2ban-client, Squid's cache manager, PHP-FPM's status page over FastCGI, exim -bp, varnishstat and varnishadm, smbstatus, lpstat, rabbitmqctl; a Prometheus /metrics page for other apps) read twice SECONDS apart (default 2) for rates; CPU, memory, disk I/O, connections; findings against its limits with whose threshold each is; its sessions, servers, queue or top paths. Exit 2 on a critical finding | `--json` | no |
-| `apps act APP ACTION [ROW]` | An action on a row of `apps stats`: kill-query, kill (MariaDB); cancel, terminate (PostgreSQL); drain, maint, ready (HAProxy); flush, deliver, hold, release, delete (Postfix; ALL refused); flush-cache (Unbound, BIND); unban (fail2ban); kick (Dovecot); flush, deliver, freeze, thaw, delete (Exim); sick, auto, flush-cache (Varnish); kick, close-share (Samba); cancel, hold, release, stop, start (CUPS); purge (RabbitMQ) | `--yes`, `--dry-run` | yes |
+| `apps act APP ACTION [ROW]` | An action on a row of `apps stats`: kill-query, kill (MariaDB); cancel, terminate (PostgreSQL); drain, maint, ready (HAProxy); flush, deliver, hold, release, delete (Postfix; ALL refused); flush-cache, reload (Unbound, BIND); unban (fail2ban); kick (Dovecot); flush, deliver, freeze, thaw, delete (Exim); sick, auto, flush-cache (Varnish); kick, close-share (Samba); cancel, hold, release, stop, start (CUPS); purge (RabbitMQ) | `--yes`, `--dry-run` | yes |
 | `apps setup APP status-page\|control` | Turn on what `apps stats` offers: nginx's or Apache's status page (local only), Unbound's control socket, PHP-FPM's status page (pm.status_path, answered only on the pool's socket); checked, reloaded, undone if either fails | `--yes`, `--dry-run` | yes |
 
 ### Network interfaces
@@ -373,13 +373,13 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `autostart me on\|off` | For your own account: `off` creates ~/.config/ctrlpanel/no-autostart, `on` removes it | | no |
 | `autostart allowed [USER]` | Exit 0 if the panel opens for USER (default: you); what the hook asks | | no |
 | `temps` | Every temperature sensor: hwmon and thermal zones, batteries, NVIDIA GPUs (nvidia-smi), the BMC (ipmitool, as root) and, as root with smartctl, the drives with no hwmon sensor. Its level (good, warm, hot, critical) and each limit with where it comes from: the driver's own (coretemp Tcontrol and TjMax, NVMe over-temperature threshold and CCTEMP, a drive's SCT limits, thermal trip points, a battery's charging limit, a GPU's slowdown and shutdown temperatures, the BMC's upper thresholds), or `~` for ctrlpanel's rule of thumb where the hardware gives none; then what would read more (drivetemp, the motherboard's sensor chip) | `--json` | no |
-| `smart [DRIVE]` | SMART health of every drive (as root, smartmontools 7.0+): the drive's verdict, temperature, power-on time, bad sectors, wear, last self-test, worst first; with a DRIVE (sda, nvme0) everything about it: every attribute, the NVMe health log, the self-test log, what each finding means. A spun-down drive isn't woken without `--wake`. Exit 2 when a drive is failing | `--wake`, `--json` | no |
+| `smart [DRIVE]` | SMART health of every drive (as root, smartmontools 7.0+): the drive's verdict, temperature, power-on time, bad sectors, wear, last self-test, worst first; with a DRIVE (sda, nvme0) everything about it: every attribute, the NVMe health log, the self-test log, what each finding means. A spun-down drive isn't woken without `--wake`. Exit 2 when a drive is failing | `--wake`, `--json` | yes |
 | `smart test DRIVE short\|long` | Start a self-test; the drive runs it on its own (a rollback aborts it) | `--yes`, `--dry-run` | yes |
 | `smart abort DRIVE` | Stop the self-test running on a drive | `--yes`, `--dry-run` | yes |
 | `smart on DRIVE` | Turn SMART on, with attribute autosave (ATA and SCSI) | `--yes`, `--dry-run` | yes |
 | `troubleshoot [SECONDS]` | What is wrong right now, worst first (errors, then saturation, then utilization), each with why and where to look next, and the USE grid, from a SECONDS-long sample (default 3); exits 2 on a critical finding | `--json` | to read every process and the kernel log |
 | `troubleshoot history [DAY]` | Performance history from sysstat (sar): a day's samples (CPU, I/O wait, memory in use, swapping, load, blocked tasks, the busiest disk, the network) with peaks and restarts. DAY: the newest (default), `today`, `yesterday`, `-N` days back or `YYYY-MM-DD`; `--json` gives the status and the day | `--json` | no |
-| `troubleshoot history days` | The days recorded, with their files and sizes | | no |
+| `troubleshoot history days` | The days recorded, with their files and sizes | `--json` | no |
 | `troubleshoot history on\|off` | Start or stop recording (sysstat's timers; ENABLED in /etc/default/sysstat on Debian and Ubuntu); off keeps the days | `--yes`, `--dry-run` | yes |
 | `troubleshoot history every MIN` | A sample every MIN minutes (1, 2, 5, 10, 15, 20, 30 or 60): a drop-in for sysstat-collect.timer, removed again at 10 | `--yes`, `--dry-run` | yes |
 | `troubleshoot history keep DAYS` | Keep DAYS days (HISTORY in sysstat's configuration file) | `--yes`, `--dry-run` | yes |
@@ -432,8 +432,10 @@ root or systemd).
 | `--version` | `-V` | | the version |
 | `--` | | | end of options: `ctrlpanel startup disable -- -.mount` |
 
-Options can go anywhere on the line. Arguments with control characters are refused, and an
-unknown option or command exits 1 with a pointer to `--help`.
+Options can go anywhere on the line. A negative number is an argument, not an option (`proc set PID
+nice -5`, `troubleshoot history -1`). Arguments with control characters are refused, and an unknown
+option or command, or an option the command doesn't have (`checks --json`), exits 1 with a pointer to
+`--help`.
 
 ## The panel
 
@@ -443,7 +445,7 @@ unknown option or command exits 1 with a pointer to `--help`.
 |---|---|---|---|
 | `1` | Dashboard | | `h` host name, `t` time zone, `n` NTP on/off, `l` language and keyboard layout, `d` (or a click on the Disk I/O panel) which processes use the disks, `s` time synchronization (sources and offset), `c` every temperature with its limits, `b` reboot or power off (now or scheduled), `r` restart what needs it; a click on Failed units, Hardening, Updates or SSH failures, or on a recent change, opens that section |
 | `2` | Processes | List, Tree, Disk I/O | Enter (or a double click) the process popup, the same window wherever a process is opened (here, Network › Traffic and Processes, an app's Processes): its signs with their techniques, network use, the chain of parents, storage I/O, internals, scheduling and limits, the raw /proc files; its buttons, also keys on any process row: `E` export everything to a Markdown file in the reports folder (see `report process`), `p` priority, CPUs and limits, `x` TERM, `K` KILL, `H` HUP, `z`/`c` freeze and resume, `s` any signal; `f` suspicious only; Tree: `space` fold, `[`/`]` fold or unfold all, `t` kernel threads; Disk I/O: processes reading or writing storage now with their rates (from /proc/PID/io), `a` totals since each started |
-| `3` | Services | Services, Timers, Sockets | `s` start, `x` stop, `r` restart, `e` enable, `d` disable, `l` the unit's newest journal entries, `u` edit the unit file, `o` an override drop-in, `L` resource limits (memory, CPU quota, tasks, nice, open files, as a drop-in), `f` failed only, Enter details |
+| `3` | Services | Services, Timers, Sockets | `s` start, `x` stop, `r` restart, `e` enable, `d` disable, `l` the unit's newest journal entries, `u` edit the unit file, `o` an override drop-in, `L` a service's resource limits (memory, CPU quota, tasks, nice, open files, as a drop-in), `f` failed only (Services, Sockets), Enter details |
 | `4` | Startup | At boot, Apps & scripts, Scheduled, VMs & containers, Boot | see below |
 | `5` | Logs | Overview, Files, Rules, Sources, Journal, Crashes, Forwarding | Enter details; Journal: `f` filters, `e` errors this boot, `p` errors in the previous boot, `K` kernel, `a` everything, `r` ask again; Crashes: Enter runs `coredumpctl info`; Forwarding: `a` send a copy of every message to a collector with rsyslog (TCP, TLS or UDP), `u` upload the journal (systemd-journal-upload), `x` remove a forward the panel set up, `e` edit its file, `t` log a test message to look for on the collector; Overview: `j`, `s`, `a`, `r` edit journald.conf, the syslog configuration, auditd.conf, logrotate.conf; Files and Rules: `e` edits the file behind the row (each edit is checked with the program's own checker, then the program reloads) |
 | `6` | Network | Interfaces, Listening, Connections, Routes & DNS, Firewall, Rules, Traffic, Tools, Processes, Forwarding, Diagnose, Speed test, Path, Compare, LAN test, Live rates, TCP health, History, Usage, Alerts, Egress, Capture | see below |
@@ -548,9 +550,9 @@ Storage:
 
 | Dialog | Keys |
 |---|---|
-| Preview of a change | Enter or `y` (or the Apply button) apply, Esc, `n` or `q` (or Cancel) cancel, arrows scroll |
-| Roll back | Enter or `y` (or the Roll back button) roll back, Esc, `n` or `q` cancel |
-| Form (interface settings, new user, fstab entry, firewall rule) | Tab, Shift-Tab, ↑ ↓ (or a click) move between fields; options (◉ ○) and checkboxes change with ← →, space or a click; fields that don't apply are hidden and sent empty; Ctrl-U clears a text field; Enter (or Preview) previews the change; F2 (or Edit file, where a file is behind the form) opens the file instead; Esc cancels; a value that doesn't check out keeps the form open with the reason |
+| Preview of a change | Enter or `y` (or the Apply button) apply, Esc, `n` or `q` (or Cancel) cancel, arrows, PgUp, PgDn, Home, End, the wheel and the scrollbar scroll |
+| Roll back | Enter or `y` (or the Roll back button) roll back, Esc, `n` or `q` cancel, scrolled as a preview |
+| Form (interface settings, new user, fstab entry, firewall rule) | Tab, Shift-Tab, ↑ ↓ (or a click) move between fields; options (◉ ○) and checkboxes change with ← →, space or a click; fields that don't apply are hidden and sent empty; one longer than the screen follows the field being edited, and PgUp, PgDn, the wheel and the scrollbar scroll it; Ctrl-U clears a text field; Enter (or Preview) previews the change; F2 (or Edit file, where a file is behind the form) opens the file instead; Esc cancels; a value that doesn't check out keeps the form open with the reason |
 | Keep this change? (firewall, SSH server, networking) | `k` or `y` keep, `r`, `n` or Esc roll back now; after 180 seconds a timer rolls it back |
 | Details, help | Esc, Enter or `q` close; so does a click beside them |
 | About | Enter, Esc, space, `q` or `A` close |
@@ -585,12 +587,15 @@ The commands ctrlpanel runs get `LC_ALL=C.UTF-8`, `SYSTEMD_COLORS=0`, `PAGER=cat
 | `/var/lib/ctrlpanel/changes/ID/N.orig` | the original of each file the change replaced (can hold secrets) |
 | `/var/lib/ctrlpanel/changes.log` | one JSON line per applied, kept, failed or rolled back change |
 | `/var/lib/ctrlpanel/lock` | held while a change is applied or rolled back; a second ctrlpanel waits 15 seconds, then refuses |
-| `ctrlpanel-fw-revert-*`, `ctrlpanel-startup-revert-*` | transient systemd timers that undo a firewall change or a stopped SSH server or network service unless it is kept |
+| `ctrlpanel-fw-revert-*`, `ctrlpanel-startup-revert-*`, `ctrlpanel-keep-*` | transient systemd timers that undo a firewall change, a stopped SSH server or network service, or a change to an interface, to NAT or to sshd's or PAM's configuration, unless it is kept |
 | `/var/lib/ctrlpanel-net/` | the network monitor's samples (a file per day), its alert log and egress profile; `geoip/` the GeoIP databases `net geoip update` downloads; `rdap/` WHOIS answers kept for a while; `captures/` what the Capture tab saves (0700) |
 | `/etc/ctrlpanel/net-alerts.conf` | the network monitor's alert rules and settings (days kept, the textfile directory) |
 | `/etc/systemd/system/ctrlpanel-netmon.timer`, `.service` | `net monitor on`: one sample a minute (`/etc/cron.d/ctrlpanel-netmon` where there is no systemd) |
 | `/etc/systemd/system/ctrlpanel-metrics.socket`, `ctrlpanel-metrics@.service` | `net monitor prometheus on`: a socket that answers each scrape |
+| `~/.config/ctrlpanel/config` | the panel's own settings (theme, animations, the section to open at), written by Settings |
+| `~/.config/ctrlpanel/netdiag-history.jsonl` | the results of the network tests (`net history`), the newest 500, mode 0600 |
 | `/etc/ctrlpanel/autostart.conf` | `autostart on`: who gets the panel on an SSH login. The hooks that read it: `/etc/profile.d/zz-ctrlpanel-autostart.sh`, `/etc/fish/conf.d/zz-ctrlpanel-autostart.fish` and a marked block in `/etc/zsh/zprofile` on Debian and Ubuntu |
+| `~/.config/ctrlpanel/no-autostart` | `autostart me off`: the panel doesn't open for this person |
 | `/etc/ctrlpanel/profiles/`, `/etc/ctrlpanel/system-profiles/` | saved tuning and system profiles |
 
 Removing ctrlpanel stops and disables the monitor's timer and the metrics socket, and deletes the

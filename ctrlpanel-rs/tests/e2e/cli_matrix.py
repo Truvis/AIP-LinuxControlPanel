@@ -45,6 +45,8 @@ LONG = "a" * 5000
 RO, DRY, BAD, CANCEL, NOTTY = "read-only", "dry-run", "refused", "unconfirmed", "no-tty"
 # read-only, but may have nothing to answer about (no such app on this system): 1 with a reason
 MAYBE = "read-or-why"
+# a --dry-run (added to it) on a name that isn't here: refused, with a reason
+GONE = "not-here"
 CASES = [
     # stdin is /dev/null and stdout a pipe: the panel must refuse to start
     (NOTTY, []),
@@ -82,6 +84,31 @@ CASES = [
     (RO, ["startup"]), (RO, ["startup", "--all"]), (RO, ["startup", "--json"]), (RO, ["startup", "--all", "--json"]),
     (RO, ["startup", "list"]), (RO, ["startup", "boot"]), (RO, ["startup", "boot", "--json"]), (RO, ["startup", "target"]),
     (RO, ["startup", "entries"]), (RO, ["startup", "entries", "--json"]), (RO, ["startup", "guests"]), (RO, ["startup", "guests", "--json"]),
+    # an option the command doesn't have is refused, not left out: text with exit 0 reads as the
+    # answer to a script that asked for JSON, and `fix ID --failed` would have fixed everything
+    (BAD, ["checks", "--json"]), (BAD, ["report", "summary", "--json"]), (BAD, ["profile", "list", "--json"]), (BAD, ["startup", "target", "--json"]), (BAD, ["fw", "preset", "--json"]),
+    (BAD, ["user", "add", "cpmatrix", "--json", "--yes"]), (BAD, ["fix", "ssh-x11", "--failed", "--yes"]), (BAD, ["service", "start", "cron", "--now", "--yes"]), (BAD, ["--json"]),
+    # a negative number is an argument: a day back, a nice value
+    (MAYBE, ["troubleshoot", "history", "-1"]), (DRY, ["proc", "set", "1", "nice", "-5", "--dry-run"]), (BAD, ["startup", "timeout", "-5", "--yes"]),
+    # a name that isn't here (a misspelt unit, account, package, jail, module, interface) is refused
+    # before anything is previewed: limits for no unit were "applied", and so was a panel for no one
+    (GONE, ["service", "limits", "cpmatrix", "memory", "512M"]), (GONE, ["service", "start", "cpmatrix"]), (GONE, ["service", "stop", "cpmatrix"]), (GONE, ["service", "restart", "cpmatrix"]),
+    (GONE, ["startup", "enable", "cpmatrix.service"]), (GONE, ["startup", "disable", "cpmatrix.service"]), (GONE, ["startup", "mask", "cpmatrix.service"]), (GONE, ["startup", "off", "cpmatrix"]),
+    (GONE, ["user", "del", "cpmatrix"]), (GONE, ["user", "groups", "cpmatrix", "none"]), (GONE, ["user", "groups", "nobody", "cpmatrix"]), (GONE, ["user", "shell", "cpmatrix", "/bin/sh"]),
+    (GONE, ["user", "lock", "cpmatrix"]), (GONE, ["user", "unlock", "cpmatrix"]), (GONE, ["user", "reset", "cpmatrix"]), (GONE, ["group", "del", "cpmatrix"]),
+    (GONE, ["sshkey", "cpmatrix"]), (GONE, ["sshkey", "pairs", "cpmatrix"]), (GONE, ["sshkey", "new", "cpmatrix"]), (GONE, ["sshkey", "fix", "cpmatrix"]),
+    (GONE, ["autostart", "on", "cpmatrix"]), (GONE, ["autostart", "on", "@cpmatrix"]), (GONE, ["shares", "smb", "add", "cpmatrix", "/srv", "ro", "cpmatrix"]), (GONE, ["shares", "smb", "password", "cpmatrix"]),
+    (GONE, ["shares", "nfs", "remove", "/cpmatrix"]), (GONE, ["shares", "smb", "remove", "cpmatrix"]), (GONE, ["shares", "unmount", "/cpmatrix"]), (GONE, ["fstab", "remove", "/cpmatrix"]),
+    (GONE, ["mac", "bool", "cpmatrix", "on"]), (GONE, ["mac", "profile", "cpmatrix", "complain"]), (GONE, ["fw", "unban", "cpmatrix", "192.0.2.1"]), (GONE, ["fw", "rules", "cpmatrix"]),
+    (GONE, ["controls", "fail2ban", "on", "cpmatrix"]), (GONE, ["controls", "fail2ban", "unban", "cpmatrix", "192.0.2.1"]), (GONE, ["controls", "auditd", "remove", "cpmatrix.rules"]),
+    (GONE, ["pkg", "remove", "cpmatrix"]), (GONE, ["pkg", "hold", "cpmatrix"]), (GONE, ["pkg", "unhold", "cpmatrix"]), (GONE, ["pkg", "repo", "on", "cpmatrix"]),
+    (GONE, ["modules", "load", "cpmatrix"]), (GONE, ["modules", "unload", "cpmatrix"]), (GONE, ["modules", "add", "cpmatrix"]), (GONE, ["modules", "tree", "cpmatrix"]),
+    (GONE, ["net", "show", "cpmatrix"]), (GONE, ["net", "set", "cpmatrix", "dhcp"]), (GONE, ["net", "up", "cpmatrix"]), (GONE, ["net", "remove", "cpmatrix"]),
+    (GONE, ["net", "diagnose", "cpmatrix"]), (GONE, ["net", "speed", "cpmatrix"]), (GONE, ["net", "path", "127.0.0.1", "cpmatrix"]), (GONE, ["net", "lan", "127.0.0.1", "cpmatrix"]),
+    (GONE, ["net", "lan", "serve", "cpmatrix"]), (GONE, ["net", "compare", "cpmatrix"]), (GONE, ["net", "usage", "cpmatrix"]), (GONE, ["net", "capture", "cpmatrix", "seconds", "1"]),
+    (GONE, ["backups", "run", "cpmatrix"]), (GONE, ["raid", "check", "cpmatrix"]), (GONE, ["apps", "reload", "cpmatrix"]), (GONE, ["container", "start", "cpmatrix"]),
+    (GONE, ["netdisk", "nbd", "disconnect", "cpmatrix"]), (GONE, ["ldap", "leave", "cpmatrix"]), (GONE, ["tune", "profile", "cpmatrix"]), (GONE, ["tune", "set", "io_scheduler:cpmatrix", "none"]),
+    (GONE, ["proc", "signal", "2147483647", "TERM"]), (GONE, ["rollback", "cpmatrix"]), (GONE, ["cleanup", "run", "cpmatrix"]),
     # after --, --version is an argument (so an unknown command), not the option
     (BAD, ["--", "--version"]),
     # every kind of change, previewed only (-n is --dry-run)
@@ -189,12 +216,12 @@ CASES = [
     (RO, ["modules", "idle"]), (RO, ["modules", "idle", "--all", "--json"]), (RO, ["fw", "bans"]), (RO, ["fw", "bans", "--json"]),
     (MAYBE, ["tune", "buffers", "10000", "50", "--dry-run"]), (MAYBE, ["tune", "profile", "throughput-performance", "--dry-run"]),
     (DRY, ["user", "lock", "nobody", "--dry-run"]), (DRY, ["user", "unlock", "nobody", "--dry-run"]), (DRY, ["fw", "unban", "sshd", "203.0.113.9", "--dry-run"]),
-    (DRY, ["service", "limits", "cpmatrix", "memory", "512M", "cpu", "50%", "--dry-run"]),
+    (DRY, ["service", "limits", "systemd-journald", "memory", "512M", "cpu", "50%", "--dry-run"]),
     # a setting that doesn't exist, a subcommand that doesn't, a zero-speed link, a size that isn't
     # one, an odd number of limit words, root's password, an account that doesn't exist, an option
     # as a package, shell syntax in a jail
     (BAD, ["tune", "set", "no.such.setting", "1", "--yes"]), (BAD, ["tune", "frob"]), (BAD, ["tune", "buffers", "0", "10", "--yes"]), (BAD, ["tune", "profile", "no-such-profile", "--yes"]),
-    (BAD, ["service", "limits", "cpmatrix", "memory", "lots", "--yes"]), (BAD, ["service", "limits", "cpmatrix", "memory", "--yes"]), (BAD, ["service", "frob"]),
+    (BAD, ["service", "limits", "systemd-journald", "memory", "lots", "--yes"]), (BAD, ["service", "limits", "systemd-journald", "memory", "--yes"]), (BAD, ["service", "frob"]),
     (BAD, ["user", "lock", "root", "--yes"]), (BAD, ["user", "lock", "no-such-user", "--yes"]), (BAD, ["pkg", "hold", "-rf", "--yes"]), (BAD, ["fw", "unban", "x;reboot", "1.2.3.4", "--yes"]),
     # SSH keys, trust, access control, storage, containers and power
     (MAYBE, ["sshkey", "root"]), (MAYBE, ["sshkey", "root", "--json"]), (RO, ["mac"]), (RO, ["mac", "--json"]), (RO, ["container"]), (RO, ["container", "--json"]),
@@ -228,7 +255,8 @@ def run(args, timeout=180):
             argv[1:1] = ["-S", uid, "-G", uid]
             argv += [binary] + args
         else:
-            argv += ["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups", binary] + args
+            # with a home to write to, as a person has: without one dnf5 answers nothing
+            argv += ["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups", "env", "HOME=/tmp", binary] + args
     else:
         argv += [binary] + args
     try:
@@ -276,7 +304,7 @@ before = history_count()
 for kind, args in CASES:
     # the arguments as printed: long ones cut to 12 characters, a newline shown as \n
     shown = " ".join(a if len(a) < 40 else a[:12] + "…" for a in args).replace("\n", "\\n") or "(no arguments)"
-    code, out, err = run(args)
+    code, out, err = run(args + ["--dry-run"] if kind == GONE else args)
     both = out + err
     if code is None:
         bad(f"{kind:12} {shown}: hung (killed after 180 s)")
@@ -319,7 +347,7 @@ for kind, args in CASES:
     elif kind == DRY:
         # a preview, or 1 with a reason (it doesn't apply here, or needs root)
         good = code in (0, 1) and (code == 0 or bool(err.strip()))
-    elif kind == BAD:
+    elif kind in (BAD, GONE):
         # refused: exit 1, with something said
         good = code == 1 and bool(both.strip())
     else:  # CANCEL: stdin is empty, so the prompt reads end-of-file, which must mean no

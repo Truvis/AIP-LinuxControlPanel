@@ -146,6 +146,9 @@ impl Cap {
         if promisc && iface.is_none() {
             return Err("promiscuous mode needs one interface".into());
         }
+        if save && crate::util::dry_run() {
+            return Err("a dry run saves no file: untick the file to capture without one".into());
+        }
         let write = if save { Some(capture_file(iface.as_deref().unwrap_or("any"))?) } else { None };
         let setup = nc::Setup { iface: iface.clone(), filter: filter_parsed, seconds, count: 0, snap: 65_535, promisc, write: write.clone(), size: 100 << 20 };
         let src = format!("{}{}{}", iface.as_deref().unwrap_or("every interface"), if filter.trim().is_empty() { String::new() } else { format!(", {}", filter.trim()) }, if seconds > 0 { format!(", {seconds} s") } else { String::new() });

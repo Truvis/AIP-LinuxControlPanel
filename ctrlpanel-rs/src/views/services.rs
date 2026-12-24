@@ -253,21 +253,22 @@ impl View for Services {
         }
     }
 
-    /// v switches sub-view, f toggles failed-only, s/x/r start, stop and restart (not for timers),
-    /// e/d enable and disable, l jumps to the logs, Enter shows details.
+    /// v switches sub-view, f toggles failed-only (not for timers, which show no state), s/x/r start, stop
+    /// and restart, e/d enable and disable, L sets a service's resource limits, l jumps to the logs, Enter
+    /// shows details.
     fn key(&mut self, k: KeyEvent, _sh: &Shared) -> Act {
         if self.table.nav(k.code) {
             return Act::None;
         }
         match k.code {
-            KeyCode::Char('f') => {
+            KeyCode::Char('f') if self.sub != 1 => {
                 self.failed_only = !self.failed_only;
                 self.rebuild();
                 Act::None
             }
-            KeyCode::Char('s') if self.sub != 1 => self.action("start"),
-            KeyCode::Char('x') if self.sub != 1 => self.action("stop"),
-            KeyCode::Char('r') if self.sub != 1 => self.action("restart"),
+            KeyCode::Char('s') => self.action("start"),
+            KeyCode::Char('x') => self.action("stop"),
+            KeyCode::Char('r') => self.action("restart"),
             KeyCode::Char('e') => self.action("enable"),
             KeyCode::Char('u') => self.edit_unit(false),
             KeyCode::Char('o') => self.edit_unit(true),
@@ -332,9 +333,9 @@ impl View for Services {
         Act::None
     }
 
-    /// Failed only (f).
+    /// Failed only (f), where the state is shown.
     fn chips(&self) -> Vec<Chip> {
-        vec![Chip::new("Failed only", KeyCode::Char('f'), self.failed_only)]
+        if self.sub == 1 { Vec::new() } else { vec![Chip::new("Failed only", KeyCode::Char('f'), self.failed_only)] }
     }
 
     /// The limits form: a drop-in, written like any unit file (systemd reloads; a restart is
@@ -363,9 +364,17 @@ impl View for Services {
         Act::Confirm(p)
     }
 
-    /// The keys of this section.
+    /// The keys of the tab shown: resource limits are a service's, and timers show no state to filter by.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("Enter", "details"), ("s/x/r", "start/stop/restart"), ("e/d", "enable/disable"), ("u", "edit unit"), ("o", "override"), ("L", "resource limits"), ("l", "logs"), ("f", "failed")]
+        let mut v = vec![("Enter", "details"), ("s/x/r", "start/stop/restart"), ("e/d", "enable/disable"), ("u", "edit unit"), ("o", "override")];
+        if self.sub == 0 {
+            v.push(("L", "resource limits"));
+        }
+        v.push(("l", "logs"));
+        if self.sub != 1 {
+            v.push(("f", "failed"));
+        }
+        v
     }
 
     /// The current table, for the / filter.
@@ -376,5 +385,32 @@ impl View for Services {
     /// The number of failed services, in red, after the sidebar label.
     fn badge(&self, _sh: &Shared) -> Option<(String, Color)> {
         (self.failed > 0).then(|| (format!("{}✗", self.failed), RED))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::crossterm::event::KeyModifiers;
+
+    /// Every key in the bar does something on every tab: start, stop, restart, resource limits and
+    /// Failed only were offered on Timers, where pressing them did nothing and said nothing.
+    #[test]
+    fn every_key_in_the_bar_acts() {
+        let sh = Shared { distro: crate::distro::detect(), is_root: true, dry_run: true, summary: Default::default(), notice: None };
+        for (sub, unit) in ["d3test.service", "d3test.timer", "d3test.socket"].into_iter().enumerate() {
+            let mut v = Services { sub, ..Default::default() };
+            v.table.set_rows(vec![TRow::new(unit, vec![unit.into(), "active".into(), "running".into(), "d3test.service".into()])]);
+            v.table.select_pos(0);
+            let toggles: Vec<KeyCode> = v.chips().iter().map(|c| c.key).collect();
+            assert_eq!(toggles.is_empty(), sub == 1, "timers show no state, so there is nothing to show the failed ones of");
+            for (keys, what) in v.hints() {
+                for k in keys.split('/') {
+                    let code = if k == "Enter" { KeyCode::Enter } else { KeyCode::Char(k.chars().next().unwrap()) };
+                    let a = v.key(KeyEvent::new(code, KeyModifiers::NONE), &sh);
+                    assert!(!matches!(a, Act::None) || toggles.contains(&code), "{}: {k} ({what}) does nothing", SUBS[sub]);
+                }
+            }
+        }
     }
 }

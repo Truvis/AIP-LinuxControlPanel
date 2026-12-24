@@ -5,7 +5,7 @@
 
 //! The keep timer for changes that can cut off the session making them (network interfaces,
 //! firewall rules, remote-access settings): a transient systemd timer, started before the
-//! change, that undoes it by itself after [`SECS`] seconds unless the change is kept (k in the
+//! change, that undoes it by itself after [`TIMER_SECS`] seconds unless the change is kept (k in the
 //! panel, `keep` at the command line). The panel rolls back on its own when the time runs out
 //! while it still runs; the timer covers the case where the session is gone.
 
@@ -15,6 +15,9 @@ use crate::util::now_epoch;
 /// How long the person has to keep a change: three minutes, time enough to open a second
 /// session and log in.
 pub const SECS: u64 = 180;
+/// When the timer fires: a little after the person's time is up. The panel, if it still runs, rolls back
+/// first then; on the same second both would, and restart the service twice at once.
+pub const TIMER_SECS: u64 = SECS + 15;
 
 /// A file the change writes (`new` is its content) or removes (`new` is None).
 #[derive(Clone, Debug)]
@@ -115,9 +118,9 @@ fn finish(plan: &mut Plan, mut steps: Vec<Step>, unit: &str, script: String, wha
             argv: vec![
                 "systemd-run".into(),
                 format!("--unit={unit}"),
-                // Fire SECS seconds after the timer starts; AccuracySec=1s stops systemd from letting it slip
+                // Fire TIMER_SECS seconds after the timer starts; AccuracySec=1s stops systemd from letting it slip
                 // by up to a minute, the default accuracy (systemd.timer(5)).
-                format!("--on-active={SECS}"),
+                format!("--on-active={TIMER_SECS}"),
                 "--timer-property=AccuracySec=1s".into(),
                 format!("--description=ctrlpanel: undo {what} unless it is kept"),
                 "/bin/sh".into(),
@@ -157,6 +160,66 @@ pub fn restore(orig: &str, path: &str) -> String {
     )
 }
 
+/// What is said where the timer ran out before the person was asked, or before they answered.
+pub const TOO_LATE: &str = "too late: the safety timer has undone the change already";
+
+/// Whether a timer has run, or is running now: from `systemctl show -p LoadState,SubState`. A transient
+/// timer is gone once its service has ended.
+fn has_run(show: &str) -> bool {
+    show.lines().any(|l| matches!(l.trim(), "LoadState=not-found" | "SubState=running" | "SubState=elapsed"))
+}
+
+fn fired(unit: &str) -> bool {
+    has_run(&crate::util::run(&["systemctl", "show", "-p", "LoadState,SubState", "--", unit]).out)
+}
+
+/// The change is made: the timer starts its time over, as that began before the change and the person's
+/// begins now. A change that takes a minute (netplan, an address from DHCP) left them that much less than
+/// they were told, and the timer undid it under an open question. False when it has run already.
+pub fn rearm(unit: &str) -> bool {
+    if unit.is_empty() {
+        return true;
+    }
+    if fired(unit) {
+        return false;
+    }
+    // (one that can't be restarted still has the time that is left)
+    let _ = crate::util::run(&["systemctl", "restart", "--", unit]);
+    true
+}
+
+/// Wait for the timer's service to end if it runs now, two minutes at most: a rollback beside it would
+/// restart the same services at the same time.
+pub fn wait_out(unit: &str) {
+    for _ in 0..240 {
+        if unit.is_empty() || !crate::util::run(&["systemctl", "show", "-p", "SubState", "--", unit]).out.contains("SubState=running") {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+/// Why a change isn't simply kept.
+#[derive(Debug, PartialEq)]
+pub enum NotKept {
+    /// The timer was first ([`TOO_LATE`]).
+    Undone,
+    /// It couldn't be stopped, for this reason, and may still undo the change.
+    StillArmed(String),
+}
+
+/// The change is kept: stop its timer.
+pub fn cancel(unit: &str) -> Result<(), NotKept> {
+    if unit.is_empty() {
+        return Ok(());
+    }
+    if fired(unit) {
+        return Err(NotKept::Undone);
+    }
+    let o = crate::util::run(&["systemctl", "stop", "--", unit]);
+    if o.ok() { Ok(()) } else { Err(NotKept::StillArmed(o.reason())) }
+}
+
 /// The timer's script and steps, with and without systemd.
 #[cfg(test)]
 mod tests {
@@ -182,6 +245,15 @@ mod tests {
         assert!(script.ends_with("netplan apply; }"), "{script}");
         assert!(matches!(&plan.steps[4], Step::Run { argv, undo: Some(u) } if argv == &["true"] && u[2].contains("systemctl stop") && u[4].ends_with(".timer")));
         assert!(matches!(plan.steps.last(), Some(Step::Write { .. })));
+    }
+
+    /// What systemd 239 to 260 say of a transient timer that waits, whose service runs, and that is done.
+    #[test]
+    fn a_timer_that_has_run_is_told_from_one_that_waits() {
+        assert!(!has_run("LoadState=loaded\nSubState=waiting\n"));
+        assert!(has_run("LoadState=loaded\nSubState=running\n") && has_run("LoadState=not-found\nSubState=dead\n"));
+        assert!(!has_run(""), "no answer: it isn't called undone on a guess");
+        assert!(rearm("") && cancel("").is_ok(), "without systemd there is no timer");
     }
 
     /// Without systemd: no steps, an empty unit, and a note that the change stays if the session

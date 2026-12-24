@@ -209,7 +209,7 @@ fn describe_period(p: &str) -> String {
 /// the machine was off (anacron(8)).
 pub(crate) fn anacron_items(root: &Root, v: &mut Vec<Item>) {
     let path = "/etc/anacrontab";
-    let Some(text) = root.read_string(path) else { return };
+    let Some(text) = root.read_start(path) else { return };
     for j in parse_anacrontab(&text) {
         let mut it = Item::new(format!("anacron:{}", j.hash), ItemKind::Anacron, j.command.clone(), j.enabled);
         if !j.enabled {
@@ -272,7 +272,7 @@ pub(crate) fn at_items(root: &Root, v: &mut Vec<Item>) {
                 let owner = crate::fsys::name_of(root, "/etc/passwd", m.uid);
                 // a waiting job file is owner-executable; one without the bit counts as running or done
                 let on = !held && m.mode & 0o100 != 0;
-                let mut it = Item::new(format!("at:{spool}/{n}"), ItemKind::AtJob, at_commands(&root.read_string(&p).unwrap_or_default()), on);
+                let mut it = Item::new(format!("at:{spool}/{n}"), ItemKind::AtJob, at_commands(&root.read_start(&p).unwrap_or_default()), on);
                 it.state = match (held, on) {
                     (true, _) => "off (held by ctrlpanel)".into(),
                     (_, true) => "on".into(),
@@ -347,7 +347,7 @@ pub(crate) fn profile_items(root: &Root, family: Family, v: &mut Vec<Item>) {
         let name = p.rsplit('/').next().unwrap_or("").to_string();
         let mut it = Item::new(format!("profile:{p}"), ItemKind::LoginScript, name, on);
         it.when = "login shells".into();
-        it.detail = first_command(&root.read_string(&current(&p, on)).unwrap_or_default());
+        it.detail = first_command(&root.read_start(&current(&p, on)).unwrap_or_default());
         it.path = p;
         it.note = if rhel {
             "/etc/profile sources /etc/profile.d/*.sh and sh.local for login shells, and /etc/bashrc sources *.sh for other interactive bash shells".into()
@@ -366,7 +366,7 @@ pub(crate) fn sshrc_items(root: &Root, v: &mut Vec<Item>) {
         let mut it = Item::new(format!("sshrc:{p}"), ItemKind::SshRc, p.clone(), on);
         it.when = when.into();
         it.scope = scope;
-        it.detail = if unread { "not read: a link leads to another account's file".into() } else { first_command(&root.read_string(&current(&p, on)).unwrap_or_default()) };
+        it.detail = if unread { "not read: a link leads to another account's file".into() } else { first_command(&root.read_start(&current(&p, on)).unwrap_or_default()) };
         it.path = p;
         if let Some(why) = locked {
             it = it.locked(why);
@@ -403,7 +403,7 @@ fn runs_program(line: &str) -> bool {
 /// *.rules files, udev(7)); the first line that runs something is shown.
 pub(crate) fn udev_items(root: &Root, v: &mut Vec<Item>) {
     for (p, on) in renamed(root, "/etc/udev/rules.d", |n| n.ends_with(".rules")) {
-        let text = root.read_string(&current(&p, on)).unwrap_or_default();
+        let text = root.read_start(&current(&p, on)).unwrap_or_default();
         let Some(rule) = text.lines().find(|l| runs_program(l)) else { continue };
         let name = p.rsplit('/').next().unwrap_or("").to_string();
         let mut it = Item::new(format!("udev:{p}"), ItemKind::UdevRule, name, on);

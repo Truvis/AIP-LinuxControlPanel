@@ -522,6 +522,11 @@ pub fn state(ctx: &Ctx) -> State {
     if st.manager == Manager::Nftables && st.services.iter().any(|s| s.starts_with("nftables.service: disabled")) {
         st.warnings.push("nftables.service is disabled: the rules in memory won't be loaded again after a reboot".into());
     }
+    for (on, unit) in [(ufw_active, "ufw.service"), (firewalld_running, "firewalld.service")] {
+        if on && st.services.iter().any(|s| s.starts_with(&format!("{unit}: disabled"))) {
+            st.warnings.push(format!("{unit} doesn't start at boot: the firewall is gone after a restart (systemctl enable {unit})"));
+        }
+    }
     if st.manager == Manager::Nftables && !st.v4 && !st.v6 {
         st.warnings.push("nftables rules are loaded but none drop incoming traffic (Debian's default /etc/nftables.conf accepts everything): it isn't filtering yet".into());
     }
@@ -1503,7 +1508,11 @@ pub fn batch_plan(ctx: &Ctx, st: &State, old: &[Rule], new: &[Rule], title: Opti
                     let touched = touched(ctx, &steps);
                     plan.steps.extend(steps);
                     keep::files(&mut plan, "firewall", &touched, &revert, &what, systemd);
-                    plan.notes.push(format!("kept across reboots in {NFT_INCLUDE}, which {} loads last", nft_main_conf(ctx.family)));
+                    plan.notes.push(if st.services.iter().any(|s| s.starts_with("nftables.service: disabled")) {
+                        format!("written to {NFT_INCLUDE}, but nothing loads it at boot: nftables.service is disabled (systemctl enable nftables.service)")
+                    } else {
+                        format!("kept across reboots in {NFT_INCLUDE}, which {} loads last", nft_main_conf(ctx.family))
+                    });
                 }
                 Err(why) => {
                     keep::commands(&mut plan, "firewall", &revert, &what, systemd);
@@ -1527,7 +1536,7 @@ pub fn batch_plan(ctx: &Ctx, st: &State, old: &[Rule], new: &[Rule], title: Opti
                     plan.notes.push("saved, so it is loaded again at boot".into());
                 }
                 Some(_) => plan.notes.push(format!("not saved for the next boot: saving would also make the rules of {} permanent (add it to the saved rules file by hand)", foreign.join(", "))),
-                None => plan.notes.push("nothing saves iptables rules here (iptables-persistent or iptables-services does): the rule lasts until the next reboot".into()),
+                None => plan.notes.push(format!("nothing saves iptables rules here ({}): the rule lasts until the next reboot", crate::sys::nat::saver_hint(ctx.family))),
             }
             keep::commands(&mut plan, "firewall", &revert, &what, systemd);
         }
@@ -1636,6 +1645,12 @@ mod tests {
         assert_eq!(s.others, vec!["Docker".to_string(), "fail2ban".into()]);
         assert_eq!(nft_rules(&s).len(), 1);
         assert_eq!(nft_rules(&s)[0].text, "allow 8080/tcp");
+
+        // on, but only until the next restart
+        for (state_of, warned) in [("disabled\n", true), ("enabled\n", false)] {
+            let s = state(&ctx(&[("firewall-cmd --state", 0, "running"), ("nft -j list ruleset", 0, FIREWALLD), ("systemctl is-enabled firewalld.service", 0, state_of), ("systemctl is-active firewalld.service", 0, "active\n")]));
+            assert_eq!(s.warnings.iter().any(|w| w.contains("gone after a restart")), warned, "{:?}", s.warnings);
+        }
 
         let s = state(&ctx(&[("firewall-cmd --state", 0, "running"), ("nft -j list ruleset", 0, FIREWALLD)]));
         assert!(s.v4 && s.v6);

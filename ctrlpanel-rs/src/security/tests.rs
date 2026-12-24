@@ -146,13 +146,23 @@ fn one_way_sysctls_are_marked_irreversible() {
     let _ = std::fs::remove_dir_all(&root.0);
 }
 
+/// A key as ssh-keygen writes it, whose private half nobody kept.
+const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtoPc3KLUyV5uFre+GfimIZkgQbX22KmBUHmGRywx5Y";
+
+/// alice's authorized_keys, hers as the file of a real account is.
+fn alices_keys(root: &Root, text: &str) {
+    let hers = crate::util::is_root().then_some((1000, 1000));
+    root.write_atomic("/home/alice/.ssh/authorized_keys", text.as_bytes(), 0o600, hers).unwrap();
+}
+
 /// An sshd setup: the main file includes sshd_config.d (or doesn't, and permits root logins),
 /// a cloud-init drop-in, and one sudo user, alice, with a locked password and no key yet.
 fn ssh_root(tag: &str, include: bool) -> Root {
     let main = if include { "Include /etc/ssh/sshd_config.d/*.conf\nKbdInteractiveAuthentication no\nX11Forwarding yes\n" } else { "PermitRootLogin yes\nX11Forwarding yes\n" };
-    tree(
+    let root = tree(
         tag,
         &[
+            ("/bin/bash", ""),
             ("/etc/ssh/sshd_config", main),
             ("/etc/ssh/sshd_config.d/50-cloud-init.conf", "PasswordAuthentication yes\n"),
             ("/etc/passwd", "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\n"),
@@ -162,7 +172,14 @@ fn ssh_root(tag: &str, include: bool) -> Root {
             ("/usr/bin/sudo", ""),
             ("/usr/bin/doas", ""),
         ],
-    )
+    );
+    root.chmod("/bin/bash", 0o755).unwrap();
+    // whatever the umask of whoever runs the tests
+    std::fs::create_dir_all(root.p("/home/alice/.ssh")).unwrap();
+    for (d, mode) in [("/", 0o755), ("/home", 0o755), ("/home/alice", 0o755), ("/home/alice/.ssh", 0o755)] {
+        std::fs::set_permissions(root.p(d), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    }
+    root
 }
 
 /// With sshd_config.d included, three sshd fixes become one 0600 drop-in: weak algorithms go,
@@ -218,7 +235,7 @@ fn root_login_fix_needs_another_admin() {
     let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T)]);
     let err = plan_fix(&ctx, &[&check("ssh-root-login")]).unwrap_err();
     assert!(err.contains("lock you out"), "{err}");
-    root.write_atomic("/home/alice/.ssh/authorized_keys", b"ssh-ed25519 AAAAC3Nza alice@laptop\n", 0o600, None).unwrap();
+    alices_keys(&root, &format!("{KEY} alice@laptop\n"));
     // she can log in now, but sudo asks for a password and hers is locked
     let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T)]);
     let err = plan_fix(&ctx, &[&check("ssh-root-login")]).unwrap_err();
@@ -254,12 +271,13 @@ fn root_login_fix_is_certain_of_the_admin() {
     root.write_atomic("/etc/group", b"root:x:0:\nsudo:x:27:\nssh:x:50:alice\nalice:x:1000:\n", 0o644, None).unwrap();
     let hash = "root:$y$j9T$x:19000::::::\nalice:$y$j9T$x:19000::::::\n";
     let locked = "root:$y$j9T$x:19000::::::\nalice:!:19000::::::\n";
-    let keyed = "ssh-ed25519 AAAAC3Nza alice@laptop\n";
+    let keyed = &format!("{KEY} alice@laptop\n");
+    let limited = &format!("command=\"/bin/backup x\",no-pty {KEY} b\nrestrict {KEY} b\n");
     // (sudoers rules, shadow, authorized_keys, lines before sshd -T's own, sshd_config's end)
     let try_it = |rules: &str, shadow: &str, keys: &str, t: &str, conf: &str| {
         root.write_atomic("/etc/sudoers", format!("root ALL=(ALL:ALL) ALL\n{rules}\n").as_bytes(), 0o440, None).unwrap();
         root.write_atomic("/etc/shadow", shadow.as_bytes(), 0o640, None).unwrap();
-        root.write_atomic("/home/alice/.ssh/authorized_keys", keys.as_bytes(), 0o600, None).unwrap();
+        alices_keys(&root, keys);
         root.write_atomic("/etc/ssh/sshd_config", format!("Include /etc/ssh/sshd_config.d/*.conf\n{conf}\n").as_bytes(), 0o600, None).unwrap();
         let own: String = SSHD_T.lines().filter(|l| !t.lines().any(|x| x.split(' ').next() == l.split(' ').next())).map(|l| format!("{l}\n")).collect();
         let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, &format!("{t}{own}"))]);
@@ -309,12 +327,13 @@ fn root_login_fix_is_certain_of_the_admin() {
         ("", "", "", true),
         ("", "passwordauthentication no\n", "", false),
         (keyed, "passwordauthentication no\n", "", true),
-        ("command=\"/bin/backup x\",no-pty ssh-ed25519 AAAAC3Nza b\nrestrict ssh-ed25519 AAAAC3Nza b\n", "passwordauthentication no\n", "", false),
+        (limited, "passwordauthentication no\n", "", false),
         (keyed, "passwordauthentication no\npubkeyauthentication no\n", "", false),
         (keyed, "passwordauthentication no\nauthorizedkeysfile /etc/ssh/keys/%u\n", "", false),
         (keyed, "allowusers root\nallowusers bob\n", "", false),
         (keyed, "allowusers root\nallowusers al*\n", "", true),
         (keyed, "allowusers alice@10.0.0.*\n", "", false),
+        (keyed, "allowusers root\nallowusers alice@*\n", "", true),
         (keyed, "denyusers alice\n", "", false),
         (keyed, "allowgroups ssh\n", "", true),
         (keyed, "allowgroups admins\n", "", false),
@@ -338,6 +357,116 @@ fn root_login_fix_is_certain_of_the_admin() {
         root.write_atomic("/etc/doas.conf", format!("{conf}\n").as_bytes(), 0o400, None).unwrap();
         assert_eq!(try_it(sudo, hash, keyed, "", "").is_ok(), ok, "{conf}");
     }
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// An admin sshd or PAM turns away doesn't count as one who can get in, and the refusal says what
+/// about which account isn't certain. Each of these was tried with a real sshd: with root logins
+/// off as well, nobody got in.
+#[test]
+fn root_login_fix_wants_an_admin_sshd_lets_in() {
+    let root = ssh_root("sshd-guard-in", true);
+    let day = crate::util::now_epoch() / 86_400;
+    root.write_atomic("/etc/sudoers", b"alice ALL=(ALL) NOPASSWD: ALL\n", 0o440, None).unwrap();
+    let try_it = |t: &str| {
+        let own: String = SSHD_T.lines().filter(|l| !t.lines().chain(["passwordauthentication no"]).any(|x| x.split(' ').next() == l.split(' ').next())).map(|l| format!("{l}\n")).collect();
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, &format!("passwordauthentication no\n{t}{own}"))]);
+        plan_fix(&ctx, &[&check("ssh-root-login")]).map(|_| ())
+    };
+    let shadow = |aging: &str| root.write_atomic("/etc/shadow", format!("root:$y$j9T$x:19000::::::\nalice:!:{aging}\n").as_bytes(), 0o640, None).unwrap();
+    let keyed = format!("{KEY} alice@laptop\n");
+    alices_keys(&root, &keyed);
+    let no = |t: &str, why: &str| {
+        let e = try_it(t).expect_err(why);
+        assert!(e.contains("lock you out") && e.contains("(alice: ") && e.contains(why), "{why}: {e}");
+    };
+    // the age of the password (shadow(5)): the last change, the days it lasts, those after it
+    for (aging, ok) in [
+        (format!("{}:0:99999:7:::", day - 5000), true),
+        (format!("{}:0:365:7:30::", day - 364), true),
+        ("19000::::::".to_string(), true),
+        ("::::::".to_string(), true),
+        (format!("{}:0:365:7:30::", day - 400), false),
+        (format!("{}:0:365:7:::", day - 366), false),
+    ] {
+        shadow(&aging);
+        if ok { assert_eq!(try_it(""), Ok(()), "{aging}") } else { no("", "its password expired") }
+    }
+    shadow("0:0:99999:7:::");
+    no("", "changed at the next login");
+    shadow("19000::::::");
+    // who may change the file and the folders above it, and whether she can read it herself
+    let modes: &[(&str, u32, u32, &str)] = &[
+        ("/home/alice/.ssh", 0o775, 0o755, "/home/alice/.ssh can be changed by others (mode 0775)"),
+        ("/home/alice", 0o777, 0o755, "/home/alice can be changed by others"),
+        ("/home/alice/.ssh/authorized_keys", 0o666, 0o600, "authorized_keys can be changed by others"),
+        ("/home/alice/.ssh/authorized_keys", 0o000, 0o600, "can't be read by alice"),
+    ];
+    for (p, bad, good, why) in modes {
+        let mode = |m: u32| std::fs::set_permissions(root.p(p), std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+        mode(*bad);
+        // (whoever runs the tests can't read a file of mode 0 either, unless it is root)
+        if *bad != 0 || crate::util::is_root() {
+            no("", why);
+        }
+        mode(*good);
+    }
+    assert_eq!(try_it("strictmodes no\n"), Ok(()));
+    if crate::util::is_root() {
+        let owner = |p: &str, u: u32| std::os::unix::fs::chown(root.p(p), Some(u), Some(u)).unwrap();
+        owner("/home/alice/.ssh", 1234);
+        no("", "/home/alice/.ssh belongs to uid 1234");
+        owner("/home/alice/.ssh", 1000);
+        // left by root with a umask of 077
+        owner("/home/alice/.ssh/authorized_keys", 0);
+        no("", "can't be read by alice");
+        owner("/home/alice/.ssh/authorized_keys", 1000);
+    }
+    // the key: its options, its kind and size, where sshd looks for it
+    let rsa = |old: bool| format!("{} x\n", if old { "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQCp/+9VVqHXnwOfR0+4qdIOGUgKH3oWlDojypUOzSGMesyjQPT4tMsaxe65RbqLZ/ws8OmUaMikO3WjkveIHB2UdWhKZDIlqJZlpSAapC6Ie3++zlzcmN/qndzRIsoGrFSxWLphjHDkKBexxrU/U8k8a6NXBS19OY9ZKEeXQq3DqQ==" } else { "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDFlp9/WfRfmjhe94REP3VHIG04+41rPozbkCSH9cggvE4+kg4YztWdFpJ7E4KyCJ6dSNItGO1381uH2wHU5YbJXiJUvOJ5tviRMasBTe2b0pIhVobbPDdSMB6ubYEF4m6ghACyXuyaFmXUMAr6eI1joALeS9F/XM7ltoe1Z2XosMCb+rFy1y5VHGa+zv3A/m2fl7vU57Rze+FPgkfhsK7O+20PFbBaphBlki4ums/W8J7a0EC28Gs3Je+k/caYli+i1rEmH0KYZuIHXxjxuxHgr2LxPe6gXW5astIZ6aMJgAV6uKckI4fVe4IHJkWWO2xXAdAGY826A2gAK0/e9JrFAoAq6qAaHZk5xLyRs97/sq53QNYxXnIGXjWOL2f7bUKezsFWw9GzjxDDGANbbHbwFn8qMhNCkRT1LwShK7JUuuETNmYupMRgRYfcU+nQPTy4oOTU7l5Na7L495Fc5APRKMOU5GgWeb3XREQz6SyyWDz6bMjUqrSrTRjJuUE73XM=" });
+    for (keys, t, why) in [
+        (format!("from=\"192.0.2.7\" {KEY}\n"), "", "is limited (from)"),
+        (format!("environment=\"A=b, c\",expiry-time=\"20200101\" {KEY}\n"), "", "is limited (expiry-time)"),
+        (format!("cert-authority {KEY}\n"), "", "is limited (cert-authority)"),
+        ("ssh-ed25519 AAAAC3Nza cut short\n".into(), "", "it has no key"),
+        (keyed.clone(), "authorizedkeysfile none\n", "AuthorizedKeysFile none"),
+        (keyed.clone(), "pubkeyacceptedalgorithms rsa-sha2-512,ecdsa-sha2-nistp256\n", "of a kind sshd doesn't take here (ssh-ed25519)"),
+        (keyed.clone(), "revokedkeys /etc/ssh/revoked\n", "RevokedKeys"),
+        (rsa(true), "requiredrsasize 2048\n", "shorter than the 2048 bits"),
+        // a code may be asked for, and whether she has one isn't known
+        (keyed.clone(), "authenticationmethods publickey,keyboard-interactive\n", "asks it for keyboard-interactive as well (AuthenticationMethods publickey,keyboard-interactive)"),
+    ] {
+        alices_keys(&root, &keys);
+        no(t, why);
+    }
+    for (keys, t) in [
+        (format!("no-X11-forwarding,environment=\"A=b, from=c\" {KEY}\n"), ""),
+        (format!("from=\"192.0.2.7\" {KEY}\n{KEY} again\n"), ""),
+        (rsa(false), "requiredrsasize 2048\npubkeyacceptedalgorithms rsa-sha2-512,ssh-ed25519\n"),
+        (keyed.clone(), "authenticationmethods publickey,keyboard-interactive publickey\n"),
+    ] {
+        alices_keys(&root, &keys);
+        assert_eq!(try_it(t), Ok(()), "{keys} {t}");
+    }
+    alices_keys(&root, &keyed);
+    // what PAM's account rules add, on Arch and with authselect's with-pamaccess among others
+    let file = |p: &str, t: &str| root.write_atomic(p, t.as_bytes(), 0o644, None).unwrap();
+    file("/etc/pam.d/sshd", "account include system-login\n");
+    file("/etc/pam.d/system-login", "account required pam_access.so\naccount required pam_nologin.so\naccount sufficient pam_succeed_if.so uid < 1000 quiet\naccount required pam_unix.so\naccount required pam_time.so\n");
+    file("/etc/security/access.conf", "# -:ALL EXCEPT root:tty1\n");
+    assert_eq!(try_it(""), Ok(()));
+    file("/etc/security/access.conf", "+:root:ALL\n-:ALL:ALL\n");
+    no("", "/etc/security/access.conf has rules");
+    file("/etc/pam.d/system-login", "account required pam_listfile.so item=user sense=allow file=/etc/ssh/allowed onerr=fail\naccount required pam_unix.so\n");
+    no("", "pam_listfile.so in the account rules");
+    file("/etc/pam.d/system-login", "account required pam_unix.so\n");
+    assert_eq!(try_it(""), Ok(()));
+    file("/etc/nologin", "maintenance\n");
+    no("", "/etc/nologin");
+    std::fs::remove_file(root.p("/etc/nologin")).unwrap();
+    // a shell that isn't there
+    root.write_atomic("/etc/passwd", b"root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000::/home/alice:/usr/bin/fish\n", 0o644, None).unwrap();
+    no("", "its shell /usr/bin/fish");
     let _ = std::fs::remove_dir_all(&root.0);
 }
 
@@ -600,6 +729,13 @@ fn firewall_plan_has_revert_timer_and_ssh_rule() {
     assert_eq!(plan.steps.last(), Some(&Step::run_undo(&["ufw", "--force", "enable"], &["ufw", "--force", "disable"])));
     assert_eq!(plan.keep.as_ref().map(|k| k.secs), Some(180));
     assert!(plan.reversible());
+    // Arch's package leaves ufw.service off, and `ufw enable` doesn't turn it on: without this the
+    // firewall was gone after a restart, with nothing said
+    let unit = |state: &str| {
+        let ctx = Ctx::fake(root.clone(), Family::Arch, &[("ufw status verbose", 0, "Status: inactive\n"), ("ufw show added", 0, "(None)\n"), ("sshd -T", 0, "port 22\n"), ("systemctl is-enabled ufw.service", 0, state)]);
+        plan_fix(&ctx, &[&check("svc-firewall")]).unwrap().steps.contains(&Step::run_undo(&["systemctl", "enable", "ufw.service"], &["systemctl", "disable", "ufw.service"]))
+    };
+    assert!(unit("disabled\n") && !unit("enabled\n") && !unit(""));
     // a deny of the administrator's on the SSH port: `ufw allow` would replace it (and rollback
     // lose it), or a narrower deny would stay ahead of the allow; refused either way
     for rule in ["ufw deny 2222/tcp", "ufw reject 2222", "ufw deny from 10.0.0.0/8 to any port 2222 proto tcp", "ufw deny in on eth0 to any port 2222"] {
@@ -871,11 +1007,23 @@ fn cron_su_and_sudo() {
     let p = plan_fix(&ctx, &[&check("su-restricted")]).unwrap();
     let t = format!("{p:?}");
     assert!(t.contains("pam_rootok.so\\nauth       required   pam_wheel.so use_uid group=sugroup\\n# auth"), "{t}");
+    assert!(p.steps.contains(&Step::SnapshotLines { path: "/etc/group".into(), name: "sugroup".into(), group: true }) && p.reversible(), "others' groups stay when it is rolled back: {t}");
     let s = evaluate(&ctx, &check("sudo-auth-required"));
     assert_eq!(s.status, Status::Fail);
     assert!(s.items[0].starts_with("/etc/sudoers.d/90-cloud:1:"));
     assert_eq!(evaluate(&ctx, &check("sudo-timeout")).status, Status::Fail);
     let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// In a settings file forwarding comes before accept_redirects, which turning it off switches back on;
+/// and only what the kernel really keeps is called final.
+#[test]
+fn sysctl_files_and_one_way_values() {
+    let map = |v: &[&str]| v.iter().map(|k| (k.to_string(), "0".to_string())).collect::<std::collections::BTreeMap<_, _>>();
+    let t = sysctl_lines(&map(&["kernel.sysrq", "net.ipv4.conf.all.accept_redirects", "net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding"]));
+    assert_eq!(t, "net.ipv4.ip_forward = 0\nnet.ipv6.conf.all.forwarding = 0\nkernel.sysrq = 0\nnet.ipv4.conf.all.accept_redirects = 0\n");
+    assert!(one_way("kernel.unprivileged_bpf_disabled", "1") && !one_way("kernel.unprivileged_bpf_disabled", "2"));
+    assert!(one_way("kernel.modules_disabled", "1") && !one_way("kernel.sysrq", "1"));
 }
 
 /// USBGuard is N/A without a USB bus; AIDE missing fails.
@@ -885,6 +1033,15 @@ fn usbguard_and_aide() {
     let ctx = Ctx::fake(root.clone(), Family::Rhel, &[]);
     assert_eq!(evaluate(&ctx, &check("dev-usbguard")).status, Status::Na);
     assert_eq!(evaluate(&ctx, &check("int-aide")).status, Status::Fail);
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// Arch has AIDE only in the AUR: said so, rather than an install that ends in "target not found".
+#[test]
+fn aide_on_arch() {
+    let root = tree("aidearch", &[]);
+    let e = plan_fix(&Ctx::fake(root.clone(), Family::Arch, &[]), &[&check("int-aide")]);
+    assert!(format!("{e:?}").contains("AUR"), "{e:?}");
     let _ = std::fs::remove_dir_all(&root.0);
 }
 
@@ -1178,6 +1335,80 @@ fn the_walk_sees_each_file_once() {
     assert_eq!((s.scanned, s.truncated), (1 + 40 + 40 + 3 * 480 + 480, false));
 }
 
+/// However many files anybody makes, the walk keeps a part of the list and counts the rest, the
+/// system's own first; and a queue of directories that grows past its limit ends it.
+#[test]
+fn the_walk_keeps_no_endless_lists() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tree("walk-many", &[("/proc/self/mountinfo", "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n"), ("/home/u/a", ""), ("/srv/ww", "")]);
+    let set = |p: &str, m: u32| std::fs::set_permissions(root.p(p), std::fs::Permissions::from_mode(m)).unwrap();
+    set("/home/u/a", 0o6666);
+    set("/srv/ww", 0o666);
+    if crate::util::is_root() {
+        std::os::unix::fs::chown(root.p("/home/u/a"), Some(1000), Some(1000)).unwrap();
+        set("/home/u/a", 0o6666);
+    }
+    // hard links: a name each, and no file
+    for i in 0..3000 {
+        std::fs::hard_link(root.p("/home/u/a"), root.p(&format!("/home/u/a{i:04}"))).unwrap();
+    }
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+    let s = checks::fs_scan(&ctx);
+    assert_eq!((s.count.ww_files, s.count.suid, s.count.sgid, s.scanned >= 3000, s.truncated), (3002, 3001, 3001, true, false));
+    assert!(s.ww_files.len() == 500 && s.suid.len() == 500 && s.sgid.len() == 500);
+    assert!(!crate::util::is_root() || s.ww_files.contains(&"/srv/ww".to_string()), "the system's own is among those shown");
+    let f = evaluate(&ctx, &check("files-world-writable"));
+    assert!(f.detail.starts_with("3002 world-writable") && f.items.len() == 501 && f.items[500] == "... and 2502 more", "{} {:?}", f.detail, f.items.last());
+    // directories waiting to be read take memory too
+    for i in 0..300 {
+        std::fs::create_dir_all(root.p(&format!("/srv/d/{i}"))).unwrap();
+    }
+    let hour = std::time::Duration::from_secs(3600);
+    let s = checks::scan_bounded(&ctx, 1_000_000, hour, 10_000);
+    assert!(s.truncated && s.clean("all right").status == Status::Error);
+    assert!(!checks::scan_bounded(&ctx, 1_000_000, hour, 1 << 20).truncated);
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// A file somebody made of nothing but a hole isn't read into memory by any check, and none passes
+/// for it; one of root's own is read whatever its size.
+#[test]
+fn a_huge_file_in_a_home_is_unknown() {
+    let root = tree("huge-home", &[("/etc/passwd", "root:x:0:0::/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\n"), ("/home/alice/.ssh/authorized_keys", ""), ("/etc/ssh/sshd_config", "PermitRootLogin no\n")]);
+    std::fs::File::options().write(true).open(root.p("/home/alice/.ssh/authorized_keys")).unwrap().set_len(200 << 20).unwrap();
+    if crate::util::is_root() {
+        std::os::unix::fs::chown(root.p("/home/alice/.ssh/authorized_keys"), Some(1000), Some(1000)).unwrap();
+    }
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+    let f = evaluate(&ctx, &check("ssh-keys-audit"));
+    assert!(f.status == Status::Error && f.detail.contains("/home/alice/.ssh/authorized_keys"), "{f:?}");
+    // a check that doesn't look at it says nothing of it
+    assert!(!evaluate(&ctx, &check("acct-uid0")).detail.contains("alice/.ssh"));
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// Mount points of file systems the walk doesn't cover are left out by what the kernel says of
+/// them: asking a share whose server is down for anything never returns. The last mount on a
+/// place counts. A directory whose name isn't UTF-8 is read like any other.
+#[test]
+fn the_walk_asks_no_share_anything() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let mi = "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n21 20 0:41 / /mnt/nas rw - nfs4 srv:/x rw\n22 20 0:42 / /srv/b\\040ucket rw - fuse.gcsfuse b rw\n23 20 0:43 / /srv/local rw - nfs4 srv:/y rw\n24 20 8:2 / /srv/local rw - ext4 /dev/sdb1 rw\n25 21 8:3 / /mnt/nas/disk rw - ext4 /dev/sdc1 rw\n26 20 0:44 / /auto rw - autofs auto rw\n";
+    let files = ["/mnt/nas/f", "/mnt/nas/disk/f", "/mnt/nas2/f", "/srv/b ucket/f", "/srv/local/f", "/auto/f"];
+    let root = tree("walk-shares", &files.iter().map(|p| (*p, "")).chain([("/proc/self/mountinfo", mi)]).collect::<Vec<_>>());
+    for p in files {
+        std::fs::set_permissions(root.p(p), std::fs::Permissions::from_mode(0o666)).unwrap();
+    }
+    let odd = root.p("/srv").join(std::ffi::OsStr::from_bytes(b"\xff\xfe"));
+    std::fs::create_dir(&odd).unwrap();
+    std::fs::write(odd.join("f"), "").unwrap();
+    std::fs::set_permissions(odd.join("f"), std::fs::Permissions::from_mode(0o666)).unwrap();
+    let s = checks::scan_within(&Ctx::fake(root.clone(), Family::Debian, &[]), 1_000_000, std::time::Duration::from_secs(3600));
+    assert_eq!(s.ww_files, ["/mnt/nas2/f", "/srv/local/f", "/srv/\u{FFFD}\u{FFFD}/f"]);
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
 #[test]
 fn references_list_the_systems_own_benchmarks_first() {
     let r = Refs { cac: "rule_x", cis_u24: "1.1", stig_u24: "UBTU-24-1", cis_d12: "2.2", cis_r9: "3.3", stig_r9: "RHEL-09-1", other: "KSPP" };
@@ -1242,6 +1473,14 @@ fn sudo_rules_wherever_sudo_reads_them() {
 /// settings are those of the file the sudo here reads.
 #[test]
 fn the_file_sudo_rs_reads() {
+    // no log file of its own, and no fix offered that visudo would refuse
+    let root = tree("sudo-rs-log", &[("/etc/sudoers", "Defaults use_pty\n")]);
+    let na = Ctx::fake(root.clone(), Family::Debian, &[("sudo -V", 0, "sudo-rs 0.2.13\n")]);
+    assert_eq!(evaluate(&na, &check("log-sudo-logfile")).status, Status::Na);
+    let old = Ctx::fake(root.clone(), Family::Debian, &[("sudo -V", 0, "Sudo version 1.9.15p5\n")]);
+    assert_eq!(evaluate(&old, &check("log-sudo-logfile")).status, Status::Fail);
+    let _ = std::fs::remove_dir_all(&root.0);
+
     const RS: (&str, i32, &str) = ("sudo -V", 0, "sudo-rs 0.2.13-0ubuntu1.3\n");
     const SUDO: (&str, i32, &str) = ("sudo -V", 0, "Sudo version 1.9.17p2\n");
     let run = |tag: &str, files: &[(&str, &str)], sudo: (&str, i32, &str), id: &str| {

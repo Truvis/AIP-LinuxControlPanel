@@ -154,6 +154,7 @@ fn readmes_count_what_there_is() {
     let settings = crate::sys::tuning::KNOBS.len();
     let tasks = crate::cleanup::TASKS.len();
     let both = [format!("| 0 | Security | {checks} hardening checks"), format!("| + | Tuning | {settings} kernel settings"), format!("run any of {tasks} tasks")];
+    assert!(OPTIONS.contains(&format!("| Run the {checks} hardening checks;")), "docs/OPTIONS.md, `audit`: {checks} hardening checks");
     let mut missing: Vec<String> = both.iter().chain(&[format!("\n{checks} checks.\n")]).filter(|p| !README.contains(p.as_str())).map(|p| format!("ctrlpanel-rs/README.md: {p}")).collect();
     let top = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md")).unwrap_or_default();
     if top.contains("\n# AIP Linux Control Panel\n") {
@@ -238,4 +239,177 @@ fn completions_parse_in_their_shells() {
     }
     let _ = std::fs::remove_dir_all(&dir);
     eprintln!("completions parsed by: {}", ran.join(", "));
+}
+
+/// docs/OPTIONS.md's command tables, a row at a time: the row, and the words of each command form in
+/// its first column, a value in place of each argument that has to be given and without its options.
+fn command_rows() -> Vec<(&'static str, Vec<Vec<String>>)> {
+    let tables = OPTIONS.split("\n## Commands\n").nth(1).and_then(|t| t.split("\n## Options\n").next()).unwrap_or("");
+    let mut out = Vec::new();
+    for row in tables.lines().filter(|l| l.starts_with("| `")) {
+        // cells end at a | that isn't escaped
+        let first = row.replace("\\|", "\u{1}").split('|').nth(1).unwrap_or("").to_string();
+        let forms = first.split('`').skip(1).step_by(2).map(|form| {
+            // what may be left out goes: [ADDR/PREFIX], [status], [--json]
+            let (mut depth, mut given) = (0, String::new());
+            for c in form.chars() {
+                match c {
+                    '[' => depth += 1,
+                    ']' => depth -= 1,
+                    c if depth == 0 => given.push(c),
+                    _ => {}
+                }
+            }
+            given.split_whitespace().filter(|w| !w.starts_with("--")).map(|w| w.split('\u{1}').next().unwrap_or("")).map(|w| if w.starts_with(|c: char| c.is_ascii_uppercase()) { "x" } else { w }.to_string()).collect()
+        });
+        out.push((row, forms.collect()));
+    }
+    out
+}
+
+/// An option a command's row in docs/OPTIONS.md lists is taken by that command, and one it doesn't
+/// list is refused: `checks --json` printed text and exited 0, which a script read as the answer.
+#[test]
+fn commands_take_the_options_their_row_lists() {
+    let rows = command_rows();
+    assert!(rows.len() > 150, "only {} command rows found in docs/OPTIONS.md", rows.len());
+    let mut wrong = Vec::new();
+    for (row, forms) in rows {
+        for opt in ["--json", "--fail-only", "--failed", "--markdown", "--now", "--all", "--boot", "--wake", "--http"] {
+            // the text of the description can name an option too: only the other columns count
+            let cells: Vec<&str> = row.split(" | ").collect();
+            let listed = cells[0].contains(opt) || cells.get(2).is_some_and(|c| has_word(c, opt));
+            let taken = forms.iter().any(|f| crate::takes(opt, &f.iter().map(String::as_str).collect::<Vec<_>>()));
+            if listed != taken {
+                wrong.push(format!("{opt} {}: {}", if listed { "is listed, and refused" } else { "is taken, and not listed" }, cells[0]));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "docs/OPTIONS.md and the program differ:\n  {}", wrong.join("\n  "));
+}
+
+/// Every action an app offers (`ctrlpanel apps act`) is named wherever they are listed: the help, the
+/// man page, docs/OPTIONS.md and the completions. Exim's freeze and thaw, Varnish's sick and auto and
+/// others were in some of them only.
+#[test]
+fn every_action_of_an_app_is_listed() {
+    let part = |text: &'static str, from: &str, to: &str| text.split(from).nth(1).and_then(|t| t.split(to).next()).unwrap_or("");
+    let places = [
+        ("--help", part(crate::HELP, "  ctrlpanel apps act APP", "  ctrlpanel apps setup")),
+        ("the man page", part(MAN, ".BI \"apps act\"", ".TP")),
+        ("docs/OPTIONS.md", part(OPTIONS, "| `apps act APP", "\n")),
+        ("the bash completion", BASH.lines().find(|l| l.contains("cand=(kill-query")).unwrap_or("")),
+        ("the zsh completion", ZSH.lines().find(|l| l.contains("_values 'action' kill-query")).unwrap_or("")),
+        ("the fish completion", FISH.lines().find(|l| l.contains("-a 'kill-query")).unwrap_or("")),
+    ];
+    let actions: std::collections::BTreeSet<&str> = crate::sys::apps::PROFILES.iter().flat_map(|p| crate::sys::appstats::actions(p.id)).map(|a| a.0).collect();
+    assert!(actions.len() > 20, "{actions:?}");
+    let missing: Vec<String> = places.iter().flat_map(|(place, text)| {
+        let text = text.replace("\\-", "-");
+        actions.iter().filter(move |a| !has_word(&text, a)).map(move |a| format!("{place}: {a}"))
+    }).collect();
+    assert!(missing.is_empty(), "not listed: {missing:#?}");
+}
+
+/// The files and timers the panel makes are in both lists of them.
+#[test]
+fn the_files_tables_have_what_the_panel_writes() {
+    let man = MAN.split("\n.SH FILES\n").nth(1).unwrap_or("").replace("\\-", "-");
+    let table = OPTIONS.split("\n## Files and the audit trail\n").nth(1).unwrap_or("");
+    for f in ["ctrlpanel-fw-revert-*", "ctrlpanel-startup-revert-*", "ctrlpanel-keep-*", "~/.config/ctrlpanel/config", "~/.config/ctrlpanel/netdiag-history.jsonl", "~/.config/ctrlpanel/no-autostart"] {
+        assert!(man.contains(f), "the man page's FILES: {f}");
+        assert!(table.contains(f), "docs/OPTIONS.md, Files: {f}");
+    }
+}
+
+/// tests/e2e/e2e-dryrun.sh, which checks that --dry-run changes nothing, runs every command whose
+/// row lists --dry-run, but the two that would reach the host of its container.
+#[test]
+fn the_dry_run_test_has_every_command() {
+    let script = include_str!("../tests/e2e/e2e-dryrun.sh");
+    let list: Vec<&str> = script.split("<<LIST\n").nth(1).and_then(|s| s.split("\nLIST\n").next()).unwrap().lines().collect();
+    let mut missing = Vec::new();
+    for (row, forms) in command_rows().iter().filter(|(r, _)| r.contains("--dry-run`")) {
+        // `mac fcontext add ...`, `set ...`: a form named by its last words is the first one's row
+        for f in forms.iter().filter(|f| f[0] == forms[0][0]) {
+            let words = f.iter().take_while(|w| *w != "x" && !w.starts_with('/')).map(String::as_str).collect::<Vec<_>>().join(" ");
+            let change = !["pv", "vg", "lv", "net monitor", "net alerts", "net alerts log"].contains(&words.as_str());
+            if change && words != "power reboot" && words != "power cancel" && words != "system timezone" && !list.iter().any(|l| has_word(l, &words)) {
+                missing.push(format!("{words}  ({})", row.split(" | ").next().unwrap_or("")));
+            }
+        }
+    }
+    assert!(list.len() > 200 && missing.is_empty(), "not run by e2e-dryrun.sh: {missing:#?}");
+}
+
+/// A command docs/OPTIONS.md says needs no root, or only to read more, doesn't ask for it: `pkg repos`
+/// and `mac summary`, which only list, were refused to anyone else.
+#[test]
+fn what_needs_no_root_is_not_refused() {
+    let mut seen = 0;
+    let mut refused = Vec::new();
+    for (row, forms) in command_rows() {
+        let root = row.trim_end_matches(" |").rsplit(" | ").next().unwrap_or("");
+        // "for changes": the row's first form is the listing
+        let forms = if root == "for changes" { &forms[..1] } else { &forms[..] };
+        if root.starts_with("yes") {
+            continue;
+        }
+        for f in forms {
+            let (cmd, rest) = (f[0].as_str(), &f[1..]);
+            let reads = match cmd {
+                "user" | "group" | "fstab" | "pkg" | "fw" => crate::manage_reads(cmd, rest),
+                "sshkey" | "ca" | "mac" | "swap" | "lv" | "vg" | "pv" | "container" | "power" => crate::admin_reads(cmd, rest),
+                _ => continue,
+            };
+            seen += 1;
+            if !reads {
+                refused.push(f.join(" "));
+            }
+        }
+    }
+    assert!(seen > 15, "only {seen} such commands found");
+    assert!(refused.is_empty(), "documented for anyone, and refused without root: {refused:?}");
+}
+
+/// The bash completion offers an option after a command exactly where the command takes it.
+#[test]
+fn bash_offers_the_options_a_command_takes() {
+    if !crate::util::which("bash") {
+        eprintln!("bash isn't installed: the options its completion offers weren't checked");
+        return;
+    }
+    let forms: Vec<Vec<String>> = command_rows().into_iter().flat_map(|(_, f)| f).collect();
+    let mut script = format!("{BASH}\noffers() {{ COMP_LINE=\"ctrlpanel $1 --\"; COMP_POINT=${{#COMP_LINE}}; COMPREPLY=(); _ctrlpanel; echo \"${{COMPREPLY[*]}}\"; }}\n");
+    for f in &forms {
+        script.push_str(&format!("offers '{}'\n", f.join(" ")));
+    }
+    let out = std::process::Command::new("bash").args(["--norc", "-c", &script]).output().unwrap();
+    let out = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), forms.len(), "a line for each form");
+    let mut wrong = Vec::new();
+    for (f, offered) in forms.iter().zip(lines) {
+        let words: Vec<&str> = f.iter().map(String::as_str).collect();
+        // --http is what the metrics socket runs, not something to type
+        for opt in ["--json", "--fail-only", "--failed", "--markdown", "--now", "--all", "--boot", "--wake"] {
+            let (taken, shown) = (crate::takes(opt, &words), offered.split(' ').any(|o| o == opt));
+            if taken != shown {
+                wrong.push(format!("{} {opt}: {}", words.join(" "), if shown { "offered, and refused" } else { "taken, and not offered" }));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "the bash completion and the program differ:\n  {}", wrong.join("\n  "));
+}
+
+/// A number after a dash is an argument, not an option: a nice value, an OOM adjustment, a day of
+/// `troubleshoot history`, all of them documented and all refused as unknown options.
+#[test]
+fn a_negative_number_is_an_argument() {
+    for a in ["-5", "-1000", "-1", "-", "nice", "10"] {
+        assert!(!crate::is_option(a), "{a}");
+    }
+    for a in ["-y", "--yes", "--5", "-x5", "--"] {
+        assert!(crate::is_option(a), "{a}");
+    }
 }

@@ -72,7 +72,7 @@ t "no sssd.conf, $USR unknown" '[ ! -e /etc/sssd/sssd.conf ] && ! known'
 
 echo "-- join, kept"
 keep join "$SRV" "$BASE" ca "$CA" >/tmp/l2 2>&1
-t "kept" 'grep -q kept /tmp/l2'
+t "kept" 'grep -q kept..the.automatic /tmp/l2'
 t "the plan wrote the TLS choice and checked the configuration" 'grep -q "ldap_id_use_start_tls = true" /tmp/l2 && grep -q "sssctl config-check" /tmp/l2'
 t "sssd.conf is root's only (no access for others)" '[ "$(stat -c %a /etc/sssd/sssd.conf | cut -c3)" = 0 ] && [ "$(stat -c %a /etc/sssd/sssd.conf | cut -c1)" -ge 4 ]'
 t "sssd is active" 'wait_for "systemctl is-active -q sssd"'
@@ -95,11 +95,11 @@ echo "-- leave, not kept, then kept"
 nokeep leave "$DOM" >/tmp/l7 2>&1; rc=$?
 t "not kept: rolled back, $USR still known" '[ $rc = 1 ] && [ -e /etc/sssd/sssd.conf ] && wait_for "systemctl is-active -q sssd" && wait_for known'
 keep leave "$DOM" >/tmp/l8 2>&1
-t "kept: sssd.conf gone, sssd stopped, $USR unknown" 'grep -q kept /tmp/l8 && [ ! -e /etc/sssd/sssd.conf ] && ! systemctl is-active -q sssd && wait_for "! known"'
+t "kept: sssd.conf gone, sssd stopped, $USR unknown" 'grep -q kept..the.automatic /tmp/l8 && [ ! -e /etc/sssd/sssd.conf ] && ! systemctl is-active -q sssd && wait_for "! known"'
 
 echo "-- a domain without TLS: lookups, no logins, the check failing"
 keep join "$SRV" "$BASE" tls none name plain nohome >/tmp/l9 2>&1
-t "kept, with the plan's warning" 'grep -q kept /tmp/l9 && grep -q "no TLS" /tmp/l9'
+t "kept, with the plan's warning" 'grep -q kept..the.automatic /tmp/l9 && grep -q "no TLS" /tmp/l9'
 t "$USR is looked up" 'wait_for known'
 login "$PW" >/tmp/l10 2>&1
 t "a password login is refused (SSSD sends passwords only over TLS)" '! grep -q LOGIN-OK /tmp/l10'
@@ -109,7 +109,7 @@ t "left" '[ ! -e /etc/sssd/sssd.conf ]'
 
 echo "-- ldaps"
 keep join "ldaps://$SRV" "$BASE" tls ldaps ca "$CA" name secure nocache >/tmp/l11 2>&1
-t "kept; $USR is looked up over ldaps" 'grep -q kept /tmp/l11 && wait_for known'
+t "kept; $USR is looked up over ldaps" 'grep -q kept..the.automatic /tmp/l11 && wait_for known'
 login "$PW" >/tmp/l12 2>&1
 t "a password login over ldaps" 'grep -q LOGIN-OK /tmp/l12'
 keep leave secure >/dev/null 2>&1

@@ -19,7 +19,7 @@
 //! | ATA attributes | ata_smart_attributes.table[]: id, name, value, worst, thresh, when_failed, flags.prefailure, raw.value | same |
 //! | NVMe health log | nvme_smart_health_information_log: critical_warning, available_spare, percentage_used, media_errors... | NVMe Base Specification, SMART / Health Information log page (02h) |
 //! | SCSI | scsi_grown_defect_list; scsi_error_counter_log.{read,write,verify}.total_uncorrected_errors | scsiprint.cpp |
-//! | self-tests | ata_smart_self_test_log.{extended,standard}.table[]; nvme_self_test_log.table[]; a test running: ata_smart_data.self_test.status (value 0xF_), nvme_self_test_log.current_self_test_operation | smartctl(8) -l selftest |
+//! | self-tests | ata_smart_self_test_log.{extended,standard}.table[]; nvme_self_test_log.table[]; scsi_self_test_0 to _19 (7.4 and later); a test running: ata_smart_data.self_test.status (value 0xF_), nvme_self_test_log.current_self_test_operation | smartctl(8) -l selftest |
 //! | wear | NVMe percentage_used; ATA device statistics "Percentage Used Endurance Indicator" (ACS-3) | NVMe spec; ATA/ATAPI Command Set |
 //!
 //! How a drive is judged, worst first. The attributes are the ones Backblaze found tied to
@@ -149,6 +149,8 @@ pub struct Drive {
     /// Percent of the rated endurance used.
     pub wear: Option<u64>,
     pub tests: Vec<SelfTest>,
+    /// smartctl before 7.4 prints a SCSI drive's self-test log, but not in its JSON.
+    pub tests_unread: bool,
     /// A self-test running now, in words.
     pub running: Option<String>,
     /// How long the drive says a short and an extended self-test take, in minutes.
@@ -190,8 +192,38 @@ fn ata_tests(v: &Value) -> Vec<SelfTest> {
 fn nvme_tests(v: &Value) -> Vec<SelfTest> {
     at(v, &["nvme_self_test_log", "table"])
         .and_then(Value::as_array)
-        .map(|a| a.iter().map(|e| SelfTest { kind: s(e, &["self_test_code", "string"]), status: s(e, &["self_test_result", "string"]), passed: u(e, &["self_test_result", "value"]).map(|x| x == 0), hours: u(e, &["power_on_hours"]) }).collect())
+        .map(|a| a.iter().map(|e| SelfTest { kind: s(e, &["self_test_code", "string"]), status: s(e, &["self_test_result", "string"]), passed: u(e, &["self_test_result", "value"]).and_then(nvme_passed), hours: u(e, &["power_on_hours"]) }).collect())
         .unwrap_or_default()
+}
+
+/// An NVMe self-test's result (nvmeprint.cpp, print_self_test_log): 0 is passed, 5 to 7 failed; the
+/// others were aborted (by a command, a reset, a format), which says nothing about the drive.
+fn nvme_passed(result: u64) -> Option<bool> {
+    match result {
+        0 => Some(true),
+        5..=7 => Some(false),
+        _ => None,
+    }
+}
+
+/// A SCSI drive's self-tests, newest first: smartctl 7.4 and later have an object for each,
+/// scsi_self_test_0 on. Results 3 to 7 are failures, 1 and 2 aborted, 15 the one that runs now
+/// (scsiprint.cpp, scsiPrintSelfTest).
+fn scsi_tests(v: &Value) -> Vec<SelfTest> {
+    (0..20)
+        .map_while(|i| v.get(format!("scsi_self_test_{i}")))
+        .filter(|e| u(e, &["result", "value"]) != Some(15))
+        .map(|e| SelfTest {
+            kind: s(e, &["code", "string"]),
+            status: s(e, &["result", "string"]),
+            passed: match u(e, &["result", "value"]) {
+                Some(0) => Some(true),
+                Some(3..=7) => Some(false),
+                _ => None,
+            },
+            hours: u(e, &["power_on_time", "hours"]),
+        })
+        .collect()
 }
 
 /// The drive as smartctl's JSON describes it. `out` is smartctl's whole output.
@@ -269,7 +301,11 @@ pub fn parse(name: &str, dev: &str, block: &str, out: &Output) -> Drive {
     d.wear = nv("percentage_used").or_else(|| {
         at(&v, &["ata_device_statistics", "pages"])?.as_array()?.iter().flat_map(|p| p.get("table").and_then(Value::as_array).into_iter().flatten()).find(|e| s(e, &["name"]) == "Percentage Used Endurance Indicator").and_then(|e| u(e, &["value"]))
     });
-    d.tests = if d.protocol == "NVMe" { nvme_tests(&v) } else { ata_tests(&v) };
+    d.tests = match d.protocol.as_str() {
+        "NVMe" => nvme_tests(&v),
+        "SCSI" => scsi_tests(&v),
+        _ => ata_tests(&v),
+    };
     // a self-test running now: ATA status 0xF_ with the percent left; NVMe the operation and
     // how far it is
     if let Some(st) = at(&v, &["ata_smart_data", "self_test", "status"])
@@ -283,6 +319,11 @@ pub fn parse(name: &str, dev: &str, block: &str, out: &Output) -> Drive {
     {
         let done = u(&v, &["nvme_self_test_log", "current_self_test_completion_percent"]).map(|p| format!(", {p}% done")).unwrap_or_default();
         d.running = Some(format!("{} running{done}", s(op, &["string"]).to_lowercase()));
+    }
+    let version: Vec<u64> = at(&v, &["smartctl", "version"]).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+    d.tests_unread = d.protocol == "SCSI" && !version.is_empty() && version < vec![7, 4];
+    if let Some(e) = v.get("scsi_self_test_0").filter(|e| u(e, &["result", "value"]) == Some(15)) {
+        d.running = Some(format!("{} self-test running", s(e, &["code", "string"]).to_lowercase()));
     }
     d.minutes = (u(&v, &["ata_smart_data", "self_test", "polling_minutes", "short"]), u(&v, &["ata_smart_data", "self_test", "polling_minutes", "extended"]));
     d.can_test = match d.protocol.as_str() {
@@ -335,6 +376,7 @@ impl Drive {
             return r.clone();
         }
         match self.tests.first() {
+            None if self.tests_unread => "not read (needs smartctl 7.4)".into(),
             None => "none logged".into(),
             Some(t) => {
                 let when = match (t.hours, self.hours) {
@@ -351,7 +393,7 @@ impl Drive {
         let mut v = Vec::new();
         let mut add = |level: Level, what: String, why: &str| v.push(Issue { level, what, why: why.to_string() });
         if self.asleep {
-            add(Level::Ok, "spun down: not read, so as not to wake it".into(), "smartctl -n standby leaves a sleeping drive alone; r reads it anyway (it spins up).");
+            add(Level::Ok, "spun down: not read, so as not to wake it".into(), "smartctl -n standby leaves a sleeping drive alone; w reads it anyway (it spins up).");
         }
         if self.passed == Some(false) {
             add(Level::Failing, "the drive's own health check says FAILING".into(), "The drive has failed or predicts its own failure within 24 hours (smartctl(8), -H). Copy what matters off it now and replace it.");
@@ -848,6 +890,40 @@ mod tests {
         assert_eq!(d.running.as_deref(), Some("short self-test running, 40% done"));
         assert_eq!(d.last_test(), "short self-test running, 40% done");
         assert_eq!(d.tests[0], SelfTest { kind: "Extended".into(), status: "Completed without error".into(), passed: Some(true), hours: Some(8000) });
+    }
+
+    /// An NVMe self-test that was aborted didn't fail (smartctl leaves `passed` out for those on ATA):
+    /// after the panel's own x, the drive's health read "the last self-test failed".
+    #[test]
+    fn an_aborted_self_test_is_no_failure() {
+        let last = |value: u64, string: &str| {
+            let j = format!(r#"{{"device":{{"protocol":"NVMe"}},"smart_status":{{"passed":true}},"nvme_self_test_log":{{"table":[{{"self_test_code":{{"string":"Extended"}},"self_test_result":{{"value":{value},"string":"{string}"}},"power_on_hours":100}}]}}}}"#);
+            let d = parse("nvme0", "/dev/nvme0", "nvme0n1", &out(&j, 0));
+            (d.tests[0].passed, d.health())
+        };
+        for (v, s) in [(1, "Aborted: Self-test command"), (2, "Aborted: Controller Reset"), (4, "Aborted: Format NVM command"), (8, "Aborted: unknown reason"), (9, "Aborted: sanitize operation")] {
+            assert_eq!(last(v, s), (None, "passed".into()), "{s}");
+        }
+        assert_eq!(last(0, "Completed without error"), (Some(true), "passed".into()));
+        for v in [5, 6, 7] {
+            assert_eq!(last(v, "Completed: failed segments"), (Some(false), "the last self-test failed: completed: failed segments".into()));
+        }
+    }
+
+    /// A SAS drive's self-test log (smartctl 7.4: scsi_self_test_0 is the newest), which read as none.
+    #[test]
+    fn scsi_self_tests() {
+        let entry = |v: u64, s: &str| format!(r#"{{"code":{{"value":2,"string":"Background long"}},"result":{{"value":{v},"string":"{s}"}},"power_on_time":{{"hours":900}}}}"#);
+        let of = |first: &str| parse("sdc", "/dev/sdc", "sdc", &out(&format!(r#"{{"device":{{"protocol":"SCSI"}},"smart_status":{{"passed":true}},"power_on_time":{{"hours":1000}},"scsi_self_test_0":{first},"scsi_self_test_1":{}}}"#, entry(0, "Completed")), 0));
+        let d = of(&entry(5, "Failed in first segment"));
+        assert_eq!((d.tests.len(), d.tests[0].passed, d.tests[1].passed, d.tests[0].hours), (2, Some(false), Some(true), Some(900)));
+        assert_eq!(d.last_test(), "background long: failed in first segment, 4 days ago");
+        assert_eq!(d.health(), "the last self-test failed: failed in first segment");
+        assert_eq!(of(&entry(1, "Aborted (by user command)")).tests[0].passed, None);
+        // 7.2 (RHEL 9) has no word of them in its JSON: not the same as none
+        let old = |v: &str| parse("sdc", "/dev/sdc", "sdc", &out(&format!(r#"{{"smartctl":{{"version":{v}}},"device":{{"protocol":"SCSI"}}}}"#), 0)).last_test();
+        assert_eq!((old("[7,2]").as_str(), old("[7,4]").as_str()), ("not read (needs smartctl 7.4)", "none logged"));
+        assert_eq!(of(r#"{"code":{"value":1,"string":"Background short"},"result":{"value":15,"string":"Self test in progress ..."},"self_test_in_progress":true}"#).running.as_deref(), Some("background short self-test running"));
     }
 
     /// SCSI's defect list and error counters; a drive asleep; no JSON from an old smartctl.

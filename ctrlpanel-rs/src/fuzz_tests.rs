@@ -569,7 +569,7 @@ fn app_repository_and_socket_readers_never_panic() {
 /// in no more time than its rules take, however its files include each other.
 #[test]
 fn audit_readers_never_panic() {
-    use crate::security::{pamstack, persist, sudoers, Ctx};
+    use crate::security::{pamstack, persist, script, sudoers, Ctx};
     use crate::sys::{footholds, rootscan, suspect};
     const PARTS: &[&str] = &[
         "alice", "%wheel", "#0", "#-1", "ALL", "ALL=", "(ALL)", "(ALL", ":ALL)", "NOPASSWD:", "PASSWD :", "ROLE=x", "CHROOT", "!", "!!", "^", "$", "/bin/x", "/usr/", "Defaults", "Defaults:", "Defaults!", "authenticate", "User_Alias",
@@ -588,7 +588,7 @@ fn audit_readers_never_panic() {
             let _ = (l.defaults(), l.root_rule(true), l.tag("NOPASSWD"));
             let _ = rootscan::ss_users(t);
         }
-        let _ = (persist::exec_signs(&a), suspect::programs(&a), suspect::runs_decoded(&a), persist::udev_programs(&a), footholds::logrotate_scripts(&a), persist::unit_execs(&a));
+        let _ = (persist::exec_signs(&a), suspect::programs(&a), script::judge(&a, true), suspect::startup_signs(&a), persist::udev_programs(&a), footholds::logrotate_scripts(&a), persist::unit_execs(&a));
         if seed % 8 == 0 {
             let root = crate::sys::startup::testutil::tree(&format!("fuzzaudit{seed}"), &[("/etc/pam.d/sshd", &a), ("/etc/pam.d/sub", &b), ("/etc/sudoers", &a), ("/etc/sudoers.d/x", &b)]);
             let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
@@ -596,6 +596,29 @@ fn audit_readers_never_panic() {
             let _ = (pamstack::judge(&ctx, "sshd"), pamstack::files(&ctx), sudoers::Sudoers::of(&ctx));
             assert!(t.elapsed().as_secs() < 20, "{a}\n--\n{b}");
             let _ = std::fs::remove_dir_all(&root.0);
+        }
+    }
+}
+
+/// The script reader on nothing but shell structure, opened, closed and left open in any order, with
+/// characters of several bytes in every place: root reads files with it that any user may write.
+#[test]
+fn scripts_never_panic() {
+    use crate::security::script;
+    const PARTS: &[&str] = &[
+        "if", "then", "elif", "else", "fi", "for x in", "for ((", "select", "while", "until", "do", "done", "case", "case x in", "esac", ";;", ";;&", ";&", "function f", "f()", "f ()", "{", "}", "(", ")", "((", "))", "[[", "]]", "[", "]", "!", "time", "coproc",
+        "$", "$(", "$((", "${", "${x:-", "${x//a/b}", "${#", "${!x}", "}", "$'", "$'\\x4", "$'\\u00e9'", "$\"", "`", "\\`", "\"", "'", "\\", "\\\n", "\n", "\r\n", "\t", " ", " ", " ", ";", "&", "&&", "|", "||", "|&", "#", "#!", "a=(", "a+=(", "a[1]=", "x=$y", "declare -A",
+        "<", ">", ">>", "2>&1", ">&", "&>", "<&3", "3<>", "{fd}>", "<(", ">(", "<<E", "<<-'E'", "<<\"E\"", "<<<", "E", "\nE\n", "\tE\n", "/tmp/a", "./x", "cd /tmp", "eval", "exec", "source", ".", "sh -c", "bash", "alias a=", "trap", "return", "$@", "$1", "$?",
+        "\u{e9}", "\u{65e5}\u{672c}", "\u{1f642}", "\u{a0}", "\u{202e}", "\0", "\u{1b}[31m", "", "a", "=", ",", "*", "?", "~", "-", "/",
+    ];
+    for seed in 1..=6000 * scale() {
+        let mut r = Rng(seed.wrapping_mul(0xD6E8_FEB8_6659_FD93) | 1);
+        eprintln!("seed {seed}");
+        let n = r.below(60);
+        let text: String = (0..n).map(|_| format!("{}{}", r.pick(PARTS), r.pick(&["", "", " ", "\n"]))).collect();
+        let lines = text.lines().count() + 1;
+        for s in script::judge(&text, seed % 2 == 0) {
+            assert!((1..=lines).contains(&s.line), "a line that isn't there, {}: {text:?}", s.line);
         }
     }
 }

@@ -4,11 +4,12 @@
 // SPDX-License-Identifier: MIT
 
 //! Whether an auth stack lets somebody in who has no password, key or token to show: the stack is
-//! walked as libpam walks it, with every module that checks one refusing.
+//! walked as libpam walks it, with every module that checks one refusing, in each way it can.
 //!
 //! A tampered stack needn't hold a line that looks wrong. With `auth requisite pam_deny.so` taken
 //! out of Debian's common-auth, or `default=1` written for `default=ignore`, each line left is a
-//! usual one and any password will do. So the rules are run rather than matched: jumps, done, die,
+//! usual one and any password will do; with `maxtries=1` added to pam_unix's, the third wrong
+//! password does. So the rules are run rather than matched: jumps, done, die,
 //! bad, ok, ignore and reset, include, substack and `@include`, as in
 //! <https://github.com/linux-pam/linux-pam/blob/master/libpam/pam_dispatch.c> (the walk),
 //! pam_handlers.c (the rules) and pam_misc.c (`[value=action]`).
@@ -37,18 +38,26 @@ enum Action {
     Jump(usize),
 }
 
-/// The answers modules give here. The last is libpam's own for a rule it can't use
-/// (PAM_MUST_FAIL_CODE).
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Answer {
-    Success,
-    AuthErr,
-    Ignore,
-    PermDenied,
-}
+/// A module's answer, as its place in [`VALUES`].
+type Answer = usize;
+const SUCCESS: Answer = 0;
+/// libpam's own answer for a rule it can't use (PAM_MUST_FAIL_CODE).
+const PERM_DENIED: Answer = 6;
+const AUTH_ERR: Answer = 7;
+const NEW_AUTHTOK_REQD: Answer = 12;
+const IGNORE: Answer = 25;
+/// libpam's own answer for a module that isn't there, a leading - on its rule or not.
+const MODULE_UNKNOWN: Answer = 28;
+/// A module that wants to be called again: libpam hands that to the application there and then.
+const INCOMPLETE: Answer = 31;
+/// What else says nothing about somebody's credentials: libpam's own, for a file or a function it
+/// can't load, and two that send the application round again.
+const NOT_FAILURES: [&str; 6] = ["open_err", "symbol_err", "bad_item", "abort", "conv_again", "incomplete"];
 
 /// A rule's action for each [`Answer`], in its order.
-type Actions = [Action; 4];
+type Actions = [Action; VALUES.len() - 1];
+/// Those of a rule libpam can't use.
+const ALL_BAD: Actions = [Action::Bad; VALUES.len() - 1];
 
 /// One handler of the stack.
 #[derive(Clone, Debug)]
@@ -61,8 +70,8 @@ struct Handler {
 
 #[derive(Clone, Debug)]
 enum Kind {
-    /// A module; the rule as the file has it is in `text`.
-    Module { module: String, args: Vec<String>, text: String },
+    /// A module; the rule as the file has it is in `text`, and whether the module's file is there.
+    Module { module: String, args: Vec<String>, text: String, there: bool },
     /// The place a substack begins at: it counts as one module for a jump, with all in it.
     Substack,
     /// A rule libpam can't use: an include it can't open, no module named, no such type.
@@ -86,16 +95,23 @@ pub enum Verdict {
 /// that can't be parsed everything is bad, as in libpam.
 fn control(c: &str) -> Actions {
     use Action::*;
+    // success, a password to be changed (a yes too), ignore, and the rest
+    let keyword = |yes: Action, no: Action| std::array::from_fn(|v| match v {
+        SUCCESS | NEW_AUTHTOK_REQD => yes,
+        IGNORE => Ignore,
+        _ => no,
+    });
     match c {
-        "required" => [Ok, Bad, Ignore, Bad],
-        "requisite" => [Ok, Die, Ignore, Die],
-        "sufficient" => [Done, Ignore, Ignore, Ignore],
-        "optional" => [Ok, Ignore, Ignore, Ignore],
-        _ => bracketed(c.strip_prefix('[').and_then(|c| c.strip_suffix(']')).unwrap_or(c)).unwrap_or([Bad; 4]),
+        "required" => keyword(Ok, Bad),
+        "requisite" => keyword(Ok, Die),
+        "sufficient" => keyword(Done, Ignore),
+        "optional" => keyword(Ok, Ignore),
+        _ => bracketed(c.strip_prefix('[').and_then(|c| c.strip_suffix(']')).unwrap_or(c)).unwrap_or(ALL_BAD),
     }
 }
 
-/// What a module may answer, as `[value=action]` names it, and what it does (pam_tokens.h).
+/// What a module may answer, as `[value=action]` names it, in the order of its numbers, and what it
+/// does (pam_tokens.h).
 const VALUES: [&str; 33] = [
     "success", "open_err", "symbol_err", "service_err", "system_err", "buf_err", "perm_denied", "auth_err", "cred_insufficient", "authinfo_unavail", "user_unknown", "maxtries", "new_authtok_reqd", "acct_expired",
     "session_err", "cred_unavail", "cred_expired", "cred_err", "no_module_data", "conv_err", "authtok_err", "authtok_recover_err", "authtok_lock_busy", "authtok_disable_aging", "try_again", "ignore", "abort",
@@ -106,11 +122,11 @@ const ACTIONS: [(&str, Action); 6] = [("ignore", Action::Ignore), ("ok", Action:
 /// `value=action` pairs, with or without blanks around the = and between them. `default` is for
 /// the values not named by then; what nothing names is bad.
 fn bracketed(list: &str) -> Option<Actions> {
-    let mut set: [Option<Action>; 4] = [None; 4];
+    let mut set: [Option<Action>; VALUES.len() - 1] = [None; VALUES.len() - 1];
     let mut rest = list.trim_start();
     while !rest.is_empty() {
-        let value = VALUES.into_iter().find(|v| rest.starts_with(v))?;
-        rest = rest[value.len()..].trim_start().strip_prefix('=')?.trim_start();
+        let value = VALUES.iter().position(|v| rest.starts_with(v))?;
+        rest = rest[VALUES[value].len()..].trim_start().strip_prefix('=')?.trim_start();
         let action = if let Some((name, a)) = ACTIONS.into_iter().find(|(n, _)| rest.starts_with(n)) {
             rest = &rest[name.len()..];
             a
@@ -122,13 +138,9 @@ fn bracketed(list: &str) -> Option<Actions> {
             Action::Jump(n as usize)
         };
         rest = rest.trim_start();
-        match value {
-            "success" => set[Answer::Success as usize] = Some(action),
-            "auth_err" => set[Answer::AuthErr as usize] = Some(action),
-            "ignore" => set[Answer::Ignore as usize] = Some(action),
-            "perm_denied" => set[Answer::PermDenied as usize] = Some(action),
-            "default" => set = set.map(|s| Some(s.unwrap_or(action))),
-            _ => {}
+        match set.get_mut(value) {
+            Some(s) => *s = Some(action),
+            None => set = set.map(|s| Some(s.unwrap_or(action))),
         }
     }
     Some(set.map(|s| s.unwrap_or(Action::Bad)))
@@ -139,6 +151,17 @@ fn bracketed(list: &str) -> Option<Actions> {
 fn open(ctx: &Ctx, name: &str) -> Option<(String, Option<String>)> {
     let path = if name.starts_with('/') { Some(name.to_string()) } else { DIRS.iter().map(|d| format!("{d}/{name}")).find(|p| ctx.exists(p)) }?;
     ctx.exists(&path).then(|| (path.clone(), ctx.file(&path)))
+}
+
+/// Whether libpam finds a module: a path is its file, a name one in the module directory. Yes where
+/// it isn't known which directory that is.
+fn there(ctx: &Ctx, module: &str) -> bool {
+    let is_file = |p: String| ctx.root.p(&p).is_file();
+    if module.starts_with('/') {
+        return is_file(module.into());
+    }
+    let mut dirs = crate::sys::pkgverify::PAM_DIRS.iter().filter(|d| ["pam_unix.so", "pam_permit.so", "pam_deny.so"].iter().any(|m| is_file(format!("{d}/{m}")))).peekable();
+    dirs.peek().is_none() || dirs.any(|d| is_file(format!("{d}/{module}")))
 }
 
 /// Why the handlers of a stack aren't known.
@@ -165,113 +188,156 @@ fn load(ctx: &Ctx, path: &str, text: &str, depth: usize, level: usize, left: &mu
         if whole || ctl == "include" || ctl == "substack" {
             let sub = usize::from(ctl == "substack");
             if sub == 1 {
-                out.push(Handler { level, actions: [Action::Bad; 4], kind: Kind::Substack });
+                out.push(Handler { level, actions: ALL_BAD, kind: Kind::Substack });
             }
             match open(ctx, &module) {
                 Some((p, Some(t))) if depth + 1 < MAX_LEVEL => load(ctx, &p, &t, depth + 1, level + sub, left, out)?,
                 Some((p, None)) => return Err(Halt::Unknown(format!("{path} includes {p}, which can't be read"))),
                 // for an include of one type it only makes the rule fail
                 _ if whole => return Err(Halt::Aborts),
-                _ => out.push(Handler { level, actions: [Action::Bad; 4], kind: Kind::Fails }),
+                _ => out.push(Handler { level, actions: ALL_BAD, kind: Kind::Fails }),
             }
             continue;
         }
-        let kind = if typ == "auth" && !module.is_empty() { Kind::Module { text: format!("{path}: auth {ctl} {}", module.rsplit('/').next().unwrap_or("")), module, args } } else { Kind::Fails };
+        let kind = if typ == "auth" && !module.is_empty() { Kind::Module { text: format!("{path}: auth {ctl} {}", module.rsplit('/').next().unwrap_or("")), there: there(ctx, &module), module, args } } else { Kind::Fails };
         out.push(Handler { level, actions: control(&ctl), kind });
     }
     Ok(())
 }
 
-/// What a module answers somebody without credentials, and why when it says yes; `some`: they are
-/// among those a module goes by (see [`never_refuses`]).
-fn answer(module: &str, args: &[String], some: bool) -> (Answer, String) {
+/// What a module may answer somebody without credentials, each with the reason a yes has; `some`:
+/// they are among those a module goes by (see [`never_refuses`]). One that checks says auth_err,
+/// and whatever other failure its own rule names: which it is depends on the account and the
+/// moment (user_unknown for a local account asked of pam_sss, maxtries at the third wrong password,
+/// authinfo_unavail while a server is down), and those the rule doesn't name are treated alike.
+fn answers(h: &Handler, module: &str, args: &[String], there: bool, some: bool) -> Vec<(Answer, String)> {
+    if !there {
+        return vec![(MODULE_UNKNOWN, String::new())];
+    }
     let module = module.rsplit('/').next().unwrap_or(module);
     match never_refuses(module, args) {
-        Some(Ok(why)) => return (Answer::Success, why),
-        Some(Err(why)) if some => return (Answer::Success, why),
+        Some(Ok(why)) => return vec![(SUCCESS, why)],
+        Some(Err(why)) if some => return vec![(SUCCESS, why)],
         _ => {}
     }
+    let one = |a: Answer| vec![(a, String::new())];
     match module {
         // what it counts is a locked account's failures; authfail refuses
-        "pam_faillock.so" if args.iter().any(|a| a == "preauth" || a == "authsucc") => (Answer::Success, "only counts failures".into()),
-        "pam_debug.so" if args.iter().any(|a| a == "auth=ignore") => (Answer::Ignore, String::new()),
+        "pam_faillock.so" if args.iter().any(|a| a == "preauth" || a == "authsucc") => vec![(SUCCESS, "only counts failures".into())],
+        "pam_deny.so" | "pam_faillock.so" => one(AUTH_ERR),
+        // it says what it is told to
+        "pam_debug.so" => one(args.iter().find_map(|a| VALUES.iter().position(|v| a.strip_prefix("auth=") == Some(v))).unwrap_or(SUCCESS)),
         // these have no say in who somebody is (each module's pam_sm_authenticate)
-        "pam_env.so" | "pam_nologin.so" | "pam_faildelay.so" | "pam_group.so" | "pam_warn.so" | "pam_echo.so" | "pam_issue.so" | "pam_cap.so" | "pam_motd.so" | "pam_umask.so" | "pam_keyinit.so" | "pam_loginuid.so" | "pam_wheel.so" => (Answer::Ignore, String::new()),
-        _ => (Answer::AuthErr, String::new()),
+        "pam_env.so" | "pam_nologin.so" | "pam_faildelay.so" | "pam_group.so" | "pam_warn.so" | "pam_echo.so" | "pam_issue.so" | "pam_cap.so" | "pam_motd.so" | "pam_umask.so" | "pam_keyinit.so" | "pam_loginuid.so" | "pam_wheel.so" => one(IGNORE),
+        _ => {
+            let failure = |v: &Answer| ![SUCCESS, NEW_AUTHTOK_REQD, IGNORE, MODULE_UNKNOWN, AUTH_ERR].contains(v) && !NOT_FAILURES.contains(&VALUES[*v]);
+            let mut v = one(AUTH_ERR);
+            v.extend((0..h.actions.len()).filter(|a| failure(a) && h.actions[*a] != h.actions[AUTH_ERR]).map(|a| (a, String::new())));
+            v
+        }
     }
 }
 
-/// Walk the stack (_pam_dispatch_aux). Some: it ends in success, with the rule that said yes last
-/// and why.
-fn walk(stack: &[Handler], some: bool) -> Option<String> {
-    #[derive(Clone, Copy, PartialEq)]
+/// The states a walk may go through before a stack isn't judged: a module that may answer in
+/// several ways splits it, and those that lead to the same place are one again.
+const MAX_STATES: usize = 50_000;
+
+/// Walk the stack (_pam_dispatch_aux) with every answer its modules may give. Some: one way through
+/// it ends in success, with the rule that said yes last and why. Err: too many ways.
+fn walk(stack: &[Handler], some: bool) -> Result<Option<String>, String> {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     enum So {
         Undefined,
         Positive,
         Negative,
     }
-    // the impression so far, and whether the status that goes with it is success
-    let mut now = (So::Undefined, false);
-    let mut entered = [now; MAX_LEVEL + 1];
-    let (mut before, mut yes) = (0, String::new());
-    let mut i = 0;
-    while i < stack.len() {
-        let h = &stack[i];
+    /// Where a walk is: the handler, the level of the one before, the impression so far and whether
+    /// the status that goes with it is success, and the same at the entry of each level.
+    type At = (usize, usize, (So, bool), [(So, bool); MAX_LEVEL + 1]);
+    // the end of what a jump or a decision may skip, for each: this level and those in it
+    let mut ends = vec![stack.len(); stack.len()];
+    let mut above = [stack.len(); MAX_LEVEL + 2];
+    for (i, h) in stack.iter().enumerate().rev() {
+        let level = h.level.min(MAX_LEVEL);
+        ends[i] = above[level];
+        above[level + 1..].fill(i);
+    }
+    let start = (So::Undefined, false);
+    let mut seen: std::collections::HashSet<At> = Default::default();
+    // each with the last yes, and the answers other than auth_err it took to get there
+    let mut todo: Vec<(At, String, String)> = vec![((0, 0, start, [start; MAX_LEVEL + 1]), String::new(), String::new())];
+    while let Some((at, yes, odd)) = todo.pop() {
+        if !seen.insert(at) {
+            continue;
+        }
+        if seen.len() > MAX_STATES {
+            return Err("its modules may answer in more ways than are tried".into());
+        }
+        let (i, before, now, mut entered) = at;
+        let Some(h) = stack.get(i) else {
+            if now == (So::Positive, true) {
+                return Ok(Some(if odd.is_empty() { yes } else { format!("{yes} once {odd}") }));
+            }
+            continue;
+        };
         let level = h.level.min(MAX_LEVEL);
         if before < level {
             entered[level] = now;
         }
-        before = level;
-        // the end of what a jump or a decision may skip: this level and those in it
-        let end = (i + 1..stack.len()).find(|j| stack[*j].level < h.level).unwrap_or(stack.len());
-        i += 1;
-        let (says, why) = match &h.kind {
-            Kind::Substack => continue,
-            Kind::Fails => (Answer::PermDenied, String::new()),
-            Kind::Module { module, args, text } => {
-                let (a, why) = answer(module, args, some);
-                (a, format!("{text} {why}"))
+        let end = ends[i];
+        let (says, rule, name) = match &h.kind {
+            Kind::Substack => {
+                todo.push(((i + 1, level, now, entered), yes, odd));
+                continue;
             }
+            Kind::Fails => (vec![(PERM_DENIED, String::new())], "", ""),
+            Kind::Module { module, args, text, there } => (answers(h, module, args, *there, some), text.as_str(), module.rsplit('/').next().unwrap_or("")),
         };
-        let done = match h.actions[says as usize] {
-            Action::Ignore => false,
-            Action::Reset => {
-                now = entered[level];
-                false
+        // (the first is tried first: the plain failure, before a rarer one)
+        for (says, why) in says.into_iter().rev().filter(|(a, _)| *a != INCOMPLETE) {
+            let (mut now, mut next, mut yes, mut odd) = (now, i + 1, yes.clone(), odd.clone());
+            if !name.is_empty() && !matches!(says, SUCCESS | IGNORE | AUTH_ERR) {
+                let and = if odd.is_empty() { String::new() } else { format!("{odd} and ") };
+                odd = format!("{and}{name} {}{}", if says == MODULE_UNKNOWN { "isn't there, and so answers " } else { "answers " }, VALUES[says]);
             }
-            a @ (Action::Ok | Action::Done) => {
-                if now.0 == So::Undefined || now == (So::Positive, true) {
-                    now = (So::Positive, says == Answer::Success);
-                    if now.1 {
-                        yes = why;
+            match h.actions[says] {
+                Action::Ignore => {}
+                Action::Reset => now = entered[level],
+                a @ (Action::Ok | Action::Done) => {
+                    if now.0 == So::Undefined || now == (So::Positive, true) {
+                        now = (So::Positive, says == SUCCESS);
+                        if now.1 {
+                            yes = format!("{rule} {why}");
+                        }
+                    }
+                    if a == Action::Done && now.0 == So::Positive {
+                        next = end;
                     }
                 }
-                a == Action::Done && now.0 == So::Positive
-            }
-            a @ (Action::Bad | Action::Die) => {
-                now = (So::Negative, false);
-                a == Action::Die
-            }
-            Action::Jump(mut n) => {
-                while n > 0 && i < end {
-                    i += 1;
-                    while i < end && stack[i].level > h.level {
-                        i += 1;
-                    }
-                    n -= 1;
-                }
-                // "bad jump in stack"
-                if n > 0 {
+                a @ (Action::Bad | Action::Die) => {
                     now = (So::Negative, false);
+                    if a == Action::Die {
+                        next = end;
+                    }
                 }
-                false
+                Action::Jump(mut n) => {
+                    while n > 0 && next < end {
+                        next += 1;
+                        while next < end && stack[next].level > h.level {
+                            next += 1;
+                        }
+                        n -= 1;
+                    }
+                    // "bad jump in stack"
+                    if n > 0 {
+                        now = (So::Negative, false);
+                    }
+                }
             }
-        };
-        if done {
-            i = end;
+            todo.push(((next, level, now, entered), yes, odd));
         }
     }
-    (now == (So::Positive, true)).then_some(yes)
+    Ok(None)
 }
 
 /// What the auth stack of the service `name` makes of somebody without credentials. None when
@@ -289,11 +355,36 @@ pub fn judge(ctx: &Ctx, name: &str) -> Option<Verdict> {
         Err(Halt::Unknown(e)) => Verdict::Unknown(e),
         Err(Halt::Aborts) => Verdict::Refuses,
         Ok(()) => match (walk(&stack, false), walk(&stack, true)) {
-            (Some(why), _) => Verdict::LetsIn(why),
-            (None, Some(why)) => Verdict::LetsInSome(why),
-            (None, None) => Verdict::Refuses,
+            (Ok(Some(why)), _) => Verdict::LetsIn(why),
+            (_, Ok(Some(why))) => Verdict::LetsInSome(why),
+            (Err(e), _) | (_, Err(e)) => Verdict::Unknown(format!("{path}: {e}")),
+            (Ok(None), Ok(None)) => Verdict::Refuses,
         },
     })
+}
+
+/// The account rules of a service, those of the files it includes in their place: control, module,
+/// arguments. A file that can't be read, or that isn't there, leaves its rules out.
+pub(super) fn account_rules(ctx: &Ctx, name: &str) -> Vec<(String, String, Vec<String>)> {
+    fn walk(ctx: &Ctx, name: &str, depth: usize, left: &mut usize, out: &mut Vec<(String, String, Vec<String>)>) {
+        let Some((_, Some(text))) = open(ctx, name) else { return };
+        for (typ, ctl, module, args) in pam_lines_all(&text) {
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                return;
+            }
+            if typ == "@include" || (typ == "account" && (ctl == "include" || ctl == "substack")) {
+                if depth + 1 < MAX_LEVEL {
+                    walk(ctx, &module, depth + 1, left, out);
+                }
+            } else if typ == "account" && !module.is_empty() {
+                out.push((ctl, module, args));
+            }
+        }
+    }
+    let mut v = Vec::new();
+    walk(ctx, name, 0, &mut MAX_RULES.clone(), &mut v);
+    v
 }
 
 /// Every file libpam may read for a service here: those of its directories, one in /etc hiding the
@@ -330,9 +421,8 @@ mod tests {
         v
     }
 
-    /// The ways a stack without a strange line lets anyone in, and stacks that look so and refuse.
-    /// The walk was compared with libpam 1.5.3 itself on 6000 stacks made at random of these parts
-    /// (pam_start_confdir, pam_authenticate): the same answer for each.
+    /// The ways a stack without a strange line lets anyone in, and stacks that look so and refuse
+    /// (see [`the_walk_is_libpams`]).
     #[test]
     fn stacks_walked_as_libpam_does() {
         for (i, (t, lets_in)) in [
@@ -382,6 +472,163 @@ mod tests {
         }
         let v = sshd("why", &[("/etc/pam.d/sshd", "auth optional pam_env.so\nauth required pam_permit.so\n")]);
         assert_eq!(v, Verdict::LetsIn("/etc/pam.d/sshd: auth required pam_permit.so lets anyone in".into()));
+    }
+
+    /// The numbers of the answers used here are pam_tokens.h's.
+    #[test]
+    fn answers_by_name() {
+        assert_eq!([SUCCESS, PERM_DENIED, AUTH_ERR, NEW_AUTHTOK_REQD, IGNORE, MODULE_UNKNOWN, INCOMPLETE].map(|a| VALUES[a]), ["success", "perm_denied", "auth_err", "new_authtok_reqd", "ignore", "module_unknown", "incomplete"]);
+        assert!(NOT_FAILURES.iter().all(|n| VALUES.contains(n)) && VALUES.last() == Some(&"default"));
+    }
+
+    /// A module says no in more ways than auth_err, and one that isn't there in its own: a rule
+    /// that jumps past the deny for one of these lets people in, though not at the first try or
+    /// not everybody. Each was tried with su and sudo on Debian 13: they gave root to a wrong
+    /// password. Rules that name such an answer and refuse on it stay quiet.
+    #[test]
+    fn every_way_a_module_refuses() {
+        const DENY: &str = "auth requisite pam_deny.so\nauth required pam_permit.so\n";
+        let modules: &[(&str, &str)] = &[("/usr/lib/x86_64-linux-gnu/security/pam_unix.so", ""), ("/usr/lib/x86_64-linux-gnu/security/pam_deny.so", ""), ("/usr/lib/x86_64-linux-gnu/security/pam_permit.so", ""), ("/usr/lib/x86_64-linux-gnu/security/pam_here.so", "")];
+        for (i, (rules, why)) in [
+            ("auth [success=2 default=ignore] pam_unix.so\n-auth [success=1 module_unknown=1 default=ignore] pam_sss.so use_first_pass\n", "pam_sss.so isn't there, and so answers module_unknown"),
+            ("auth [success=1 module_unknown=1 default=ignore] /opt/gone.so\n", "gone.so isn't there"),
+            ("auth [success=1 maxtries=1 default=ignore] pam_unix.so nullok\n", "pam_unix.so answers maxtries"),
+            ("auth [success=2 default=ignore] pam_unix.so\nauth [success=1 user_unknown=1 default=ignore] pam_here.so\n", "pam_here.so answers user_unknown"),
+            ("auth [success=1 authinfo_unavail=1 default=die] pam_here.so\n", "pam_here.so answers authinfo_unavail"),
+            ("auth sufficient pam_unix.so\nauth [perm_denied=1 default=die] pam_here.so\n", "pam_here.so answers perm_denied"),
+            // two at once
+            ("auth [user_unknown=1 default=die] pam_unix.so\nauth requisite pam_deny.so\nauth [authinfo_unavail=1 default=die] pam_here.so\n", "pam_unix.so answers user_unknown and pam_here.so answers authinfo_unavail"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let text = format!("{rules}{DENY}");
+            let v = sshd(&format!("ways-{i}"), &[&[("/etc/pam.d/sshd", text.as_str())], modules].concat());
+            assert!(matches!(&v, Verdict::LetsIn(w) if w.contains(why)), "{rules}: {v:?}");
+        }
+        for (i, rules) in [
+            // sssd's smart card and pam_pkcs11's rules on RHEL, cockpit's, OS Login's, pam_krb5's
+            "auth [success=done authinfo_unavail=ignore ignore=ignore default=die] pam_here.so\nauth sufficient pam_unix.so\n",
+            "auth [success=done new_authtok_reqd=done user_unknown=die default=ignore] pam_here.so\nauth sufficient pam_unix.so\n",
+            "auth [success=done perm_denied=die default=ignore] pam_here.so\nauth [default=ignore] pam_group.so\nauth sufficient pam_unix.so\n",
+            "auth [success=3 user_unknown=ignore authinfo_unavail=ignore default=die] pam_here.so\nauth [success=2 maxtries=die default=ignore] pam_unix.so\n",
+            // these say nothing about anybody's password
+            "auth [success=1 symbol_err=1 open_err=1 conv_again=1 incomplete=1 new_authtok_reqd=1 default=ignore] pam_unix.so\n",
+            // a deny that isn't there still refuses, and so does a permit
+            "auth sufficient pam_gone.so\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let text = format!("{rules}{DENY}");
+            let v = sshd(&format!("ways-ok-{i}"), &[&[("/etc/pam.d/sshd", text.as_str())], modules].concat());
+            assert_eq!(v, Verdict::Refuses, "{rules}");
+        }
+        assert_eq!(sshd("ways-permit", &[&[("/etc/pam.d/sshd", "auth required /opt/pam_permit.so\n")], modules].concat()), Verdict::Refuses, "a permit that isn't there lets nobody in");
+        // modules each with two answers, a jump for either: the ways double with each, the places
+        // they lead to don't
+        let long = "auth [user_unknown=ignore auth_err=1 default=bad] pam_here.so\n".repeat(2000);
+        let t = std::time::Instant::now();
+        assert_eq!(sshd("ways-many", &[&[("/etc/pam.d/sshd", long.as_str())], modules].concat()), Verdict::Refuses);
+        assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+    }
+
+    /// The walk against libpam itself, where this machine has one: stacks made at random of
+    /// modules that answer what they are told (pam_debug), ones that aren't there, permits and
+    /// denies, with every control and any value in it, in files that include each other. libpam
+    /// lets in exactly where the walk says so.
+    #[test]
+    fn the_walk_is_libpams() {
+        use std::ffi::{c_char, c_int, c_void, CString};
+        type Start = unsafe extern "C" fn(*const c_char, *const c_char, *const Conv, *const c_char, *mut *mut c_void) -> c_int;
+        type Call = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+        #[repr(C)]
+        struct Conv {
+            conv: extern "C" fn(c_int, *const c_void, *mut *mut c_void, *mut c_void) -> c_int,
+            data: *mut c_void,
+        }
+        /// pam_debug says what it does: nothing is asked, and nothing answered.
+        extern "C" fn converse(n: c_int, _: *const c_void, resp: *mut *mut c_void, _: *mut c_void) -> c_int {
+            // SAFETY: libpam frees the responses (struct pam_response: a pointer and an int)
+            unsafe { *resp = libc::calloc(n.max(1) as usize, 16) };
+            0
+        }
+        let dirs = crate::sys::pkgverify::PAM_DIRS;
+        let Some(dir) = dirs.iter().find(|d| ["pam_debug.so", "pam_permit.so", "pam_deny.so"].iter().all(|m| std::path::Path::new(&format!("{d}/{m}")).is_file())) else { return };
+        // SAFETY: the functions have these signatures (security/pam_appl.h)
+        let (start, auth, end) = unsafe {
+            let lib = libc::dlopen(c"libpam.so.0".as_ptr(), libc::RTLD_NOW);
+            let f = |n: &std::ffi::CStr| if lib.is_null() { lib } else { libc::dlsym(lib, n.as_ptr()) };
+            let (a, b, c) = (f(c"pam_start_confdir"), f(c"pam_authenticate"), f(c"pam_end"));
+            if a.is_null() || b.is_null() || c.is_null() {
+                return;
+            }
+            (std::mem::transmute::<*mut c_void, Start>(a), std::mem::transmute::<*mut c_void, Call>(b), std::mem::transmute::<*mut c_void, Call>(c))
+        };
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as usize % n
+        };
+        let mut rules = |files: &[&str]| -> String {
+            let mut t = String::new();
+            for _ in 0..1 + below(7) {
+                let any = |r: usize| VALUES[r % VALUES.len()];
+                let control = match below(8) {
+                    0 => "required".to_string(),
+                    1 => "requisite".into(),
+                    2 => "sufficient".into(),
+                    3 => "optional".into(),
+                    4 if !files.is_empty() => format!("{} {}", ["include", "substack"][below(2)], files[below(files.len())]),
+                    _ => {
+                        let list: Vec<String> = (0..1 + below(4)).map(|_| format!("{}={}", [any(below(33)), "default", "auth_err", "success", "module_unknown", "user_unknown"][below(6)], ["ignore", "ok", "done", "bad", "die", "reset", "1", "2", "3"][below(9)])).collect();
+                        format!("[{}]", list.join(" "))
+                    }
+                };
+                let module = match below(9) {
+                    0 => "pam_permit.so".to_string(),
+                    1 => "pam_deny.so".into(),
+                    2 => "pam_nosuch.so".into(),
+                    3 => "pam_debug.so auth=success".into(),
+                    4 => "pam_debug.so auth=user_unknown".into(),
+                    5 => "pam_debug.so auth=auth_err".into(),
+                    // "default" is no answer
+                    _ => format!("pam_debug.so auth={}", any(below(32))),
+                };
+                let module = if control.contains("include ") || control.contains("substack ") { String::new() } else { module };
+                t.push_str(&format!("{}auth {control} {module}\n", ["", "-"][below(2)]));
+            }
+            t
+        };
+        let modules = ["pam_debug.so", "pam_permit.so", "pam_deny.so"].map(|m| (format!("{dir}/{m}"), String::new()));
+        let root = tree("pamstack-real", &modules.iter().map(|(p, t)| (p.as_str(), t.as_str())).chain([("/etc/pam.d/other", "")]).collect::<Vec<_>>());
+        let mut let_in = 0;
+        const STACKS: usize = 6000;
+        for i in 0..STACKS {
+            let mut files = vec![("/etc/pam.d/walk".to_string(), rules(&["one", "two"])), ("/etc/pam.d/one".into(), rules(&["two"])), ("/etc/pam.d/two".into(), rules(&[]))];
+            // whatever isn't said is refused
+            files.push(("/etc/pam.d/other".into(), "auth required pam_deny.so\n".into()));
+            for (p, t) in &files {
+                std::fs::write(root.p(p), t).unwrap();
+            }
+            let ours = matches!(judge(&Ctx::fake(root.clone(), Family::Debian, &[]), "walk"), Some(Verdict::LetsIn(_)));
+            let conf = CString::new(root.p("/etc/pam.d").to_string_lossy().into_owned()).unwrap();
+            let conv = Conv { conv: converse, data: std::ptr::null_mut() };
+            // SAFETY: NUL-terminated strings and a conversation that outlive the handle
+            let theirs = unsafe {
+                let mut h = std::ptr::null_mut();
+                assert_eq!(start(c"walk".as_ptr(), c"nobody".as_ptr(), &conv, conf.as_ptr(), &mut h), 0);
+                let r = auth(h, 0);
+                end(h, r);
+                r
+            };
+            let_in += usize::from(theirs == 0);
+            assert_eq!(ours, theirs == 0, "stack {i}: libpam says {theirs}\n{}", files[..3].iter().map(|(p, t)| format!("{p}\n{t}")).collect::<String>());
+        }
+        let _ = std::fs::remove_dir_all(&root.0);
+        assert!((STACKS / 20..STACKS / 2).contains(&let_in), "{let_in} of them let anyone in");
     }
 
     /// include and @include put a file's rules in place; a substack is one module to a jump, and a

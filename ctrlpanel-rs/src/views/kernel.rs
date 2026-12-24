@@ -461,17 +461,25 @@ impl Kernel {
     }
 
     /// The modules an action applies to: the marked rows, or the selected one. In Loaded the
-    /// rows are keyed by name; in Could load only the module rows (m0, m1...) count.
+    /// rows are keyed by name; in Could load only the module rows (m0, m1...) count. Loaded's are there
+    /// before the scan of every module's file and package ends, and can be acted on then too.
     fn picked_modules(&self) -> Vec<kmods::Avail> {
-        let Some(g) = &self.integ else { return Vec::new() };
+        let g = self.integ.as_ref();
         self.table
             .picked()
             .iter()
             .filter_map(|k| match self.sub {
-                LOADED => g.inv.modules.iter().find(|m| m.name == *k).cloned().or_else(|| Some(kmods::Avail { name: k.clone(), state: "loaded", origin: "", path: String::new(), indexed: false, by: String::new(), at_boot: String::new() })),
-                _ => k.strip_prefix('m').and_then(|i| i.parse::<usize>().ok()).and_then(|i| g.inv.modules.get(i)).cloned(),
+                LOADED => g.and_then(|g| g.inv.modules.iter().find(|m| m.name == *k)).cloned().or_else(|| Some(kmods::Avail { name: k.clone(), state: "loaded", origin: "", path: String::new(), indexed: false, by: String::new(), at_boot: String::new() })),
+                _ => k.strip_prefix('m').and_then(|i| i.parse::<usize>().ok()).and_then(|i| g?.inv.modules.get(i)).cloned(),
             })
             .collect()
+    }
+
+    /// The network interfaces that go with each module: the scan knows the running kernel's module
+    /// directory, and before it ends it is looked up.
+    fn module_ifaces(&self, root: &Root) -> std::collections::BTreeMap<String, Vec<String>> {
+        let dir = self.integ.as_ref().and_then(|g| g.inv.dir.clone()).or_else(|| kmods::module_dir(root, &kmods::release(root)));
+        kmods::system_ifaces(root, dir.as_deref().unwrap_or(""))
     }
 
     /// A module's state for the tree lines: loaded, built in, blocked...; empty when unknown.
@@ -519,7 +527,7 @@ impl Kernel {
                 out.push(Line::from("  no module"));
             }
             out.extend(kmods::tree_lines(&users, &|m| self.mod_state(m)).into_iter().map(|l| Line::from(format!("  {l}"))));
-            let ifs = kmods::system_ifaces(&root, self.integ.as_ref().and_then(|g| g.inv.dir.as_deref()).unwrap_or(""));
+            let ifs = self.module_ifaces(&root);
             if let Some(v) = ifs.get(&kmods::norm(name)) {
                 out.push(kv("Network interfaces", format!("{} (unloading the module deletes them)", v.join(", ")), YELLOW));
             }
@@ -590,8 +598,8 @@ impl Kernel {
             'b' => security::block_modules_plan(&ctx, &refs),
             'u' => security::unblock_modules_plan(&ctx, &refs),
             'x' => {
-                let ifs = kmods::system_ifaces(&root, self.integ.as_ref().and_then(|g| g.inv.dir.as_deref()).unwrap_or(""));
-                kmods::unload_tree_plan(&names, &|m| kmods::holders(&root, m), &|m| kmods::refcnt(&root, m), &|m| ifs.get(m).cloned().unwrap_or_default())
+                let ifs = self.module_ifaces(&root);
+                kmods::unload_tree_plan(&names, &|m| kmods::holders(&root, m), &|m| kmods::refcnt(&root, m), &|m| ifs.get(m).cloned().unwrap_or_default(), &|m| kmods::system_devices(&root, m), &kmods::requires)
             }
             _ => {
                 let blocked: Vec<String> = picked.iter().filter(|m| m.state == "blocked" || m.state == "blacklisted").map(|m| format!("{} ({})", m.name, m.by)).collect();
@@ -602,7 +610,7 @@ impl Kernel {
                 if todo.is_empty() {
                     return Act::info("loaded already");
                 }
-                kmods::load_many_plan(&todo, &|m| kmods::proc_modules(&root).contains(m))
+                kmods::load_many_plan(&todo, &|m| kmods::proc_modules(&root).contains(m), &kmods::requires)
             }
         };
         self.table.marked.clear();
@@ -939,6 +947,19 @@ impl View for Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rows are there minutes before the scan ends on a slow machine: an action answered "select a
+    /// module row" to rows that were marked.
+    #[test]
+    fn marked_modules_are_acted_on_before_the_scan_ends() {
+        let mut k = Kernel { sub: LOADED, ..Default::default() };
+        k.table.set_rows(["vxlan", "wireguard", "fat"].iter().map(|n| TRow::new(*n, vec![n.to_string()])).collect());
+        k.table.marked.extend(["vxlan".to_string(), "wireguard".to_string()]);
+        assert_eq!(k.picked_modules().iter().map(|m| (m.name.as_str(), m.state)).collect::<Vec<_>>(), [("vxlan", "loaded"), ("wireguard", "loaded")]);
+        // the tab of modules that could load has no rows before it
+        k.sub = COULD;
+        assert!(k.picked_modules().is_empty());
+    }
 
     #[test]
     fn early_module_popup_has_the_trees() {

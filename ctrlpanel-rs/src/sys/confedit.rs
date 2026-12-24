@@ -164,6 +164,34 @@ pub fn handling(path: &str, have: impl Fn(&str) -> bool) -> Handling {
     h
 }
 
+/// The follow-up commands for the units that are here. `systemctl try-restart` does nothing for a unit
+/// that doesn't run, but fails for one systemd has no file for ("Unit chrony.service not found") or
+/// that is masked, and a follow-up that fails undoes the edit: those are left out, and a unit named
+/// twice (chronyd.service is an alias of chrony.service on Debian and Ubuntu) is restarted once.
+/// `show` answers `systemctl show -p Id,LoadState` for units, a block each.
+fn follow_up(after: &[Vec<String>], show: &dyn Fn(&[String]) -> String) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for a in after {
+        let [prog, verb, units @ ..] = a.as_slice() else { continue };
+        if prog != "systemctl" || !verb.starts_with("try-") {
+            out.push(a.clone());
+            continue;
+        }
+        let mut here: Vec<String> = Vec::new();
+        for block in show(units).split("\n\n") {
+            let get = |k: &str| block.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("").trim().to_string();
+            let id = get("Id=");
+            if get("LoadState=") == "loaded" && !id.is_empty() && !here.contains(&id) {
+                here.push(id);
+            }
+        }
+        if !here.is_empty() {
+            out.push([vec![prog.clone(), verb.clone()], here].concat());
+        }
+    }
+    out
+}
+
 /// The plan that writes `content` to `path`, checks it and has it read again.
 pub fn plan(path: &str, content: &str, existed: bool) -> Plan {
     let h = handling(path, crate::util::which);
@@ -172,7 +200,13 @@ pub fn plan(path: &str, content: &str, existed: bool) -> Plan {
     if let Some(c) = h.check {
         p.steps.push(Step::Check { argv: c });
     }
-    p.after = h.after;
+    p.after = follow_up(&h.after, &|units| {
+        let units: Vec<&str> = units.iter().map(String::as_str).collect();
+        crate::util::run(&[["systemctl", "show", "-p", "Id,LoadState", "--"].as_slice(), units.as_slice()].concat()).out
+    });
+    if p.after.len() < h.after.len() {
+        p.notes.push("the service that reads it isn't here (or is masked): nothing is restarted".into());
+    }
     if !h.note.is_empty() {
         p.notes.push(h.note);
     }
@@ -180,11 +214,18 @@ pub fn plan(path: &str, content: &str, existed: bool) -> Plan {
     let users = units_reading(path, &UNIT_DIRS, |d| std::fs::read_dir(d).ok().map(|it| it.flatten().map(|e| e.path().to_string_lossy().into_owned()).collect()).unwrap_or_default(), |f| std::fs::read_to_string(f).ok());
     p.restart = running(&users);
     if !p.restart.is_empty() {
-        p.notes.push(format!("{} use{} this file and {} running: once it is saved you are asked whether to restart {}", p.restart.join(", "), if p.restart.len() == 1 { "s" } else { "" }, if p.restart.len() == 1 { "is" } else { "are" }, if p.restart.len() == 1 { "it" } else { "them" }));
+        p.notes.push(running_note(&p.restart));
     } else if !users.is_empty() {
         p.notes.push(format!("{} use{} this file but {} not running: the change applies when {} start{}", users.join(", "), if users.len() == 1 { "s" } else { "" }, if users.len() == 1 { "is" } else { "are" }, if users.len() == 1 { "it" } else { "they" }, if users.len() == 1 { "s" } else { "" }));
     }
     p
+}
+
+/// The note for the running units that read the file. The panel asks whether to restart them once it is
+/// saved; the command line says how, so neither is promised here.
+fn running_note(units: &[String]) -> String {
+    let one = units.len() == 1;
+    format!("{} use{} this file and {} running: the change applies when {}", units.join(", "), if one { "s" } else { "" }, if one { "is" } else { "are" }, if one { "it restarts" } else { "they restart" })
 }
 
 /// Where unit files live, the administrator's first (systemd.unit(5), "Unit File Load Path").
@@ -259,6 +300,15 @@ pub fn running(units: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// Only the panel asks whether to restart what reads the file: the note, which the command line shows
+    /// too, says when the change applies instead.
+    #[test]
+    fn the_note_promises_no_question() {
+        let n = running_note(&["cron.service".to_string()]);
+        assert!(n.starts_with("cron.service uses this file and is running") && n.contains("when it restarts") && !n.contains("asked"), "{n}");
+        assert!(running_note(&["a.service".to_string(), "b.service".into()]).contains("when they restart"));
+    }
+
     /// The right check and follow-up for each kind of file; a missing checker is left out.
     #[test]
     fn checks_and_reloads_by_path() {
@@ -319,5 +369,27 @@ mod tests {
         assert_eq!(units_reading("/etc/app/app.conf", &dirs, list, read), ["app.service"]);
         assert_eq!(units_reading("/etc/default/web", &dirs, list, read), ["web.service"]);
         assert!(units_reading("/etc/app", &dirs, list, read).is_empty());
+    }
+
+    /// chrony's unit is chronyd.service on RHEL, Fedora and Arch, and try-restart fails for a unit that
+    /// isn't there ("Unit chrony.service not found", exit 5): every edit of chrony.conf was undone.
+    #[test]
+    fn only_units_that_are_there_are_restarted() {
+        let chrony = handling("/etc/chrony.conf", |_: &str| true).after;
+        let go = |after: &[Vec<String>], show: &str| follow_up(after, &|_| show.to_string());
+        let rhel = "Id=chrony.service\nLoadState=not-found\n\nId=chronyd.service\nLoadState=loaded\n";
+        assert_eq!(go(&chrony, rhel), [v(&["systemctl", "try-restart", "chronyd.service"])]);
+        // Debian and Ubuntu: chronyd.service is another name of chrony.service, restarted once
+        let debian = "Id=chrony.service\nLoadState=loaded\n\nId=chrony.service\nLoadState=loaded\n";
+        assert_eq!(go(&chrony, debian), [v(&["systemctl", "try-restart", "chrony.service"])]);
+        // a service that was removed or masked, its file still there: nothing to restart
+        let timesyncd = handling("/etc/systemd/timesyncd.conf", |_: &str| true).after;
+        for state in ["not-found", "masked"] {
+            assert!(go(&timesyncd, &format!("Id=systemd-timesyncd.service\nLoadState={state}\n")).is_empty(), "{state}");
+        }
+        assert!(go(&timesyncd, "").is_empty(), "no systemd to ask, none to restart it");
+        // what isn't a try-restart runs as it is
+        let journald = handling("/etc/systemd/journald.conf", |_: &str| true).after;
+        assert_eq!(go(&journald, ""), journald);
     }
 }

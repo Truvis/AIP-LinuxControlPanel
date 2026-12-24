@@ -238,6 +238,17 @@ pub struct Unit {
     pub dropins: Vec<String>,
     /// Started by an active socket unit on the first connection (ssh on recent Ubuntu).
     pub socket: bool,
+    /// The package that ships it or owns its program; empty when no package does.
+    pub package: String,
+}
+
+/// The first version (8.3) in a name.
+fn version_at(s: &str) -> Option<&str> {
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    s.match_indices('.').find_map(|(i, _)| {
+        let (before, after) = (s[..i].bytes().rev().take_while(u8::is_ascii_digit).count(), digits(&s[i + 1..]));
+        (before > 0 && after > 0).then(|| &s[i - before..i + 1 + after])
+    })
 }
 
 impl Unit {
@@ -254,6 +265,16 @@ impl Unit {
         } else {
             "restart"
         }
+    }
+
+    /// Its name without .service and the instance (postgresql for postgresql@16-main.service).
+    fn stem(&self) -> &str {
+        self.name.trim_end_matches(".service").split('@').next().unwrap_or("")
+    }
+
+    /// The version its name or its program's carries (php8.3-fpm.service, php-fpm8.3).
+    fn version(&self) -> Option<&str> {
+        version_at(self.name.trim_end_matches(".service")).or_else(|| version_at(self.exec.rsplit('/').next().unwrap_or("")).filter(|_| !wrapper(&self.exec)))
     }
 
     /// Up: active, or in the middle of a reload (still serving).
@@ -339,21 +360,65 @@ impl App {
         self.profile.and_then(profile)
     }
 
-    /// The command that checks its configuration. `{exec}` (a program whose name carries the
-    /// version, like php-fpm8.2, or differs by distribution, like exim4 and exim) is the
-    /// service's program: its ExecStart, else what its main process runs, else the first of the
-    /// profile's names on the PATH. None when there is no check, or no program was found.
-    pub fn check_argv(&self) -> Option<Vec<String>> {
-        let p = self.profile().filter(|p| !p.validate.is_empty())?;
-        let exec = || -> Option<String> {
+    /// The commands that check its configuration: one, or one for each version of the program that
+    /// runs here (PHP's versions are installed side by side, each with its own files). Empty when there
+    /// is no check, or no program was found.
+    pub fn checks(&self) -> Vec<Vec<String>> {
+        self.checks_of(&self.units.iter().collect::<Vec<_>>(), None)
+    }
+
+    /// The checks of these services. `{exec}` (a program whose name carries the version, like
+    /// php-fpm8.2, or differs by distribution, like exim4 and exim) is the service's program: its
+    /// ExecStart, else what its main process runs, else the first of the profile's names on the PATH
+    /// (of `version`, for a file of a version that has no service here).
+    fn checks_of(&self, units: &[&Unit], version: Option<&str>) -> Vec<Vec<String>> {
+        let Some(p) = self.profile().filter(|p| !p.validate.is_empty()) else { return Vec::new() };
+        let exec = |units: &[&Unit], version: Option<&str>| -> Option<String> {
             // never an init script: a SysV wrapper (/etc/init.d/exim4 start) given -bV would run
             // its own command
             let prog = |e: &str| !e.is_empty() && !e.starts_with("/etc/");
-            self.units.iter().map(|u| u.exec.clone()).find(|e| prog(e))
-                .or_else(|| self.units.iter().filter(|u| u.main_pid > 0).filter_map(|u| std::fs::read_link(format!("/proc/{}/exe", u.main_pid)).ok()).map(|e| e.to_string_lossy().trim_end_matches(" (deleted)").to_string()).find(|e| prog(e)))
-                .or_else(|| p.names.iter().find(|n| crate::util::which(n)).map(|n| n.to_string()))
+            units.iter().map(|u| u.exec.clone()).find(|e| prog(e))
+                .or_else(|| units.iter().filter(|u| u.main_pid > 0).filter_map(|u| std::fs::read_link(format!("/proc/{}/exe", u.main_pid)).ok()).map(|e| e.to_string_lossy().trim_end_matches(" (deleted)").to_string()).find(|e| prog(e)))
+                .or_else(|| p.names.iter().find(|n| version.is_none_or(|v| n.contains(v)) && crate::util::which(n)).map(|n| n.to_string()))
         };
-        p.validate.iter().map(|a| if *a == "{exec}" { exec() } else { Some(a.to_string()) }).collect()
+        // the services of each version, in their order; those without one count as one
+        let mut versions: Vec<Option<&str>> = Vec::new();
+        for v in units.iter().map(|u| u.version()) {
+            if !versions.contains(&v) {
+                versions.push(v);
+            }
+        }
+        if versions.is_empty() {
+            versions.push(version);
+        }
+        let mut out: Vec<Vec<String>> = Vec::new();
+        for v in versions {
+            let of: Vec<&Unit> = units.iter().filter(|u| u.version() == v).copied().collect();
+            if let Some(argv) = p.validate.iter().map(|a| if *a == "{exec}" { exec(&of, v) } else { Some(a.to_string()) }).collect::<Option<Vec<String>>>()
+                && !out.contains(&argv)
+            {
+                out.push(argv);
+            }
+        }
+        out
+    }
+
+    /// The version `path` is for, by a directory named after one (/etc/php/8.3/fpm/...).
+    fn version_in(path: &str) -> Option<&str> {
+        path.split('/').find(|c| version_at(c) == Some(c))
+    }
+
+    /// The services that read `path`: all of them, but for a file of one version, that version's (none,
+    /// when it doesn't run here), and in an app made of several packages (Redis and Valkey), those of the
+    /// one whose directory it is in.
+    fn readers(&self, path: &str) -> Vec<&Unit> {
+        let all: Vec<&Unit> = self.units.iter().collect();
+        if let Some(v) = App::version_in(path).filter(|_| all.iter().any(|u| u.version().is_some())) {
+            return all.into_iter().filter(|u| u.version().is_none_or(|x| x == v)).collect();
+        }
+        let named = |u: &Unit| path.split('/').map(|c| c.trim_end_matches(".conf")).any(|c| !c.is_empty() && (c == u.package || c == u.stem()));
+        let own: BTreeSet<&str> = all.iter().filter(|u| named(u)).map(|u| u.package.as_str()).collect();
+        if own.is_empty() { all } else { all.into_iter().filter(|u| own.contains(u.package.as_str())).collect() }
     }
 
     /// At least one of its services is up.
@@ -405,11 +470,16 @@ impl App {
     /// which read as a failure and undid every sshd_config edit. It is restarted only where the
     /// app has nothing else running (nftables.service, which applies its rules and exits).
     pub fn after_change(&self) -> Vec<Vec<String>> {
+        self.after_change_of(&self.units.iter().collect::<Vec<_>>())
+    }
+
+    /// [`App::after_change`] for the services that read what changed.
+    fn after_change_of(&self, units: &[&Unit]) -> Vec<Vec<String>> {
         // without a profile the unit's CanReload decides; a profile can say a reload isn't enough
         let reload = self.profile().is_none_or(|p| p.reload);
         let mut v = Vec::new();
-        let daemons = self.units.iter().any(|u| u.running() && u.sub != "exited");
-        for u in self.units.iter().filter(|u| u.running() && (!daemons || u.sub != "exited")) {
+        let daemons = units.iter().any(|u| u.running() && u.sub != "exited");
+        for u in units.iter().filter(|u| u.running() && (!daemons || u.sub != "exited")) {
             v.push(vec!["systemctl".to_string(), u.apply_verb(reload).to_string(), u.name.clone()]);
             // is-active --quiet answers with its exit status alone. It asks right after the reload: a
             // Type=simple daemon counts as started once forked (systemd.service(5)), so one that dies on
@@ -855,7 +925,13 @@ pub fn package_data(ctx: &Ctx, pkgs: &BTreeSet<String>) -> BTreeMap<String, Pack
             // "S.5....T.  c /etc/nginx/nginx.conf": 5 is the content digest
             // (rpm(8), VERIFY). `missing` stands in for the nine characters when the file is gone; a `?`
             // (the test couldn't run, say on a file unreadable without root) counts as unchanged here.
-            for l in ask(&["rpm", "-V"]).lines() {
+            // It reads every file of all of them, which takes minutes on a slow disk.
+            let o = ctx.cmd_metadata(&["rpm", "-V"].into_iter().chain(pkgs.iter().map(String::as_str)).collect::<Vec<_>>());
+            if o.code == 124 {
+                // out of time: only what it had come to is known
+                v.values_mut().flat_map(|d| d.confs.values_mut()).for_each(|c| *c = None);
+            }
+            for l in o.out.lines() {
                 let Some(path) = l.find(" /").map(|i| l[i + 1..].trim_end()) else { continue };
                 let flags = l.split_whitespace().next().unwrap_or("");
                 if let Some(e) = of.get(path).and_then(|p| v.get_mut(p)).and_then(|d| d.confs.get_mut(path)) {
@@ -1002,9 +1078,10 @@ pub fn discover(ctx: &Ctx) -> Vec<App> {
     let owner = owners(ctx, &asked);
     // group by package, or by unit name for programs no package owns
     let mut groups: BTreeMap<String, (String, Vec<Unit>)> = BTreeMap::new();
-    for u in units {
+    for mut u in units {
         let pkg = owner.get(&u.fragment).filter(|_| vendor(&u.fragment)).or_else(|| owner.get(&u.exec).filter(|_| !wrapper(&u.exec))).cloned().unwrap_or_default();
         let stem = u.name.trim_end_matches(".service").split('@').next().unwrap_or("").to_string();
+        u.package = pkg.clone();
         let key = if pkg.is_empty() { stem } else { pkg.clone() };
         groups.entry(key).or_insert_with(|| (pkg, Vec::new())).1.push(u);
     }
@@ -1012,7 +1089,8 @@ pub fn discover(ctx: &Ctx) -> Vec<App> {
     // of them at once
     struct Group {
         key: String,
-        pkg: String,
+        /// The packages its units are from (empty for a unit no package owns).
+        pkgs: Vec<String>,
         units: Vec<Unit>,
         names: Vec<String>,
         prof: Option<&'static Profile>,
@@ -1029,9 +1107,23 @@ pub fn discover(ctx: &Ctx) -> Vec<App> {
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
             let prof = profile_for(&refs);
             let dirs = own_dirs(ctx, &refs, prof);
-            Group { key, pkg, units, names, prof, dirs }
+            Group { key, pkgs: vec![pkg], units, names, prof, dirs }
         })
         .collect();
+    // Two packages can go by one profile: a version each (php8.1-fpm and php8.3-fpm), or two programs that
+    // are alike (Redis and Valkey). They are one app, with the services of both.
+    let mut one: Vec<Group> = Vec::new();
+    for g in groups {
+        match g.prof.and_then(|p| one.iter_mut().find(|o| o.prof.is_some_and(|q| q.id == p.id))) {
+            Some(o) => {
+                o.units.extend(g.units);
+                o.names.extend(g.names);
+                o.pkgs.extend(g.pkgs);
+            }
+            None => one.push(g),
+        }
+    }
+    let groups = one;
     let by_dir = dir_owners(ctx, &groups.iter().flat_map(|g| g.dirs.iter().cloned()).collect());
     // sibling packages that own its directories carry configuration too (nginx-common for nginx)
     let packages: Vec<BTreeSet<String>> = groups
@@ -1040,13 +1132,13 @@ pub fn discover(ctx: &Ctx) -> Vec<App> {
             let names: Vec<&str> = g.names.iter().map(String::as_str).collect();
             let mut pkgs = program_packages(&owner, &g.units, &names);
             pkgs.extend(g.dirs.iter().filter_map(|d| by_dir.get(d.trim_end_matches('/'))).flatten().cloned());
-            pkgs.extend((!g.pkg.is_empty()).then(|| g.pkg.clone()));
+            pkgs.extend(g.pkgs.iter().filter(|p| !p.is_empty()).cloned());
             pkgs
         })
         .collect();
     let data = package_data(ctx, &packages.iter().flatten().cloned().collect());
     let mut apps = Vec::new();
-    for (Group { key, pkg, units, prof, dirs, .. }, pkgs) in groups.into_iter().zip(packages) {
+    for (Group { key, pkgs: of, units, prof, dirs, .. }, pkgs) in groups.into_iter().zip(packages) {
         let mut pkg_confs = BTreeMap::new();
         for p in pkgs.iter().filter_map(|p| data.get(p)) {
             pkg_confs.extend(p.confs.clone());
@@ -1063,10 +1155,11 @@ pub fn discover(ctx: &Ctx) -> Vec<App> {
         let title = prof.map(|p| p.title.to_string()).unwrap_or_else(|| key.clone());
         all_dirs.sort();
         all_dirs.dedup();
-        apps.push(App { id, title, version: data.get(&pkg).map(|d| d.version.clone()).unwrap_or_default(), package: pkg, units, profile: prof.map(|p| p.id), confs, dirs: all_dirs });
+        // (each package once, and its version)
+        let each = |f: &dyn Fn(&String) -> String| of.iter().map(f).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ");
+        apps.push(App { id, title, version: each(&|p| data.get(p).map(|d| d.version.clone()).unwrap_or_default()), package: each(&String::clone), units, profile: prof.map(|p| p.id), confs, dirs: all_dirs });
     }
-    // two packages can map to one profile (nginx-core and nginx-common): keep the first
-    // (the groups come in key order, so the first is the alphabetically first package)
+    // (a package named like another's profile: keep the first)
     let mut seen = BTreeSet::new();
     apps.retain(|a| seen.insert(a.id.clone()));
     // listed by title, ignoring case
@@ -1146,25 +1239,42 @@ fn slug(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().trim_matches('-').chars().take(40).collect()
 }
 
+/// sshd's privilege separation directory.
+const SSHD_DIR: &str = "/run/sshd";
+
+/// The step that makes `dir` for sshd's check when it is missing: sshd -t refuses to run without it, and
+/// systemd creates it only while sshd runs (socket-activated sshd is idle most of the time).
+fn run_dir(app: &App, dir: &str) -> Option<Step> {
+    (app.id == "sshd" && !std::path::Path::new(dir).exists()).then(|| Step::Mkdir { path: dir.into(), mode: 0o755 })
+}
+
 /// The steps every configuration change ends with: the app's own check of the configuration
 /// (a failure undoes the change before anything reloads), then reloading or restarting its
 /// running units and making sure they stay up (a failure undoes the change and reloads again).
 fn finish(app: &App, plan: &mut Plan) {
-    // sshd -t refuses to run without its privilege separation directory, which systemd
-    // creates only while sshd runs (socket-activated sshd is idle most of the time)
-    if app.id == "sshd" && !std::path::Path::new("/run/sshd").exists() {
-        plan.steps.push(Step::Mkdir { path: "/run/sshd".into(), mode: 0o755 });
+    plan.steps.extend(run_dir(app, SSHD_DIR));
+    // the services that read what the plan changes (all of them where it runs a tool instead)
+    let paths: Vec<String> = plan.steps.iter().filter_map(|s| if let Step::Write { path, .. } | Step::Remove { path } | Step::Unlink { path } | Step::Symlink { path, .. } = s { Some(path.clone()) } else { None }).collect();
+    let mut units: Vec<&Unit> = Vec::new();
+    let mut checks: Vec<Vec<String>> = Vec::new();
+    for (some, version) in if paths.is_empty() { vec![(app.units.iter().collect(), None)] } else { paths.iter().map(|p| (app.readers(p), App::version_in(p))).collect::<Vec<_>>() } {
+        checks.extend(app.checks_of(&some, version));
+        units.extend(some);
     }
+    let mut seen = BTreeSet::new();
+    checks.retain(|c| seen.insert(c.clone()));
     // the check is the last step: if it fails, the write is undone and nothing reloads
-    match app.check_argv() {
-        Some(argv) => {
-            plan.notes.push(format!("{} checks the configuration first; if it fails, nothing is reloaded and the change is undone", argv.join(" ")));
-            plan.steps.push(Step::Check { argv });
+    match checks.as_slice() {
+        [] if !app.checks().is_empty() => plan.notes.push(format!("the {} that reads this file isn't here, so nothing checks it", app.title)),
+        [] => plan.notes.push(format!("{} has no configuration check, so a mistake shows only when it reloads: if it doesn't stay up, the change is undone", app.title)),
+        c => {
+            plan.notes.push(format!("{} check{} the configuration first; if {} fails, nothing is reloaded and the change is undone", c.iter().map(|a| a.join(" ")).collect::<Vec<_>>().join(" and "), if c.len() == 1 { "s" } else { "" }, if c.len() == 1 { "it" } else { "one" }));
+            plan.steps.extend(checks.into_iter().map(|argv| Step::Check { argv }));
         }
-        _ => plan.notes.push(format!("{} has no configuration check, so a mistake shows only when it reloads: if it doesn't stay up, the change is undone", app.title)),
     }
     // then reload or restart what runs, and make sure it stays up (App::after_change)
-    plan.after = app.after_change();
+    let concerned: Vec<&Unit> = app.units.iter().filter(|u| units.iter().any(|x| x.name == u.name)).collect();
+    plan.after = app.after_change_of(&concerned);
     if plan.after.is_empty() {
         plan.notes.push(format!("{} isn't running: the change takes effect when it starts", app.title));
     } else if plan.after.iter().any(|a| a.get(1).is_some_and(|v| v == "restart")) {
@@ -1185,7 +1295,12 @@ fn guard(app: &App, plan: &mut Plan, path: &str, new: &str, existed: bool) {
     let unit = format!("ctrlpanel-keep-{}-{}", slug(path), crate::util::now_epoch());
     // after the file goes back, reload what runs now; an idle socket-activated sshd reads the
     // restored file on its next connection
-    let reload: Vec<String> = app.units.iter().filter(|u| u.running()).map(|u| format!("systemctl {} {}", if u.apply_verb(true) == "reload" { "reload-or-restart" } else { "restart" }, sq(&u.name))).collect();
+    let reload: Vec<String> = app.units.iter().filter(|u| u.running()).map(|u| {
+        let (verb, name) = (if u.apply_verb(true) == "reload" { "reload-or-restart" } else { "restart" }, sq(&u.name));
+        // (refused after five starts in ten seconds, systemd's limit, until that is reset; for a
+        // socket that starts it too)
+        format!("{{ systemctl {verb} {name} || {{ systemctl reset-failed {name} $(systemctl show -p TriggeredBy --value {name}); systemctl {verb} {name}; }}; }}")
+    }).collect();
     // undo only while the file still holds exactly this change; hashing stdin keeps the file
     // name out of sha256sum's output, so cut gets the bare hash
     let still = format!("[ \"$(sha256sum < {} | cut -d' ' -f1)\" = {} ]", sq(path), crate::engine::sha256(new.as_bytes()));
@@ -1205,7 +1320,7 @@ fn guard(app: &App, plan: &mut Plan, path: &str, new: &str, existed: bool) {
     for r in reload {
         restore.push_str(&format!(" && {r}"));
     }
-    // A transient timer and service (systemd-run(1)): --on-active=180 fires once, 180 seconds
+    // A transient timer and service (systemd-run(1)): --on-active=N fires once, N seconds
     // from now, and AccuracySec=1s stops systemd from letting it slip by up to a minute, the
     // default (systemd.timer(5)). Transient units live under /run like the copy, so a reboot
     // inside the window keeps the change. Unlike sys::keep, no step stops this timer when the
@@ -1215,7 +1330,7 @@ fn guard(app: &App, plan: &mut Plan, path: &str, new: &str, existed: bool) {
         argv: vec![
             "systemd-run".into(),
             format!("--unit={unit}"),
-            "--on-active=180".into(),
+            format!("--on-active={}", crate::sys::keep::TIMER_SECS),
             "--timer-property=AccuracySec=1s".into(),
             format!("--description=ctrlpanel: undo the change to {path} unless it is kept"),
             "/bin/sh".into(),
@@ -1243,6 +1358,14 @@ pub fn edit_plan(app: &App, path: &str, content: &str, existed: bool) -> Plan {
             plan.notes.push(format!("nginx won't read {path}: no include in its configuration covers it (nginx -T). Add one to /etc/nginx/nginx.conf, for example `include {}/*.conf;` in the http block", path.rsplit_once('/').map_or("/etc/nginx", |(d, _)| d)));
         }
     }
+    plan
+}
+
+/// Several files of the app written in one change, then checked and reloaded once.
+pub fn edit_many_plan(app: &App, title: &str, files: &[(String, String)]) -> Plan {
+    let mut plan = Plan::new(title, format!("app:{}", app.id));
+    plan.steps.extend(files.iter().map(|(path, content)| Step::Write { path: path.clone(), content: content.clone(), mode: 0o644 }));
+    finish(app, &mut plan);
     plan
 }
 
@@ -1370,10 +1493,8 @@ pub fn service_plan(app: &App, verb: &str) -> Plan {
     }
     // check the configuration first: reloading or restarting on a broken file can take the
     // service down
-    if (verb == "reload" || verb == "restart")
-        && let Some(argv) = app.check_argv()
-    {
-        plan.steps.insert(0, Step::Check { argv });
+    if verb == "reload" || verb == "restart" {
+        plan.steps.splice(0..0, run_dir(app, SSHD_DIR).into_iter().chain(app.checks().into_iter().map(|argv| Step::Check { argv })));
     }
     plan
 }
@@ -1383,6 +1504,20 @@ pub fn service_plan(app: &App, verb: &str) -> Plan {
 mod tests {
     use super::*;
     use crate::fsys::Root;
+
+    /// The check a reload starts with gets the directory it needs, as the one after an edit does:
+    /// with ssh.socket listening and sshd idle there is no /run/sshd, and sshd -t failed on that
+    /// ("Missing privilege separation directory") with nothing wrong in the configuration.
+    #[test]
+    fn a_reload_makes_what_its_check_needs() {
+        let named = |id: &'static str| App { id: id.into(), title: id.into(), package: String::new(), version: String::new(), units: vec![], profile: Some(id), confs: vec![], dirs: vec![] };
+        let app = named("sshd");
+        assert!(matches!(run_dir(&app, "/run/ctrlpanel-test-no-such-dir"), Some(Step::Mkdir { mode: 0o755, .. })));
+        assert!(run_dir(&app, "/run").is_none(), "it exists");
+        assert!(run_dir(&named("nginx"), "/run/ctrlpanel-test-no-such-dir").is_none());
+        let first = service_plan(&app, "reload").steps.into_iter().next();
+        assert_eq!(matches!(first, Some(Step::Mkdir { .. })), !std::path::Path::new("/run/sshd").exists(), "{first:?}");
+    }
 
     /// A throwaway root holding these files; the tag and the process id keep parallel tests and
     /// separate runs apart.
@@ -1513,7 +1648,8 @@ mod tests {
             (u.active, u.sub, u.can_reload, u.socket) = ("active".into(), "running".into(), true, true);
         }
         assert_eq!(up.after_change()[0], ["systemctl", "restart", "ssh.service"]);
-        assert_eq!(service_plan(&up, "reload").steps.iter().map(Step::describe).collect::<Vec<_>>(), ["sshd -t", "systemctl restart ssh.service"], "checked first, then restarted");
+        // (where this runs without an sshd, its directory is made before the check)
+        assert_eq!(service_plan(&up, "reload").steps.iter().filter(|s| !matches!(s, Step::Mkdir { .. })).map(Step::describe).collect::<Vec<_>>(), ["sshd -t", "systemctl restart ssh.service"], "checked first, then restarted");
         for u in up.units.iter_mut() {
             u.socket = false;
         }
@@ -1583,6 +1719,66 @@ mod tests {
         assert_eq!(service_plan(my, "reload").steps.iter().map(Step::describe).collect::<Vec<_>>(), ["systemctl restart myapp.service"]);
     }
 
+    /// Units as the scripted systemctl shows them, all enabled and running: (unit, program).
+    fn running(root: &Root, units: &[(&str, &str)], owners: &str) -> Ctx {
+        let names: Vec<&str> = units.iter().map(|u| u.0).collect();
+        let list: String = names.iter().map(|n| format!("{n} loaded active running x\n")).collect();
+        let files: String = names.iter().map(|n| format!("{n} enabled enabled\n")).collect();
+        let show: Vec<String> = units.iter().map(|(n, e)| format!("Id={n}\nExecStart={{ path={e} ; argv[]={e} --nodaemonize ; ignore_errors=no ; }}\nFragmentPath=/usr/lib/systemd/system/{n}\nMainPID=1\nCanReload=yes\n")).collect();
+        let mut asked: Vec<String> = units.iter().flat_map(|(n, e)| [format!("/usr/lib/systemd/system/{n}"), format!("/lib/systemd/system/{n}"), e.to_string(), e.trim_start_matches("/usr").to_string()]).collect();
+        asked.sort();
+        Ctx::fake(root.clone(), Family::Debian, &[
+            ("systemctl list-unit-files --type=service --no-legend --no-pager", 0, &files),
+            ("systemctl list-units --type=service --all --no-legend --plain --no-pager", 0, &list),
+            (&format!("systemctl show -p Id,ExecStart,FragmentPath,ControlGroup,MainPID,CanReload,EnvironmentFiles,DropInPaths -- {}", names.join(" ")), 0, &show.join("\n")),
+            (&format!("dpkg-query -S {}", asked.join(" ")), 1, owners),
+        ])
+    }
+
+    /// Two PHP versions side by side are two packages of one profile, and only the first one's service
+    /// was kept: a change to 8.3's pools was checked by 8.1's program, and 8.1 was reloaded.
+    #[test]
+    fn each_php_version_checks_and_reloads_its_own() {
+        let root = tree("php", &[("/etc/php/8.1/fpm/pool.d/www.conf", "[www]\n"), ("/etc/php/8.3/fpm/pool.d/www.conf", "[www]\n"), ("/etc/php/8.2/fpm/pool.d/www.conf", "[www]\n")]);
+        let ctx = running(&root, &[("php8.1-fpm.service", "/usr/sbin/php-fpm8.1"), ("php8.3-fpm.service", "/usr/sbin/php-fpm8.3")], "php8.1-fpm: /usr/lib/systemd/system/php8.1-fpm.service\nphp8.1-fpm: /usr/sbin/php-fpm8.1\nphp8.3-fpm: /usr/lib/systemd/system/php8.3-fpm.service\nphp8.3-fpm: /usr/sbin/php-fpm8.3\n");
+        let apps = discover(&ctx);
+        assert_eq!(apps.len(), 1);
+        let php = &apps[0];
+        assert_eq!(php.units.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(), ["php8.1-fpm.service", "php8.3-fpm.service"]);
+        let says = |p: &Plan| (p.steps.iter().map(Step::describe).collect::<Vec<_>>().join("; "), p.after.iter().map(|a| a.join(" ")).collect::<Vec<_>>().join("; "));
+        let (steps, after) = says(&edit_plan(php, "/etc/php/8.3/fpm/pool.d/www.conf", "[www]\npm = static\n", true));
+        assert_eq!(steps, "write /etc/php/8.3/fpm/pool.d/www.conf; /usr/sbin/php-fpm8.3 -t");
+        assert_eq!(after, "systemctl reload php8.3-fpm.service; systemctl is-active --quiet php8.3-fpm.service");
+        // both at once (the status page): each checks its own, and each is reloaded
+        let both = edit_many_plan(php, "x", &[("/etc/php/8.1/fpm/pool.d/www.conf".into(), "a\n".into()), ("/etc/php/8.3/fpm/pool.d/www.conf".into(), "b\n".into())]);
+        let (steps, after) = says(&both);
+        assert_eq!(steps, "write /etc/php/8.1/fpm/pool.d/www.conf; write /etc/php/8.3/fpm/pool.d/www.conf; /usr/sbin/php-fpm8.1 -t; /usr/sbin/php-fpm8.3 -t");
+        assert_eq!(after, "systemctl reload php8.1-fpm.service; systemctl is-active --quiet php8.1-fpm.service; systemctl reload php8.3-fpm.service; systemctl is-active --quiet php8.3-fpm.service");
+        // a version whose service doesn't run here: nobody else's check or reload stands in for it
+        let (_, after) = says(&edit_plan(php, "/etc/php/8.2/fpm/pool.d/www.conf", "[www]\n", true));
+        assert_eq!(after, "");
+        // the whole app: both
+        assert_eq!(service_plan(php, "reload").steps.iter().map(Step::describe).collect::<Vec<_>>(), ["/usr/sbin/php-fpm8.1 -t", "/usr/sbin/php-fpm8.3 -t", "systemctl reload php8.1-fpm.service", "systemctl reload php8.3-fpm.service"]);
+        assert_eq!(php.checks(), [["/usr/sbin/php-fpm8.1", "-t"], ["/usr/sbin/php-fpm8.3", "-t"]]);
+        let _ = std::fs::remove_dir_all(&root.0);
+        // an app with several services of one package (exim's daemon and its helper): one check, the
+        // first program's, and every service, as before
+        let root = tree("exim", &[("/etc/exim4/update-exim4.conf.conf", "x\n")]);
+        let ctx = running(&root, &[("exim4.service", "/usr/sbin/exim4"), ("exim4-helper.service", "/usr/sbin/exim4-helper")], "exim4-base: /usr/lib/systemd/system/exim4.service\nexim4-base: /usr/lib/systemd/system/exim4-helper.service\n");
+        let (steps, after) = says(&edit_plan(&discover(&ctx)[0], "/etc/exim4/update-exim4.conf.conf", "y\n", true));
+        assert_eq!(steps, "write /etc/exim4/update-exim4.conf.conf; /usr/sbin/exim4 -bV");
+        assert_eq!(after.matches("systemctl reload").count(), 2);
+        let _ = std::fs::remove_dir_all(&root.0);
+        // two servers of one profile: each one's directory is its own
+        let root = tree("redis", &[("/etc/redis/redis.conf", "x\n"), ("/etc/valkey/valkey.conf", "x\n")]);
+        let ctx = running(&root, &[("redis.service", "/usr/bin/redis-server"), ("valkey.service", "/usr/bin/valkey-server")], "redis: /usr/lib/systemd/system/redis.service\nvalkey: /usr/lib/systemd/system/valkey.service\n");
+        let apps = discover(&ctx);
+        assert_eq!(apps[0].units.len(), 2);
+        let (_, after) = says(&edit_plan(&apps[0], "/etc/valkey/valkey.conf", "y\n", true));
+        assert_eq!(after, "systemctl restart valkey.service; systemctl is-active --quiet valkey.service");
+        let _ = std::fs::remove_dir_all(&root.0);
+    }
+
     /// nginx -T's include lines: RHEL's and Debian's conf.d, Arch's none, relative ones.
     #[test]
     fn nginx_include_coverage() {
@@ -1595,6 +1791,24 @@ mod tests {
         assert!(!nginx_includes(arch, "/etc/nginx/conf.d/zz-e2e.conf"), "a commented include doesn't count");
         assert!(nginx_includes(arch, "/etc/nginx/mime.types"), "relative to /etc/nginx");
         assert!(nginx_includes("include sites-enabled/*;", "/etc/nginx/sites-enabled/default"));
+    }
+
+    /// `rpm -V` of big packages on a slow disk can run out of time: what it hadn't come to isn't
+    /// called unchanged.
+    #[test]
+    fn rpm_verify_cut_short_is_unknown() {
+        let root = tree("rpm-cut", &[]);
+        let ctx = Ctx::fake(
+            root.clone(),
+            Family::Rhel,
+            &[
+                ("rpm -q --qf %{NAME}\\t%{VERSION}-%{RELEASE}\\n[\\t%{FILEFLAGS:fflags}\\t%{FILENAMES}\\n] big nginx", 0, "big\t1-1\n\tc\t/etc/big.conf\nnginx\t2-1\n\tc\t/etc/nginx.conf\n"),
+                ("rpm -V big nginx", 124, "S.5....T.  c /etc/big.conf\n"),
+            ],
+        );
+        let d = package_data(&ctx, &["big", "nginx"].map(String::from).into());
+        assert_eq!((d["big"].confs["/etc/big.conf"], d["nginx"].confs["/etc/nginx.conf"]), (Some(true), None));
+        let _ = std::fs::remove_dir_all(&root.0);
     }
 
     /// rpm's files with their flags and rpm -V, rpm -qf through the /usr-merge twin, and

@@ -149,6 +149,10 @@ pub fn parse_clock(s: &str) -> Option<(u32, u32)> {
     (h < 24 && m < 60).then_some((h, m))
 }
 
+/// logind keeps the time of a shutdown: without it shutdown says "proceeding with immediate shutdown" and
+/// goes down at once, whatever time it was given.
+const LOGIND: &str = "systemctl is-active --quiet systemd-logind.service || { echo \"systemd-logind isn't running, so nothing would wait for that time: the machine would go down at once\" >&2; exit 1; }";
+
 /// The plan that reboots (or powers off) `when`, telling logged-in users `message`. `local_now`
 /// is the local time as hour and minute; `sessions` how many people are logged in; `remote`
 /// whether this panel runs over SSH.
@@ -173,7 +177,7 @@ pub fn plan(reboot: bool, when: &When, message: &str, local_now: (u32, u32), ses
                 When::At(h, mi) => format!("{verb} at {h:02}:{mi:02} (in {span})"),
                 _ => format!("{verb} in {span}"),
             };
-            let mut p = Plan::new(title, "power").step(Step::run_undo(&["shutdown", flag, &at, &msg], &["shutdown", "-c"]));
+            let mut p = Plan::new(title, "power").step(Step::check(&["sh", "-c", LOGIND])).step(Step::run_undo(&["shutdown", flag, &at, &msg], &["shutdown", "-c"]));
             p.notes.push(format!("logged-in users are told: \"{msg}\"; until then, rolling this change back (or shutdown -c) cancels it"));
             p.notes.push("logins are refused in the last 5 minutes before it (pam_nologin)".into());
             p
@@ -246,7 +250,8 @@ mod tests {
         assert_eq!(parse_clock("02:30"), Some((2, 30)));
         assert!(parse_clock("24:00").is_none() && parse_clock("x").is_none());
         let p = plan(true, &When::At(2, 0), "", (23, 0), 1, true);
-        assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv[..3] == ["shutdown", "-r", "+180"] && u == &["shutdown", "-c"]));
+        assert!(matches!(&p.steps[0], Step::Check { argv } if argv[2] == LOGIND), "without logind it would happen at once: {:?}", p.steps);
+        assert!(matches!(&p.steps[1], Step::Run { argv, undo: Some(u) } if argv[..3] == ["shutdown", "-r", "+180"] && u == &["shutdown", "-c"]));
         let p = plan(false, &When::Now, "", (0, 0), 0, true);
         assert!(matches!(&p.steps[0], Step::Run { argv, undo: None } if argv == &["systemctl", "poweroff"]));
         assert!(p.notes.iter().any(|n| n.contains("out-of-band")));

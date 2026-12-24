@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use super::{Check, Level, Sample, Session, row};
-use crate::engine::{Plan, Step};
+use crate::engine::Plan;
 use crate::sys::apps::App;
 
 /// One pool, as its file says.
@@ -151,7 +151,8 @@ pub fn php_fpm(s: &mut Session, x: &mut Sample) {
 }
 
 /// Add `pm.status_path = /fpm-status` to every pool without one: the pool files are written,
-/// `php-fpm -t` checks them (each written file comes back if it fails), and the pools reload.
+/// each PHP version's own `php-fpm -t` checks them (every file comes back if one fails), and the
+/// services of those versions reload.
 /// The page answers only what reaches the pool's socket.
 pub fn status_plan(app: &App) -> Result<Plan, String> {
     let ps = pools();
@@ -162,21 +163,9 @@ pub fn status_plan(app: &App) -> Result<Plan, String> {
     if files.is_empty() {
         return Err("every pool has a status page already".into());
     }
-    let mut plan: Option<Plan> = None;
-    for (file, names) in &files {
-        let content = with_status(&crate::util::read(file), names);
-        match plan.as_mut() {
-            // the first file makes the plan (its check, reload and undo); the others are written
-            // before the check
-            None => plan = Some(crate::sys::apps::edit_plan(app, file, &content, true)),
-            Some(p) => {
-                let at = p.steps.iter().position(|s| matches!(s, Step::Check { .. })).unwrap_or(p.steps.len());
-                p.steps.insert(at, Step::Write { path: file.clone(), content, mode: 0o644 });
-            }
-        }
-    }
-    let mut p = plan.unwrap_or_else(|| Plan::new("", ""));
-    p.title = format!("Add PHP-FPM's status page (pm.status_path) to {} pools", files.values().map(Vec::len).sum::<usize>());
+    let title = format!("Add PHP-FPM's status page (pm.status_path) to {} pools", files.values().map(Vec::len).sum::<usize>());
+    let written: Vec<(String, String)> = files.iter().map(|(file, names)| (file.clone(), with_status(&crate::util::read(file), names))).collect();
+    let mut p = crate::sys::apps::edit_many_plan(app, &title, &written);
     p.notes.push("PHP-FPM answers /fpm-status only to what reaches the pool's socket; nginx and Apache pass it on only if a location is added for it".into());
     Ok(p)
 }

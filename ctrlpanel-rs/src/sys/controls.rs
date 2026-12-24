@@ -1005,7 +1005,9 @@ pub fn apparmor_install_plan(ctx: &Ctx) -> Result<Plan, String> {
         _ => return Err("the RHEL family uses SELinux (Controls › SELinux)".into()),
     };
     let mut plan = install_steps(ctx, pkgs, "Install AppArmor")?;
-    plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "apparmor.service"], &["systemctl", "disable", "apparmor.service"]));
+    // (stopping it would leave the profiles loaded: only what starts at boot is put back)
+    let undo: &[&str] = if crate::sys::systemd::now(ctx, "apparmor.service").enabled { &["true"] } else { &["systemctl", "disable", "apparmor.service"] };
+    plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "apparmor.service"], undo));
     if ctx.file("/sys/module/apparmor/parameters/enabled").is_none_or(|v| v.trim() != "Y") {
         plan.notes.push("AppArmor is off in this kernel: add it to lsm= in Controls › AppArmor › LSMs and reboot before profiles can load".into());
     }
@@ -1233,6 +1235,7 @@ pub fn unban_plan(jail: &str, ip: &str) -> Result<Plan, String> {
     if !valid_jail(jail) || ip.parse::<std::net::IpAddr>().is_err() {
         return Err(format!("{} in {} isn't an address in a jail", sanitize(ip), sanitize(jail)));
     }
+    crate::sys::diag::ban_is_there(jail, ip, &crate::util::run(&["fail2ban-client", "status", jail]))?;
     Ok(Plan::new(format!("Unban {ip} in fail2ban's {jail} jail"), "controls").step(Step::run_undo(&["fail2ban-client", "set", jail, "unbanip", ip], &["fail2ban-client", "set", jail, "banip", ip])))
 }
 
@@ -1263,7 +1266,7 @@ pub fn fail2ban_install_plan(ctx: &Ctx) -> Result<Plan, String> {
     if ctx.have("sshd") || ctx.exists("/usr/sbin/sshd") {
         plan.steps.push(Step::Write { path: jail_dropin("sshd"), content: jail_text("sshd", true, auth_log(ctx).is_none()), mode: 0o644 });
     }
-    plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "fail2ban.service"], &["systemctl", "disable", "--now", "fail2ban.service"]));
+    plan.steps.push(crate::sys::systemd::start_step("fail2ban.service", crate::sys::systemd::now(ctx, "fail2ban.service")));
     // the service counts as started before the server listens (Type=simple): give it time to
     // answer (Debian 12: the first ping came 7 ms before "Server ready")
     plan.steps.push(Step::check(&["sh", "-c", "i=0; until fail2ban-client ping >/dev/null 2>&1; do i=$((i+1)); [ $i -ge 30 ] && exec fail2ban-client ping; sleep 1; done"]));

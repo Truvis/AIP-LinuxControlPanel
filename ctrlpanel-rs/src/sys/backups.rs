@@ -1242,7 +1242,8 @@ pub fn read(ctx: &Ctx) -> State {
         }
         // run-parts' scripts (cron.daily...) have no line of their own in cron's log
         if journal && !j.user.is_empty() && !j.schedule.starts_with("cron.") {
-            let msg = format!("MESSAGE=({}) CMD ({})", j.user, j.command);
+            // cron logs what it runs: up to the first bare %, with \% as % (Debian's cron and cronie)
+            let msg = format!("MESSAGE=({}) CMD ({})", j.user, cron_command(&j.command).0);
             j.last_start = journal_last(ctx, &[&msg]).map(|e| e.0);
         }
     }
@@ -1269,7 +1270,8 @@ pub fn find<'a>(st: &'a State, which: &str) -> Result<&'a Job, String> {
 /// Run a job now. A systemd job: its service starts in the background (`systemctl start
 /// --no-block`), as its timer would. A cron line: a transient service runs the command as its
 /// user (`systemd-run`), so that it goes on after ctrlpanel and its output is in the journal; with
-/// what cron gives it: its shell, `%` and `\%` ([`cron_command`]), its home as the directory, and the
+/// what cron gives it: its shell, `%` and `\%` ([`cron_command`]), its home as the directory (the
+/// crontab's HOME=, and then only that one: where it isn't there, cron doesn't run the job), and the
 /// crontab's variables.
 ///
 /// systemd replaces `${NAME}` in a service's arguments itself, with nothing where the service has no such
@@ -1296,7 +1298,9 @@ pub fn run_plan(j: &Job, systemd: bool) -> Result<Plan, String> {
         }
         let unit = transient_unit(&j.name);
         let user = if j.user.is_empty() { "root".to_string() } else { j.user.clone() };
-        let mut argv = owned(&["systemd-run", "--unit", &unit, "--uid", &user, "--description", &format!("{} (ctrlpanel: run now)", j.name), "--property=WorkingDirectory=-~"]);
+        let mut argv = owned(&["systemd-run", "--unit", &unit, "--uid", &user, "--description", &format!("{} (ctrlpanel: run now)", j.name)]);
+        let set = |name: &str| j.env.iter().find(|(k, v)| k == name && v.starts_with('/')).map(|(_, v)| v.as_str());
+        argv.push(format!("--property=WorkingDirectory={}", set("HOME").unwrap_or("-~")));
         let env_file = format!("/run/{unit}.env");
         if !j.env.is_empty() {
             // the quoting every version of systemd reads the same way (systemd.exec(5), EnvironmentFile=)
@@ -1306,7 +1310,7 @@ pub fn run_plan(j: &Job, systemd: bool) -> Result<Plan, String> {
             p.notes.push(format!("with the variables the crontab sets above the line: {}", j.env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", ")));
         }
         argv.push("--".into());
-        let shell = j.env.iter().find(|(k, v)| k == "SHELL" && v.starts_with('/')).map_or("/bin/sh", |(_, v)| v.as_str());
+        let shell = set("SHELL").unwrap_or("/bin/sh");
         let (command, input) = cron_command(&j.command);
         // in the input too, \% is a %; every other % ends a line, a last one what is the last anyway
         let input = input.map(|t| t.replace("\\%", "\0")).map(|t| t.strip_suffix('%').unwrap_or(&t).to_string()).filter(|t| !t.is_empty());
@@ -1683,6 +1687,30 @@ mod tests {
         assert_eq!(cron_command(&st.jobs[1].command), ("restic -r /r backup \\\\".to_string(), Some("one%two".to_string())));
         for (l, want) in [("A=1", Some(("A", "1"))), ("  A = b c  ", Some(("A", "b c"))), ("\"A\"='b '", Some(("A", "b "))), ("A=", Some(("A", ""))), ("A='b' c", None), ("30 2 * * * root A=1", None), ("@daily root A=1 x", None), ("# A=1", None)] {
             assert_eq!(cron_env(l), want.map(|(k, v)| (k.to_string(), v.to_string())), "{l}");
+        }
+    }
+
+    /// cron's log line has the command as cron runs it, not as the crontab writes it: a job whose line has
+    /// `\%` (every `date +\%F`) had no last start.
+    #[test]
+    fn the_last_start_of_a_line_with_a_percent_sign() {
+        let entry = r#"{"__REALTIME_TIMESTAMP":"1796900000000000"}"#;
+        for (line, logged) in [(r"tar czf /srv/b-$(date +\%F).tgz /home", "tar czf /srv/b-$(date +%F).tgz /home"), ("borg create /srv/b::x /home%yes", "borg create /srv/b::x /home")] {
+            let q = format!("journalctl -o json -q --no-pager -r -n 1 MESSAGE=(root) CMD ({logged})");
+            let st = read(&ctx(Family::Debian, &[("/etc/cron.d/backup", &format!("30 2 * * * root {line}\n"), 0o644), ("/usr/bin/journalctl", "", 0o755)], &[(&q, 0, entry)]));
+            assert_eq!(st.jobs[0].last_start, Some(1_796_900_000), "{line}: {:?}", st.jobs);
+        }
+    }
+
+    /// cron starts a job in the crontab's HOME= where it sets one (crontab(5)): `find . -delete` meant for
+    /// /srv/backups ran in root's home. Not there: the job fails, as with cron, and doesn't run in /.
+    #[test]
+    fn a_cron_line_runs_in_the_home_its_crontab_sets() {
+        for (tab, dir) in [("HOME=/srv/my backups\n", "/srv/my backups"), ("HOME=relative\n", "-~"), ("PATH=/bin\n", "-~"), ("", "-~")] {
+            let st = read(&ctx(Family::Debian, &[("/etc/cron.d/backup", &format!("{tab}30 2 * * * root find . -mtime +30 -delete\n"), 0o644)], &[]));
+            let p = run_plan(&st.jobs[0], true).unwrap();
+            let run = p.steps.iter().find_map(|s| if let Step::Run { argv, .. } = s { Some(argv.clone()) } else { None }).unwrap();
+            assert_eq!(run.iter().filter_map(|a| a.strip_prefix("--property=WorkingDirectory=")).collect::<Vec<_>>(), [dir], "{tab}");
         }
     }
 }

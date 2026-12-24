@@ -184,7 +184,7 @@ impl AppView {
                 let added = a.confs.iter().filter(|c| c.origin == Origin::Added).count();
                 l.push(kvw("Configuration", format!("{} files: {changed} changed from what the package shipped, {added} local (not shipped by a package)", a.confs.len()), 16, FG));
                 let p = a.profile();
-                l.push(kvw("Check", a.check_argv().map(|v| v.join(" ")).unwrap_or_else(|| "none: a change is undone if the service doesn't stay up".into()), 16, FG));
+                l.push(kvw("Check", Some(a.checks().iter().map(|v| v.join(" ")).collect::<Vec<_>>().join(", ")).filter(|c| !c.is_empty()).unwrap_or_else(|| "none: a change is undone if the service doesn't stay up".into()), 16, FG));
                 let after = a.after_change();
                 l.push(kvw("After a change", if after.is_empty() { "nothing (not running)".to_string() } else { after.iter().map(|x| x.join(" ")).collect::<Vec<_>>().join(", then ") }, 16, FG));
                 if p.is_some_and(|p| p.keep) {
@@ -275,21 +275,25 @@ impl AppView {
     /// Run the profile's configuration check and show its output. In the background: nginx -t looks
     /// up every upstream's name, and with DNS down that takes as long as it is given.
     fn check_now(&self) -> Act {
-        match self.app.check_argv() {
-            None => Act::info(format!("{} has no configuration check command", self.app.title)),
-            Some(argv) if !which(&argv[0]) => Act::warn(format!("{} isn't installed or isn't on the PATH", argv[0])),
-            Some(argv) => {
-                let app = self.app.clone();
-                Act::read(format!("Checking {}'s configuration", app.title), move || {
-                    // sshd -t needs /run/sshd, which only exists while sshd runs
-                    apps::prepare(&app);
-                    let o = crate::util::run_owned(&argv);
-                    let mut lines = vec![kv("Command", argv.join(" "), FG), kv("Result", if o.ok() { "OK".to_string() } else { format!("failed (exit {})", o.code) }, if o.ok() { GREEN } else { RED }), Line::from("")];
-                    lines.extend(format!("{}{}", o.out, o.err).lines().map(|l| Line::from(sanitize(l))));
-                    Ok((format!("{}: configuration check", app.title), lines))
-                })
-            }
+        let checks = self.app.checks();
+        if checks.is_empty() {
+            return Act::info(format!("{} has no configuration check command", self.app.title));
         }
+        if let Some(argv) = checks.iter().find(|a| !which(&a[0])) {
+            return Act::warn(format!("{} isn't installed or isn't on the PATH", argv[0]));
+        }
+        let app = self.app.clone();
+        Act::read(format!("Checking {}'s configuration", app.title), move || {
+            // sshd -t needs /run/sshd, which only exists while sshd runs
+            apps::prepare(&app);
+            let mut lines = Vec::new();
+            for argv in checks {
+                let o = crate::util::run_owned(&argv);
+                lines.extend([kv("Command", argv.join(" "), FG), kv("Result", if o.ok() { "OK".to_string() } else { format!("failed (exit {})", o.code) }, if o.ok() { GREEN } else { RED }), Line::from("")]);
+                lines.extend(format!("{}{}", o.out, o.err).lines().map(|l| Line::from(sanitize(l))));
+            }
+            Ok((format!("{}: configuration check", app.title), lines))
+        })
     }
 }
 

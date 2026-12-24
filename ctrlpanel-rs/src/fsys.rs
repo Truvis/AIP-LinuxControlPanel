@@ -86,6 +86,13 @@ impl Root {
         self.read(abs).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
     }
 
+    /// The start of a file that anybody may have put there, for a list of what it holds: 16 MiB, which no
+    /// start file, crontab or desktop entry has. A home has room for any number of files that are one
+    /// hole of 256 MB, and each was read whole. The audit says of a larger one that it wasn't read.
+    pub fn read_start(&self, abs: &str) -> Option<String> {
+        read_up_to(&self.p(abs), START_MAX, false).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+    }
+
     /// Does the path exist? A dangling symlink counts (symlink_metadata doesn't follow it),
     /// because for "may I create this file" purposes the name is taken.
     pub fn exists(&self, abs: &str) -> bool {
@@ -447,6 +454,15 @@ const READ_MAX: u64 = 256 << 20;
 /// would be read into memory: O_NONBLOCK, the type and [`READ_MAX`] stop all three, so an account
 /// can't hang or kill a scan that root runs over its files. /proc and /sys files are regular ones.
 pub fn read_file(p: &Path) -> io::Result<Vec<u8>> {
+    read_up_to(p, READ_MAX, true)
+}
+
+/// What [`Root::read_start`] reads of a file.
+const START_MAX: u64 = 16 << 20;
+
+/// [`read_file`] with this limit: a larger file is an error where it has to be read `whole`, and else its
+/// start is enough.
+fn read_up_to(p: &Path, max: u64, whole: bool) -> io::Result<Vec<u8>> {
     let f = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(p)?;
     let m = f.metadata()?;
     if m.is_dir() {
@@ -457,9 +473,9 @@ pub fn read_file(p: &Path) -> io::Result<Vec<u8>> {
     }
     // /proc and /sys files say 0 (or 4096): the size is a hint, the limit is on what is read
     let mut v = Vec::with_capacity(m.len().min(1 << 20) as usize);
-    f.take(READ_MAX + 1).read_to_end(&mut v)?;
-    if v.len() as u64 > READ_MAX {
-        return Err(io::Error::other(format!("larger than {} MiB", READ_MAX >> 20)));
+    f.take(max + u64::from(whole)).read_to_end(&mut v)?;
+    if v.len() as u64 > max {
+        return Err(io::Error::other(format!("larger than {} MiB", max >> 20)));
     }
     Ok(v)
 }
@@ -513,6 +529,21 @@ pub fn name_of(root: &Root, file: &str, id: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file somebody made huge at no cost is read only as far as any real one goes; one that has to be
+    /// whole is refused, as before.
+    #[test]
+    fn only_the_start_of_a_huge_file() {
+        let root = Root(std::env::temp_dir().join(format!("ctrlpanel-huge-{}", std::process::id())));
+        root.write_atomic("/home/u/.ssh/rc", b"xauth\n", 0o644, None).unwrap();
+        let grow = |n: u64| File::options().write(true).open(root.p("/home/u/.ssh/rc")).unwrap().set_len(n).unwrap();
+        assert_eq!(root.read_start("/home/u/.ssh/rc").as_deref(), Some("xauth\n"));
+        grow(READ_MAX + 1);
+        let t = root.read_start("/home/u/.ssh/rc").unwrap();
+        assert!(t.starts_with("xauth\n") && t.len() as u64 == START_MAX);
+        assert!(root.read("/home/u/.ssh/rc").unwrap_err().to_string().contains("larger than"));
+        let _ = fs::remove_dir_all(&root.0);
+    }
 
     /// chmod and chown change a file and a directory, and refuse a symbolic link rather than
     /// change what it points to.

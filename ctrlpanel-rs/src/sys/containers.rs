@@ -34,7 +34,7 @@ pub struct Item {
     pub status: String,
     /// Published ports.
     pub ports: String,
-    /// Restart policy (Docker: no, always, unless-stopped, on-failure).
+    /// Restart policy (Docker: no, always, unless-stopped, on-failure or, with a limit, on-failure:3).
     pub restart: String,
 }
 
@@ -109,7 +109,7 @@ pub fn all() -> (Vec<Item>, Vec<String>) {
             let mut v = parse_docker_ps(&o.out);
             let names: Vec<String> = v.iter().map(|c| c.name.clone()).filter(|n| valid_name(n)).collect();
             if !names.is_empty() {
-                let mut argv = vec!["docker", "inspect", "--format", "{{.Name}}\t{{.HostConfig.RestartPolicy.Name}}"];
+                let mut argv = vec!["docker", "inspect", "--format", "{{.Name}}\t{{.HostConfig.RestartPolicy.Name}}{{with .HostConfig.RestartPolicy.MaximumRetryCount}}:{{.}}{{end}}"];
                 argv.extend(names.iter().map(String::as_str));
                 for l in run(&argv).out.lines() {
                     if let Some((n, p)) = l.split_once('\t')
@@ -195,8 +195,9 @@ pub fn restart_policy_plan(i: &Item, policy: &str) -> Result<Plan, String> {
     if i.engine != "docker" {
         return Err("restart policies are set here for Docker; for Podman, set Restart= in its quadlet or unit".into());
     }
-    if !["no", "always", "unless-stopped", "on-failure"].contains(&policy) {
-        return Err("a policy: no, always, unless-stopped or on-failure".into());
+    let tries = |p: &str| p.strip_prefix("on-failure:").is_some_and(|n| n.parse::<u32>().is_ok_and(|n| n > 0));
+    if !["no", "always", "unless-stopped", "on-failure"].contains(&policy) && !tries(policy) {
+        return Err("a policy: no, always, unless-stopped, on-failure or on-failure:N (at most N times)".into());
     }
     if !valid_name(&i.name) {
         return Err("unexpected container name".into());
@@ -328,6 +329,10 @@ mod tests {
         assert!(matches!(&action_plan(&vm, "stop").unwrap().steps[0], Step::Run { argv, .. } if argv.join(" ") == "virsh -c qemu:///system shutdown db1"));
         let r = restart_policy_plan(&c, "unless-stopped").unwrap();
         assert!(matches!(&r.steps[0], Step::Run { undo: Some(u), .. } if u.join(" ") == "docker update --restart=always web"));
+        // a limit on the tries comes back with it: without, the container restarted for ever
+        let r = restart_policy_plan(&Item { restart: "on-failure:3".into(), ..c.clone() }, "always").unwrap();
+        assert!(matches!(&r.steps[0], Step::Run { undo: Some(u), .. } if u.join(" ") == "docker update --restart=on-failure:3 web"));
+        assert!(restart_policy_plan(&c, "on-failure:5").is_ok() && ["on-failure:", "on-failure:0", "on-failure:x", "always:3"].iter().all(|p| restart_policy_plan(&c, p).is_err()));
         assert!(remove_plan(&c).is_err());
         assert!(action_plan(&Item { name: "-rf".into(), ..c.clone() }, "stop").is_err());
     }

@@ -423,6 +423,20 @@ fn is_executable(p: &Path) -> bool {
     std::fs::metadata(p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
 }
 
+/// Set by --dry-run, for what is written without a plan and so doesn't meet the engine's own check:
+/// the network tests' history, the lookups' cache, the panel's settings, a saved capture.
+static DRY_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This run changes nothing (--dry-run).
+pub fn set_dry_run() {
+    DRY_RUN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this run changes nothing (--dry-run).
+pub fn dry_run() -> bool {
+    DRY_RUN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The whole file as text, or "" when it is missing or unreadable. For /proc and /sys
 /// files and optional configuration, where "not there" simply means "nothing to show".
 /// Bytes that aren't UTF-8 read as "", as with `read_to_string`; a FIFO or a file too large to
@@ -435,6 +449,11 @@ pub fn read(path: &str) -> String {
 /// would wait for ever on a FIFO put in its place.
 pub fn read_text(path: &str) -> std::io::Result<String> {
     String::from_utf8(crate::fsys::read_file(Path::new(path))?).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not UTF-8 text"))
+}
+
+/// Why `path` can't be read, for people: that it takes root where that is why.
+pub fn unreadable(path: &str, e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::PermissionDenied { format!("{path} can't be read: root needed") } else { format!("{path} can't be read: {e}") }
 }
 
 /// [`read`] without the leading and trailing whitespace (most /proc and /sys values end with

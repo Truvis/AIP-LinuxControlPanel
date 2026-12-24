@@ -41,6 +41,30 @@ rb
 check "and rolling back complain enforces it again" sh -c "[ \"\$(sed -n 's/^tcpdump (\(.*\))\$/\1/p' /sys/kernel/security/apparmor/profiles)\" = enforce ]"
 $CP mac profile tcpdump remove --dry-run > $O/rmpkg.txt 2>&1 && bad "a packaged profile can't be removed" || ok "a packaged profile can't be removed: $(head -1 $O/rmpkg.txt | cut -c1-80)"
 
+section "a mode rolled back: the file as it was, and what complain mode taught it kept"
+# tcpdump's (enforced), and one of the unconfined ones Ubuntu 23.10 and later ship for user namespaces
+U=$(grep -lE '^profile [a-zA-Z0-9_.-]+ .*flags=\(unconfined\)' /etc/apparmor.d/* 2>/dev/null | while read -r f; do n=$(sed -nE 's/^profile ([^ ]+) .*flags=\(unconfined\).*/\1/p' "$f" | head -1); [ "$(mode "$n")" = unconfined ] && echo "$n:$f" && break; done)
+for x in "tcpdump:$P" "$U"; do
+    [ -n "$x" ] || { echo "  (no unconfined profile here)"; continue; }
+    n=${x%%:*} f=${x#*:}; was=$(mode "$n"); cp -p "$f" $O/mode.before
+    for learned in no yes; do
+        $CP mac profile "$n" complain --yes > $O/c.txt 2>&1
+        check "$n ($was) to complain" [ "$(mode "$n")" = complain ]
+        # as aa-logprof does it: a rule in the profile itself
+        [ $learned = yes ] && sed -i '0,/^}/s|^}|  /etc/cp-learned r,\n}|' "$f"
+        rb
+        check "  rolled back: $was again" [ "$(mode "$n")" = "$was" ]
+        if [ $learned = no ]; then
+            check "  and the file as it was" cmp -s "$f" $O/mode.before
+        else
+            check "  with a rule added since: kept" grep -q '^  /etc/cp-learned r,$' "$f"
+            check "  and nothing else changed" sh -c "grep -v cp-learned '$f' | tr -d ' ' | cmp -s - $O/mode.flat"
+        fi
+        tr -d ' ' < $O/mode.before > $O/mode.flat
+    done
+    cp -p $O/mode.before "$f"; apparmor_parser -r "$f"
+done
+
 section "a new profile confines a program"
 cp /usr/bin/sleep /usr/local/bin/cpsleep
 $CP mac new-profile cpsleep /usr/local/bin/cpsleep --yes > $O/new.txt 2>&1 && ok "created" || { bad "failed"; cat $O/new.txt; }

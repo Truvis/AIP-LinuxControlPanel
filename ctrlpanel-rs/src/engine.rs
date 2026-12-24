@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 
 use crate::fsys::Root;
 use crate::sys::fileperm::Privileges;
+use crate::sys::manage::merge;
 use crate::util::{actor, compact_utc, iso_utc, now_epoch, run_owned, which};
 
 /// One action in a [`Plan`]. Each kind knows how to describe itself in the preview, how to
@@ -71,10 +72,11 @@ pub enum Step {
         path: String,
     },
     /// Save a file with a line for each account or group (/etc/passwd, /etc/shadow, /etc/group...),
-    /// which a later step's tool rewrites for one of them. A rollback puts the saved copy back while the
-    /// file is as the change left it; changed since (another account added, another password set), it puts
-    /// back only that one's lines ([`crate::sys::manage::lines_back`]), and does nothing at all when they
-    /// no longer fit: the name or its ID is somebody else's now.
+    /// which a later step's tool rewrites for one of them: that step's undo. A rollback takes the change
+    /// to that one back, field by field, and leaves alone what somebody changed since and everybody
+    /// else ([`crate::sys::manage::merge`]); it does nothing at all when the account no longer fits: the
+    /// name or its ID is somebody else's now. A file without such lines (Samba's password database) is put
+    /// back whole, and only while it is as the change left it.
     SnapshotLines {
         /// The file's absolute path.
         path: String,
@@ -192,6 +194,15 @@ pub enum Step {
     },
 }
 
+/// What a check that is a script of ctrlpanel's own looks for, in words: `sh -c SCRIPT NAME`, where NAME
+/// (the script's $0) is more than one word.
+fn check_name(argv: &[String]) -> Option<&str> {
+    match argv {
+        [sh, c, _, name] if sh == "sh" && c == "-c" && name.contains(' ') => Some(name),
+        _ => None,
+    }
+}
+
 impl Step {
     /// A command with no inverse. It makes the plan only partly reversible (the preview says so);
     /// reloads that should also run after a rollback belong in [`Plan::after`] instead.
@@ -222,6 +233,20 @@ impl Step {
         }
     }
 
+    /// What a failure of this step says: the step, then why. A script of the panel's own says the reason
+    /// itself, and its text, a line or two of shell or awk, would only stand in front of it.
+    fn failed(&self, why: &str) -> String {
+        if let Step::Run { argv, .. } | Step::Check { argv } | Step::Guard { argv } = self
+            && let [sh, c, script, ..] = argv.as_slice()
+            && matches!(sh.rsplit('/').next(), Some("sh" | "bash" | "awk"))
+            && (c == "-c" && script.len() > 60 || c.len() > 60)
+            && !why.contains("exit ")
+        {
+            return why.trim_start_matches("validation failed: ").to_string();
+        }
+        format!("{}: {why}", self.describe())
+    }
+
     /// A one-line, shell-like description. The manifest's "step in progress", error messages and
     /// the audit log all use it.
     pub fn describe(&self) -> String {
@@ -232,6 +257,7 @@ impl Step {
             Step::Chmod { path, mode } => format!("chmod {mode:04o} {path}"),
             Step::Chown { path, uid, gid } => format!("chown {uid}:{gid} {path}"),
             Step::Sysctl { key, value } => format!("sysctl {key}={value}"),
+            Step::Check { argv } if check_name(argv).is_some() => format!("check: {}", check_name(argv).unwrap_or("")),
             Step::Run { argv, .. } | Step::Check { argv } | Step::Guard { argv } => argv.join(" "),
             Step::Verify { argv, expect } => format!("{} reports \"{expect}\"", argv.join(" ")),
             Step::Mkdir { path, .. } => format!("mkdir {path}"),
@@ -320,7 +346,8 @@ impl Plan {
     /// True when every step can be undone; otherwise the preview warns, and the record says the
     /// change is only partly undoable.
     pub fn reversible(&self) -> bool {
-        self.steps.iter().all(Step::reversible)
+        let lines = self.steps.iter().any(|s| matches!(s, Step::SnapshotLines { .. }));
+        self.steps.iter().all(|s| s.reversible() || lines && matches!(s, Step::Run { .. }))
     }
 }
 
@@ -389,7 +416,7 @@ pub enum Undo {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         exact: bool,
     },
-    /// Put one account's (or group's) lines of a file back: `Step::SnapshotLines`.
+    /// Take a change to one account (or group) back out of a file: `Step::SnapshotLines`.
     Lines {
         /// The file's absolute path.
         path: String,
@@ -399,14 +426,17 @@ pub enum Undo {
         group: bool,
         /// The saved copy in the change directory.
         backup: String,
-        /// The file's permission bits, owner and group before the step.
-        mode: u32,
-        uid: u32,
-        gid: u32,
-        /// The file's fingerprint once the change was complete; empty until then.
+        /// The file there with its lines as the change left them; None while that isn't known: the change was
+        /// cut off, or its command still runs in the terminal, or an older version made it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
+        /// The whole file's fingerprint once the change was complete: of one without lines, and in the
+        /// records of 0.6.2 and older.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         sha256_after: String,
-        /// Whether `name` had a line of its own in the file then.
-        there: Option<bool>,
+        /// For a rollback: what `after` holds, or what the change is known to have left ([`Engine::settle`]).
+        #[serde(skip)]
+        left: Option<Vec<u8>>,
     },
     /// Restore a file's permission bits.
     Mode {
@@ -424,7 +454,7 @@ pub enum Undo {
         /// The group ID to put back.
         gid: u32,
     },
-    /// Give a program back the setuid and setgid bits and capabilities a change of owner took.
+    /// Give a program back the setuid and setgid bits and capabilities a change of owner or mode took.
     Privileges {
         /// The file's absolute path.
         path: String,
@@ -437,6 +467,13 @@ pub enum Undo {
         key: String,
         /// Its old value (tabs between numbers made spaces).
         value: String,
+        /// What the step wrote (empty in records of 0.6.2 and earlier).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        set: String,
+        /// The parameters it took with it, one for each interface, and what each was: the file under
+        /// /proc/sys and the value.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        with: Vec<(String, String)>,
     },
     /// Run a step's inverse command.
     Run {
@@ -539,7 +576,7 @@ pub struct Record {
 
 /// How long after a guarded change starts its confirmation is overdue: the guard's own time,
 /// plus room for a slow apply. By then it was kept, rolled back, or undone by its timer.
-const KEEP_GRACE_SECS: u64 = 60;
+const KEEP_GRACE_SECS: u64 = 75;
 
 /// For `skip_serializing_if`: a finished change's manifest leaves out `pid` and `pid_start`.
 fn is_zero(n: &u64) -> bool {
@@ -679,6 +716,15 @@ pub fn sha256(data: &[u8]) -> String {
     Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Pairs of kernel parameters of which one counts at a time: writing one makes the other read 0
+/// (admin-guide/sysctl/vm: "the other appears as 0 when read").
+const PAIRS: [(&str, &str); 3] = [("vm.dirty_ratio", "vm.dirty_bytes"), ("vm.dirty_background_ratio", "vm.dirty_background_bytes"), ("vm.overcommit_ratio", "vm.overcommit_kbytes")];
+
+/// The other one of a pair.
+fn twin(key: &str) -> Option<&'static str> {
+    PAIRS.iter().find_map(|(a, b)| if *a == key { Some(*b) } else if *b == key { Some(*a) } else { None })
+}
+
 /// The /proc/sys file of a sysctl key (kernel.kptr_restrict is /proc/sys/kernel/kptr_restrict).
 /// Every dot becomes a slash, which is right for the fixed keys of the hardening catalog. A key
 /// naming an interface with a dot in its name (a VLAN such as eth0.100) would need the slash
@@ -774,8 +820,8 @@ impl Engine {
                 Step::Snapshot { path } => out.push(pl(Pk::Ctx, format!("save {path} (a rollback puts it back as it is now)"))),
                 Step::SnapshotExact { path } => out.push(pl(Pk::Ctx, format!("save {path} (a rollback puts it back as it is now, unless it changes again first)"))),
                 Step::SnapshotLines { path, name, .. } => {
-                    let changed = if crate::sys::manage::has_lines(path) { format!("or only {name}'s lines if it changes again first") } else { "unless it changes again first".into() };
-                    out.push(pl(Pk::Ctx, format!("save {path} (a rollback puts it back as it is now, {changed})")));
+                    let back = if crate::sys::manage::has_lines(path) { format!("takes this change to {name} back, and touches nobody else") } else { "puts it back as it is now, unless it changes again first".into() };
+                    out.push(pl(Pk::Ctx, format!("save {path} (a rollback {back})")));
                 }
                 Step::Delete { path } => out.push(pl(Pk::Del, format!("delete {path} (not reversible)"))),
                 Step::Chmod { path, mode } => {
@@ -797,7 +843,7 @@ impl Engine {
                         out.push(pl(Pk::Ctx, format!("  undo: {}", shell_quote(u))));
                     }
                 }
-                Step::Check { argv } => out.push(pl(Pk::Cmd, format!("$ {}   (must succeed or everything is rolled back)", shell_quote(argv)))),
+                Step::Check { argv } => out.push(pl(Pk::Cmd, format!("{}   (must succeed or everything is rolled back)", check_name(argv).map_or_else(|| format!("$ {}", shell_quote(argv)), |n| format!("check: {n}"))))),
                 Step::Guard { argv } => out.push(pl(Pk::Cmd, format!("$ {}   (safety net)", shell_quote(argv)))),
                 Step::Verify { argv, expect } => {
                     out.push(pl(Pk::Cmd, format!("$ {}   (must report \"{expect}\" or everything is rolled back)", shell_quote(argv))))
@@ -904,7 +950,7 @@ impl Engine {
                 let rb = self.undo_all(&rec.undo, &dir);
                 let _ = fs::remove_dir_all(&dir);
                 self.log(&serde_json::json!({"event": "failed", "title": plan.title, "source": plan.source, "step": step.describe(), "error": e}));
-                return Err(format!("{}: {e}{rb}", step.describe()));
+                return Err(format!("{}{rb}", step.failed(&e)));
             }
         }
         // The `after` commands (reloads, daemon-reload) run once every step is done. One that fails
@@ -936,7 +982,9 @@ impl Engine {
             self.log(&serde_json::json!({"event": "failed", "title": plan.title, "source": plan.source, "error": e}));
             return Err(format!("{e}{rb}"));
         }
-        self.note_what_is_left(&mut rec.undo);
+        // (not an account's lines while passwd is still to run: what that leaves is known when it ends)
+        let done = |u: &&mut Undo| plan.then_run.is_empty() || !matches!(u, Undo::Lines { .. });
+        rec.undo.iter_mut().filter(done).for_each(|u| self.note_what_is_left(u, &dir));
         // Complete: the final manifest names no step in progress and no process.
         rec.warnings = WARNINGS.with(|v| std::mem::take(&mut *v.borrow_mut()));
         rec.interrupted = None;
@@ -947,28 +995,29 @@ impl Engine {
         Ok(rec)
     }
 
-    /// Record what the change left in the files saved for an exact rollback, or for one account's lines:
-    /// a rollback puts the saved copy back only over this.
-    fn note_what_is_left(&self, undo: &mut [Undo]) {
-        for u in undo {
-            match u {
-                Undo::File { path, exact: true, sha256_after, .. } => *sha256_after = self.fingerprint(path),
-                Undo::Lines { path, name, sha256_after, there, .. } => {
-                    *sha256_after = self.fingerprint(path);
-                    *there = Some(self.root.read(path).is_ok_and(|t| crate::sys::manage::has_line(&t, name)));
-                }
-                _ => {}
+    /// Record what the change left: the fingerprint of a file saved for an exact rollback, and an account's
+    /// own lines, in the change's root-only directory as they can hold its password.
+    fn note_what_is_left(&self, u: &mut Undo, dir: &Path) {
+        match u {
+            Undo::File { path, exact: true, sha256_after, .. } => *sha256_after = self.fingerprint(path),
+            Undo::Lines { path, name, group, backup, after, .. } if crate::sys::manage::has_lines(path) => {
+                let to = backup.replace(".orig", ".after");
+                let text = self.root.read(path).unwrap_or_default();
+                *after = write_private(&dir.join(&to), &merge::part(path, name, *group, &text)).ok().map(|_| to);
             }
+            Undo::Lines { path, sha256_after, .. } => *sha256_after = self.fingerprint(path),
+            _ => {}
         }
     }
 
     /// The change's command in the terminal (passwd: [`Plan::then_run`]) has ended: what the change left
     /// is what it wrote too, so it is noted again.
     pub fn terminal_done(&self, id: &str) {
-        let manifest = self.changes_dir().join(id).join("manifest.json");
+        let dir = self.changes_dir().join(id);
+        let manifest = dir.join("manifest.json");
         let Ok(_lock) = self.lock() else { return };
         let Some(mut rec) = fs::read(&manifest).ok().and_then(|b| serde_json::from_slice::<Record>(&b).ok()) else { return };
-        self.note_what_is_left(&mut rec.undo);
+        rec.undo.iter_mut().for_each(|u| self.note_what_is_left(u, &dir));
         let _ = serde_json::to_vec_pretty(&rec).map(|json| write_private(&manifest, &json));
     }
 
@@ -1012,17 +1061,19 @@ impl Engine {
                     return Err(format!("{path} is a symbolic link; refusing to replace it (edit its target instead)"));
                 }
                 let meta = self.root.stat(path);
-                let backup = match meta {
+                let (backup, data) = match meta {
                     Some(_) => {
                         let name = format!("{i}.orig");
-                        write_private(&dir.join(&name), &self.root.read(path).map_err(io)?).map_err(io)?;
-                        Some(name)
+                        let old = self.root.read(path).map_err(io)?;
+                        let data = as_it_was_written(&old, content).map_err(|e| format!("{path} {e}"))?;
+                        write_private(&dir.join(&name), &old).map_err(io)?;
+                        (Some(name), data)
                     }
-                    None => None,
+                    None => (None, content.as_bytes().to_vec()),
                 };
                 // An existing file keeps its mode and owner; only a new file gets the plan's mode.
                 let (m, owner) = meta.map_or((*mode, None), |mt| (mt.mode, Some((mt.uid, mt.gid))));
-                self.root.write_atomic(path, content.as_bytes(), m, owner).map_err(io)?;
+                self.root.write_atomic(path, &data, m, owner).map_err(io)?;
                 undo.push(Undo::File {
                     path: path.clone(),
                     existed: meta.is_some(),
@@ -1030,7 +1081,7 @@ impl Engine {
                     mode: meta.map_or(0, |x| x.mode),
                     uid: meta.map_or(0, |x| x.uid),
                     gid: meta.map_or(0, |x| x.gid),
-                    sha256_after: sha256(content.as_bytes()),
+                    sha256_after: sha256(&data),
                     exact: false,
                 });
             }
@@ -1053,10 +1104,10 @@ impl Engine {
                 (path, None) => undo.push(Undo::File { path, existed: false, backup: None, mode: 0, uid: 0, gid: 0, sha256_after: String::new(), exact: true }),
             },
             Step::SnapshotLines { path, name, group } => {
-                if let Some(meta) = self.root.stat(path) {
+                if self.root.exists(path) {
                     let backup = format!("{i}.orig");
                     write_private(&dir.join(&backup), &self.root.read(path).map_err(io)?).map_err(io)?;
-                    undo.push(Undo::Lines { path: path.clone(), name: name.clone(), group: *group, backup, mode: meta.mode, uid: meta.uid, gid: meta.gid, sha256_after: String::new(), there: None });
+                    undo.push(Undo::Lines { path: path.clone(), name: name.clone(), group: *group, backup, after: None, sha256_after: String::new(), left: None });
                 }
             }
             Step::Remove { path } => {
@@ -1084,8 +1135,15 @@ impl Engine {
             }
             Step::Chmod { path, mode } => {
                 let meta = self.root.stat(path).ok_or("file not found")?;
+                let had = self.root.open_to_change(path).ok().filter(|_| meta.mode & 0o6000 != 0).and_then(|f| Privileges::of(&f));
                 self.root.chmod(path, *mode).map_err(io)?;
-                undo.push(Undo::Mode { path: path.clone(), mode: meta.mode });
+                // a program's setuid bit goes back by itself, and only to the same program
+                let rest = if had.is_some() { meta.mode & 0o1777 } else { meta.mode };
+                if let Some(of) = had {
+                    // (chmod takes no capabilities)
+                    undo.push(Undo::Privileges { path: path.clone(), of: Privileges { caps: Vec::new(), ..of } });
+                }
+                undo.push(Undo::Mode { path: path.clone(), mode: rest });
             }
             Step::Chown { path, uid, gid } => {
                 let meta = self.root.stat(path).ok_or("file not found")?;
@@ -1097,14 +1155,7 @@ impl Engine {
                 }
                 undo.push(Undo::Owner { path: path.clone(), uid: meta.uid, gid: meta.gid });
             }
-            Step::Sysctl { key, value } => {
-                let p = sysctl_path(key);
-                let old = self.root.read_string(&p).ok_or("parameter not present in this kernel")?;
-                fs::write(self.root.p(&p), format!("{value}\n")).map_err(|e| format!("{e} (read-only /proc/sys in a container?)"))?;
-                // Some parameters print several tab-separated numbers (kernel.printk); written back,
-                // spaces between them work as well.
-                undo.push(Undo::Sysctl { key: key.clone(), value: old.trim().replace('\t', " ") });
-            }
+            Step::Sysctl { key, value } => self.set_sysctl(key, value, &|p, v| self.put_sysctl(p, v), undo)?,
             Step::Run { argv, undo: inverse } => {
                 // Up to 30 minutes, or 4 hours for a package manager; once more after a metadata
                 // refresh when the package manager's metadata was out of date.
@@ -1125,10 +1176,12 @@ impl Engine {
                         None => why,
                     });
                 }
-                undo.push(match inverse {
-                    Some(u) => Undo::Run { argv: u.clone() },
-                    None => Undo::Irreversible { what: argv.join(" ") },
-                });
+                match inverse {
+                    Some(u) => undo.push(Undo::Run { argv: u.clone() }),
+                    // what it did to an account is undone in the lines saved before it
+                    None if undo.iter().any(|u| matches!(u, Undo::Lines { .. })) => {}
+                    None => undo.push(Undo::Irreversible { what: argv.join(" ") }),
+                }
                 // systemd 255 (Ubuntu 24.04) prints "Job for autofs.service failed" for
                 // `systemctl enable --now` of a unit with a SysV script and still exits 0: ask
                 // whether what it started failed (the undo above already disables it again)
@@ -1245,6 +1298,74 @@ impl Engine {
         Err(format!("{path} is a symbolic link that leads in a circle"))
     }
 
+    /// Write a kernel parameter's file.
+    fn put_sysctl(&self, path: &str, value: &str) -> Result<(), String> {
+        fs::write(self.root.p(path), format!("{value}\n")).map_err(|e| e.to_string())
+    }
+
+    /// A kernel parameter's file, its numbers separated by spaces.
+    fn param(&self, path: &str) -> Option<String> {
+        // Some parameters print several tab-separated numbers (kernel.printk); written back,
+        // spaces between them work as well.
+        self.root.read_string(path).map(|v| v.trim().replace('\t', " "))
+    }
+
+    /// What the kernel changes along with a parameter, as files under /proc/sys with their values now:
+    /// the same parameter of each interface, which writing `all` can set (forwarding, disable_ipv6; in
+    /// net/ipv4/devinet.c and net/ipv6/addrconf.c), and what has nothing to do with it: turning IPv4
+    /// forwarding on or off turns accepting ICMP redirects off or on (inet_forward_change).
+    fn along(&self, key: &str) -> (Vec<(String, String)>, Vec<(String, String)>) {
+        let path = sysctl_path(key);
+        let (dir, scope, name) = match path.strip_prefix("/proc/sys/net/").map(|p| p.split('/').collect::<Vec<_>>()).as_deref() {
+            Some(["ipv4", "ip_forward"]) => ("/proc/sys/net/ipv4/conf", "all", "forwarding"),
+            Some(["ipv4", "conf", s @ ("all" | "default"), n]) => ("/proc/sys/net/ipv4/conf", *s, *n),
+            Some(["ipv6", "conf", s @ ("all" | "default"), n]) => ("/proc/sys/net/ipv6/conf", *s, *n),
+            _ => return Default::default(),
+        };
+        let read = |p: String| self.param(&p).map(|v| (p, v));
+        let each = self.root.list(dir).into_iter().filter(|i| i != scope && i != "all").filter_map(|i| read(format!("{dir}/{i}/{name}"))).collect();
+        let other = if (dir, scope, name) == ("/proc/sys/net/ipv4/conf", "all", "forwarding") { read(format!("{dir}/all/accept_redirects")).into_iter().collect() } else { Vec::new() };
+        (each, other)
+    }
+
+    /// Write the ones of these that aren't at their value any more.
+    fn hold_params(&self, want: &[(String, String)], put: &dyn Fn(&str, &str) -> Result<(), String>) -> Result<(), String> {
+        want.iter().filter(|(p, v)| self.param(p).is_some_and(|now| now != *v)).try_for_each(|(p, v)| put(p, v).map_err(|e| format!("{p}: {e}")))
+    }
+
+    /// `Step::Sysctl`, writing through `put`: the parameter alone changes, with the interfaces it is
+    /// meant for, and the undo knows what it was, and theirs.
+    fn set_sysctl(&self, key: &str, value: &str, put: &dyn Fn(&str, &str) -> Result<(), String>, undo: &mut Vec<Undo>) -> Result<(), String> {
+        let p = sysctl_path(key);
+        let old = self.param(&p).ok_or("parameter not present in this kernel")?;
+        if key == "vm.overcommit_memory" && value == "2" && let Some(e) = crate::sys::tuning::Commit::read(&self.root).and_then(|c| c.refusal()) {
+            return Err(e);
+        }
+        // 0 because its twin counts: the twin is what goes back, and makes this one 0 again
+        let other = twin(key).filter(|_| old == "0").and_then(|t| self.param(&sysctl_path(t)).filter(|v| v != "0").map(|v| (t, v)));
+        let (each, kept) = self.along(key);
+        put(&p, value).map_err(|e| format!("{e} (read-only /proc/sys in a container?)"))?;
+        let moved = each.iter().any(|(p, v)| self.param(p).is_some_and(|now| now != *v));
+        undo.push(match other {
+            Some((t, v)) => Undo::Sysctl { key: t.to_string(), value: v, set: String::new(), with: Vec::new() },
+            None => Undo::Sysctl { key: key.to_string(), value: old, set: value.to_string(), with: if moved { each } else { Vec::new() } },
+        });
+        self.hold_params(&kept, put)
+    }
+
+    /// `Undo::Sysctl`, writing through `put`. An interface goes back to what it was before the change;
+    /// one set to something else since keeps that, and one that came since goes with `all`.
+    fn sysctl_back(&self, u: &Undo, put: &dyn Fn(&str, &str) -> Result<(), String>) -> Result<(), String> {
+        let Undo::Sysctl { key, value, set, with } = u else { return Err("not a kernel parameter".into()) };
+        let (each, kept) = self.along(key);
+        put(&sysctl_path(key), value)?;
+        let mut want = kept;
+        if !with.is_empty() {
+            want.extend(each.into_iter().filter_map(|(p, now)| if now == *set { with.iter().find(|(w, _)| *w == p).cloned() } else { Some((p, now)) }));
+        }
+        self.hold_params(&want, put)
+    }
+
     /// Undo in reverse order; returns what was and wasn't rolled back, for the error message.
     fn undo_all(&self, undo: &[Undo], dir: &Path) -> String {
         let mut problems = Vec::new();
@@ -1274,16 +1395,25 @@ impl Engine {
             // A file that existed but has no backup: the engine never records that, so the manifest
             // was damaged or edited.
             Undo::File { path, .. } => Err(format!("{path}: no backup recorded")),
-            Undo::Lines { path, mode, uid, gid, .. } => {
-                let data = self.lines_back(u, dir)?;
-                self.root.write_atomic(path, &data, *mode, Some((*uid, *gid))).map_err(|e| format!("{path}: {e}"))
+            Undo::Lines { path, .. } => {
+                let _held = self.accounts_lock().map_err(|e| format!("{path}: {e}"))?;
+                let (text, kept) = self.merged(u, dir)?;
+                let meta = self.root.stat(path).ok_or_else(|| format!("{path}: no such file"))?;
+                if self.root.read(path).ok().as_ref() != Some(&text) {
+                    self.root.write_atomic(path, &text, meta.mode, Some((meta.uid, meta.gid))).map_err(|e| format!("{path}: {e}"))?;
+                }
+                // what stays as it is now is told like a problem: the person expects it to be gone
+                if kept.is_empty() { Ok(()) } else { Err(kept.join("; ")) }
+            }
+            // 0.6.2 and older recorded a program's setuid bit with its mode, and not what the program was
+            Undo::Mode { path, mode } if mode & 0o6000 != 0 && self.root.stat(path).is_some_and(|m| !m.is_dir) => {
+                self.root.chmod(path, mode & 0o1777).map_err(|e| format!("{path}: {e}"))?;
+                Err(format!("{path}: its setuid or setgid bit stays off, as the record doesn't say which program had it: if this is still the one, chmod {mode:o} {path}"))
             }
             Undo::Mode { path, mode } => self.root.chmod(path, *mode).map_err(|e| format!("{path}: {e}")),
-            Undo::Privileges { path, of } => self.root.open_to_change(path).map_err(|e| e.to_string()).and_then(|f| of.give_back(&f)).map_err(|e| format!("{path}: {e}")),
+            Undo::Privileges { path, of } => self.root.open_to_change(path).map_err(|e| e.to_string()).and_then(|f| of.give_back(f)).map_err(|e| format!("{path}: {e}")),
             Undo::Owner { path, uid, gid } => self.root.chown(path, *uid, *gid).map_err(|e| format!("{path}: {e}")),
-            Undo::Sysctl { key, value } => {
-                fs::write(self.root.p(&sysctl_path(key)), format!("{value}\n")).map_err(|e| format!("{key}: {e}"))
-            }
+            Undo::Sysctl { key, .. } => self.sysctl_back(u, &|p, v| self.put_sysctl(p, v)).map_err(|e| format!("{key}: {e}")),
             Undo::Run { argv } => {
                 // A rollback restores the earlier state now: clear the start rate limit of what it
                 // is about to start first. A service that hits it also fails the socket that
@@ -1336,18 +1466,72 @@ impl Engine {
         }
     }
 
-    /// What an [`Undo::Lines`] writes: the saved copy while the file is as the change left it (or the
-    /// change failed and is undone at once, before its fingerprint was taken), else the file as it is now
-    /// with that account's or group's lines as they were. Err when those no longer fit, or for any other
-    /// undo.
-    fn lines_back(&self, u: &Undo, dir: &Path) -> Result<Vec<u8>, String> {
-        let Undo::Lines { path, name, group, backup, sha256_after, there, .. } = u else { return Err("not an account file".into()) };
-        let saved = fs::read(dir.join(backup)).map_err(|e| format!("{path}: backup unreadable: {e}"))?;
-        if sha256_after.is_empty() || self.fingerprint(path) == *sha256_after {
-            return Ok(saved);
+    /// The lock the shadow tools hold while they rewrite an account file (lckpwdf(3)), and as long as they
+    /// wait for it: a password set between this reading the file and writing it would be lost.
+    fn accounts_lock(&self) -> Result<fs::File, String> {
+        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(self.root.p("/etc/.pwd.lock")).map_err(|e| format!("can't lock the account files: {e}"))?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            // SAFETY: all zero bytes are a valid flock (F_WRLCK is set below), about the whole file.
+            let mut whole: libc::flock = unsafe { std::mem::zeroed() };
+            whole.l_type = libc::F_WRLCK as libc::c_short;
+            // SAFETY: a descriptor we own and a flock that outlives the call.
+            if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLK, &whole) } == 0 {
+                return Ok(f);
+            }
+            if Instant::now() > deadline {
+                return Err("another program has been changing the accounts for a while: try again when it is done".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// What taking an [`Undo::Lines`] back makes of its file, and what stays as it is now, in words. Undone
+    /// at once, because a later step failed, what is there now is what the change left.
+    fn merged(&self, u: &Undo, dir: &Path) -> Result<(Vec<u8>, Vec<String>), String> {
+        let Undo::Lines { path, name, group, backup, left, sha256_after, .. } = u else { return Err("not an account file".into()) };
+        let saved = fs::read(dir.join(backup)).map_err(|e| format!("{path}: backup unreadable: {e}"))?;
         let now = self.root.read(path).map_err(|e| format!("{path}: {e}"))?;
-        crate::sys::manage::lines_back(path, name, *group, *there, &saved, &now)
+        if !crate::sys::manage::has_lines(path) {
+            if left.is_some() && now != saved && self.fingerprint(path) != *sha256_after {
+                return Err(format!("{path} changed since this change: putting {name} back as it was would undo what others changed in it too ({} holds it as it was)", dir.join(backup).display()));
+            }
+            return Ok((saved, Vec::new()));
+        }
+        let left = left.clone().unwrap_or_else(|| merge::part(path, name, *group, &now));
+        merge::merge(path, name, *group, &saved, &left, &now)
+    }
+
+    /// Read what the change left of its account, for a rollback. A change that was cut off, or that 0.6.2 or an
+    /// older version made (it saved the files whole), has no record of that: then what it is known to have
+    /// done. Err when nobody can tell its doing from others'.
+    fn settle(&self, rec: &mut Record, dir: &Path) -> Result<(), String> {
+        let title = rec.undo.iter().find_map(|u| if let Undo::Run { argv } = u { merge::undone_by(argv) } else { None }).unwrap_or_else(|| rec.title.clone());
+        let unknown = |path: &str, backup: &str| format!("{path} changed since, and what this change did to it isn't recorded ({} holds it as it was)", dir.join(backup).display());
+        for u in &mut rec.undo {
+            if let Undo::File { path, existed: true, backup: Some(b), sha256_after, .. } = u
+                && crate::sys::manage::has_lines(path)
+            {
+                let Some((name, group)) = merge::whose(&title) else {
+                    // (as it was already, so putting it back changes nothing)
+                    if fs::read(dir.join(&*b)).ok() == self.root.read(path).ok() {
+                        continue;
+                    }
+                    return Err(unknown(path, b));
+                };
+                *u = Undo::Lines { path: path.clone(), name: name.into(), group, backup: b.clone(), after: None, sha256_after: sha256_after.clone(), left: None };
+            }
+            let Undo::Lines { path, name, group, backup, after, sha256_after, left } = u else { continue };
+            let read = |f: &str| fs::read(dir.join(f)).map_err(|e| format!("{path}: backup unreadable: {e}"));
+            let now = self.root.read(path).map_err(|e| format!("{path}: {e}"))?;
+            *left = Some(match after {
+                Some(f) => read(f)?,
+                None if !crate::sys::manage::has_lines(path) => Vec::new(),
+                None if !sha256_after.is_empty() && self.fingerprint(path) == *sha256_after => merge::part(path, name, *group, &now),
+                None => merge::left_by(&title, &rec.time, path, name, *group, &read(backup)?, &now).ok_or_else(|| unknown(path, backup))?,
+            });
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------ rollback / history
@@ -1384,30 +1568,9 @@ impl Engine {
         if !rec.undoable() {
             return Err(format!("{id} can't be rolled back: every step was one-way (package changes, deletions, signals)"));
         }
-        // An account's lines go back whole or not at all: refused before anything is undone.
-        for u in &mut rec.undo {
-            // cut off before the change was complete: what it left isn't known
-            if let Undo::Lines { sha256_after, .. } = u
-                && sha256_after.is_empty()
-            {
-                *sha256_after = "unknown".into();
-            }
-        }
-        let own: Vec<&String> = rec.undo.iter().filter_map(|u| if let Undo::Run { argv } = u { argv.last() } else { None }).collect();
-        for u in &rec.undo {
-            match u {
-                Undo::Lines { .. } => drop(self.lines_back(u, &dir).map_err(|e| format!("{e}; nothing was changed"))?),
-                // saved whole (by 0.6.1 and older for each account change): who came since would go
-                Undo::File { path, backup: Some(b), exact: false, sha256_after, .. } if sha256_after.is_empty() && crate::sys::manage::has_lines(path) => {
-                    let (saved, now) = (fs::read(dir.join(b)).unwrap_or_default(), self.root.read(path).unwrap_or_default());
-                    let since: Vec<String> = crate::sys::manage::added_since(&saved, &now).into_iter().filter(|n| !own.contains(&n)).collect();
-                    if !since.is_empty() {
-                        return Err(format!("{path}: {} added since this change would be gone from it: undo it by hand ({} holds the file as it was); nothing was changed", since.join(", "), dir.join(b).display()));
-                    }
-                }
-                _ => {}
-            }
-        }
+        // An account that no longer fits is refused before anything is undone.
+        let fits = |rec: &Record| rec.undo.iter().filter(|u| matches!(u, Undo::Lines { .. })).try_for_each(|u| self.merged(u, &dir).map(drop));
+        self.settle(&mut rec, &dir).and_then(|_| fits(&rec)).map_err(|e| format!("{e}; nothing was changed"))?;
         if self.dry_run {
             return Ok(rec);
         }
@@ -1416,7 +1579,7 @@ impl Engine {
             problems.push(format!("this change was cut off during \"{step}\": the steps before it were undone, but check that one by hand"));
             // A backup that no saved undo entry names belongs to the step that was cut off: the process
             // died before that step's undo entry reached the manifest. Point the person to it.
-            let kept: Vec<&str> = rec.undo.iter().filter_map(|u| if let Undo::File { backup: Some(b), .. } = u { Some(b.as_str()) } else { None }).collect();
+            let kept: Vec<&str> = rec.undo.iter().filter_map(|u| if let Undo::File { backup: Some(b), .. } | Undo::Lines { backup: b, .. } = u { Some(b.as_str()) } else { None }).collect();
             let mut orphans: Vec<String> = fs::read_dir(&dir)
                 .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".orig") && !kept.contains(&n.as_str())).collect())
                 .unwrap_or_default();
@@ -1600,8 +1763,9 @@ fn secret_file(path: &str) -> bool {
     path.starts_with("/etc/ctrlpanel/cifs/") || path.starts_with("/run/ctrlpanel-run-")
 }
 
-/// fstab with the values of its password options (mount.cifs(8): password=, pass=, password2=) left out.
-fn hide_passwords(text: &str) -> String {
+/// fstab, or the options of a line of it, with the values of the password options (mount.cifs(8):
+/// password=, pass=, password2=) left out.
+pub(crate) fn hide_passwords(text: &str) -> String {
     let option = |o: &str| match o.split_once('=') {
         Some((k @ ("password" | "pass" | "password2"), v)) => format!("{k}=(hidden){}", &v[v.trim_end().len()..]),
         _ => o.to_string(),
@@ -1730,6 +1894,29 @@ pub fn diff(old: &str, new: &str) -> Vec<PreviewLine> {
 /// mirror, or an SELinux policy rebuild, and its undo is as slow.
 const STEP_TIMEOUT: Duration = Duration::from_secs(1800);
 
+/// The bytes of `new`, a text made from the file that holds `old`: a line it keeps is as it was in the file.
+/// A plan reads text, where bytes that aren't UTF-8 (a Latin-1 name in a comment of /etc/fstab) are
+/// replacement characters, and those were written back in their place. Err for such a line the plan changed,
+/// as what it should be then isn't known.
+fn as_it_was_written(old: &[u8], new: &str) -> Result<Vec<u8>, String> {
+    const LOST: char = char::REPLACEMENT_CHARACTER;
+    if std::str::from_utf8(old).is_ok() {
+        return Ok(new.as_bytes().to_vec());
+    }
+    let mut raw: std::collections::HashMap<String, std::collections::VecDeque<&[u8]>> = Default::default();
+    for l in old.split(|b| *b == b'\n') {
+        let text = String::from_utf8_lossy(l);
+        if text.contains(LOST) {
+            raw.entry(text.into_owned()).or_default().push_back(l);
+        }
+    }
+    let mut out: Vec<&[u8]> = Vec::new();
+    for l in new.split('\n') {
+        out.push(if !l.contains(LOST) { l.as_bytes() } else { raw.get_mut(l).and_then(|q| q.pop_front()).ok_or("has characters that aren't UTF-8 in a line this changes, and they would be lost: convert the file first (iconv -f latin1 -t utf8)")? });
+    }
+    Ok(out.join(&b'\n'))
+}
+
 /// How long a package manager may take: a full upgrade from a slow mirror can run for hours, and
 /// stopping apt or dnf halfway through installing leaves half-configured packages behind (dpkg
 /// "was interrupted"), which is worse than waiting.
@@ -1774,10 +1961,10 @@ fn rollback_note(undo: &[Undo], problems: &[String]) -> String {
 /// menu or many profiles on a slow machine can need.
 const AFTER_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Run an `after` command.
+/// Run an `after` command. One that restarts a service meets systemd's start limit as a step does: a
+/// change and its rollback within seconds left sshd stopped.
 fn run_after(argv: &[String]) -> crate::util::Output {
-    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    crate::util::run_timeout(&refs, AFTER_TIMEOUT)
+    run_with_start_limit_retry(argv, AFTER_TIMEOUT)
 }
 
 /// Run a command; when it is a `systemctl start`/`restart`/`enable --now` that systemd refused
@@ -1788,7 +1975,7 @@ fn run_after(argv: &[String]) -> crate::util::Output {
 fn run_with_start_limit_retry(argv: &[String], timeout: Duration) -> crate::util::Output {
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let o = crate::util::run_timeout(&refs, timeout);
-    match start_limit_reset(argv, &o) {
+    match start_limit_reset(argv, &o, &|property, unit| run_owned(&owned(&["systemctl", "show", "-p", property, "--value", "--", unit])).out) {
         Some(reset) => {
             let _ = run_owned(&reset);
             crate::util::run_timeout(&refs, timeout)
@@ -1929,16 +2116,24 @@ fn run_step(argv: &[String], timeout: Duration) -> crate::util::Output {
     }
 }
 
-/// The `systemctl reset-failed` to run before retrying `argv`, if it failed on the start limit.
-fn start_limit_reset(argv: &[String], o: &crate::util::Output) -> Option<Vec<String>> {
+/// The `systemctl reset-failed` to run before retrying `argv`, if it failed on the start limit. What
+/// systemctl says of that changes ("Job for ssh.service failed." alone, systemd 255), so systemd is asked
+/// (`ask`: a property of a unit). A socket that starts the service hits a limit of its own with it,
+/// and unless that is reset too the service can't start again: Ubuntu's ssh.socket.
+fn start_limit_reset(argv: &[String], o: &crate::util::Output, ask: &dyn Fn(&str, &str) -> String) -> Option<Vec<String>> {
     if o.ok() {
         return None;
     }
+    let mut reset = start_reset(argv)?;
+    let units = reset[3..].to_vec();
+    let sockets: Vec<String> = units.iter().flat_map(|u| ask("TriggeredBy", u).split_whitespace().map(str::to_string).collect::<Vec<_>>()).collect();
     let text = format!("{}\n{}", o.err, o.out);
-    if !text.contains("attempted too often") && !text.contains("start-limit-hit") {
+    let said = text.contains("attempted too often") || text.contains("start-limit-hit");
+    if !said && !units.iter().chain(&sockets).any(|u| ask("Result", u).contains("start-limit-hit")) {
         return None;
     }
-    start_reset(argv)
+    reset.extend(sockets);
+    Some(reset)
 }
 
 /// A systemctl command that does two things, so a failure can leave the first one done:
@@ -1988,6 +2183,39 @@ mod tests {
     }
 
     use super::*;
+
+    /// A check of the panel's own gives its reason, not a page of shell in front of it; a command somebody
+    /// knows is named, and so is a script that says nothing.
+    #[test]
+    fn a_failed_script_gives_its_reason() {
+        let long = "true # ".to_string() + &"x".repeat(80);
+        assert_eq!(Step::check(&["sh", "-c", &long]).failed("validation failed: logind isn't running"), "logind isn't running");
+        assert!(Step::check(&["sh", "-c", &long]).failed("validation failed: exit 1").starts_with("sh -c true"));
+        assert_eq!(Step::check(&["visudo", "-c"]).failed("validation failed: syntax error"), "visudo -c: validation failed: syntax error");
+        assert_eq!(Step::check(&["sh", "-n", "/etc/x"]).failed("bad"), "sh -n /etc/x: bad");
+    }
+
+    /// A file with a Latin-1 comment keeps it when another line changes, and gets it back with a rollback.
+    #[test]
+    fn a_line_that_is_not_utf8_stays_as_it_is() {
+        let root = temp_root("latin1");
+        let old = b"# J\xf6rg's disk\n/dev/sdb1 /srv ext4 defaults 0 2\n# J\xe4rg's\n";
+        root.write_atomic("/etc/fstab", old, 0o644, None).unwrap();
+        let e = Engine::new(root.clone(), false);
+        let write = |from: &str, to: &str| {
+            let text = root.read_string("/etc/fstab").unwrap();
+            assert!(text.contains(from));
+            e.apply(&Plan::new("Edit", "test").step(Step::Write { path: "/etc/fstab".into(), content: text.replace(from, to), mode: 0o644 }))
+        };
+        let rec = write("defaults", "noatime").unwrap();
+        assert_eq!(root.read("/etc/fstab").unwrap(), b"# J\xf6rg's disk\n/dev/sdb1 /srv ext4 noatime 0 2\n# J\xe4rg's\n");
+        e.rollback(&rec.id).unwrap();
+        assert_eq!(root.read("/etc/fstab").unwrap(), old);
+        // the line itself changed: what those bytes were meant to be isn't guessed
+        let err = write("'s disk", "'s old disk").unwrap_err();
+        assert!(err.contains("aren't UTF-8") && root.read("/etc/fstab").unwrap() == old, "{err}");
+        let _ = fs::remove_dir_all(&root.0);
+    }
 
     /// What a failed change's message says about its rollback.
     #[test]
@@ -2077,6 +2305,179 @@ mod tests {
         assert!(!root.exists("/etc/sysctl.d/99-zz-ctrlpanel-hardening.conf"));
         assert_eq!(root.read_string("/proc/sys/kernel/kptr_restrict").unwrap().trim(), "0");
         assert!(e.rollback(&rec.id).is_err(), "second rollback must be refused");
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// Runs the kernel parameter step and its undo with `put` as the kernel's side of /proc/sys, and
+    /// gives what every file under /proc/sys holds after each.
+    fn set_and_back(root: &Root, key: &str, value: &str, put: &dyn Fn(&str, &str) -> Result<(), String>, between: &dyn Fn()) -> (std::collections::BTreeMap<String, String>, std::collections::BTreeMap<String, String>) {
+        let e = Engine::new(root.clone(), false);
+        let all = || {
+            let mut v = std::collections::BTreeMap::new();
+            let mut dirs = vec![root.p("/proc/sys")];
+            while let Some(d) = dirs.pop() {
+                for f in fs::read_dir(d).unwrap().flatten() {
+                    if f.path().is_dir() { dirs.push(f.path()) } else { v.insert(f.path().strip_prefix(root.p("/proc/sys")).unwrap().to_string_lossy().into_owned(), fs::read_to_string(f.path()).unwrap().trim().to_string()); }
+                }
+            }
+            v
+        };
+        let mut undo = Vec::new();
+        e.set_sysctl(key, value, put, &mut undo).unwrap();
+        let after = all();
+        between();
+        for u in undo.iter().rev() {
+            // as the manifest keeps it
+            let u: Undo = serde_json::from_str(&serde_json::to_string(u).unwrap()).unwrap();
+            let Undo::Sysctl { .. } = &u else { panic!("{u:?}") };
+            e.sysctl_back(&u, put).unwrap();
+        }
+        (after, all())
+    }
+
+    /// The kernel's side of the parameters that take others with them: devinet.c (inet_forward_change),
+    /// addrconf.c (addrconf_forward_change, addrconf_disable_change), page-writeback.c and util.c.
+    fn kernel(root: &Root) -> impl Fn(&str, &str) -> Result<(), String> {
+        let root = root.clone();
+        move |path: &str, value: &str| {
+            let name = path.trim_start_matches("/proc/sys/");
+            let was = root.read_string(path).ok_or("no such parameter")?;
+            let set = |k: &str, v: &str| root.write_atomic(&format!("/proc/sys/{k}"), format!("{v}\n").as_bytes(), 0o644, None).map_err(|e| e.to_string());
+            set(name, value)?;
+            let each = |dir: &str, what: &str| -> Result<(), String> { root.list(&format!("/proc/sys/{dir}")).iter().try_for_each(|i| set(&format!("{dir}/{i}/{what}"), value)) };
+            if was.trim() == value {
+                return Ok(());
+            }
+            match name {
+                "net/ipv4/ip_forward" | "net/ipv4/conf/all/forwarding" => {
+                    set("net/ipv4/ip_forward", value)?;
+                    each("net/ipv4/conf", "forwarding")?;
+                    set("net/ipv4/conf/all/accept_redirects", if value == "0" { "1" } else { "0" })
+                }
+                "net/ipv6/conf/all/forwarding" => each("net/ipv6/conf", "forwarding"),
+                "net/ipv6/conf/all/disable_ipv6" => each("net/ipv6/conf", "disable_ipv6"),
+                "vm/dirty_ratio" => set("vm/dirty_bytes", "0"),
+                "vm/dirty_bytes" if value.parse::<u64>().unwrap() < 8192 => Err("Invalid argument".into()),
+                "vm/dirty_bytes" => set("vm/dirty_ratio", "0"),
+                "vm/overcommit_ratio" => set("vm/overcommit_kbytes", "0"),
+                "vm/overcommit_kbytes" => set("vm/overcommit_ratio", "0"),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    /// A tree with these kernel parameters.
+    fn params(tag: &str, v: &[(&str, &str)]) -> Root {
+        let root = temp_root(tag);
+        for (k, v) in v {
+            root.write_atomic(&format!("/proc/sys/{k}"), format!("{v}\n").as_bytes(), 0o644, None).unwrap();
+        }
+        root
+    }
+
+    /// Turning forwarding on or off turned ICMP redirects off or on with it (the kernel does that),
+    /// and a rollback took the forwarding of single interfaces along: IPv4 and IPv6, every value the
+    /// change isn't about stays, both ways.
+    #[test]
+    fn a_kernel_parameter_step_leaves_the_others_as_they_were() {
+        let of = |root: &Root| {
+            let mut v: Vec<(String, String)> = Vec::new();
+            for f in ["ip_forward", "conf/all/accept_redirects", "conf/all/forwarding", "conf/default/forwarding", "conf/eth0/forwarding", "conf/eth0.100/forwarding"] {
+                v.push((f.into(), root.read_string(&format!("/proc/sys/net/ipv4/{f}")).unwrap().trim().into()));
+            }
+            v
+        };
+        let v4 = |fwd: &'static str, redirects: &'static str, vlan: &'static str| [("net/ipv4/ip_forward", fwd), ("net/ipv4/conf/all/forwarding", fwd), ("net/ipv4/conf/all/accept_redirects", redirects), ("net/ipv4/conf/default/forwarding", fwd), ("net/ipv4/conf/eth0/forwarding", fwd), ("net/ipv4/conf/eth0.100/forwarding", vlan)];
+        for (tag, start, to, redirects) in [("fwd-on", v4("0", "0", "1"), "1", "0"), ("fwd-off", v4("1", "0", "1"), "0", "0"), ("fwd-open", v4("0", "1", "0"), "1", "1")] {
+            let root = params(tag, &start);
+            let before = of(&root);
+            let (after, back) = set_and_back(&root, "net.ipv4.ip_forward", to, &kernel(&root), &|| ());
+            assert_eq!((after["net/ipv4/ip_forward"].as_str(), after["net/ipv4/conf/eth0/forwarding"].as_str(), after["net/ipv4/conf/all/accept_redirects"].as_str()), (to, to, redirects), "{tag}");
+            assert_eq!(of(&root), before, "{tag}: {back:?}");
+            let _ = fs::remove_dir_all(&root.0);
+        }
+        // changed by someone else in between: theirs stays
+        let root = params("fwd-since", &v4("0", "1", "0"));
+        let r = root.clone();
+        let (_, back) = set_and_back(&root, "net.ipv4.ip_forward", "1", &kernel(&root), &|| {
+            for (k, v) in [("conf/all/accept_redirects", "0"), ("conf/eth0/forwarding", "2")] {
+                r.write_atomic(&format!("/proc/sys/net/ipv4/{k}"), v.as_bytes(), 0o644, None).unwrap();
+            }
+            // an interface made since goes with the setting
+            r.write_atomic("/proc/sys/net/ipv4/conf/wg0/forwarding", b"1", 0o644, None).unwrap();
+        });
+        assert_eq!((back["net/ipv4/conf/all/accept_redirects"].as_str(), back["net/ipv4/conf/eth0/forwarding"].as_str(), back["net/ipv4/conf/wg0/forwarding"].as_str()), ("0", "2", "0"));
+        let _ = fs::remove_dir_all(&root.0);
+        // IPv6: off everywhere, and back to off on eth1 alone; forwarding the same way
+        for what in ["disable_ipv6", "forwarding"] {
+            let start: Vec<(String, &str)> = [("all", "0"), ("default", "0"), ("eth0", "0"), ("eth1", "1")].iter().map(|(i, v)| (format!("net/ipv6/conf/{i}/{what}"), *v)).collect();
+            let root = params(&format!("v6-{what}"), &start.iter().map(|(k, v)| (k.as_str(), *v)).collect::<Vec<_>>());
+            let (after, back) = set_and_back(&root, &format!("net.ipv6.conf.all.{what}"), "1", &kernel(&root), &|| ());
+            assert!(after.values().all(|v| v == "1"), "{after:?}");
+            assert_eq!(back, start.iter().map(|(k, v)| (k.clone(), v.to_string())).collect(), "{what}");
+            let _ = fs::remove_dir_all(&root.0);
+        }
+    }
+
+    /// The same on the running kernel, in a network namespace of the test's own (root only: elsewhere
+    /// there is nothing to test).
+    #[test]
+    fn forwarding_on_the_running_kernel() {
+        let root = temp_root("netns");
+        std::os::unix::fs::symlink("/proc", root.0.join("proc")).unwrap();
+        let r = root.clone();
+        std::thread::spawn(move || {
+            // SAFETY: unshare(2) for this thread alone, which ends with the test.
+            if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+                return;
+            }
+            let get = |k: &str| fs::read_to_string(format!("/proc/sys/net/ipv4/{k}")).unwrap().trim().to_string();
+            let put = |k: &str, v: &str| fs::write(format!("/proc/sys/net/ipv4/{k}"), v).unwrap();
+            let e = Engine::new(r, false);
+            for (fwd, to) in [("0", "1"), ("1", "0")] {
+                put("ip_forward", fwd);
+                put("conf/all/accept_redirects", "0");
+                put("conf/lo/forwarding", "1");
+                let mut undo = Vec::new();
+                e.set_sysctl("net.ipv4.ip_forward", to, &|p, v| fs::write(p, v).map_err(|e| e.to_string()), &mut undo).unwrap();
+                assert_eq!((get("ip_forward"), get("conf/all/accept_redirects")), (to.to_string(), "0".to_string()), "{fwd} to {to}");
+                for u in undo.iter().rev() {
+                    e.sysctl_back(u, &|p, v| fs::write(p, v).map_err(|e| e.to_string())).unwrap();
+                }
+                assert_eq!((get("ip_forward"), get("conf/all/accept_redirects"), get("conf/lo/forwarding")), (fwd.to_string(), "0".to_string(), "1".to_string()), "{fwd} to {to} and back");
+            }
+        })
+        .join()
+        .unwrap();
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// vm.dirty_ratio reads 0 while vm.dirty_bytes counts, and setting either clears the other: the undo
+    /// wrote the 0 back, which left no dirty limit at all, every writer waiting for the disk.
+    #[test]
+    fn undoing_one_of_a_pair_brings_the_other_back() {
+        for (key, value, twin, had) in [("vm/dirty_ratio", "40", "vm/dirty_bytes", "536870912"), ("vm/dirty_bytes", "536870912", "vm/dirty_ratio", "20"), ("vm/overcommit_ratio", "80", "vm/overcommit_kbytes", "4194304")] {
+            let root = params("twin", &[(key, "0"), (twin, had)]);
+            let (after, back) = set_and_back(&root, &key.replace('/', "."), value, &kernel(&root), &|| ());
+            assert_eq!((after[key].as_str(), after[twin].as_str()), (value, "0"));
+            assert_eq!((back[key].as_str(), back[twin].as_str()), ("0", had), "{key}");
+            let _ = fs::remove_dir_all(&root.0);
+        }
+    }
+
+    /// Strict overcommit is refused, whoever asks, while more is committed than it would allow: with it
+    /// on, not even the rollback could start.
+    #[test]
+    fn strict_overcommit_is_refused_where_nothing_could_start() {
+        let root = params("oc", &[("vm/overcommit_memory", "0")]);
+        let e = Engine::new(root.clone(), false);
+        let plan = Plan::new("Strict overcommit", "test").step(Step::Sysctl { key: "vm.overcommit_memory".into(), value: "2".into() });
+        root.write_atomic("/proc/meminfo", b"CommitLimit:     8236572 kB\nCommitted_AS:   11711212 kB\n", 0o644, None).unwrap();
+        let err = e.apply(&plan).unwrap_err();
+        assert!(err.contains("11.2 GiB") && err.contains("7.9 GiB"), "{err}");
+        assert_eq!(root.read_string("/proc/sys/vm/overcommit_memory").unwrap().trim(), "0");
+        root.write_atomic("/proc/meminfo", b"CommitLimit:     8236572 kB\nCommitted_AS:   1048576 kB\n", 0o644, None).unwrap();
+        e.apply(&plan).unwrap();
         let _ = fs::remove_dir_all(&root.0);
     }
 
@@ -2294,12 +2695,16 @@ mod tests {
     fn start_limit_hits_are_retried_after_reset_failed() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
         let hit = crate::util::Output { code: 1, out: String::new(), err: "Job for ssh.service failed because start of the service was attempted too often.".into() };
-        assert_eq!(start_limit_reset(&a(&["systemctl", "start", "ssh.service"]), &hit), Some(a(&["systemctl", "reset-failed", "--", "ssh.service"])));
-        assert_eq!(start_limit_reset(&a(&["/usr/bin/systemctl", "enable", "--now", "ssh.socket"]), &hit), Some(a(&["systemctl", "reset-failed", "--", "ssh.socket"])));
-        assert_eq!(start_limit_reset(&a(&["systemctl", "stop", "ssh.service"]), &hit), None, "only starts");
+        assert_eq!(start_limit_reset(&a(&["systemctl", "start", "ssh.service"]), &hit, &|_, _| String::new()), Some(a(&["systemctl", "reset-failed", "--", "ssh.service"])));
+        assert_eq!(start_limit_reset(&a(&["/usr/bin/systemctl", "enable", "--now", "ssh.socket"]), &hit, &|_, _| String::new()), Some(a(&["systemctl", "reset-failed", "--", "ssh.socket"])));
+        assert_eq!(start_limit_reset(&a(&["systemctl", "stop", "ssh.service"]), &hit, &|_, _| String::new()), None, "only starts");
         let other = crate::util::Output { code: 1, out: String::new(), err: "Unit x.service not found.".into() };
-        assert_eq!(start_limit_reset(&a(&["systemctl", "start", "x.service"]), &other), None);
-        assert_eq!(start_limit_reset(&a(&["docker", "start", "web"]), &hit), None);
+        assert_eq!(start_limit_reset(&a(&["systemctl", "start", "x.service"]), &other, &|_, _| String::new()), None);
+        assert_eq!(start_limit_reset(&a(&["docker", "start", "web"]), &hit, &|_, _| String::new()), None);
+        // Ubuntu 24.04 names no reason, and its ssh.socket is stopped by the limit as well
+        let mute = crate::util::Output { code: 1, out: String::new(), err: "Job for ssh.service failed.\n".into() };
+        let ubuntu = |p: &str, u: &str| match (p, u) { ("TriggeredBy", "ssh.service") => "ssh.socket\n", ("Result", "ssh.socket") => "service-start-limit-hit\n", ("Result", _) => "exit-code\n", _ => "" }.to_string();
+        assert_eq!(start_limit_reset(&a(&["systemctl", "restart", "ssh.service"]), &mute, &ubuntu), Some(a(&["systemctl", "reset-failed", "--", "ssh.service", "ssh.socket"])));
         assert!(two_part_systemctl(&a(&["systemctl", "enable", "--now", "autofs"])) && two_part_systemctl(&a(&["/usr/bin/systemctl", "disable", "--now", "x.timer"])));
         assert!(!two_part_systemctl(&a(&["systemctl", "enable", "autofs"])) && !two_part_systemctl(&a(&["systemctl", "start", "autofs"])) && !two_part_systemctl(&a(&["echo", "enable", "--now"])));
         let note = crate::util::Output { code: 1, out: String::new(), err: "Created symlink '/etc/systemd/system/multi-user.target.wants/autofs.service' → '/usr/lib/systemd/system/autofs.service'.\nJob for autofs.service failed because the control process exited with error code.\n".into() };
@@ -2476,6 +2881,97 @@ mod tests {
         }
     }
 
+    /// Whoever owned the program meanwhile can still have it open, or mapped, once it is root's again, and
+    /// the kernel takes setuid away at a write, but not at one through a mapping: the program would
+    /// change under a bit it had been compared for. So a file anybody has open for writing gets none
+    /// back, after a change of owner or one of its mode.
+    #[test]
+    fn a_program_open_for_writing_gets_no_setuid_back() {
+        use std::io::Write;
+        if !crate::util::is_root() {
+            return;
+        }
+        for (step, had) in [(Step::Chown { path: "/bin/tool".into(), uid: 4242, gid: 4242 }, 0o4755), (Step::Chmod { path: "/bin/tool".into(), mode: 0o755 }, 0o2755)] {
+            for held in ["mapped", "open", "no"] {
+                let root = temp_root("suid-held");
+                root.write_atomic("/bin/tool", b"the program", had, Some((0, 0))).unwrap();
+                let e = Engine::new(root.clone(), false);
+                let rec = e.apply(&Plan::new("t", "t").step(step.clone())).unwrap();
+                let f = fs::File::options().read(true).write(true).open(root.p("/bin/tool")).unwrap();
+                let mut map = std::ptr::null_mut();
+                if held == "mapped" {
+                    // SAFETY: a new shared mapping of a file 11 bytes long, checked below, written once and unmapped.
+                    map = unsafe { libc::mmap(std::ptr::null_mut(), 11, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, f.as_raw_fd(), 0) };
+                    assert_ne!(map, libc::MAP_FAILED);
+                }
+                let mut f = (held == "open").then_some(f);
+                let r = e.rollback(&rec.id);
+                if !map.is_null() {
+                    // SAFETY: the mapping made above, not used after this.
+                    unsafe { map.cast::<u8>().write(b'T'); libc::munmap(map, 11) };
+                }
+                if let Some(f) = &mut f {
+                    f.write_all(b"T").unwrap();
+                }
+                let mode = root.stat("/bin/tool").unwrap().mode;
+                if held == "no" {
+                    r.unwrap();
+                    assert_eq!(mode, had, "{step:?}");
+                } else {
+                    assert!(r.unwrap_err().contains("open for writing"), "{step:?} {held}");
+                    assert_eq!(mode, 0o755, "{step:?} {held}: changed since it was compared, so not setuid");
+                }
+                let _ = fs::remove_dir_all(&root.0);
+            }
+        }
+    }
+
+    /// The setuid bit goes back with its program's mode as it is now: somebody made it stricter since, and
+    /// rolling back the owner alone opened it to everyone again. A change of mode is rolled back only over
+    /// the same program too, and one an older version recorded, which doesn't say what the program
+    /// was, gives everything back but the bit.
+    #[test]
+    fn setuid_goes_back_with_nothing_else() {
+        if !crate::util::is_root() {
+            return;
+        }
+        let made = |tag: &str| {
+            let root = temp_root(tag);
+            root.write_atomic("/bin/tool", b"the program", 0o4755, Some((0, 0))).unwrap();
+            let mode = { let root = root.clone(); move || root.stat("/bin/tool").unwrap().mode };
+            (Engine::new(root.clone(), false), root, mode)
+        };
+        let (e, root, mode) = made("suid-mode");
+        let rec = e.apply(&Plan::new("owner", "t").step(Step::Chown { path: "/bin/tool".into(), uid: 4242, gid: 4242 })).unwrap();
+        root.chmod("/bin/tool", 0o700).unwrap();
+        e.rollback(&rec.id).unwrap();
+        assert_eq!(mode(), 0o4700, "the mode it has now stays");
+
+        let chmod = Plan::new("mode", "t").step(Step::Chmod { path: "/bin/tool".into(), mode: 0o700 });
+        for swapped in [false, true] {
+            let (e, root, mode) = made("suid-chmod");
+            let rec = e.apply(&chmod).unwrap();
+            if swapped {
+                fs::write(root.p("/bin/tool"), "another one").unwrap();
+            }
+            let r = e.rollback(&rec.id);
+            assert_eq!((r.is_ok(), mode()), if swapped { (false, 0o755) } else { (true, 0o4755) }, "{r:?}");
+            let _ = fs::remove_dir_all(&root.0);
+        }
+        // as 0.6.2 recorded it: the mode alone
+        let (e2, root2, mode) = made("suid-chmod-old");
+        let rec = e2.apply(&chmod).unwrap();
+        let file = e2.changes_dir().join(&rec.id).join("manifest.json");
+        let old = Record { undo: vec![Undo::Mode { path: "/bin/tool".into(), mode: 0o4755 }], ..rec };
+        fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+        let err = e2.rollback(&old.id).unwrap_err();
+        assert!(err.contains("chmod 4755 /bin/tool"), "{err}");
+        assert_eq!(mode(), 0o755);
+        for r in [root, root2] {
+            let _ = fs::remove_dir_all(&r.0);
+        }
+    }
+
     /// Changes made within the same second list newest first, however their ids would sort.
     #[test]
     fn history_keeps_creation_order_within_one_second() {
@@ -2525,5 +3021,17 @@ mod tests {
         assert!(lines.iter().all(|l| !l.text.contains('\x1b') && !l.text.contains('\t')), "{lines:?}");
         assert!(lines.iter().any(|l| l.text == "+ KEY    new"));
         let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// A check that is a script with a name of its own (its $0) is shown by that name: fstab's was 300
+    /// characters of awk before the reason it failed for.
+    #[test]
+    fn a_check_script_with_a_name_shows_the_name() {
+        let named = Step::check(&["sh", "-c", "awk 'three lines of it'", "findmnt --verify finds no new error"]);
+        let one = |s: &Step| -> String { Engine::new(crate::fsys::Root::default(), true).preview(&Plan::new("t", "t").step(s.clone())).iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n") };
+        assert_eq!(one(&named), "check: findmnt --verify finds no new error   (must succeed or everything is rolled back)");
+        assert_eq!(named.describe(), "check: findmnt --verify finds no new error");
+        // $0 as scripts are given it otherwise
+        assert!(one(&Step::check(&["sh", "-c", "test -e \"$1\"", "sh", "/x"])).starts_with("$ sh -c 'test -e"));
     }
 }

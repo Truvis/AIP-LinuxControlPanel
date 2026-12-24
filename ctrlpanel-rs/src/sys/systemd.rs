@@ -484,11 +484,13 @@ pub struct TimeSettings {
     pub ntp: String,
     /// Whether the clock is synchronized now (yes or no).
     pub synced: String,
+    /// Whether there is a service to turn on (yes or no).
+    pub can_ntp: String,
 }
 
 /// Read them with `timedatectl show`, which prints key=value.
 pub fn time_settings() -> TimeSettings {
-    let o = run(&["timedatectl", "show", "-p", "Timezone", "-p", "NTP", "-p", "NTPSynchronized"]);
+    let o = run(&["timedatectl", "show", "-p", "Timezone", "-p", "NTP", "-p", "NTPSynchronized", "-p", "CanNTP"]);
     let get = |k: &str| {
         o.out
             .lines()
@@ -503,7 +505,7 @@ pub fn time_settings() -> TimeSettings {
     if timezone == "unknown" {
         timezone = localtime_zone().unwrap_or(timezone);
     }
-    TimeSettings { timezone, ntp: get("NTP"), synced: get("NTPSynchronized") }
+    TimeSettings { timezone, ntp: get("NTP"), synced: get("NTPSynchronized"), can_ntp: get("CanNTP") }
 }
 
 /// The zone /etc/localtime holds: the name it links to under zoneinfo, or, for a copied file,
@@ -559,11 +561,14 @@ pub fn timezone_plan(old: &str, new: &str, known: &[String]) -> Result<crate::en
 }
 
 /// The plan that turns network time synchronization on or off, undone by the opposite; refused where it
-/// is that already (`now`: timedatectl's NTP, yes or no).
-pub fn ntp_plan(now: &str, on: bool) -> Result<crate::engine::Plan, String> {
+/// is that already.
+pub fn ntp_plan(t: &TimeSettings, on: bool) -> Result<crate::engine::Plan, String> {
     use crate::engine::{Plan, Step};
-    if now == if on { "yes" } else { "no" } {
+    if t.ntp == if on { "yes" } else { "no" } {
         return Err(format!("network time synchronization is {} already", if on { "on" } else { "off" }));
+    }
+    if on && t.can_ntp == "no" {
+        return Err("no time service is installed that could be turned on: install chrony, or systemd-timesyncd on Debian and Ubuntu".into());
     }
     let (to, back) = if on { ("true", "false") } else { ("false", "true") };
     Ok(Plan::new(format!("Turn NTP time synchronization {}", if on { "on" } else { "off" }), "dashboard").step(Step::run_undo(&["timedatectl", "set-ntp", to], &["timedatectl", "set-ntp", back])))
@@ -579,7 +584,7 @@ pub fn unit_action_plan(verb: &str, unit: &str, active: bool) -> Result<crate::e
         return Err(format!("{} isn't a unit name", sanitize(unit)));
     }
     let step = match verb {
-        "start" if active => return Err(format!("{unit} runs already")),
+        "start" if active => return Err(format!("{unit} runs already, or is on its way up: restart starts it afresh")),
         "stop" if !active => return Err(format!("{unit} isn't running")),
         "start" => Step::run_undo(&["systemctl", "start", unit], &["systemctl", "stop", unit]),
         "stop" => Step::run_undo(&["systemctl", "stop", unit], &["systemctl", "start", unit]),
@@ -603,15 +608,27 @@ pub fn unit_action_plan(verb: &str, unit: &str, active: bool) -> Result<crate::e
 pub struct Now {
     /// Enabled (systemctl(1), is-enabled): static and generated units aren't, nothing turned them on.
     pub enabled: bool,
-    /// Active, or reloading.
+    /// Active, reloading, or on its way up: a service that crashes and is started again and again is
+    /// "activating" between two starts, and stopping it is what ends that.
     pub active: bool,
+}
+
+/// Err when systemd knows no unit of this name; Ok where it can't be asked.
+pub fn unit_here(cmd: &dyn Fn(&[&str]) -> Output, unit: &str) -> Result<(), String> {
+    let o = cmd(&["systemctl", "show", "--property=LoadState", "--", unit]);
+    if o.out.trim() == "LoadState=not-found" { Err(format!("no unit {} here (ctrlpanel startup --all lists them)", sanitize(unit))) } else { Ok(()) }
 }
 
 /// Ask systemd about `unit`, with `cmd` to run systemctl (neither, when it can't be asked).
 pub fn unit_now(cmd: &dyn Fn(&[&str]) -> Output, unit: &str) -> Now {
     let o = cmd(&["systemctl", "show", "--property=UnitFileState,ActiveState", "--", unit]);
     let is = |k: &str, any: &[&str]| o.out.lines().filter_map(|l| l.strip_prefix(k)).any(|v| any.contains(&v.trim()));
-    Now { enabled: is("UnitFileState=", &["enabled"]), active: is("ActiveState=", &["active", "reloading"]) }
+    Now { enabled: is("UnitFileState=", &["enabled"]), active: is("ActiveState=", &["active", "activating", "reloading", "refreshing"]) }
+}
+
+/// [`unit_now`] through a [`crate::security::Ctx`].
+pub fn now(ctx: &crate::security::Ctx, unit: &str) -> Now {
+    unit_now(&|a| ctx.cmd(a), unit)
 }
 
 /// `systemctl enable --now UNIT`, undone as far as it did something: a unit that started at boot already
@@ -692,6 +709,22 @@ mod tz_tests {
 mod tests {
     use super::*;
 
+    /// A unit systemd has never heard of is refused: limits for a misspelt one were written to a drop-in
+    /// that nothing reads, and called applied.
+    #[test]
+    fn a_unit_that_is_not_there() {
+        let says = |state: &'static str| move |a: &[&str]| {
+            assert_eq!(a.join(" "), "systemctl show --property=LoadState -- cpnone.service");
+            Output { code: 0, out: format!("LoadState={state}\n"), err: String::new() }
+        };
+        assert!(unit_here(&says("not-found"), "cpnone.service").unwrap_err().contains("no unit cpnone.service"));
+        for state in ["loaded", "masked", "bad-setting"] {
+            assert!(unit_here(&says(state), "cpnone.service").is_ok(), "{state}");
+        }
+        let none = |_: &[&str]| Output { code: 127, out: String::new(), err: "systemctl: command not found".into() };
+        assert!(unit_here(&none, "cpnone.service").is_ok(), "no systemd to ask: not refused on a guess");
+    }
+
     /// A JSON entry, and one whose message is an array of bytes with an escape character in it.
     #[test]
     fn journal_entry_json() {
@@ -710,6 +743,33 @@ mod tests {
         assert!(valid_hostname("edge-02.lab") && !valid_hostname("bad_host!") && !valid_hostname("-x"));
     }
 
+    /// Every plan in the panel that turns a unit on or off with --now takes its undo from what the unit
+    /// was: written out as a pair, the undo also turned off one that had started at boot before.
+    #[test]
+    fn no_plan_undoes_more_than_it_did() {
+        fn rs(d: &std::path::Path, v: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()) {
+                if e.is_dir() { rs(&e, v) } else if e.extension().is_some_and(|x| x == "rs") { v.push(e) }
+            }
+        }
+        let mut files = Vec::new();
+        rs(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")), &mut files);
+        let mut bad = Vec::new();
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap_or_default();
+            // the plans only: tests may write a pair out
+            for l in text.split("\nmod tests {").next().unwrap_or("").lines() {
+                let l = l.trim_start();
+                if !l.starts_with("//") && !l.contains("assert") && l.contains("run_undo(&[\"systemctl\"") && l.matches("\"--now\"").count() == 2 {
+                    bad.push(format!("{}: {l}", f.display()));
+                }
+            }
+        }
+        // the scheduled job's unit is new, made by the same plan
+        bad.retain(|b| !b.contains("sys/schedule.rs"));
+        assert!(bad.is_empty(), "use systemd::start_step or stop_step:\n{}", bad.join("\n"));
+    }
+
     /// A plan's undo reverses what its step did, and that alone: starting what runs, stopping what doesn't
     /// or setting what is set already is refused, as its rollback would stop, start or unset it; a unit
     /// started and enabled is put back to what it was of the two.
@@ -721,9 +781,13 @@ mod tests {
         assert_eq!(undo(&unit_action_plan("start", "cron.service", false).unwrap().steps[0]), "systemctl stop cron.service");
         assert_eq!(undo(&unit_action_plan("stop", "cron.service", true).unwrap().steps[0]), "systemctl start cron.service");
         assert!(unit_action_plan("restart", "cron.service", true).is_ok() && unit_action_plan("restart", "cron.service", false).is_ok());
-        assert!(ntp_plan("yes", true).unwrap_err().contains("on already") && ntp_plan("no", false).unwrap_err().contains("off already"));
-        assert_eq!(undo(&ntp_plan("no", true).unwrap().steps[0]), "timedatectl set-ntp false");
-        assert_eq!(undo(&ntp_plan("yes", false).unwrap().steps[0]), "timedatectl set-ntp true");
+        let ntp = |now: &str, can: &str| TimeSettings { ntp: now.into(), can_ntp: can.into(), ..TimeSettings::default() };
+        assert!(ntp_plan(&ntp("yes", "yes"), true).unwrap_err().contains("on already") && ntp_plan(&ntp("no", "yes"), false).unwrap_err().contains("off already"));
+        assert_eq!(undo(&ntp_plan(&ntp("no", "yes"), true).unwrap().steps[0]), "timedatectl set-ntp false");
+        assert_eq!(undo(&ntp_plan(&ntp("yes", "yes"), false).unwrap().steps[0]), "timedatectl set-ntp true");
+        // nothing to turn on: timedatectl says "NTP not supported", which names nothing to install
+        assert!(ntp_plan(&ntp("no", "no"), true).unwrap_err().contains("chrony"));
+        assert!(ntp_plan(&ntp("no", "unknown"), true).is_ok(), "an older timedatectl doesn't say");
         for (enabled, active, start, stop) in [
             (false, false, "systemctl disable --now x.service", "true"),
             (true, false, "systemctl stop x.service", "systemctl enable x.service"),
@@ -736,6 +800,19 @@ mod tests {
         let show = |t: &'static str| move |_: &[&str]| Output { code: 0, out: t.into(), err: String::new() };
         assert_eq!(unit_now(&show("UnitFileState=enabled\nActiveState=inactive\n"), "x"), Now { enabled: true, active: false });
         assert_eq!(unit_now(&show("ActiveState=active\nUnitFileState=static\n"), "x"), Now { enabled: false, active: true });
+    }
+
+    /// A service that crashes and is started again and again is "activating" between two starts, as is one
+    /// that takes its time to start: it can be stopped, and that is the moment somebody wants to.
+    #[test]
+    fn a_service_on_its_way_up_can_be_stopped() {
+        for state in ["active", "activating", "reloading", "refreshing", "inactive", "failed"] {
+            let show = |_: &[&str]| Output { code: 0, out: format!("UnitFileState=enabled\nActiveState={state}\n"), err: String::new() };
+            let up = !["inactive", "failed"].contains(&state);
+            let active = unit_now(&show, "flapping.service").active;
+            assert_eq!(unit_action_plan("stop", "flapping.service", active).is_ok(), up, "{state}");
+            assert_eq!(unit_action_plan("start", "flapping.service", active).is_ok(), !up, "{state}");
+        }
     }
 
     /// The text fallback's column split keeps the description whole.

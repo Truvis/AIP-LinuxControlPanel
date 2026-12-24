@@ -82,13 +82,13 @@ fn secret_name(name: &str) -> bool {
 /// Options that take a secret under a name that doesn't say so: the program's name starts with the
 /// first, the option is the second; whether its value may be the next word (mysql's -p asks for the
 /// password then).
-const SECRET_OPTIONS: [(&str, &str, bool); 7] = [("mysql", "-p", false), ("mariadb", "-p", false), ("sshpass", "-p", true), ("curl", "-u", true), ("redis-cli", "-a", true), ("ldapsearch", "-w", true), ("ldapmodify", "-w", true)];
+const SECRET_OPTIONS: [(&str, &str, bool); 10] = [("mysql", "-p", false), ("mariadb", "-p", false), ("sshpass", "-p", true), ("curl", "-u", true), ("curl", "--user", true), ("curl", "-U", true), ("curl", "--proxy-user", true), ("redis-cli", "-a", true), ("ldapsearch", "-w", true), ("ldapmodify", "-w", true)];
 
 /// A walk over the words of a command line that leaves its secrets out.
 #[derive(Default)]
 struct Mask {
-    /// The option the program named last takes a secret with, until it is met.
-    option: Option<(&'static str, bool)>,
+    /// The options the program named last takes a secret with, until each is met.
+    options: Vec<(&'static str, bool)>,
     /// What the next word is.
     next: Next,
 }
@@ -107,9 +107,26 @@ enum Next {
 }
 
 impl Mask {
-    /// One argument, word by word (`sh -c` takes a whole command as one).
-    fn arg(&mut self, a: &str) -> String {
+    /// One argument, or a command line in one string, word by word.
+    fn line(&mut self, a: &str) -> String {
         a.split(' ').filter_map(|w| self.word(w)).collect::<Vec<_>>().join(" ")
+    }
+
+    /// One argument. A secret in it goes on to its end, whatever is in it, but in a `command` for a shell
+    /// (after -c) it ends with its word.
+    fn arg(&mut self, a: &str, command: bool) -> String {
+        if !a.starts_with('-') && matches!(self.next, Next::Secret | Next::Login) {
+            return self.word(a).unwrap_or_default();
+        }
+        // NAME=value, after --env= too
+        let mut at = 0;
+        while !command && let Some((name, value)) = a[at..].split_once('=').filter(|(n, _)| n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))) {
+            at += name.len() + 1;
+            if holds_secret(name, value) {
+                return format!("{}{LEFT_OUT}", &a[..at]);
+            }
+        }
+        self.line(a)
     }
 
     /// One word; None for one that goes with the one left out after it.
@@ -129,20 +146,21 @@ impl Mask {
             _ => {}
         }
         let program = w.rsplit('/').next().unwrap_or(w);
-        if let Some((_, o, apart)) = SECRET_OPTIONS.iter().find(|(p, _, _)| program.starts_with(p)) {
-            self.option = Some((o, *apart));
+        let its: Vec<(&str, bool)> = SECRET_OPTIONS.iter().filter(|(p, _, _)| program.starts_with(p)).map(|(_, o, apart)| (*o, *apart)).collect();
+        if !its.is_empty() {
+            self.options = its;
         }
-        if let Some((o, apart)) = self.option
-            && let Some(v) = w.strip_prefix(o)
-        {
-            self.option = None;
-            return Some(match (o, v) {
-                (_, "") if !apart => w.into(),
-                (_, "") => {
-                    self.next = if o == "-u" { Next::Login } else { Next::Secret };
+        // (-pPASSWORD, but --user-agent isn't --user)
+        if let Some(i) = self.options.iter().position(|(o, _)| w.strip_prefix(o).is_some_and(|v| v.is_empty() || !o.starts_with("--"))) {
+            let (o, apart) = self.options.remove(i);
+            let user = matches!(o, "-u" | "-U" | "--user" | "--proxy-user");
+            return Some(match &w[o.len()..] {
+                "" if !apart => w.into(),
+                "" => {
+                    self.next = if user { Next::Login } else { Next::Secret };
                     w.into()
                 }
-                ("-u", v) => format!("-u{}", login(v)),
+                v if user => format!("{o}{}", login(v)),
                 _ => format!("{o}{LEFT_OUT}"),
             });
         }
@@ -165,13 +183,17 @@ fn login(w: &str) -> String {
     w.split_once(':').map_or_else(|| w.to_string(), |(u, _)| format!("{u}:{LEFT_OUT}"))
 }
 
+/// Whether NAME=value has a secret for its value; PWD=/srv is a directory.
+fn holds_secret(name: &str, value: &str) -> bool {
+    secret_name(name) && !value.is_empty() && !(name.eq_ignore_ascii_case("pwd") && value.starts_with('/'))
+}
+
 /// NAME=value without the value when the name says it is a secret; the value can be another one
 /// (--env=DB_PASSWORD=x).
 fn assignment(w: &str) -> String {
     let Some((name, v)) = w.split_once('=') else { return w.to_string() };
     let (value, end) = v.strip_suffix(['?', '&', ';', ',']).map_or((v, ""), |x| (x, &v[x.len()..]));
-    // PWD=/srv is a directory
-    if !secret_name(name) || value.is_empty() || name.eq_ignore_ascii_case("pwd") && value.starts_with('/') {
+    if !holds_secret(name, value) {
         return format!("{name}={}", assignment(v));
     }
     format!("{name}={LEFT_OUT}{end}")
@@ -181,12 +203,29 @@ fn assignment(w: &str) -> String {
 /// the program says that is what they are. Command lines are evidence, so the rest stays as it ran.
 fn without_secrets(args: &[String]) -> Vec<String> {
     let mut m = Mask::default();
-    args.iter().map(|a| m.arg(a)).collect()
+    let mut command = false;
+    let shown = |a: &String| {
+        let s = m.arg(a, command);
+        command = a.starts_with('-') && !a.starts_with("--") && a.ends_with('c');
+        s
+    };
+    args.iter().map(shown).collect()
 }
 
-/// [`without_secrets`] for a command line in one string.
+/// [`without_secrets`] for a command line in one string, where a secret ends isn't known: at a space.
 fn line_without_secrets(line: &str) -> String {
-    Mask::default().arg(line)
+    Mask::default().line(line)
+}
+
+/// A process's command line without its secrets: by its arguments, as long as they are those of `line`.
+fn shown_command(pid: i32, line: &str) -> String {
+    let (raw, _) = proc::strings(format!("/proc/{pid}/cmdline"), proc::ARGS_MAX).unwrap_or_default();
+    let args: Vec<String> = raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| sanitize(&String::from_utf8_lossy(a))).collect();
+    match line.strip_prefix(&args.join(" ")) {
+        // (what is left is the mark of a line that was cut)
+        Some(rest) if !args.is_empty() => without_secrets(&args).join(" ") + rest,
+        _ => line_without_secrets(line),
+    }
 }
 
 /// The environment as (name, value shown or None), from /proc/PID/environ's NUL-separated
@@ -407,7 +446,7 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
     let mut rows = vec![
         vec!["PID".into(), pid.to_string()],
         vec!["Name".into(), me.comm.clone()],
-        vec!["Command".into(), line_without_secrets(&me.cmd)],
+        vec!["Command".into(), shown_command(pid, &me.cmd)],
         vec!["Executable".into(), detail.exe.clone()],
         vec!["Working directory".into(), detail.cwd.clone()],
         vec!["User".into(), format!("{} (uid {})", user(me.uid), me.uid)],
@@ -500,7 +539,7 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
         at = p.ppid;
     }
     chain.reverse();
-    let rows: Vec<Vec<String>> = chain.iter().chain(std::iter::once(&me)).map(|p| vec![p.pid.to_string(), user(p.uid), p.comm.clone(), started(p.start, tck, boot), line_without_secrets(&p.cmd)]).collect();
+    let rows: Vec<Vec<String>> = chain.iter().chain(std::iter::once(&me)).map(|p| vec![p.pid.to_string(), user(p.uid), p.comm.clone(), started(p.start, tck, boot), shown_command(p.pid, &p.cmd)]).collect();
     s.push_str(&table(&["PID", "User", "Name", "Started", "Command"], &rows));
     s.push('\n');
 
@@ -517,10 +556,10 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
         let _ = writeln!(s, "{} {}", pid, code(&me.comm));
         for (depth, k) in &kids {
             let flag = signs.get(&k.pid).map(|v| format!("  [{} sign{}]", v.len(), if v.len() == 1 { "" } else { "s" })).unwrap_or_default();
-            let _ = writeln!(s, "{}└ {} {} ({}){}  {}", "  ".repeat(*depth - 1), k.pid, code(&k.comm), code(&user(k.uid)), flag, code(&crate::util::ellipsize(&line_without_secrets(&k.cmd), 120)));
+            let _ = writeln!(s, "{}└ {} {} ({}){}  {}", "  ".repeat(*depth - 1), k.pid, code(&k.comm), code(&user(k.uid)), flag, code(&crate::util::ellipsize(&shown_command(k.pid, &k.cmd), 120)));
         }
         s.push_str("```\n\nEach with its full command:\n\n");
-        let rows: Vec<Vec<String>> = kids.iter().map(|(_, k)| vec![k.pid.to_string(), k.ppid.to_string(), user(k.uid), started(k.start, tck, boot), line_without_secrets(&k.cmd)]).collect();
+        let rows: Vec<Vec<String>> = kids.iter().map(|(_, k)| vec![k.pid.to_string(), k.ppid.to_string(), user(k.uid), started(k.start, tck, boot), shown_command(k.pid, &k.cmd)]).collect();
         s.push_str(&table(&["PID", "Parent", "User", "Started", "Command"], &rows));
     }
     s.push('\n');
@@ -705,6 +744,34 @@ mod tests {
         let (env, _) = environment(b"https_proxy=bob:s3cret@proxy:3128\0no_proxy=localhost,.corp\0SUDO_COMMAND=/usr/bin/mysql -pTOPSECRET shop\0JAVA_TOOL_OPTIONS=-Dx.password=abc -javaagent:/x.jar\0PWD=/srv/a@b\0");
         let v: Vec<&str> = env.iter().filter_map(|(_, v)| v.as_deref()).collect();
         assert_eq!(v, ["(credentials removed)@proxy:3128", "localhost,.corp", "/usr/bin/mysql -p(left out) shop", "-Dx.password=(left out) -javaagent:/x.jar", "/srv/a@b"]);
+    }
+
+    /// A password ends where its argument ends, not at the first space or comma in it; only in a command
+    /// for a shell does the rest say what ran. curl's long names for its logins count too.
+    #[test]
+    fn a_password_is_left_out_whole() {
+        for (args, shown) in [
+            (&["gpg", "--passphrase", "correct horse battery staple", "-c", "x"][..], "gpg --passphrase (left out) -c x"),
+            (&["borg", "--password=two words, one &comma", "list"], "borg --password=(left out) list"),
+            (&["env", "RESTIC_PASSWORD=two words", "restic", "backup"], "env RESTIC_PASSWORD=(left out) restic backup"),
+            (&["docker", "run", "--env=DB_PASSWORD=two words", "db"], "docker run --env=DB_PASSWORD=(left out) db"),
+            (&["bash", "-lc", "RESTIC_PASSWORD=x restic backup /etc"], "bash -lc RESTIC_PASSWORD=(left out) restic backup /etc"),
+            (&["curl", "--user", "bob:two words", "--proxy-user", "al:x", "--user-agent", "me", "https://h"], "curl --user bob:(left out) --proxy-user al:(left out) --user-agent me https://h"),
+            (&["curl", "-U", "al:x", "-u", "bob:y", "https://h"], "curl -U al:(left out) -u bob:(left out) https://h"),
+        ] {
+            let v: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            assert_eq!(without_secrets(&v).join(" "), shown);
+        }
+        // the report's other mentions of a process know its arguments too, not only the line they make
+        let args = ["gpg", "-c", "sleep 30; :", "--passphrase", "correct horse battery staple"];
+        use std::os::unix::process::CommandExt;
+        let mut c = std::process::Command::new("/bin/sh").arg0(args[0]).args(&args[1..]).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let line = crate::sys::proc::command_line(c.id());
+        let told = [shown_command(c.id() as i32, &line), shown_command(i32::MAX, "app --token abc")];
+        let _ = c.kill();
+        let _ = c.wait();
+        assert_eq!(told, ["gpg -c sleep 30; : --passphrase (left out)", "app --token (left out)"], "{line}");
     }
 
     /// Paths with spaces, deleted files, and anonymous executable regions.

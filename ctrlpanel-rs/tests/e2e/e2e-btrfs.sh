@@ -10,8 +10,9 @@
 # scrubbed (refused while running, cancelled, both rolled back); one copy damaged, repaired by a
 # scrub, the counters it leaves found by stor-btrfs-errors and Troubleshooting, then reset; a
 # read-only snapshot made and rolled back, one deleted, a subvolume's deletion refused; a small
-# file system filled until stor-btrfs-space fails, then balanced; a device gone (mounted
-# degraded) failing stor-btrfs-errors. Each result is read back from the kernel or btrfs itself.
+# file system filled until stor-btrfs-space fails, then balanced; world-writable files found in
+# subvolumes that aren't mounted, not in a snapshot; a device gone (mounted degraded) failing
+# stor-btrfs-errors. Each result is read back from the kernel or btrfs itself.
 #   sh e2e-btrfs.sh [path to ctrlpanel]
 
 set -u
@@ -140,6 +141,15 @@ check "the file gone, btrfs gives the empty data chunk back by itself ($((i * 5)
 check "the space check passes again" is stor-btrfs-space pass
 "$CP" btrfs balance /mnt/f 50 --yes >/tmp/b.out 2>&1
 check "btrfs balance 50 runs and is waited for" sh -c "grep -q '^applied' /tmp/b.out && btrfs balance status /mnt/f | grep -q 'No balance found'"
+
+section "the audit's file system walk: subvolumes that aren't mounted, snapshots left out"
+btrfs -q subvolume create /mnt/b/in; btrfs -q subvolume create /mnt/b/in/deep
+touch /mnt/b/in/ww /mnt/b/in/deep/ww; chmod 666 /mnt/b/in/ww /mnt/b/in/deep/ww
+btrfs -q subvolume snapshot /mnt/b/in /mnt/b/old
+"$CP" audit --json 2>/dev/null >/tmp/a.out
+for f in /mnt/b/in/ww /mnt/b/in/deep/ww; do check "$f is found" grep -q "\"$f\"" /tmp/a.out; done
+check "/mnt/b/old/ww, in a snapshot, isn't" sh -c "! grep -q '\"/mnt/b/old/ww\"' /tmp/a.out"
+btrfs -q subvolume delete /mnt/b/old /mnt/b/in/deep /mnt/b/in
 
 section "a device gone: the file system mounted degraded"
 umount /mnt/b

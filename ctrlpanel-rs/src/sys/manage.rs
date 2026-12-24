@@ -5,8 +5,10 @@
 
 //! Changes to accounts, /etc/fstab, packages and firewall rules, each through the system's own
 //! tool (useradd, gpasswd, mount, apt-get/dnf/pacman, ufw/firewall-cmd), as plans with undo.
-//! Tools that rewrite /etc/passwd and friends themselves get a snapshot of those files first,
-//! so a rollback puts them back exactly.
+//! Tools that rewrite /etc/passwd and friends themselves get a copy of those files first, and a
+//! rollback takes the change to that one account back out of them ([`merge`]).
+
+pub mod merge;
 
 use std::collections::BTreeSet;
 
@@ -36,123 +38,16 @@ pub fn valid_name(n: &str) -> bool {
     n.len() <= 32 && c.next().is_some_and(|f| f.is_ascii_lowercase() || f == '_') && c.all(|x| x.is_ascii_lowercase() || x.is_ascii_digit() || x == '_' || x == '-')
 }
 
-/// Snapshot the account files that exist before a tool changes them for `name` (a group's, with
-/// `group`), so a rollback restores them byte for byte, whatever the tools wrote (gshadow and subuid
-/// included), and only `name`'s lines in those that something else changed since.
-fn snapshot(plan: &mut Plan, ctx: &Ctx, name: &str, group: bool) {
-    for f in ACCOUNT_FILES {
-        if ctx.exists(f) {
-            plan.steps.push(Step::SnapshotLines { path: f.into(), name: name.into(), group });
-        }
-    }
+/// Save those of `files` that exist before a tool changes `name`'s lines in them (a group's, with `group`),
+/// so that a rollback puts those lines back as they were, whatever the tool wrote, and nobody else's
+/// ([`merge`]).
+fn snapshot(plan: &mut Plan, ctx: &Ctx, files: &[&str], name: &str, group: bool) {
+    plan.steps.extend(files.iter().filter(|f| ctx.exists(f)).map(|f| Step::SnapshotLines { path: f.to_string(), name: name.into(), group }));
 }
 
 /// Whether `path` is an account file, so that one account can be told from the others in it.
 pub fn has_lines(path: &str) -> bool {
     ACCOUNT_FILES.contains(&path)
-}
-
-/// The name a line of an account file is for: what comes before its first colon.
-fn line_name(l: &[u8]) -> &[u8] {
-    l.split(|b| *b == b':').next().unwrap_or_default()
-}
-
-/// Whether an account file has a line for `name`.
-pub fn has_line(text: &[u8], name: &str) -> bool {
-    text.split(|b| *b == b'\n').any(|l| line_name(l) == name.as_bytes())
-}
-
-/// The names with a line in an account file `now` that had none in the copy `saved`.
-pub fn added_since(saved: &[u8], now: &[u8]) -> Vec<String> {
-    let names = |t: &[u8]| t.split(|b| *b == b'\n').map(line_name).filter(|n| !n.is_empty()).map(|n| crate::util::sanitize(&String::from_utf8_lossy(n))).collect::<BTreeSet<_>>();
-    names(now).difference(&names(saved)).cloned().collect()
-}
-
-/// The account file `path` as it is `now`, with the lines of `name` (a group's, with `group`) as they are
-/// in `saved`: everybody else's stay. For an account, its place in the other groups' member lists comes
-/// back too. `there`: whether the change being undone left a line for it (None when that isn't known).
-///
-/// Err, naming why, where they no longer fit: the name was taken again since, or its line is gone; its
-/// user or group ID, or its subordinate IDs, went to somebody else; or the file has no lines (Samba's
-/// password database). Bytes, not text: a name in a GECOS field needn't be UTF-8, and other accounts'
-/// lines aren't this change's to alter.
-pub fn lines_back(path: &str, name: &str, group: bool, there: Option<bool>, saved: &[u8], now: &[u8]) -> Result<Vec<u8>, String> {
-    if !has_lines(path) {
-        return Err(format!("{path} changed since this change: putting {name} back as it was would undo what others changed in it too"));
-    }
-    let show = |b: &[u8]| crate::util::sanitize(&String::from_utf8_lossy(b));
-    let lines = |t: &'_ [u8]| -> Vec<Vec<u8>> {
-        let mut v: Vec<Vec<u8>> = t.split(|b| *b == b'\n').map(<[u8]>::to_vec).collect();
-        v.pop_if(|l| l.is_empty());
-        v
-    };
-    let field = |l: &[u8], i: usize| -> Vec<u8> { l.split(|b| *b == b':').nth(i).unwrap_or_default().to_vec() };
-    let (old, mut out) = (lines(saved), lines(now));
-    let is = |l: &Vec<u8>| line_name(l) == name.as_bytes();
-    let own: Vec<Vec<u8>> = old.iter().filter(|l| is(l)).cloned().collect();
-    let have = out.iter().any(is);
-    let file = path.rsplit('/').next().unwrap_or(path);
-    let groups = matches!(file, "group" | "gshadow");
-    // an account's own group is a line too, but its members are others: only one that went comes back
-    let own_group = groups && !group;
-    if have && there == Some(false) {
-        return Err(format!("{path}: {name} exists again, made since this change"));
-    }
-    if !have && there == Some(true) && !own.is_empty() && !own_group {
-        return Err(format!("{path}: {name} is gone, deleted since this change"));
-    }
-    if !have && there != Some(true) {
-        // the IDs it comes back with must still be free
-        for l in &own {
-            let others = || out.iter().filter(|o| !old.contains(o));
-            let clash = match file {
-                "passwd" | "group" => others().find(|o| field(o, 2) == field(l, 2)).map(|o| (format!("the {} ID {}", if file == "passwd" { "user" } else { "group" }, show(&field(l, 2))), o)),
-                "subuid" | "subgid" => {
-                    let range = |l: &[u8]| Some((show(&field(l, 1)).parse::<u64>().ok()?, show(&field(l, 2)).trim().parse::<u64>().ok()?));
-                    let mine = range(l);
-                    others().find(|o| mine.zip(range(o)).is_some_and(|((a, n), (b, m))| a < b.saturating_add(m) && b < a.saturating_add(n))).map(|o| (format!("the range {}", show(l)), o))
-                }
-                _ => None,
-            };
-            if let Some((what, o)) = clash {
-                return Err(format!("{path}: {name} can't come back as it was: {what} belongs to {} now", show(line_name(o))));
-            }
-        }
-    }
-    if !(own_group && have) {
-        // in its place: where its line is, else after the line that came before it
-        let at = out.iter().position(is).unwrap_or_else(|| {
-            let before = old.iter().position(is).unwrap_or(0);
-            old[..before].iter().rev().find_map(|b| out.iter().position(|o| line_name(o) == line_name(b))).map_or(0, |i| i + 1)
-        });
-        out.retain(|l| !is(l));
-        if !(own_group && there == Some(true)) {
-            let at = at.min(out.len());
-            out.splice(at..at, own);
-        }
-    }
-    if own_group {
-        // group: NAME:x:GID:MEMBERS; gshadow: NAME:PASSWORD:ADMINS:MEMBERS
-        for o in &mut out {
-            let Some(was) = old.iter().find(|l| line_name(l) == line_name(o)) else { continue };
-            let mut f: Vec<Vec<u8>> = o.split(|b| *b == b':').map(<[u8]>::to_vec).collect();
-            for i in if file == "group" { 3..4 } else { 2..4 } {
-                let member = |l: &[u8]| l.split(|b| *b == b',').any(|m| m == name.as_bytes());
-                if let Some(now) = f.get_mut(i).filter(|now| member(&field(was, i)) && !member(now)) {
-                    if !now.is_empty() {
-                        now.push(b',');
-                    }
-                    now.extend(name.as_bytes());
-                }
-            }
-            *o = f.join(&b':');
-        }
-    }
-    let mut text = out.join(&b'\n');
-    if !text.is_empty() {
-        text.push(b'\n');
-    }
-    Ok(text)
 }
 
 /// Every group name in /etc/group.
@@ -222,10 +117,7 @@ pub fn add_user(ctx: &Ctx, name: &str, full: &str, shell: &str, groups: &str, ad
         return Err(format!("there is no group {g}"));
     }
     let mut plan = Plan::new(format!("Add the user {name}"), "users");
-    // useradd has an inverse, so each file is put back exactly or left to it
-    for f in ACCOUNT_FILES.iter().filter(|f| ctx.exists(f)) {
-        plan.steps.push(Step::SnapshotExact { path: f.to_string() });
-    }
+    snapshot(&mut plan, ctx, &ACCOUNT_FILES, name, false);
     let mut argv = owned(&["useradd", "--create-home", "--shell", shell]);
     if !full.is_empty() {
         argv.extend(["--comment".into(), full.to_string()]);
@@ -300,7 +192,7 @@ pub fn delete_user(ctx: &Ctx, name: &str) -> Result<Plan, String> {
         return Err(format!("{name} is running this ctrlpanel through sudo"));
     }
     let mut plan = Plan::new(format!("Delete the user {name}"), "users");
-    snapshot(&mut plan, ctx, name, false);
+    snapshot(&mut plan, ctx, &ACCOUNT_FILES, name, false);
     plan.steps.push(Step::run(&["userdel", "--", name]));
     plan.notes.push(format!("the home directory {} and the files {name} owns elsewhere stay; a rollback brings the account back with the same UID ({uid})", f[5]));
     Ok(plan)
@@ -351,7 +243,9 @@ pub fn set_shell(ctx: &Ctx, name: &str, shell: &str) -> Result<Plan, String> {
     if f[6] == shell {
         return Err("nothing changes".into());
     }
-    Ok(Plan::new(format!("Shell of {name}: {shell}"), "users").step(Step::run_undo(&["usermod", "--shell", shell, "--", name], &["usermod", "--shell", &f[6], "--", name])))
+    let mut plan = Plan::new(format!("Shell of {name}: {shell}"), "users");
+    snapshot(&mut plan, ctx, &["/etc/passwd"], name, false);
+    Ok(plan.step(Step::run(&["usermod", "--shell", shell, "--", name])))
 }
 
 /// Plan groupadd.
@@ -377,7 +271,7 @@ pub fn delete_group(ctx: &Ctx, name: &str) -> Result<Plan, String> {
         return Err(format!("{name} is the primary group of {}", u.split(':').next().unwrap_or("")));
     }
     let mut plan = Plan::new(format!("Delete the group {name}"), "users");
-    snapshot(&mut plan, ctx, name, true);
+    snapshot(&mut plan, ctx, &["/etc/group", "/etc/gshadow"], name, true);
     plan.steps.push(Step::run(&["groupdel", "--", name]));
     Ok(plan)
 }
@@ -395,7 +289,9 @@ pub struct Entry {
     pub target: String,
     /// The file system type.
     pub fstype: String,
-    /// The mount options ("defaults" when the field is missing).
+    /// The mount options ("defaults" when the field is missing); as JSON without the password an SMB
+    /// share's can hold.
+    #[serde(serialize_with = "shown_options")]
     pub options: String,
     /// The dump field (0 when missing).
     pub dump: String,
@@ -403,6 +299,11 @@ pub struct Entry {
     pub pass: String,
     /// Mounted now (for swap: active).
     pub mounted: bool,
+}
+
+/// Mount options for a list that is passed on: see [`crate::engine::hide_passwords`].
+pub fn shown_options<S: serde::Serializer>(options: &str, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&crate::engine::hide_passwords(options))
 }
 
 /// fstab(5): six whitespace-separated fields, `\040` for a space, `#` comments.
@@ -514,7 +415,7 @@ fn fstab_write(ctx: &Ctx, plan: &mut Plan, content: String) {
         let script = format!(
             r#"n=$(findmnt --verify 2>&1 >/dev/null | awk -F', ' '/parse error/ {{ split($1, a, " "); split($2, b, " "); n = a[1] + b[1] }} END {{ print n + 0 }}'); [ "$n" -le {base} ] || {{ findmnt --verify 2>/dev/null | awk '/^[^ ]/ {{ t = $0 }} /\[E\]/ {{ sub(/^ *\[E\] */, ""); print t ": " $0 }}' >&2; exit 1; }}"#
         );
-        plan.steps.push(Step::Check { argv: vec!["sh".into(), "-c".into(), script] });
+        plan.steps.push(Step::Check { argv: vec!["sh".into(), "-c".into(), script, "findmnt --verify finds no new error in /etc/fstab".into()] });
     }
     if ctx.have("systemctl") {
         plan.after.push(owned(&["systemctl", "daemon-reload"]));
@@ -639,7 +540,12 @@ pub fn valid_package(p: &str) -> bool {
     !p.is_empty() && p.len() <= 128 && p.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) && p.chars().all(|c| c.is_ascii_alphanumeric() || "+-._:@".contains(c))
 }
 
-/// (name, summary) pairs for a search term.
+/// Why a search failed, if it did (pacman says nothing and exits 1 where nothing matches).
+fn search_failed(o: &crate::util::Output) -> Option<String> {
+    (!o.ok() && o.out.trim().is_empty() && !o.err.trim().is_empty() && !o.err.contains("No matches found")).then(|| o.reason())
+}
+
+/// (name, summary) pairs for a search term. Err where the search itself failed: that isn't "nothing found".
 pub fn search(ctx: &Ctx, term: &str) -> Result<Vec<(String, String)>, String> {
     if term.trim().is_empty() || term.contains(char::is_control) {
         return Err("type something to search for".into());
@@ -647,7 +553,11 @@ pub fn search(ctx: &Ctx, term: &str) -> Result<Vec<(String, String)>, String> {
     let pm = pm(ctx).ok_or("no package manager found (apt, dnf or pacman)")?;
     let mut argv = pm.search.clone();
     argv.push(term.trim());
-    let o = ctx.cmd(&argv);
+    // the first query of the day downloads dnf's metadata, longer than a command usually may take
+    let o = ctx.cmd_metadata(&argv);
+    if let Some(why) = search_failed(&o) {
+        return Err(why);
+    }
     let mut out = Vec::new();
     let lines: Vec<&str> = o.out.lines().collect();
     let mut i = 0;
@@ -682,7 +592,7 @@ pub fn search(ctx: &Ctx, term: &str) -> Result<Vec<(String, String)>, String> {
 fn simulated(ctx: &Ctx, sim: &[&str], pkg: &str, install: bool) -> Result<(Vec<String>, Vec<String>), String> {
     let mut argv = sim.to_vec();
     argv.push(pkg);
-    let o = ctx.cmd(&argv);
+    let o = ctx.cmd_metadata(&argv);
     // dnf's --assumeno answers no and exits 1 after listing the transaction
     if !o.ok() && !(sim[0] == "dnf" && o.out.contains("Transaction Summary")) {
         let first = o.err.lines().chain(o.out.lines()).find(|l| l.starts_with("E:") || l.starts_with("error") || l.starts_with("Error"));
@@ -761,6 +671,11 @@ fn is_installed(ctx: &Ctx, pkg: &str) -> bool {
         Family::Arch => ctx.cmd(&["pacman", "-Q", "--", pkg]).ok(),
         _ => false,
     }
+}
+
+/// Err when a package isn't installed: there is nothing to remove, or to hold at its version.
+pub fn not_installed(ctx: &Ctx, pkg: &str) -> Result<(), String> {
+    if is_installed(ctx, pkg) { Ok(()) } else { Err(format!("{pkg} isn't installed")) }
 }
 
 /// Plan installing a package from a file on this machine (a download, a vendor's package): the
@@ -912,6 +827,7 @@ pub fn remove(ctx: &Ctx, pkg: &str) -> Result<Plan, String> {
         return Err(format!("{pkg:?} isn't a package name"));
     }
     let pm = pm(ctx).ok_or("no package manager found (apt, dnf or pacman)")?;
+    not_installed(ctx, pkg)?;
     let mut rm = pm.remove.clone();
     rm.push(pkg);
     let mut inst = pm.install.clone();
@@ -1213,9 +1129,75 @@ pub fn fw_iface_check(iface: &str) -> Result<String, String> {
     Ok(i.to_string())
 }
 
+/// The accounts and groups (@group, and Samba's +group and &group) of `names` that don't exist here, as
+/// an error.
+pub fn known_names(ctx: &Ctx, names: &[&str]) -> Result<(), String> {
+    let here = |file: &str, db: &str, n: &str| ctx.file(file).is_some_and(|t| t.lines().any(|l| l.split(':').next() == Some(n))) || ctx.cmd(&["getent", db, n]).ok();
+    let (mut users, mut groups) = (Vec::new(), Vec::new());
+    // DOMAIN\\user: a Windows domain's, which only winbind knows
+    for n in names.iter().filter(|n| !n.contains('\\')) {
+        match n.trim_start_matches(['@', '+', '&']) {
+            g if g != *n => groups.extend((!here("/etc/group", "group", g)).then_some(g)),
+            u => users.extend((!here("/etc/passwd", "passwd", u)).then_some(u)),
+        }
+    }
+    match (users.join(", "), groups.join(", ")) {
+        (u, g) if u.is_empty() && g.is_empty() => Ok(()),
+        (u, g) if g.is_empty() => Err(format!("no account named {u} here")),
+        (u, g) if u.is_empty() => Err(format!("no group named {g} here")),
+        (u, g) => Err(format!("no account named {u} here, and no group named {g}")),
+    }
+}
+
+/// What to know about a rule for an interface that isn't here: it can be one that comes and goes (wg0,
+/// ppp0), so it isn't refused, but a misspelt name would never match and nothing would say so.
+pub fn iface_note(ctx: &Ctx, iface: &str) -> Option<String> {
+    (!iface.is_empty() && !iface.ends_with(['+', '*']) && !ctx.exists(&format!("/sys/class/net/{iface}"))).then(|| format!("there is no interface {iface} here now: this counts for nothing until there is"))
+}
+
 /// Account, fstab, package and firewall plans against temporary trees and scripted output.
 #[cfg(test)]
 mod tests {
+    /// Accounts and groups are looked up in the files and through nsswitch.conf (LDAP); one that is in
+    /// neither is named.
+    #[test]
+    fn names_that_are_not_there() {
+        let r = tree("names", &[("/etc/passwd", "root:x:0:0::/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\n"), ("/etc/group", "root:x:0:\nstaff:x:50:alice\n")]);
+        let ctx = Ctx::fake(r, Family::Debian, &[("getent passwd ldapuser", 0, "ldapuser:x:9000:9000::/home/ldapuser:/bin/sh\n"), ("getent group ldapgroup", 0, "ldapgroup:x:9000:\n")]);
+        assert_eq!(known_names(&ctx, &["alice", "@staff", "ldapuser", "@ldapgroup", "+staff"]), Ok(()));
+        // an account of a Windows domain is winbind's to know
+        assert_eq!(known_names(&ctx, &["DOM\\bob"]), Ok(()));
+        assert_eq!(known_names(&ctx, &["alice", "alcie"]), Err("no account named alcie here".into()));
+        assert_eq!(known_names(&ctx, &["alice", "alcie", "bob", "@wheel"]), Err("no account named alcie, bob here, and no group named wheel".into()));
+        assert_eq!(known_names(&ctx, &["@wheel"]), Err("no group named wheel here".into()));
+    }
+
+    /// A rule for an interface that isn't there says so, one for a pattern or for all doesn't.
+    #[test]
+    fn a_rule_for_no_interface_says_so() {
+        let ctx = Ctx::fake(tree("ifnote", &[("/sys/class/net/eth0/mtu", "1500\n")]), Family::Debian, &[]);
+        assert!(iface_note(&ctx, "wg0").unwrap().contains("no interface wg0"));
+        for i in ["eth0", "", "*", "eth+", "veth*"] {
+            assert_eq!(iface_note(&ctx, i), None, "{i:?}");
+        }
+        let p = crate::sys::netmon::rule_plan(&ctx, None, Some("down eht0 for 2")).unwrap();
+        assert!(p.notes.iter().any(|n| n.contains("no interface eht0")), "{:?}", p.notes);
+        assert!(!crate::sys::netmon::rule_plan(&ctx, None, Some("down eth0 for 2")).unwrap().notes.iter().any(|n| n.contains("no interface")));
+    }
+
+    /// Removing or holding a package that isn't installed is refused: dnf says "nothing to do" and
+    /// succeeds, and the rollback would then have installed it.
+    #[test]
+    fn a_package_that_is_not_installed() {
+        let r = tree("notinst", &[]);
+        let deb = Ctx::fake(r.clone(), Family::Debian, &[("apt-get", 0, ""), ("dpkg-query -W -f=${db:Status-Abbrev} -- rc", 0, "rc "), ("dpkg-query -W -f=${db:Status-Abbrev} -- bc", 0, "ii ")]);
+        for (ctx, pkg) in [(&deb, "cpnone"), (&deb, "rc"), (&Ctx::fake(r.clone(), Family::Rhel, &[("dnf", 0, "")]), "cpnone"), (&Ctx::fake(r.clone(), Family::Arch, &[("pacman", 0, "")]), "cpnone")] {
+            assert_eq!(remove(ctx, pkg).unwrap_err(), format!("{pkg} isn't installed"));
+            assert_eq!(not_installed(ctx, pkg).unwrap_err(), format!("{pkg} isn't installed"));
+        }
+        assert!(remove(&deb, "bc").is_ok() && not_installed(&deb, "bc").is_ok());
+    }
+
     /// Who needs a package: apt-cache rdepends (alternatives and repeats folded) and pacman's
     /// Required By ("None" is nobody).
     #[test]
@@ -1227,6 +1209,15 @@ mod tests {
         let arch = Ctx::fake(tree("need-arch", &[]), Family::Arch, &[("pacman -Qi -- acl", 0, qi), ("pacman -Qi -- lonely", 0, "Name            : lonely\nRequired By     : None\n")]);
         assert_eq!(needed_by(&arch, "acl"), ["coreutils", "sed", "tar"]);
         assert!(needed_by(&arch, "lonely").is_empty());
+    }
+
+    /// A search that failed (no network, or metadata that took too long) said that nothing was found.
+    #[test]
+    fn a_failed_search_is_not_an_empty_one() {
+        let o = |code: i32, out: &str, err: &str| search_failed(&crate::util::Output { code, out: out.into(), err: err.into() });
+        assert!(o(124, "", "timed out after 180 s").unwrap().contains("timed out"));
+        assert!(o(1, "", "Failed to download metadata (metalink: \"https://x\")").is_some());
+        assert!(o(0, "bc.x86_64 : GNU's bc\n", "").is_none() && o(0, "", "").is_none() && o(1, "", "").is_none() && o(1, "", "No matches found.").is_none());
     }
 
     /// A failed dry run: pacman's "target not found" on Arch points at the AUR; other families
@@ -1371,7 +1362,7 @@ mod tests {
         assert_eq!(admin_group(&ctx), "sudo");
         assert_eq!(groups_of(&ctx, "alice"), ["sudo", "adm"]);
         let p = add_user(&ctx, "carol", "Carol C", "/usr/bin/fish", "adm", true).unwrap();
-        assert!(matches!(&p.steps[0], Step::SnapshotExact { path } if path == "/etc/passwd"));
+        assert!(matches!(&p.steps[0], Step::SnapshotLines { path, name, group: false } if path == "/etc/passwd" && name == "carol"));
         let Some(Step::Run { argv, undo: Some(u) }) = p.steps.last() else { panic!() };
         assert_eq!(argv.join(" "), "useradd --create-home --shell /usr/bin/fish --comment Carol C --groups adm,sudo -- carol");
         assert_eq!(u.join(" "), format!("sh -c {UNDO_USERADD} sh carol"));
@@ -1483,7 +1474,6 @@ mod tests {
             ("delete", vec![("/etc/passwd", "bob:x:1005:1005::/home/bob:/bin/bash")], "bob exists again"),
             ("delete", vec![("/etc/passwd", "dave:x:1001:1001::/home/dave:/bin/bash")], "the user ID 1001 belongs to dave now"),
             ("delete", vec![("/etc/group", "ops:x:1001:")], "the group ID 1001 belongs to ops now"),
-            ("delete", vec![("/etc/subuid", "dave:165536:65536")], "dave now"),
             ("password", vec![], "bob is gone"),
         ] {
             let root = with_shadow();
@@ -1506,8 +1496,26 @@ mod tests {
         }
     }
 
-    /// A change recorded by 0.6.1 or older saved the account files whole: rolled back as it was then while
-    /// nobody was added since, and refused, naming who would be lost, once somebody was.
+    /// useradd gives the next account the first free range of subordinate IDs, the one a deleted account
+    /// had: the account comes back without it, and the rollback says so.
+    #[test]
+    fn a_subordinate_range_given_away_is_left_out() {
+        let root = with_shadow();
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+        let e = crate::engine::Engine::new(root.clone(), false);
+        let before = account_files(&root);
+        let rec = e.apply(&on_tree(&delete_user(&ctx, "bob").unwrap(), &root, "bob", &[])).unwrap();
+        append(&root, "/etc/subuid", "dave:165536:65536");
+        let err = e.rollback(&rec.id).unwrap_err();
+        assert!(err.contains("/etc/subuid") && err.contains("165536:65536 belongs to dave now") && !err.contains("/etc/subgid"), "{err}");
+        let mut want = before;
+        want[4] = "alice:100000:65536\ndave:165536:65536\n".into();
+        assert_eq!(account_files(&root), want);
+        let _ = std::fs::remove_dir_all(&root.0);
+    }
+
+    /// A change recorded by 0.6.1 or older saved the account files whole: rolled back, they are as they were
+    /// then, and who was added since stays.
     #[test]
     fn an_older_versions_account_change_deletes_nobody() {
         for later in [false, true] {
@@ -1525,13 +1533,211 @@ mod tests {
             let rec = e.apply(&old).unwrap();
             if later {
                 append(&root, "/etc/passwd", "dave:x:1003:1003::/home/dave:/bin/bash");
-                let now = account_files(&root);
-                let err = e.rollback(&rec.id).unwrap_err();
-                assert!(err.contains("dave added since") && !err.contains("carol added") && err.contains("nothing was changed"), "{err}");
-                assert_eq!(account_files(&root), now);
+                let mut want = before;
+                want[0].push_str("dave:x:1003:1003::/home/dave:/bin/bash\n");
+                e.rollback(&rec.id).unwrap();
+                assert_eq!(account_files(&root), want);
             } else {
                 e.rollback(&rec.id).unwrap();
                 assert_eq!(account_files(&root), before);
+            }
+            let _ = std::fs::remove_dir_all(&root.0);
+        }
+    }
+
+    /// One line of an account file.
+    fn line_of(root: &Root, file: &str, name: &str) -> String {
+        root.read_string(file).unwrap().lines().find(|l| l.split(':').next() == Some(name)).unwrap_or("").to_string()
+    }
+
+    /// `rec`'s manifest as `f` makes it: one of an older version, or of a change that was cut off.
+    fn rewrite(root: &Root, rec: &crate::engine::Record, f: impl Fn(&mut serde_json::Value)) {
+        let file = format!("/var/lib/ctrlpanel/changes/{}/manifest.json", rec.id);
+        let mut v = serde_json::from_str(&root.read_string(&file).unwrap()).unwrap();
+        f(&mut v);
+        root.write_atomic(&file, v.to_string().as_bytes(), 0o600, None).unwrap();
+    }
+
+    /// The panel died while the change's command ran: what it left isn't recorded, nor the command's undo.
+    fn cut_off(v: &mut serde_json::Value, during: &str) {
+        v["interrupted"] = during.into();
+        let undo = v["undo"].as_array_mut().unwrap();
+        undo.retain(|u| u.get("Run").is_none() && u.get("Irreversible").is_none());
+        for u in undo.iter_mut().filter_map(|u| u.as_object_mut()?.values_mut().next()?.as_object_mut()) {
+            u.insert("sha256_after".into(), "".into());
+            u.remove("after");
+            u.remove("there");
+        }
+    }
+
+    /// Somebody else changes an account while passwd waits for the new password: that is no part of this
+    /// change, and stays. (All of /etc/shadow was taken for what the change left, and put back: an account
+    /// made meanwhile lost its password, and another got its old one again.)
+    #[test]
+    fn what_others_change_while_a_password_is_typed_stays() {
+        let root = with_shadow();
+        let e = crate::engine::Engine::new(root.clone(), false);
+        let rec = e.apply(&crate::sys::aging::password_plan("bob")).unwrap();
+        let now = "root:*:1::::::\nalice:$y$a2:20900:0:99999:7:::\nbob:$y$new:20900:0:99999:7:::\ndave:$y$d:20900:0:99999:7:::\n";
+        root.write_atomic("/etc/shadow", now.as_bytes(), 0o640, None).unwrap();
+        e.terminal_done(&rec.id);
+        e.rollback(&rec.id).unwrap();
+        assert_eq!(root.read_string("/etc/shadow").unwrap(), now.replace("bob:$y$new:20900:", "bob:$y$b:20001:"));
+        let _ = std::fs::remove_dir_all(&root.0);
+    }
+
+    /// What somebody changed in the account since stays, and the rollback says so: a lock and an expiry when
+    /// an older password goes back, a nologin shell when an older shell change does, an expiry when an
+    /// older aging change does. Each let the account in again.
+    #[test]
+    fn what_was_changed_in_the_account_since_stays() {
+        let aging = |root: &Root| {
+            let cur = crate::sys::aging::parse(&root.read_string("/etc/shadow").unwrap(), "bob").unwrap();
+            crate::sys::aging::plan("bob", &cur, &crate::sys::aging::Aging { max: Some(30), ..cur.clone() }, false, 20900, "root").unwrap()
+        };
+        let sh = |r: &Root| Ctx::fake(r.clone(), Family::Debian, &[]);
+        type Case<'a> = (&'a str, &'a dyn Fn(&Root) -> Plan, &'a str, [&'a str; 3], &'a [&'a str]);
+        let cases: [Case; 3] = [
+            ("password", &|_| crate::sys::aging::password_plan("bob"), "/etc/shadow", ["bob:$y$new:20900:0:99999:7:::", "bob:!$y$new:20900:0:99999:7::1:", "bob:!$y$b:20001:0:99999:7::1:"], &["the lock", "the expiry"]),
+            ("shell", &|r| set_shell(&sh(r), "bob", "/usr/bin/fish").unwrap(), "/etc/passwd", ["bob:x:1001:1001::/home/bob:/usr/bin/fish", "bob:x:1001:1001::/home/bob:/usr/sbin/nologin", "bob:x:1001:1001::/home/bob:/usr/sbin/nologin"], &["the shell"]),
+            ("aging", &aging, "/etc/shadow", ["bob:$y$b:20001:0:30:7:::", "bob:$y$b:20001:0:30:7::1:", "bob:$y$b:20001:0:99999:7::1:"], &["the expiry"]),
+        ];
+        for (what, plan, file, [made, since, want], says) in cases {
+            let root = with_shadow();
+            let e = crate::engine::Engine::new(root.clone(), false);
+            let was = line_of(&root, file, "bob");
+            let mut plan = plan(&root);
+            let put = |line: &str| format!("sed -i 's|^bob:.*|{line}|' {}", root.p(file).display());
+            for s in &mut plan.steps {
+                if let Step::Run { argv, undo } = s {
+                    *argv = owned(&["sh", "-c", &put(made)]);
+                    if undo.is_some() {
+                        *undo = Some(owned(&["sh", "-c", &put(&was)]));
+                    }
+                }
+            }
+            let rec = e.apply(&plan).unwrap();
+            assert!(crate::util::run_owned(&owned(&["sh", "-c", &put(made)])).ok());
+            e.terminal_done(&rec.id);
+            assert_eq!(line_of(&root, file, "bob"), made);
+            assert!(crate::util::run_owned(&owned(&["sh", "-c", &put(since)])).ok());
+            let r = e.rollback(&rec.id);
+            assert_eq!(line_of(&root, file, "bob"), want, "{what}: {r:?}");
+            let err = r.unwrap_err();
+            assert!(says.iter().all(|s| err.contains(s)) && err.contains("stay"), "{what}: {err}");
+            let _ = std::fs::remove_dir_all(&root.0);
+        }
+    }
+
+    /// A deleted group comes back alone. The user of its name, whose own group it was once, has another
+    /// password and shell since, or is gone: neither is this change's.
+    #[test]
+    fn a_deleted_group_comes_back_without_the_user_of_its_name() {
+        for gone in [false, true] {
+            let root = with_shadow();
+            append(&root, "/etc/passwd", "team:x:1500:100::/home/team:/bin/bash");
+            append(&root, "/etc/shadow", "team:$y$old:20000:0:99999:7:::");
+            let e = crate::engine::Engine::new(root.clone(), false);
+            let plan = Plan { steps: delete_group(&Ctx::fake(root.clone(), Family::Debian, &[]), "team").unwrap().steps, ..Plan::new("Delete the group team", "users") };
+            let groupdel = format!("sed -i '/^team:/d' {0}/etc/group {0}/etc/gshadow", root.0.display());
+            let mut plan = plan;
+            for s in &mut plan.steps {
+                if let Step::Run { argv, .. } = s {
+                    *argv = owned(&["sh", "-c", &groupdel]);
+                }
+            }
+            let rec = e.apply(&plan).unwrap();
+            let edit = |f: &str, to: &str| { let t = root.read_string(f).unwrap().replace(&line_of(&root, f, "team"), to).replace("\n\n", "\n"); root.write_atomic(f, t.as_bytes(), 0o640, None).unwrap() };
+            let (user, hash) = if gone { ("", "") } else { ("team:x:1500:100::/home/team:/usr/sbin/nologin", "team:!$y$new:20900:0:99999:7:::") };
+            edit("/etc/passwd", user);
+            edit("/etc/shadow", hash);
+            e.rollback(&rec.id).unwrap();
+            assert_eq!([line_of(&root, "/etc/passwd", "team"), line_of(&root, "/etc/shadow", "team"), line_of(&root, "/etc/group", "team"), line_of(&root, "/etc/gshadow", "team")], [user, hash, "team:x:1500:", "team:!::"]);
+            let _ = std::fs::remove_dir_all(&root.0);
+        }
+    }
+
+    /// The panel was killed while the tool ran. Rolled back later, only that one account goes or comes
+    /// back: the files were put back whole, and dave, added meanwhile, was gone. The copies it had
+    /// itself used aren't pointed to as if somebody had to put them back by hand.
+    #[test]
+    fn a_change_that_was_cut_off_touches_no_other_account() {
+        for (what, name) in [("add", "carol"), ("delete", "bob")] {
+            let root = with_shadow();
+            let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+            let e = crate::engine::Engine::new(root.clone(), false);
+            let before = account_files(&root);
+            let plan = if what == "add" { add_user(&ctx, name, "", "", "", false).unwrap() } else { delete_user(&ctx, name).unwrap() };
+            let rec = e.apply(&on_tree(&plan, &root, name, &[("/etc/passwd", "carol:x:1002:1002::/home/carol:/bin/bash"), ("/etc/shadow", "carol:!:20900:0:99999:7:::"), ("/etc/group", "carol:x:1002:")])).unwrap();
+            rewrite(&root, &rec, |v| cut_off(v, "the tool"));
+            append(&root, "/etc/passwd", "dave:x:1003:1003::/home/dave:/bin/bash");
+            append(&root, "/etc/shadow", "dave:$y$d:20900:0:99999:7:::");
+            let err = e.rollback(&rec.id).unwrap_err();
+            assert!(err.contains("cut off during") && !err.contains("is saved as"), "{what}: {err}");
+            let want = [format!("{}dave:x:1003:1003::/home/dave:/bin/bash\n", before[0]), format!("{}dave:$y$d:20900:0:99999:7:::\n", before[1])];
+            assert_eq!(account_files(&root)[..2], want, "{what}");
+            assert_eq!(account_files(&root)[2..], before[2..], "{what}");
+            let _ = std::fs::remove_dir_all(&root.0);
+        }
+    }
+
+    /// The records of 0.6.1 and older, which saved the files whole: rolled back, the one account the change
+    /// was about is as it was before, and nobody else is touched. Bob, deleted since, had come back with
+    /// his password, and alice, locked since, had been let in again with her old one.
+    #[test]
+    fn an_older_versions_change_is_rolled_back_alone() {
+        let saved = |title: &str, files: &[&str], run: Step| Plan { steps: files.iter().map(|f| Step::Snapshot { path: f.to_string() }).chain([run]).collect(), ..Plan::new(title, "users") };
+        let all = &ACCOUNT_FILES[..];
+        let cases = [
+            (saved("Delete the group team", all, Step::run(&["groupdel", "--", "team"])), "team", true),
+            (saved("Add the user carol", all, Step::run_undo(&["useradd", "--", "carol"], &["userdel", "--remove", "--", "carol"])), "carol", true),
+            (saved("Delete the user eve", all, Step::run(&["userdel", "--", "eve"])), "eve", true),
+            // the check for su: its group is named by the command that takes it away
+            (saved("su only for a group", &["/etc/group"], Step::run_undo(&["groupadd", "sugroup"], &["groupdel", "sugroup"])), "sugroup", true),
+            (saved("Set the password of eve", &["/etc/shadow"], Step::run(&["true"])), "eve", true),
+            // nobody can tell what this one did: refused, naming the copy
+            (saved("Something else", &["/etc/passwd"], Step::run(&["userdel", "--", "eve"])), "eve", false),
+        ];
+        for (plan, name, known) in cases {
+            let root = with_shadow();
+            append(&root, "/etc/passwd", "eve:x:1004:1004::/home/eve:/bin/bash");
+            append(&root, "/etc/shadow", "eve:$y$e:20001:0:99999:7:::");
+            append(&root, "/etc/group", "eve:x:1004:");
+            let e = crate::engine::Engine::new(root.clone(), false);
+            let before = account_files(&root);
+            let password = plan.title.starts_with("Set the password");
+            let mut p = on_tree(&plan, &root, name, &[("/etc/passwd", "carol:x:1002:1002::/home/carol:/bin/bash"), ("/etc/group", "carol:x:1002:")]);
+            if password {
+                let today = crate::util::now_epoch() / 86400;
+                p.steps.pop();
+                p.steps.push(Step::run(&["sed", "-i", &format!("s/^eve:.y.e:20001:/eve:$y$new:{today}:/"), &root.p("/etc/shadow").to_string_lossy()]));
+            }
+            // the undo as those versions recorded it, for its name; the tool itself is a stand-in in the tree
+            if let (Some(Step::Run { undo: Some(u), .. }), Some(Step::Run { undo: Some(old), .. })) = (p.steps.last_mut(), plan.steps.last()) {
+                let tool = format!("/bin/{}", old[0]);
+                root.write_atomic(&tool, format!("#!/bin/sh\n{}\n", u[2]).as_bytes(), 0o755, None).unwrap();
+                *u = [&[root.p(&tool).to_string_lossy().into_owned()], &old[1..]].concat();
+            }
+            let rec = e.apply(&p).unwrap();
+            // since: bob deleted, alice locked with a new password, dave added
+            for f in ACCOUNT_FILES {
+                let t: String = root.read_string(f).unwrap().lines().filter(|l| !l.starts_with("bob:")).map(|l| format!("{}\n", l.replace("alice,bob", "alice").replace("alice:$y$a:20000:", "alice:!$y$a2:20900:"))).collect();
+                root.write_atomic(f, t.as_bytes(), 0o640, None).unwrap();
+            }
+            append(&root, "/etc/passwd", "dave:x:1003:1003::/home/dave:/bin/bash");
+            let since = account_files(&root);
+            let r = e.rollback(&rec.id);
+            let now = account_files(&root);
+            if !known {
+                let err = r.unwrap_err();
+                assert!(err.contains("0.orig") && err.contains("nothing was changed"), "{err}");
+                assert_eq!(now, since);
+                continue;
+            }
+            for (i, f) in ACCOUNT_FILES.iter().enumerate() {
+                let split = |t: &str| -> (Vec<String>, Vec<String>) { t.lines().map(str::to_string).partition(|l| l.starts_with(&format!("{name}:"))) };
+                assert_eq!(split(&now[i]).1, split(&since[i]).1, "{}: {f}: nobody else's lines change", plan.title);
+                assert_eq!(split(&now[i]).0, split(&before[i]).0, "{}: {f}: its own are back ({r:?})", plan.title);
             }
             let _ = std::fs::remove_dir_all(&root.0);
         }
@@ -1672,7 +1878,7 @@ mod tests {
     /// rules.
     #[test]
     fn packages() {
-        let ctx = Ctx::fake(Root::default(), Family::Debian, &[("apt-get", 0, ""), ("apt-cache search --names-only sl", 0, "sl - Correct you if you type `sl' by mistake\nslop - select\n"), ("apt-get -s install -- sl", 0, "Inst libgpm2 (1.20)\nInst sl (5.02)\nConf sl (5.02)\n"), ("apt-get -s remove -- cron", 0, "Remv ubuntu-server [1]\nRemv cron [3.0]\n")]);
+        let ctx = Ctx::fake(Root::default(), Family::Debian, &[("apt-get", 0, ""), ("apt-cache search --names-only sl", 0, "sl - Correct you if you type `sl' by mistake\nslop - select\n"), ("apt-get -s install -- sl", 0, "Inst libgpm2 (1.20)\nInst sl (5.02)\nConf sl (5.02)\n"), ("apt-get -s remove -- cron", 0, "Remv ubuntu-server [1]\nRemv cron [3.0]\n"), ("dpkg-query -W -f=${db:Status-Abbrev} -- cron", 0, "ii ")]);
         assert_eq!(search(&ctx, "sl").unwrap()[0], ("sl".to_string(), "Correct you if you type `sl' by mistake".to_string()));
         let p = install(&ctx, "sl").unwrap();
         assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "apt-get install -y -- sl" && u.join(" ") == "apt-get remove -y -- sl"));

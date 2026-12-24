@@ -1895,12 +1895,28 @@ fn check_block(net: &Net, i: &Iface) -> Result<(), String> {
 }
 
 /// systemd-networkd-wait-online for one interface, as an `after` command: if the interface
-/// isn't `min` (routable) within 30 seconds it fails, and the change is undone.
+/// isn't `min` (routable) within 45 seconds it fails, and the change is undone. (A switch port with
+/// spanning tree forwards nothing for 30 seconds, and only then can DHCP answer.)
 fn wait_online(ctx: &Ctx, name: &str, min: &str) -> Option<Vec<String>> {
     ["/usr/lib/systemd/systemd-networkd-wait-online", "/lib/systemd/systemd-networkd-wait-online"]
         .iter()
         .find(|p| ctx.exists(p) || ctx.is_fake())
-        .map(|p| vec![p.to_string(), format!("--interface={name}:{min}"), "--timeout=30".into()])
+        .map(|p| vec![p.to_string(), format!("--interface={name}:{min}"), "--timeout=45".into()])
+}
+
+/// IPv6 is switched on for an interface where it is off now (addr_gen_mode 1: no link-local address): a
+/// command before the wait for it that has the kernel make that address. For an interface that stays up
+/// it makes none by itself when systemd-networkd sets the mode back; that waits for the address, the
+/// interface is never "configured", and the change was undone (Ubuntu 24.04, systemd 255, netplan beside
+/// NetworkManager). Another mode written and the right one again starts it.
+fn link_local_again(ctx: &Ctx, name: &str, plan: &mut Plan) {
+    const SCRIPT: &str = "n=0; while [ \"$(cat \"$1\")\" = 1 ] && [ $n -lt 40 ]; do sleep 0.5; n=$((n + 1)); done; sleep 1; m=$(cat \"$1\"); \
+                          [ \"$m\" = 1 ] || grep -q \"^fe80.* $2\\$\" /proc/net/if_inet6 || { echo 1 > \"$1\"; echo \"$m\" > \"$1\"; }; true";
+    let mode = format!("/proc/sys/net/ipv6/conf/{name}/addr_gen_mode");
+    if ctx.file(&mode).is_some_and(|m| m.trim() == "1") {
+        let at = plan.after.iter().position(|a| a[0].ends_with("wait-online")).unwrap_or(plan.after.len());
+        plan.after.insert(at, owned(&["sh", "-c", SCRIPT, "sh", &mode, name]));
+    }
 }
 
 /// `&[&str]` to owned strings.
@@ -1919,7 +1935,11 @@ fn note_session(plan: &mut Plan, i: &Iface, session: Option<&str>) {
 pub fn set_plan(ctx: &Ctx, net: &Net, i: &Iface, new: &Cfg, session: Option<&str>) -> Result<Plan, String> {
     check_block(net, i)?;
     bridge::not_a_port(i)?;
-    let old = i.cfg.clone().ok_or_else(|| format!("{}'s current settings can't be read ({}); edit its configuration (e) instead", i.name, i.notes.join("; ")))?;
+    let old = i.cfg.clone().ok_or_else(|| match (i.owner, i.notes.as_slice()) {
+        (Owner::None, _) => format!("nothing configures {} yet: add a configuration (a, or ctrlpanel net add {} ...)", i.name, i.name),
+        (_, []) => format!("{}'s current settings can't be read: edit its configuration (e, or ctrlpanel net edit {}) instead", i.name, i.name),
+        (_, why) => format!("{}'s current settings can't be read ({}): edit its configuration (e, or ctrlpanel net edit {}) instead", i.name, why.join("; "), i.name),
+    })?;
     if &old == new {
         return Err("nothing changes".into());
     }
@@ -1954,6 +1974,9 @@ pub fn set_plan(ctx: &Ctx, net: &Net, i: &Iface, new: &Cfg, session: Option<&str
             }
         }
         Owner::None => return Err(format!("nothing configures {} yet: add a configuration (a)", i.name)),
+    }
+    if matches!(i.owner, Owner::Netplan | Owner::Networkd) && matches!(new.v6.as_str(), "auto" | "static") {
+        link_local_again(ctx, &i.name, &mut plan);
     }
     if new.dhcp && !old.dhcp {
         plan.notes.push(format!("{} gets its address from DHCP: if no DHCP server answers, it has no IPv4 address", i.name));

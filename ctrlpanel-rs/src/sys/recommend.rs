@@ -63,17 +63,22 @@ impl Tool {
     /// Whether it is here now.
     pub fn present(&self) -> bool {
         if self.probe.starts_with('/') {
-            // the dnf plugin lives under whichever python3 the system has
             if self.probe.contains("/dnf-plugins/") {
-                return std::fs::read_dir("/usr/lib").into_iter().flatten().flatten().any(|e| {
-                    let n = e.file_name().to_string_lossy().into_owned();
-                    n.starts_with("python3") && e.path().join("site-packages/dnf-plugins/versionlock.py").exists()
-                });
+                return versionlock(std::path::Path::new("/usr"));
             }
             return std::path::Path::new(self.probe).exists();
         }
         crate::util::which(self.probe)
     }
+}
+
+/// Whether dnf can hold packages: dnf5 by itself, dnf 4 with its plugin, which lives under whichever
+/// python3 the system has.
+fn versionlock(usr: &std::path::Path) -> bool {
+    if std::fs::canonicalize(usr.join("bin/dnf")).is_ok_and(|p| p.file_name().is_some_and(|n| n == "dnf5")) {
+        return true;
+    }
+    std::fs::read_dir(usr.join("lib")).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with("python3") && e.path().join("site-packages/dnf-plugins/versionlock.py").exists())
 }
 
 /// The tools this family has a package for, each with whether it is here.
@@ -108,6 +113,28 @@ pub fn install_plan(family: Family, pkgs: &[&str]) -> Result<Plan, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// dnf5 (Fedora 41 on) has versionlock built in, so the plugin of dnf 4 isn't missing there: it was
+    /// recommended for ever, also once installed, as nothing dnf5 has is in that path.
+    #[test]
+    fn versionlock_is_part_of_dnf5() {
+        let usr = std::env::temp_dir().join(format!("cp-versionlock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&usr);
+        std::fs::create_dir_all(usr.join("bin")).unwrap();
+        std::fs::create_dir_all(usr.join("lib/python3.9/site-packages/dnf-plugins")).unwrap();
+        for f in ["bin/dnf5", "bin/dnf-3"] {
+            std::fs::write(usr.join(f), "").unwrap();
+        }
+        std::os::unix::fs::symlink("dnf-3", usr.join("bin/dnf")).unwrap();
+        assert!(!versionlock(&usr), "dnf 4 is dnf, without its plugin (dnf5 beside it, as on Fedora 40)");
+        std::fs::remove_file(usr.join("bin/dnf")).unwrap();
+        std::os::unix::fs::symlink("dnf5", usr.join("bin/dnf")).unwrap();
+        assert!(versionlock(&usr), "dnf is dnf5");
+        std::fs::remove_file(usr.join("bin/dnf")).unwrap();
+        std::fs::write(usr.join("lib/python3.9/site-packages/dnf-plugins/versionlock.py"), "").unwrap();
+        assert!(versionlock(&usr), "the plugin of dnf 4");
+        std::fs::remove_dir_all(&usr).unwrap();
+    }
 
     /// Every tool names a package somewhere and says what it adds; the families get their own
     /// names, and the plan installs and removes the same packages.

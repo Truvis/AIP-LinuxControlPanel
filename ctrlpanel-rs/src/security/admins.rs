@@ -10,7 +10,7 @@
 //! |---|---|
 //! | may run any command as root | sudoers as sudo reads it, doas.conf: the last rule about the account decides |
 //! | has what sudo asks for | NOPASSWD, or a password in /etc/shadow |
-//! | gets in over SSH | `sshd -T` and the Match blocks about it, its authorized keys |
+//! | gets in over SSH | `sshd -T` and the Match blocks about it, its authorized keys and who may change them, its shell, its password's age, the account rules of /etc/pam.d/sshd |
 //!
 //! What isn't resolved here (an alias, a netgroup, a rule for one host, commands taken away by a
 //! pattern, a Match block that restricts the account) counts against it: a fix refused for
@@ -21,6 +21,8 @@ use std::collections::HashSet;
 use super::sudoers::{self, RootRule, Sudoers};
 use super::{glob_match, root_grants, Ctx, Matched};
 use crate::distro::Family;
+use crate::fsys::Meta;
+use crate::sys::sshkeys;
 
 /// One account, as the rules of sudo, doas and sshd see it.
 struct Account {
@@ -30,8 +32,28 @@ struct Account {
     groups: HashSet<String>,
     gids: HashSet<u32>,
     home: String,
+    shell: String,
     /// Its field in /etc/shadow.
     hash: String,
+    /// Why its password's age keeps it out, its keys too (see [`aged`]).
+    aged: Option<String>,
+}
+
+/// Why a login is stopped by the age of the password, if it is: `f` is the account's line in
+/// /etc/shadow and `today` the day (shadow(5)). PAM and sshd look at it whichever way somebody
+/// logs in, with a key too: a password that has to be changed is asked for, which nobody can give
+/// where it is locked, and once the days of field 7 have passed as well nobody gets in at all
+/// (check_shadow_expiry in
+/// <https://github.com/linux-pam/linux-pam/blob/master/modules/pam_unix/passverify.c>).
+fn aged(f: &[&str], today: u64) -> Option<String> {
+    let days = |i: usize| f.get(i).and_then(|d| d.trim().parse::<u64>().ok());
+    let changed = days(2)?;
+    if changed == 0 {
+        return Some("its password has to be changed at the next login (chage -d 0), before it gets a shell".into());
+    }
+    // 99999 is how login.defs writes never
+    let max = days(4).filter(|m| *m < 99_999)?;
+    (changed.saturating_add(max) < today).then(|| format!("its password expired {} days ago (chage -l), which stops a login with a key too", today - changed - max))
 }
 
 /// The accounts that have a login shell and haven't expired, root left out.
@@ -57,7 +79,7 @@ fn accounts(ctx: &Ctx) -> Vec<Account> {
                 gids.extend(id);
             }
         }
-        v.push(Account { hash: entry.get(1).unwrap_or(&"").to_string(), name, uid, groups, gids, home });
+        v.push(Account { hash: entry.get(1).unwrap_or(&"").to_string(), aged: aged(&entry, today), name, uid, groups, gids, home, shell });
     }
     v
 }
@@ -235,8 +257,104 @@ fn about(m: &Matched, a: &Account) -> bool {
         })
 }
 
+/// The key options that take nothing from a session at a terminal, from anywhere, at any time
+/// (sshd(8), AUTHORIZED_KEYS FILE FORMAT). Any other may: an address, a date, a command.
+const HARMLESS: [&str; 13] = [
+    "agent-forwarding", "no-agent-forwarding", "port-forwarding", "no-port-forwarding", "x11-forwarding", "no-x11-forwarding", "user-rc", "no-user-rc", "pty", "environment", "permitopen", "permitlisten", "no-touch-required",
+];
+
+/// The first option of a key that may keep somebody out or give no shell. Options are parted by
+/// commas outside quotes.
+fn limiting(options: &str) -> Option<String> {
+    let (mut quoted, mut escaped) = (false, false);
+    let parts = options.split(|c: char| {
+        let comma = c == ',' && !quoted;
+        quoted ^= c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        comma
+    });
+    let names = parts.map(|o| o.split('=').next().unwrap_or(o).trim().to_string()).filter(|o| !o.is_empty());
+    names.into_iter().find(|o| !HARMLESS.contains(&o.to_ascii_lowercase().as_str()))
+}
+
+/// The bits of an RSA key: its modulus, the second number after the type (RFC 4253 section 6.6).
+fn rsa_bits(line: &str) -> Option<u64> {
+    let data = line.split([' ', '\t']).skip_while(|w| *w != "ssh-rsa").nth(1)?;
+    let blob = sshkeys::b64_decode(data)?;
+    let mut rest = blob.as_slice();
+    let mut field = || {
+        let n = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        let f = rest.get(4..4 + n)?;
+        rest = &rest[4 + n..];
+        Some(f)
+    };
+    let n = field().and_then(|_| field()).and_then(|_| field())?;
+    let n = &n[n.iter().position(|b| *b != 0)?..];
+    Some(n.len() as u64 * 8 - u64::from(n[0].leading_zeros()))
+}
+
+/// Whether a file or folder is one of the account's own (in a test's tree: of whoever runs it).
+fn own(a: &Account, m: &Meta) -> bool {
+    m.uid == a.uid || (m.uid != 0 && m.uid == crate::util::euid())
+}
+
+/// Why sshd doesn't read the key file `file` for the account, if it doesn't: it opens it as the
+/// account, and with StrictModes only where nobody else could change it: the file, and each folder
+/// up to the home (or /), is the account's or root's and not writable by group or others
+/// (safe_path in <https://github.com/openssh/openssh-portable/blob/master/misc.c>). Debian's sshd
+/// lets a group of one write; that isn't taken for certain.
+fn unread(ctx: &Ctx, a: &Account, file: &str, strict: bool) -> Option<String> {
+    let real = |p: &str| std::fs::canonicalize(ctx.root.p(p)).ok()?.strip_prefix(std::fs::canonicalize(&ctx.root.0).ok()?).ok().map(|r| format!("/{}", r.to_string_lossy()));
+    let Some(path) = real(file) else { return Some(format!("{file} can't be read")) };
+    let home = real(&a.home);
+    // what it may do there: 4 read, 1 search
+    let may = |m: &Meta, bit: u32| m.mode & if own(a, m) { bit << 6 } else if a.gids.contains(&m.gid) { bit << 3 } else { bit } != 0;
+    let (mut at, mut within) = (path.as_str(), strict);
+    loop {
+        let Some(m) = ctx.root.stat(at) else { return Some(format!("{at} can't be read")) };
+        if !may(&m, if at == path { 4 } else { 1 }) {
+            return Some(format!("{at} (mode {:04o}, owner {}) can't be {} by {}, as whom sshd reads its keys", m.mode, m.uid, if at == path { "read" } else { "entered" }, a.name));
+        }
+        if within && m.uid != 0 && !own(a, &m) {
+            return Some(format!("{at} belongs to uid {}, and sshd (StrictModes) then ignores the keys in it", m.uid));
+        }
+        if within && m.mode & 0o022 != 0 {
+            return Some(format!("{at} can be changed by others (mode {:04o}), and sshd (StrictModes) then ignores the keys in it", m.mode));
+        }
+        // sshd looks no further up than the home; to get there the account has to
+        within &= home.as_deref() != Some(at);
+        if at == "/" {
+            return None;
+        }
+        at = at.rsplit_once('/').map_or("/", |(d, _)| if d.is_empty() { "/" } else { d });
+    }
+}
+
+/// Modules in the account rules of sshd's PAM stack that let any local account in whose password
+/// hasn't expired; pam_access and pam_time do while their files hold no rule.
+const ACCOUNT_OK: [&str; 11] = ["pam_unix.so", "pam_permit.so", "pam_deny.so", "pam_nologin.so", "pam_localuser.so", "pam_usertype.so", "pam_sss.so", "pam_winbind.so", "pam_systemd_home.so", "pam_faillock.so", "pam_sepermit.so"];
+
+/// A rule of PAM's that may keep the account out after its key or password was right.
+fn pam_may_refuse(ctx: &Ctx) -> Option<String> {
+    super::pamstack::account_rules(ctx, "sshd").into_iter().find_map(|(ctl, module, args)| {
+        let m = module.rsplit('/').next().unwrap_or(&module);
+        // its no changes nothing
+        if ACCOUNT_OK.contains(&m) || ctl == "sufficient" || ctl == "optional" {
+            return None;
+        }
+        let file = |option: &str, usual: &str| args.iter().find_map(|a| a.strip_prefix(option)).unwrap_or(usual).to_string();
+        let conf = match m {
+            "pam_access.so" => file("accessfile=", "/etc/security/access.conf"),
+            "pam_time.so" => file("conffile=", "/etc/security/time.conf"),
+            _ => return Some(format!("{m} in the account rules of /etc/pam.d/sshd decides as well, and what it says isn't known here")),
+        };
+        let rule = |l: &str| !l.trim().is_empty() && !l.trim_start().starts_with('#');
+        ctx.file(&conf).is_some_and(|t| t.lines().any(rule)).then(|| format!("{conf} has rules about who may log in, which aren't resolved here"))
+    })
+}
+
 /// Whether the SSH server lets the account in with a key of its own or its password, wherever it
-/// comes from. Err: why that isn't certain.
+/// comes from. Err: what isn't certain about it.
 fn lets_in(ctx: &Ctx, a: &Account) -> Result<(), String> {
     let s = ctx.sshd().as_ref().map_err(|e| format!("the SSH server's settings can't be read ({e})"))?;
     let get = |k: &str| s.values.get(k).map_or("", String::as_str);
@@ -246,11 +364,12 @@ fn lets_in(ctx: &Ctx, a: &Account) -> Result<(), String> {
     let list = |k: &str| get(k).split([',', ' ']).filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>();
     let user = |p: &str| glob_match(p, &a.name);
     let group = |p: &String| a.groups.iter().any(|g| glob_match(p, g));
-    // USER@HOST: only from some places, so it doesn't let in for certain, and may keep out
+    // USER@HOST: only from some places unless HOST is *, so it doesn't let in for certain, and may
+    // keep out
     if list("denyusers").iter().any(|p| user(p.split('@').next().unwrap_or(p))) || list("denygroups").iter().any(group) {
         return Err("DenyUsers or DenyGroups keeps it out".into());
     }
-    if set("allowusers") && !list("allowusers").iter().any(|p| user(p)) || set("allowgroups") && !list("allowgroups").iter().any(group) {
+    if set("allowusers") && !list("allowusers").iter().any(|p| user(p.strip_suffix("@*").unwrap_or(p))) || set("allowgroups") && !list("allowgroups").iter().any(group) {
         return Err("AllowUsers or AllowGroups doesn't let it in from everywhere".into());
     }
     if set("forcecommand") {
@@ -269,21 +388,86 @@ fn lets_in(ctx: &Ctx, a: &Account) -> Result<(), String> {
     if off("usepam") && a.hash.starts_with('!') {
         return Err("its password is locked, and without PAM sshd refuses such an account".into());
     }
-    let akf = if set("authorizedkeysfile") { get("authorizedkeysfile") } else { ".ssh/authorized_keys .ssh/authorized_keys2" };
-    // StrictModes: a file or folder others can write isn't used
-    let safe = |p: &str| off("strictmodes") || ctx.root.stat(p).is_some_and(|m| m.mode & 0o022 == 0);
-    let shell = |l: &str| !l.is_empty() && !l.starts_with('#') && !l.split_whitespace().next().unwrap_or("").split(',').any(|o| o == "restrict" || o.starts_with("command="));
-    let key = by_key && super::extra::key_files(akf, &a.name, &a.home).iter().any(|f| safe(f) && safe(&a.home) && ctx.file(f).is_some_and(|t| t.lines().any(|l| shell(l.trim()))));
+    if let Some(why) = &a.aged {
+        return Err(why.clone());
+    }
+    if ctx.exists("/etc/nologin") {
+        return Err("/etc/nologin keeps everybody but root out".into());
+    }
+    // sshd looks at the shell itself (allowed_user in auth.c)
+    let shell = if a.shell.is_empty() { "/bin/sh" } else { a.shell.as_str() };
+    if !ctx.root.stat(shell).is_some_and(|m| !m.is_dir && m.mode & 0o111 != 0) {
+        return Err(format!("its shell {shell} isn't there or can't be run, and sshd refuses such an account"));
+    }
+    if !off("usepam")
+        && let Some(why) = pam_may_refuse(ctx)
+    {
+        return Err(why);
+    }
+    let key = if by_key { has_key(ctx, a, &get, off("strictmodes")) } else { Err("key logins are off (PubkeyAuthentication)".to_string()) };
     let password = by_password && a.has_password();
-    // keyboard-interactive may ask for a code as well as the password
-    let method = |m: &str| match m {
-        "publickey" => key,
-        "password" => password,
-        _ => false,
-    };
+    let locked = if by_password { "it has no password that works" } else { "password logins are off" };
+    if !set("authenticationmethods") {
+        return if password { Ok(()) } else { key.map_err(|e| format!("{e}, and {locked}")) };
+    }
     // each list of methods is one way in; every method of it is asked for
-    let in_ = if set("authenticationmethods") { get("authenticationmethods").split_whitespace().any(|l| l.split(',').all(method)) } else { key || password };
-    if in_ { Ok(()) } else { Err("no key that gives it a shell, and no password login".into()) }
+    let mut why = String::new();
+    for l in get("authenticationmethods").split_whitespace() {
+        // what isn't certain to be answered: a code or a password may be asked for with
+        // keyboard-interactive, and PAM's modules say which
+        let no = l.split(',').find_map(|m| match (m, &key) {
+            ("publickey", Ok(())) => None,
+            ("publickey", Err(e)) => Some(e.clone()),
+            ("password", _) if password => None,
+            ("password", _) => Some(locked.to_string()),
+            _ => Some(format!("sshd asks it for {m} as well (AuthenticationMethods {l}), and whether it can answer that, with a code from an app for one, isn't known here")),
+        });
+        match no {
+            None => return Ok(()),
+            Some(n) if why.is_empty() => why = n,
+            Some(_) => {}
+        }
+    }
+    Err(why)
+}
+
+/// Whether a key of the account's lets it in with a shell. Err: why none is certain to.
+fn has_key<'a>(ctx: &Ctx, a: &Account, get: &dyn Fn(&str) -> &'a str, lax: bool) -> Result<(), String> {
+    let files = match get("authorizedkeysfile") {
+        "" => ".ssh/authorized_keys .ssh/authorized_keys2",
+        f if f.eq_ignore_ascii_case("none") => return Err("sshd reads no key files (AuthorizedKeysFile none)".into()),
+        f => f,
+    };
+    if !matches!(get("revokedkeys"), "" | "none") {
+        return Err(format!("whether {} revokes its keys isn't known here (RevokedKeys)", get("revokedkeys")));
+    }
+    let algorithms: Vec<&str> = get("pubkeyacceptedalgorithms").split(',').filter(|a| !a.is_empty()).collect();
+    let smallest = get("requiredrsasize").parse::<u64>().unwrap_or(0);
+    let mut why: Option<String> = None;
+    for f in super::extra::key_files(files, &a.name, &a.home) {
+        let keys = sshkeys::keys(&ctx.file(&f).unwrap_or_default());
+        if keys.is_empty() {
+            continue;
+        }
+        if let Some(w) = unread(ctx, a, &f, !lax) {
+            why.get_or_insert(w);
+            continue;
+        }
+        for k in keys {
+            let taken = |a: &&str| *a == k.kind || (k.kind == "ssh-rsa" && a.starts_with("rsa-sha2-"));
+            let no = if let Some(o) = limiting(&k.options) {
+                format!("its key in {f} is limited ({o})")
+            } else if !algorithms.is_empty() && !algorithms.iter().any(taken) {
+                format!("its key in {f} is of a kind sshd doesn't take here ({})", k.kind)
+            } else if k.kind == "ssh-rsa" && rsa_bits(&k.line).is_none_or(|b| b < smallest) {
+                format!("its RSA key in {f} is shorter than the {smallest} bits sshd asks for")
+            } else {
+                return Ok(());
+            };
+            why.get_or_insert(no);
+        }
+    }
+    Err(why.unwrap_or_else(|| "it has no key".into()))
 }
 
 /// Refuse to turn off root SSH logins unless another account is certain to log in and become root.

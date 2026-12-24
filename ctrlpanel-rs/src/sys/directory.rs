@@ -677,7 +677,7 @@ pub fn join_plan(ctx: &Ctx, st: &State, j: &Join, systemd: bool) -> Result<Plan,
 /// PAM stay as they are (SSSD with no
 /// domain answers nothing); authselect's profile too.
 pub fn leave_plan(ctx: &Ctx, st: &State, name: &str, systemd: bool) -> Result<Plan, String> {
-    if !st.conf_readable {
+    if st.conf_exists && !st.conf_readable {
         return Err(format!("{SSSD_CONF} can't be read (run as root)"));
     }
     let d = st.domains.iter().find(|d| d.name == name).ok_or_else(|| format!("SSSD has no domain {}", crate::util::sanitize(name)))?;
@@ -886,6 +886,8 @@ mod tests {
     fn a_rollback_restarts_sssd_on_the_old_configuration() {
         let (ctx, st) = joined("order", TWO, &[], &[("dpkg-query -W -f ${db:Status-Abbrev} sssd-ldap", 0, "ii "), ("dpkg-query -W -f ${db:Status-Abbrev} sssd-tools", 0, "ii ")]);
         let j = join(&st, "h", "dc=new,dc=test", "", "", "", o(false, false)).unwrap();
+        // no sssd.conf at all: root was told to run it as root
+        assert_eq!(leave_plan(&ctx, &State::default(), "corp.example", false).unwrap_err(), "SSSD has no domain corp.example");
         for p in [leave_plan(&ctx, &st, "corp.example", false).unwrap(), join_plan(&ctx, &st, &j, false).unwrap()] {
             let back = rolled_back(&p);
             let at = |w: &str| back.iter().rposition(|l| l == w).unwrap_or_else(|| panic!("{w} in {back:?}"));

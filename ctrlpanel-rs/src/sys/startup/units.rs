@@ -547,7 +547,7 @@ fn revert_guard(unit: &str, cmd: &[String], also: &[String]) -> Step {
     let mut argv = vec![
         bin_path("systemd-run"),
         format!("--unit={unit}"),
-        "--on-active=180".into(),
+        format!("--on-active={}", crate::sys::keep::TIMER_SECS),
         "--timer-property=AccuracySec=1s".into(),
         "--description=ctrlpanel: undo the startup change unless it is confirmed".into(),
     ];
@@ -1027,7 +1027,7 @@ mod tests {
         assert!(unit_plan(&Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), &uf("-x.service", "enabled", ""), UnitAction::Mask).is_err());
         // stopping the SSH server now gets the 180 s revert timer, first
         let p = unit_plan(&Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), &uf("ssh.service", "enabled", "active"), UnitAction::DisableNow).unwrap();
-        assert!(matches!(&p.steps[0], Step::Guard { argv } if argv.iter().any(|a| a == "--on-active=180") && argv.ends_with(&["enable".to_string(), "--now".to_string(), "ssh.service".to_string()])));
+        assert!(matches!(&p.steps[0], Step::Guard { argv } if argv.iter().any(|a| a == "--on-active=195") && argv.ends_with(&["enable".to_string(), "--now".to_string(), "ssh.service".to_string()])));
         assert!(p.keep.as_ref().is_some_and(|k| k.secs == 180 && k.unit.ends_with(".timer")));
         assert!(p.notes[0].contains("remote logins"));
         // a socket whose service is running: the service stops too, before the socket
