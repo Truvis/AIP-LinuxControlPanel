@@ -24,7 +24,8 @@ use crate::engine::{Plan, Step};
 use crate::util::sanitize;
 
 /// What a change of owner takes from a program: its setuid and setgid bits (chown(2)) and its file
-/// capabilities (capabilities(7)), with the hash of the content they were given to.
+/// capabilities (capabilities(7)), with the hash of the content they were given to. A change of mode can
+/// take the bits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Privileges {
     /// The permission bits, with the special ones.
@@ -66,25 +67,42 @@ impl Privileges {
         (mode & 0o6000 != 0 || !caps.is_empty()).then(|| content(f).ok()).flatten().map(|sha256| Privileges { mode, caps, sha256 })
     }
 
-    /// Give them back to an open file, which has its owner back: only while it holds what it held. The
-    /// account it belonged to meanwhile could have put a program of its own there, and that one would run
-    /// as root. Set first and compared after: the kernel takes them away at a write, so nothing can change
-    /// between the comparison and the setting.
-    pub fn give_back(&self, f: &std::fs::File) -> Result<(), String> {
+    /// Give the bits and the capabilities back to a file opened for reading, which has its owner and the
+    /// rest of its mode back: only while it holds what it held, and nobody can change that. The account it
+    /// belonged to meanwhile could have put a program of its own there, or still have it open or mapped,
+    /// and that one would run as root.
+    ///
+    /// A lease (fcntl(2), F_SETLEASE) says whether somebody can: it is refused while the file is open for
+    /// writing or mapped to be written, and while it is held, opening it for that waits. That the kernel
+    /// takes setuid away at a write isn't enough, as it doesn't at one through a mapping. It is held until
+    /// the file is closed. SIGURG, which nobody handles, in place of the SIGIO that would end the panel.
+    pub fn give_back(&self, f: std::fs::File) -> Result<(), String> {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::PermissionsExt;
-        let mode = |m: u32| f.set_permissions(std::fs::Permissions::from_mode(m)).map_err(|e| e.to_string());
-        mode(self.mode)?;
-        // SAFETY: an open file, a NUL-terminated name, and as many bytes as the length passed.
-        let set = self.caps.is_empty() || unsafe { libc::fsetxattr(f.as_raw_fd(), CAPS.as_ptr(), self.caps.as_ptr().cast(), self.caps.len(), 0) } == 0;
-        let failed = std::io::Error::last_os_error();
-        if content(f).ok().as_ref() != Some(&self.sha256) {
-            mode(self.mode & 0o1777)?;
-            // SAFETY: an open file and a NUL-terminated name.
-            unsafe { libc::fremovexattr(f.as_raw_fd(), CAPS.as_ptr()) };
-            return Err("it isn't the program it was: its setuid and setgid bits and capabilities stay off".into());
+        // <asm-generic/fcntl.h>
+        const F_SETSIG: libc::c_int = 10;
+        const OFF: &str = "its setuid and setgid bits and capabilities stay off";
+        let fd = f.as_raw_fd();
+        // SAFETY: an open file and integers.
+        if unsafe { libc::fcntl(fd, F_SETSIG, libc::SIGURG) < 0 || libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) < 0 } {
+            let e = std::io::Error::last_os_error();
+            return Err(if e.raw_os_error() == Some(libc::EAGAIN) { format!("somebody has it open for writing: {OFF}") } else { format!("whether somebody has it open for writing can't be told ({e}): {OFF}") });
         }
-        if set { Ok(()) } else { Err(format!("its capabilities: {failed}")) }
+        if content(&f).ok().as_ref() != Some(&self.sha256) {
+            return Err(format!("it isn't the program it was: {OFF}"));
+        }
+        // (whoever wants to write has waited long enough, lease-break-time, while it was read)
+        // SAFETY: an open file.
+        if unsafe { libc::fcntl(fd, libc::F_GETLEASE) } != libc::F_RDLCK {
+            return Err(format!("somebody opened it for writing: {OFF}"));
+        }
+        let now = f.metadata().map_err(|e| e.to_string())?.mode();
+        f.set_permissions(std::fs::Permissions::from_mode(now & 0o1777 | self.mode & 0o6000)).map_err(|e| e.to_string())?;
+        // SAFETY: an open file, a NUL-terminated name, and as many bytes as the length passed.
+        if !self.caps.is_empty() && unsafe { libc::fsetxattr(fd, CAPS.as_ptr(), self.caps.as_ptr().cast(), self.caps.len(), 0) } != 0 {
+            return Err(format!("its capabilities: {}", std::io::Error::last_os_error()));
+        }
+        Ok(())
     }
 }
 

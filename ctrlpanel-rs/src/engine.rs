@@ -424,7 +424,7 @@ pub enum Undo {
         /// The group ID to put back.
         gid: u32,
     },
-    /// Give a program back the setuid and setgid bits and capabilities a change of owner took.
+    /// Give a program back the setuid and setgid bits and capabilities a change of owner or mode took.
     Privileges {
         /// The file's absolute path.
         path: String,
@@ -1084,8 +1084,15 @@ impl Engine {
             }
             Step::Chmod { path, mode } => {
                 let meta = self.root.stat(path).ok_or("file not found")?;
+                let had = self.root.open_to_change(path).ok().filter(|_| meta.mode & 0o6000 != 0).and_then(|f| Privileges::of(&f));
                 self.root.chmod(path, *mode).map_err(io)?;
-                undo.push(Undo::Mode { path: path.clone(), mode: meta.mode });
+                // a program's setuid bit goes back by itself, and only to the same program
+                let rest = if had.is_some() { meta.mode & 0o1777 } else { meta.mode };
+                if let Some(of) = had {
+                    // (chmod takes no capabilities)
+                    undo.push(Undo::Privileges { path: path.clone(), of: Privileges { caps: Vec::new(), ..of } });
+                }
+                undo.push(Undo::Mode { path: path.clone(), mode: rest });
             }
             Step::Chown { path, uid, gid } => {
                 let meta = self.root.stat(path).ok_or("file not found")?;
@@ -1278,8 +1285,13 @@ impl Engine {
                 let data = self.lines_back(u, dir)?;
                 self.root.write_atomic(path, &data, *mode, Some((*uid, *gid))).map_err(|e| format!("{path}: {e}"))
             }
+            // 0.6.2 and older recorded a program's setuid bit with its mode, and not what the program was
+            Undo::Mode { path, mode } if mode & 0o6000 != 0 && self.root.stat(path).is_some_and(|m| !m.is_dir) => {
+                self.root.chmod(path, mode & 0o1777).map_err(|e| format!("{path}: {e}"))?;
+                Err(format!("{path}: its setuid or setgid bit stays off, as the record doesn't say which program had it: if this is still the one, chmod {mode:o} {path}"))
+            }
             Undo::Mode { path, mode } => self.root.chmod(path, *mode).map_err(|e| format!("{path}: {e}")),
-            Undo::Privileges { path, of } => self.root.open_to_change(path).map_err(|e| e.to_string()).and_then(|f| of.give_back(&f)).map_err(|e| format!("{path}: {e}")),
+            Undo::Privileges { path, of } => self.root.open_to_change(path).map_err(|e| e.to_string()).and_then(|f| of.give_back(f)).map_err(|e| format!("{path}: {e}")),
             Undo::Owner { path, uid, gid } => self.root.chown(path, *uid, *gid).map_err(|e| format!("{path}: {e}")),
             Undo::Sysctl { key, value } => {
                 fs::write(self.root.p(&sysctl_path(key)), format!("{value}\n")).map_err(|e| format!("{key}: {e}"))
@@ -2473,6 +2485,97 @@ mod tests {
                 assert_eq!((m.mode() & 0o7777, caps()), (0o4755, cap));
             }
             let _ = fs::remove_dir_all(&root.0);
+        }
+    }
+
+    /// Whoever owned the program meanwhile can still have it open, or mapped, once it is root's again, and
+    /// the kernel takes setuid away at a write, but not at one through a mapping: the program would
+    /// change under a bit it had been compared for. So a file anybody has open for writing gets none
+    /// back, after a change of owner or one of its mode.
+    #[test]
+    fn a_program_open_for_writing_gets_no_setuid_back() {
+        use std::io::Write;
+        if !crate::util::is_root() {
+            return;
+        }
+        for (step, had) in [(Step::Chown { path: "/bin/tool".into(), uid: 4242, gid: 4242 }, 0o4755), (Step::Chmod { path: "/bin/tool".into(), mode: 0o755 }, 0o2755)] {
+            for held in ["mapped", "open", "no"] {
+                let root = temp_root("suid-held");
+                root.write_atomic("/bin/tool", b"the program", had, Some((0, 0))).unwrap();
+                let e = Engine::new(root.clone(), false);
+                let rec = e.apply(&Plan::new("t", "t").step(step.clone())).unwrap();
+                let f = fs::File::options().read(true).write(true).open(root.p("/bin/tool")).unwrap();
+                let mut map = std::ptr::null_mut();
+                if held == "mapped" {
+                    // SAFETY: a new shared mapping of a file 11 bytes long, checked below, written once and unmapped.
+                    map = unsafe { libc::mmap(std::ptr::null_mut(), 11, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, f.as_raw_fd(), 0) };
+                    assert_ne!(map, libc::MAP_FAILED);
+                }
+                let mut f = (held == "open").then_some(f);
+                let r = e.rollback(&rec.id);
+                if !map.is_null() {
+                    // SAFETY: the mapping made above, not used after this.
+                    unsafe { map.cast::<u8>().write(b'T'); libc::munmap(map, 11) };
+                }
+                if let Some(f) = &mut f {
+                    f.write_all(b"T").unwrap();
+                }
+                let mode = root.stat("/bin/tool").unwrap().mode;
+                if held == "no" {
+                    r.unwrap();
+                    assert_eq!(mode, had, "{step:?}");
+                } else {
+                    assert!(r.unwrap_err().contains("open for writing"), "{step:?} {held}");
+                    assert_eq!(mode, 0o755, "{step:?} {held}: changed since it was compared, so not setuid");
+                }
+                let _ = fs::remove_dir_all(&root.0);
+            }
+        }
+    }
+
+    /// The setuid bit goes back with its program's mode as it is now: somebody made it stricter since, and
+    /// rolling back the owner alone opened it to everyone again. A change of mode is rolled back only over
+    /// the same program too, and one an older version recorded, which doesn't say what the program
+    /// was, gives everything back but the bit.
+    #[test]
+    fn setuid_goes_back_with_nothing_else() {
+        if !crate::util::is_root() {
+            return;
+        }
+        let made = |tag: &str| {
+            let root = temp_root(tag);
+            root.write_atomic("/bin/tool", b"the program", 0o4755, Some((0, 0))).unwrap();
+            let mode = { let root = root.clone(); move || root.stat("/bin/tool").unwrap().mode };
+            (Engine::new(root.clone(), false), root, mode)
+        };
+        let (e, root, mode) = made("suid-mode");
+        let rec = e.apply(&Plan::new("owner", "t").step(Step::Chown { path: "/bin/tool".into(), uid: 4242, gid: 4242 })).unwrap();
+        root.chmod("/bin/tool", 0o700).unwrap();
+        e.rollback(&rec.id).unwrap();
+        assert_eq!(mode(), 0o4700, "the mode it has now stays");
+
+        let chmod = Plan::new("mode", "t").step(Step::Chmod { path: "/bin/tool".into(), mode: 0o700 });
+        for swapped in [false, true] {
+            let (e, root, mode) = made("suid-chmod");
+            let rec = e.apply(&chmod).unwrap();
+            if swapped {
+                fs::write(root.p("/bin/tool"), "another one").unwrap();
+            }
+            let r = e.rollback(&rec.id);
+            assert_eq!((r.is_ok(), mode()), if swapped { (false, 0o755) } else { (true, 0o4755) }, "{r:?}");
+            let _ = fs::remove_dir_all(&root.0);
+        }
+        // as 0.6.2 recorded it: the mode alone
+        let (e2, root2, mode) = made("suid-chmod-old");
+        let rec = e2.apply(&chmod).unwrap();
+        let file = e2.changes_dir().join(&rec.id).join("manifest.json");
+        let old = Record { undo: vec![Undo::Mode { path: "/bin/tool".into(), mode: 0o4755 }], ..rec };
+        fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+        let err = e2.rollback(&old.id).unwrap_err();
+        assert!(err.contains("chmod 4755 /bin/tool"), "{err}");
+        assert_eq!(mode(), 0o755);
+        for r in [root, root2] {
+            let _ = fs::remove_dir_all(&r.0);
         }
     }
 
