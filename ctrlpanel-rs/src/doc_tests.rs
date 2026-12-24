@@ -287,6 +287,26 @@ fn commands_take_the_options_their_row_lists() {
     assert!(wrong.is_empty(), "docs/OPTIONS.md and the program differ:\n  {}", wrong.join("\n  "));
 }
 
+/// tests/e2e/e2e-dryrun.sh, which checks that --dry-run changes nothing, runs every command whose
+/// row lists --dry-run, but the two that would reach the host of its container.
+#[test]
+fn the_dry_run_test_has_every_command() {
+    let script = include_str!("../tests/e2e/e2e-dryrun.sh");
+    let list: Vec<&str> = script.split("<<LIST\n").nth(1).and_then(|s| s.split("\nLIST\n").next()).unwrap().lines().collect();
+    let mut missing = Vec::new();
+    for (row, forms) in command_rows().iter().filter(|(r, _)| r.contains("--dry-run`")) {
+        // `mac fcontext add ...`, `set ...`: a form named by its last words is the first one's row
+        for f in forms.iter().filter(|f| f[0] == forms[0][0]) {
+            let words = f.iter().take_while(|w| *w != "x" && !w.starts_with('/')).map(String::as_str).collect::<Vec<_>>().join(" ");
+            let change = !["pv", "vg", "lv", "net monitor", "net alerts", "net alerts log"].contains(&words.as_str());
+            if change && words != "power reboot" && words != "power cancel" && words != "system timezone" && !list.iter().any(|l| has_word(l, &words)) {
+                missing.push(format!("{words}  ({})", row.split(" | ").next().unwrap_or("")));
+            }
+        }
+    }
+    assert!(list.len() > 200 && missing.is_empty(), "not run by e2e-dryrun.sh: {missing:#?}");
+}
+
 /// A command docs/OPTIONS.md says needs no root, or only to read more, doesn't ask for it: `pkg repos`
 /// and `mac summary`, which only list, were refused to anyone else.
 #[test]

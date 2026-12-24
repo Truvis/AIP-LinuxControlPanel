@@ -4769,6 +4769,9 @@ impl Config {
 
     /// Write the settings; the path written, or why not.
     fn save(&self) -> Result<String, String> {
+        if crate::util::dry_run() {
+            return Err("--dry-run".into());
+        }
         let d = config_dir().ok_or("no HOME")?;
         std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
         let p = d.join("config");

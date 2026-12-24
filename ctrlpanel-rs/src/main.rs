@@ -792,6 +792,9 @@ fn main() -> ExitCode {
         eprintln!("{opt} isn't an option of {what}; see `ctrlpanel --help`");
         return ExitCode::from(1);
     }
+    if o.dry {
+        util::set_dry_run();
+    }
     let d = distro::detect();
     // The first word left is the command, the rest are its arguments.
     let rest = pos.get(1..).unwrap_or(&[]);
@@ -1015,6 +1018,14 @@ fn ask(q: &str) -> bool {
     let _ = io::stdout().flush();
     let mut s = String::new();
     io::stdin().lock().read_line(&mut s).is_ok() && matches!(s.trim(), "y" | "Y" | "yes")
+}
+
+/// What a command without a plan would do, in a dry run: what sends traffic, waits, or writes a file
+/// of its own.
+fn dry(what: &str) -> ExitCode {
+    println!("would {what}");
+    println!("{}", paint("dry run: nothing was changed", "33"));
+    ExitCode::SUCCESS
 }
 
 /// Apply with confirmation; handle the firewall keep-or-revert prompt.
@@ -1729,6 +1740,9 @@ fn apps_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             if checks.is_empty() {
                 return fail(format!("{} has no configuration check command", a.title));
             }
+            if o.dry {
+                return dry(&format!("run {}", checks.iter().map(|c| c.join(" ")).collect::<Vec<_>>().join(", then ")));
+            }
             // Some checks need runtime state to exist first (sshd -t needs /run/sshd).
             sys::apps::prepare(&a);
             let mut ok = true;
@@ -2013,6 +2027,7 @@ fn logs_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
+        ["test"] if o.dry => return dry("log a test message (user.notice, tag ctrlpanel), which goes wherever the logs are sent"),
         ["test"] => {
             return match logfwd::send_test() {
                 Ok(m) => {
@@ -2977,6 +2992,8 @@ fn controls_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 }
                 return ExitCode::SUCCESS;
             }
+            // aide's own configuration can have it write its report to a log
+            ["check"] if o.dry && ctx.have("aide") => return dry("run aide --check, which reads every file it watches (minutes on a large system) and compares them with its database"),
             ["check"] => {
                 return match controls::aide_check(&ctx) {
                     Ok(r) => {
@@ -3050,6 +3067,10 @@ fn autostart_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             let home = std::env::var("HOME").unwrap_or_default();
             if home.is_empty() {
                 return fail("HOME isn't set".into());
+            }
+            if o.dry {
+                let file = format!("{}/{}", home.trim_end_matches('/'), autostart::OPT_OUT);
+                return dry(&if *w == "on" { format!("remove {file}: the panel opens again when you log in over SSH") } else { format!("write {file}: the panel no longer opens when you log in over SSH") });
             }
             return match autostart::me(&home, *w == "on") {
                 Ok(m) => {
@@ -4250,6 +4271,9 @@ fn capture_cmd(rest: &[String], o: &Opts) -> ExitCode {
     if read.is_none() && !util::is_root() {
         return fail("capturing packets needs root (CAP_NET_RAW); `ctrlpanel net capture read FILE` reads a capture file as anyone".into());
     }
+    if let (Some(f), true) = (&s.write, o.dry) {
+        return dry(&format!("capture on {} and write the packets to {}", s.iface.as_deref().unwrap_or("every interface"), util::sanitize(&f.display().to_string())));
+    }
     // SAFETY: setting a signal disposition to a handler that only stores to an atomic.
     unsafe { libc::signal(libc::SIGINT, capture_sigint as *const () as libc::sighandler_t) };
     let iface_names: std::collections::BTreeMap<i32, String> = ifs.iter().map(|(i, (n, _))| (*i, n.clone())).collect();
@@ -4466,6 +4490,9 @@ fn netdiag_cmd(verb: &str, rest: &[String], o: &Opts) -> ExitCode {
                 Ok(n) => n,
                 Err(e) => return fail(e),
             };
+            if o.dry {
+                return dry(&format!("test the speed against {}, out of {}: {}", server.label(), iface.unwrap_or_else(|| "the default route".into()), size.note()));
+            }
             if !o.json {
                 eprintln!("speed test against {}, out of {}: {}", server.label(), iface.clone().unwrap_or_else(|| "the default route".into()), size.note());
             }
@@ -4546,6 +4573,9 @@ fn netdiag_cmd(verb: &str, rest: &[String], o: &Opts) -> ExitCode {
                 (Ok(p), Ok(s), Ok(n)) => (p as u16, s, n),
                 (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return fail(e),
             };
+            if o.dry {
+                return dry(&if serve { format!("wait for one iperf3 test on port {port}") } else { format!("send as much as the link takes to iperf3 on {host}, port {port}, for {secs} s over {streams} connection(s)") });
+            }
             if serve && !o.json {
                 eprintln!("waiting for one iperf3 test on port {port} (ctrl-c stops): on the other machine run  iperf3 -c THIS-ADDRESS -p {port}");
             }
