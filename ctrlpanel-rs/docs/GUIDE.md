@@ -2,7 +2,7 @@
 
 What every page of the panel shows, why it matters, what to look for, and what you can do there. Press `?` on a page to read its part, with the page's keys; `ctrlpanel guide` prints it. The documents named under "More" are references: in the panel a click, or Tab and Enter, opens them.
 
-Every change is previewed first and can be rolled back from Security › Change history, unless its preview says that it can't.
+Every change to the system is previewed first and can be rolled back from Security › Change history, unless its preview says that it can't.
 
 ## Dashboard
 
@@ -78,7 +78,7 @@ What systemd runs on a schedule: when next, when last, and which unit it starts.
 
 **Look for.** A LAST that is much older than the schedule, or empty. A timer you don't know: scheduled work is also a common way to stay on a machine.
 
-**Do.** Enter shows the timer and its unit, `l` the log of what it ran, `s` starts it, `e` and `d` decide about the next boot. New jobs are made in Startup › Scheduled.
+**Do.** Enter shows the timer's state and its file, `l` the log of what it ran. `s` and `x` start and stop the timer, not its job, `e` and `d` decide about the next boot. New jobs are made in Startup › Scheduled.
 
 **More.** systemd.timer(5), systemd.time(7), T1053.006
 
@@ -90,7 +90,7 @@ Units that make systemd listen in a service's place and start it when somebody c
 
 **Look for.** On Ubuntu, `ssh.socket` listens for SSH, so changes to the port in `sshd_config` need it restarted. A socket you don't know that accepts connections from the network.
 
-**Do.** The same keys as for services. Enter shows the socket's address and the service behind it.
+**Do.** The same keys as for services. Enter shows the socket's state and its unit file, with the address (`ListenStream=`) and the service it starts.
 
 **More.** systemd.socket(5), sd_listen_fds(3), T1543.002
 
@@ -106,7 +106,7 @@ Every unit that starts at boot, how long it took, and whether it runs now.
 
 **Do.** `e` `d` start at boot or not; `E` `D` also start or stop it now; `m` `M` mask it, so that nothing can start it, and unmask it; `a` shows every unit.
 
-**Careful.** Disabling something others need can keep the machine from booting fully. The preview says what depends on it.
+**Careful.** What requires a unit is stopped together with it, and can't start while it is masked. The preview names the units that need this one, as far as systemd has them loaded. Disabling one that others need doesn't keep it from starting: they still start it.
 
 **More.** systemd-analyze(1), systemctl(1), T1543.002, T1037
 
@@ -118,7 +118,7 @@ What starts by itself outside systemd's units: desktop autostart entries, login 
 
 **Look for.** Entries that fetch something, decode something, or run a file from a home directory or `/tmp`. The WHO column says as whom they run.
 
-**Do.** Enter shows the file. `e` `d` or Space turn an entry on or off where that is possible without deleting it.
+**Do.** Enter shows the file. `e` `d` or Space turn an entry on or off where that is possible without deleting it. F2 edits its file.
 
 **More.** bash(1), systemd-xdg-autostart-generator(8), T1546.004, T1547.013, T1037.004
 
@@ -130,7 +130,7 @@ Everything that runs at set times: timers, crontabs of every user, `/etc/cron.*`
 
 **Look for.** Jobs of users who shouldn't have any, jobs that run every minute, and commands that download or decode something.
 
-**Do.** `n` makes a new job, as a timer or a cron entry, from plain fields. `e` `d` turn one off without losing it. `l` shows the log.
+**Do.** `n` makes a new job, as a timer or a cron entry, from plain fields. `e` and `d` turn one on and off without losing it. `l` shows a timer's log, F2 edits the job's file.
 
 **More.** crontab(5), systemd.timer(5), at(1), T1053.003, T1053.006
 
@@ -182,7 +182,7 @@ The files under `/var/log`: their size, when they were last written, by what, an
 
 **Look for.** Empty `wtmp`, `btmp` or `auth.log` files, gaps in the dates, and files that are written although nothing rotates them.
 
-**Do.** Enter shows the file's rotation, the rules that write to it, and its text.
+**Do.** Enter shows the file's rotation, which process has it open, and the rules that write to it. `e` edits the configuration that decides what goes in. The text of a log isn't shown here: Journal has the messages.
 
 **More.** hier(7), logrotate(8), T1070.002, T1685.006
 
@@ -194,19 +194,19 @@ Which messages go where: the syslog daemon's rules, one per row, with the file a
 
 **Look for.** Rules that discard (`stop`, `~`), above all for `auth` and `authpriv`, and destinations you don't know.
 
-**Do.** Enter shows the rule and its file. Overview opens the file in the editor; Forwarding adds a destination on another machine.
+**Do.** Enter shows the rule and where it is written, `e` edits that file, checked before it is saved. Forwarding adds a destination on another machine.
 
 **More.** rsyslog.conf(5), syslog-ng(8), T1685
 
 ### Sources
 
-The programs that write to the journal: how many entries since the boot, the worst level among them, and when the last one came.
+The programs that write to the journal: how many of the newest entries of this boot are theirs, the worst level among them, and when the last one came.
 
 **Why.** One program that writes a thousand lines an hour hides the ten that matter.
 
 **Look for.** Many entries at "err", and a program that used to write and is now silent.
 
-**Do.** Enter shows the program's latest entries. Journal filters them by time, unit and text.
+**Do.** Enter shows the program's unit, the levels it used and where its messages go. The entries themselves are in Journal, whose filters take a program, a time and a text.
 
 **More.** journalctl(1), systemd.journal-fields(7)
 
@@ -218,7 +218,7 @@ The journal itself, searchable: by boot, time, unit, level, program and text.
 
 **Look for.** Errors around the time of the trouble, `sudo`, `sshd` and `useradd` entries, and holes where a busy machine says nothing.
 
-**Do.** `f` sets the filters, `e` errors of this boot, `p` of the previous one, `K` the kernel's messages. Enter shows an entry with every field, among them the program's path and user as the kernel saw them: those can't be faked by the message.
+**Do.** `f` sets the filters, `e` errors of this boot, `p` of the previous one, `K` the kernel's messages, `a` everything of this boot. Enter shows an entry with every field, among them the program's path and user as the kernel saw them: those can't be faked by the message.
 
 **More.** journalctl(1), systemd.journal-fields(7), T1070.002
 
@@ -244,7 +244,7 @@ Sending this machine's logs to another one: through rsyslog, in the clear or ove
 
 **Look for.** Forwarding over UDP or without TLS: it can be read and lost on the way.
 
-**Do.** `a` sends to a collector, `u` uploads the journal, `t` sends a test message, `x` takes back what the panel set up.
+**Do.** `a` sends to a collector, `u` uploads the journal, `t` sends a test message, `x` takes back what the panel set up, `e` edits the file behind one.
 
 **More.** rsyslogd(8), systemd-journal-upload(8), SP 800-92, T1070.002, T1685.004
 
@@ -256,9 +256,9 @@ The network interfaces: state, addresses, who manages them, and how much went th
 
 **Why.** Which tool manages an interface decides where a change has to be made. The panel writes to the right one: NetworkManager, netplan, systemd-networkd or ifupdown.
 
-**Look for.** Promiscuous mode (the interface reads everybody's traffic), errors that grow, and interfaces nobody added.
+**Look for.** Interfaces nobody added, one that is down and shouldn't be, and addresses that aren't in its configuration. Errors and drops are in Live rates.
 
-**Do.** Enter changes the address, DNS, routes, MTU and IPv6; `u` `d` bring it up and down; `b` makes a bridge or a bond; `x` removes one.
+**Do.** Enter changes the address, DNS, routes, MTU and IPv6; `i` shows what the interface is set to and what its tool says about it; `e` edits the file behind it; `u` `d` bring it up and down; `b` makes a bridge or a bond; `x` removes its configuration.
 
 **Careful.** A change that cuts you off is undone by itself unless you confirm within 180 seconds that you can still connect.
 
@@ -272,7 +272,7 @@ The ports programs wait on, and from where each can be reached: this machine onl
 
 **Look for.** Databases, admin pages and caches open to everybody (3306, 5432, 6379, 9200, 2375), and ports whose program you don't know.
 
-**Do.** Enter shows the socket and its process. To close a port, bind the service to 127.0.0.1 or stop it; Firewall and Rules decide who may reach it.
+**Do.** Enter shows the row in full, with the process. To close a port, bind the service to 127.0.0.1 or stop it; Firewall and Rules decide who may reach it.
 
 **More.** ss(8), T1571, T1190, T1133
 
@@ -302,13 +302,13 @@ Where packets go and who answers names: the routing table, the resolvers, `/etc/
 
 ### Firewall
 
-The packet filter as it is now: which tool rules it, whether it is on, starts at boot, and what it does with traffic no rule names.
+The packet filter as it is now: which tool rules it, whether it is on, what drops incoming traffic, and whose rules are in it.
 
 **Why.** A firewall that is off or allows everything looks the same as a working one until somebody tries. The default for incoming traffic should be to refuse.
 
-**Look for.** "accept" as the default for incoming traffic, two tools that fight over the same filter, and a firewall that isn't started at boot.
+**Look for.** "accept" as the default for incoming traffic, and two tools that fight over the same filter. "Needs attention" says what is wrong with it.
 
-**Do.** `s` sets one up that keeps your own connection open, `r` goes to the rules, `e` edits the rule file.
+**Do.** Where there is none, `s` sets one up that keeps your own connection open. `r` goes to the rules. `e` edits the rule file where nftables or iptables is used without a tool in front of it.
 
 **Careful.** Changes are undone by themselves unless you confirm that you can still connect.
 
@@ -322,31 +322,31 @@ Every rule of the firewall, by interface or as one list, with the hits each has 
 
 **Look for.** Rules that allow anything from anywhere, rules without a single hit in months, and "Docker" rows for ports you thought were closed.
 
-**Do.** `n` adds a rule, `e` changes one, `x` removes one, `p` builds a rule set from what listens now or from a task such as "web server".
+**Do.** `i` goes through the interfaces, `m` lists the rules that the tool in charge manages. `n` adds a rule, `e` changes one, `x` removes one, `p` builds a rule set from what listens now or from a task such as "web server".
 
 **More.** ufw(8), nft(8), iptables(8), https://docs.docker.com/engine/network/packet-filtering-firewalls/, T1685
 
 ### Traffic
 
-Which programs send and receive now, and how much.
+Which programs send and receive over TCP now, and how much. UDP has no counters: only its sockets are counted.
 
 **Why.** It names what fills the line: a backup, an update, a stream, or data on its way out.
 
 **Look for.** Much more sent than received by a program that shouldn't send. That is what copying data off a machine looks like.
 
-**Do.** Enter shows the process and its connections. History and Usage show the same over days, Capture shows the packets.
+**Do.** `o` lists the connections of a program, Esc goes back; Enter opens the process. Usage shows each interface over days, Egress the destinations of each program, Capture the packets.
 
 **More.** ss(8), T1041, T1048, T1496.002
 
 ### Tools
 
-The usual questions, answered with the tools this machine has: ping, a path trace, a name lookup, a port check, a TLS certificate, a download.
+The usual questions, answered with the tools this machine has: ping, the route to a host, a name lookup, and whether a TCP port accepts connections.
 
 **Why.** Most network trouble is one of four things: no link, no route, no name, or a port that is closed. These tell which.
 
-**Do.** `f` or Enter runs a tool with the target you give it. Diagnose runs through all layers by itself.
+**Do.** `f` asks for the tool and the target, and runs it. Diagnose runs through all layers by itself, encryption included.
 
-**More.** ping(8), tracepath(8), dig(1), nc(1), curl(1)
+**More.** ping(8), tracepath(8), dig(1), nc(1)
 
 ### Processes
 
@@ -356,7 +356,7 @@ The processes that use the network, with what they listen on and whom they talk 
 
 **Look for.** Interpreters and shells with a connection of their own: `bash`, `python`, `perl`, `nc`. A shell whose input and output are a socket is a reverse shell.
 
-**Do.** Enter opens the process. `o` shows its connections, `x` ends it, `E` exports it all first.
+**Do.** Enter opens the process, with its sockets. `E` exports everything about it, `x` asks it to end: export first. Space, `[` and `]` fold the tree.
 
 **More.** ss(8), lsof(8), T1059.004, T1095
 
@@ -378,7 +378,7 @@ A run through the layers, bottom to top: link, address, gateway, names, the way 
 
 **Why.** Trouble higher up is usually caused further down. The first line that isn't green is the one to fix.
 
-**Do.** `r` runs the checks, `t` picks the name and host to test with, `i` the interface. Enter shows the evidence, `g` goes where it is fixed.
+**Do.** `r` runs the checks, and sends a few packets out for it, `t` picks the name and host to test with, `i` the interface. Enter shows the evidence, `g` goes where it is fixed.
 
 **More.** ping(8), resolvectl(1), ip-route(8), RFC 1122
 
@@ -390,7 +390,7 @@ Download, upload, delay, and the delay while the line is full, to a public serve
 
 **Look for.** Loaded delay far above the idle one (bufferbloat). A smarter queue on the router, or the BBR and fq settings in Tuning, help.
 
-**Do.** Enter or `r` asks for the server and the length first. `x` stops it, `p` hides your address for a screenshot.
+**Do.** `r` asks first for the server and how much to send. `x` stops it, `p` hides your address for a screenshot.
 
 **More.** https://fasterdata.es.net/, RFC 8290, tc-fq_codel(8)
 
@@ -408,11 +408,11 @@ The way to a host, hop by hop, with the loss and the delay at each.
 
 ### Compare
 
-The interfaces side by side: speed, delay and loss of each on the same target.
+The interfaces side by side: does each have a link, an address and a gateway that answers, and do names, IPv4, IPv6 and the web work over it.
 
 **Why.** With a cable and Wi-Fi, or two providers, it answers which one to use, and whether the second one works at all before it is needed.
 
-**Do.** `r` measures all of them, Enter picks an interface for the other pages.
+**Do.** `r` checks all of them, Enter picks an interface for the other pages: Speed test then measures that one.
 
 **More.** ip-route(8), iw(8), ethtool(8)
 
@@ -422,7 +422,7 @@ The speed between this machine and another one of yours, with iperf3 on both end
 
 **Why.** It takes the internet out of the question. A gigabit link that gives 94 Mb/s runs at a hundred: a bad cable or an old switch.
 
-**Do.** `r` asks whether this machine is the server or the client. The port is opened only while the test runs. `x` stops it.
+**Do.** `r` asks whether this machine is the client or the server. As the server it listens for one test and no longer; its firewall has to let the port in, which the panel doesn't change by itself. `x` stops it.
 
 **More.** iperf3(1), ethtool(8), https://fasterdata.es.net/
 
@@ -434,63 +434,65 @@ Each interface's traffic, second by second, with packets, errors and drops.
 
 **Look for.** Any error count that moves. Drops on receive under load: the ring buffer or the CPU is the limit.
 
-**Do.** Enter shows the interface's counters.
+**Do.** Watch it while the trouble happens; `y` copies the table. Usage keeps the figures.
 
 **More.** ethtool(8), ip-link(8), https://docs.kernel.org/networking/statistics.html
 
 ### TCP health
 
-What TCP itself reports: packets sent again, connections refused or reset, queues that overflowed.
+The connections as the kernel sees them, one per row: round-trip time and how much it varies, packets sent again, the window, the congestion control and the delivery rate.
 
-**Why.** It tells a lossy network from a slow program. A listen queue that overflows means that a service doesn't accept connections fast enough.
+**Why.** It tells a lossy network from a slow program: a slow connection that sends nothing again and has a steady round-trip time waits for one of the two ends.
 
-**Look for.** More than about one percent sent again, and any overflow that grows.
+**Look for.** RETRANS that grows, a round-trip time far above that of other peers in the same place, and a CWND that stays small on a fast line.
 
-**Do.** Enter explains a counter and what changes it; the settings themselves are in Tuning.
+**Do.** `r` reads again, Enter shows a row in full. The settings (BBR, buffers, queues) are in Tuning.
 
-**More.** nstat(8), tcp(7), https://docs.kernel.org/networking/snmp_counter.html
+**More.** ss(8), tcp(7), https://docs.kernel.org/networking/ip-sysctl.html
 
 ### History
 
-The network's quality over time, from samples the panel takes in the background when you switch that on.
+The runs of the tests under Diagnose, newest first: each Diagnose, Speed test, Path and LAN test, with its result.
 
-**Why.** "It was slow last night" can only be answered by something that measured last night.
+**Why.** "Is it slower than last week?" needs a figure from last week. Run the same test now and then, and before and after a change.
 
-**Do.** `m` switches monitoring on or off, `[` `]` change the period, Enter shows a moment, `P` offers the numbers to Prometheus.
+**Look for.** The same test over the same interface with a worse result, and since when.
 
-**More.** systemd.timer(5), RFC 2330
+**Do.** Enter shows a run. Nothing is measured by itself: to record the traffic all the time, switch monitoring on in Usage.
+
+**More.** RFC 2330, RFC 6349
 
 ### Usage
 
-How much each interface sent and received by hour, day and month.
+How much each interface sent and received over the last hour, 6 hours, day, 7 days or 30 days, with its average and its peak. Monitoring has to be on for it: a sample each minute, kept for 30 days.
 
-**Why.** For a line with a limit, and for the question what changed: a month with ten times the usual traffic out has a reason.
+**Why.** For a line with a limit, and for the question what changed: "it was slow last night" can only be answered by something that measured last night.
 
-**Look for.** Traffic at hours when nobody works, and sent data that outgrows received.
+**Look for.** Traffic at hours when nobody works, sent data that outgrows received, and errors, drops or time without a link.
 
-**Do.** `m` monitoring on or off, `[` `]` the period, `P` Prometheus.
+**Do.** `m` switches monitoring on and off, `[` `]` change the period, Enter shows an interface in detail, `P` offers the numbers to Prometheus.
 
-**More.** ip-link(8), T1048, T1030
+**More.** ip-link(8), systemd.timer(5), T1048, T1030
 
 ### Alerts
 
-Your own rules on what the monitor measures: delay, loss, a target that doesn't answer, a new destination, too much traffic.
+Your own rules on what the monitor (Usage) measures: too much traffic, errors and drops, a lost link, a gateway, a name server or an internet that doesn't answer, a program with a new destination.
 
 **Why.** Nobody looks at a graph all day. An alert goes to the journal and to a command you choose.
 
-**Do.** `a` adds a rule, `e` changes one, `x` removes one, `l` shows what has fired, `E` opens the file.
+**Do.** `a` adds a rule, `e` changes one, `x` removes one, `l` shows what has fired, `E` opens the file. They are checked at every sample, once a minute, while monitoring is on (`m`).
 
 **More.** journalctl(1), systemd.timer(5), SP 800-92
 
 ### Egress
 
-Every destination this machine has contacted since monitoring began, when first and last, by which program, and whether it is new.
+The programs that connected out since monitoring was switched on: to how many addresses and ports each, when first and when last.
 
 **Why.** Servers talk to the same few places for years. A new one is the cheapest warning there is of a program that shouldn't be there.
 
 **Look for.** New destinations from shells, interpreters and web servers, and addresses without a name.
 
-**Do.** Enter lists a program's destinations, `a` raises an alert on anything new, `G` adds countries and networks.
+**Do.** Enter lists a program's destinations with their first and last time, `a` makes an alert for when it contacts something new, `G` adds countries and networks, `m` switches monitoring on and off.
 
 **More.** ss(8), T1071, T1041, T1568
 
@@ -528,7 +530,7 @@ Disks, partitions, volumes, RAID and encryption as they stack on each other, wit
 
 **Why.** It answers "what is this disk?" before you do anything to it: a name such as `sdb` can change at every boot, the model and the serial number don't.
 
-**Do.** Enter shows everything about the device and what is on it. Changes are made in Disks, Volumes and swap, and RAID.
+**Do.** Enter shows the row in full. Changes are made in Disks, Volumes and swap, and RAID.
 
 **More.** lsblk(8), blkid(8), https://docs.kernel.org/admin-guide/devices.html
 
@@ -546,7 +548,7 @@ What takes the space, biggest first, one directory at a time.
 
 ### fstab
 
-What is mounted at boot, as written in `/etc/fstab`, and whether each line works.
+What is mounted at boot, as written in `/etc/fstab`, and whether each line is mounted now.
 
 **Why.** One wrong line can stop the boot at a console. A line with `nofail` can't.
 
@@ -564,7 +566,7 @@ LVM's physical volumes, groups and logical volumes, and the swap space.
 
 **Look for.** A group with no free space, a thin pool above 80 percent (full, it stops every volume in it), and swap that is always in use.
 
-**Do.** `P` `g` `l` make a physical volume, a group and a logical volume, `a` adds a disk to a group, `e` extends a volume and its file system, `n` adds a swap file, `x` removes one.
+**Do.** `P` `g` `l` make a physical volume, a group and a logical volume, `a` adds a disk to a group, `e` extends a volume and its file system, `n` adds a swap file. `x` removes a logical volume, an empty group or an unused physical volume; a swap file goes by rolling back the change that made it.
 
 **More.** lvm(8), lvextend(8), swapon(8), https://docs.kernel.org/admin-guide/mm/concepts.html
 
@@ -576,7 +578,7 @@ Partitions: tables, new ones, file systems, mounting.
 
 **Do.** `t` writes a partition table, `n` adds a partition, `f` makes a file system, `m` mounts it, now or at every boot, `u` unmounts, `d` deletes a partition.
 
-**Careful.** A new file system destroys what was there, and no rollback brings it back: the preview says so and asks for the device's name. Disks in use, and those with a file system or encryption directly on them, are refused.
+**Careful.** A new file system destroys what was there, and no rollback brings it back: the form asks for the device's name first, and the preview says so. Disks in use, and those with a file system or encryption directly on them, are refused.
 
 **More.** sfdisk(8), mkfs(8), mount(8), T1561.002
 
@@ -674,7 +676,7 @@ The accounts, their groups, shells and passwords: people by default, `a` for all
 
 **Do.** `n` adds an account, `p` sets a password, `e` its expiry, `g` its groups, `s` its shell, `L` `U` lock and unlock it, `x` deletes it, `F` clears failed logins that locked it.
 
-**Careful.** Locking a password doesn't stop SSH keys: use the expiry, or take the key away. The panel refuses changes that would leave nobody who can become root.
+**Careful.** Locking a password doesn't stop SSH keys: use the expiry, or take the key away. When an account is the last one here that can become root, and root itself can't log in either, the panel refuses to delete, lock or expire it, to take away its login shell or to take it out of its groups, and says why nobody else can. Where accounts come from a directory as well, it warns.
 
 **More.** passwd(5), shadow(5), usermod(8), T1136.001, T1078.003
 
@@ -686,7 +688,7 @@ The groups and their members, and what the dangerous ones give away.
 
 **Look for.** Members of those groups who don't need it. "WHY IT MATTERS" says what the group can do.
 
-**Do.** `n` makes a group, `x` deletes an empty one; who belongs to it is changed in Accounts.
+**Do.** `n` makes a group, `x` deletes one, except the system's and those that are somebody's main group. Who belongs to it is changed in Accounts.
 
 **More.** group(5), gpasswd(1), T1098.007, T1611
 
@@ -698,7 +700,7 @@ Who may run what as whom, from every sudoers file, one rule per row.
 
 **Look for.** `NOPASSWD: ALL`, commands with a wildcard, and commands in directories that others can write to.
 
-**Do.** `e` edits the file with a check by `visudo`, so that a typo can't lock everybody out of root.
+**Do.** `e` edits `/etc/sudoers` with a check by `visudo`, so that a typo can't lock everybody out of root. The files of `/etc/sudoers.d` are shown here and edited with `visudo -f`.
 
 **More.** sudoers(5), visudo(8), T1548.003
 
@@ -734,13 +736,13 @@ Who logged in, from where, when, and for how long.
 
 **Look for.** Addresses that are new, sessions that overlap, and "gone" or crash entries without a reboot. The records can be edited by root: compare them with the journal.
 
-**Do.** Enter shows the login. Investigate puts logins on one timeline with everything else.
+**Do.** Read it here, or copy it with `y`. Investigate puts logins on one timeline with everything else.
 
 **More.** last(1), wtmp(5), T1078, T1070.006
 
 ### Failed logins
 
-Failed attempts by source address, with the names they tried.
+Failed attempts over SSH in the last 24 hours, by source address, with the names they tried.
 
 **Why.** On the internet, thousands a day are normal and harmless when passwords are off. Attempts at names that really exist here aren't normal: somebody knows them.
 
@@ -782,9 +784,9 @@ What can be updated, with the security updates marked.
 
 **Why.** Most break-ins use holes that were fixed long before. An update that waits is the most common finding of every audit.
 
-**Look for.** Security updates, and "needs a reboot" after a kernel or a library: until then the old one still runs.
+**Look for.** Security updates first. After a kernel or a library the old one still runs until the machine or the service is restarted: the Dashboard says which.
 
-**Do.** `S` installs only security updates, `U` all, `D` also those that need other packages removed, `r` asks the mirrors again. A package is held back in Installed.
+**Do.** `S` installs all security updates, `U` all updates, `D` also those that need other packages removed, `r` asks the mirrors again. They act on every package, not on the selected one. A package is held back in Installed.
 
 **Careful.** Rolling back an upgrade means installing the old version, which its mirror may no longer have. The preview says which packages would be removed.
 
@@ -798,7 +800,7 @@ Every installed package and its version.
 
 **Look for.** Compilers, servers and desktop programs on a machine that needs none.
 
-**Do.** `x` removes one (the preview shows what goes with it), `h` holds its version, Enter shows its description, files and origin, and whether its files still are as they were installed.
+**Do.** `x` removes one (the preview shows what goes with it), `h` holds its version or lets it go again, `f` searches for others. Whether the files of all packages still are as they were installed is checked by the deep scan of Kernel › Rootkit scan, for one file by Investigate › Files.
 
 **More.** dpkg(1), rpm(8), apt-mark(8), T1072
 
@@ -854,7 +856,7 @@ Applications from Flatpak, and the remotes they come from.
 
 **Why.** Flatpak programs come with their own libraries and run in a sandbox. They are updated here, not with the system's packages.
 
-**Look for.** Programs with `filesystem=host`: their sandbox is open. Runtimes no program uses take gigabytes.
+**Look for.** Remotes you don't know, and runtimes no program uses, which take gigabytes. What a program may touch is said by `flatpak info --show-permissions`: with `filesystem=host` its sandbox is open.
 
 **Do.** `n` adds a remote, Enter shows what it offers, `i` installs, `u` updates all, `c` removes unused runtimes, `x` removes.
 
@@ -918,7 +920,7 @@ The kernel's audit log: its rules, the files they are in, and ready-made rule se
 
 **Do.** `n` adds a rule, `S` the STIG's set, `p` rules for every privileged program, `s` shows samples to pick from. `s`, `l`, `L`, `m` and `f` switch the lists.
 
-**Careful.** Rules on busy paths cost speed and disk. The panel shows how much was logged.
+**Careful.** Rules on busy paths cost speed and disk: look at the size of the audit log (Logs › Files) a day after adding some.
 
 **More.** auditctl(8), audit.rules(7), auditd.conf(5), T1685.004
 
@@ -930,7 +932,7 @@ AppArmor's profiles: which programs are confined, in which mode, and what was de
 
 **Look for.** Profiles in "complain" (they only log), network services without one, and denials that explain why something doesn't work.
 
-**Do.** `e` enforces, `c` only logs, `d` switches one off, `E` edits, `n` makes a new one. Enter on a denial says why and offers the rule.
+**Do.** The page opens with what was denied: Enter says why and what to do about it, `o` opens the file for your own rules of that profile, `c` lets it only log. `P` lists the profiles: there `e` enforces one, `c` only logs, `d` switches it off or on again, `E` edits it, `n` makes a new one.
 
 **More.** apparmor(7), apparmor.d(5), aa-logprof(8), https://docs.kernel.org/admin-guide/LSM/apparmor.html, T1685
 
@@ -942,7 +944,7 @@ SELinux: its mode, the booleans that open or close features, port and file label
 
 **Look for.** "permissive" as a leftover from a test, and denials: the fix is usually a boolean or a label, not a new policy.
 
-**Do.** `m` changes the mode, `B` lists the booleans, `P` labels a port. Enter on a denial shows why and the narrowest fix.
+**Do.** The page opens with what was denied: Enter shows why and the narrowest fix, `l` applies the label, `f` the boolean, where one helps. `B` lists the booleans: there Enter switches one and `m` changes the mode. `P` lists the labelled ports: there `n` labels one.
 
 **More.** selinux(8), semanage(8), booleans(8), audit2allow(1), T1685
 
@@ -966,7 +968,7 @@ A list of the checksums of the system's files, and what differs from it now.
 
 **Look for.** Changed files in `/usr/bin`, `/usr/sbin`, `/etc/pam.d` and `/lib` that no update explains.
 
-**Do.** `c` compares now, `u` takes today's state as the new list, `w` shows what is watched and when it last ran.
+**Do.** `c` compares now, `u` takes today's state as the new list, `w` shows what is watched, `l` the last comparison.
 
 **Careful.** The list on the machine itself can be changed by whoever changed the files. Keep a copy elsewhere.
 
@@ -976,15 +978,15 @@ A list of the checksums of the system's files, and what differs from it now.
 
 ### Overview
 
-The kernel: version, how long it has run, whether it is "tainted", which security modules are on, and how it handles the known processor flaws.
+The kernel: its version and command line, whether it is "tainted", which security modules are on, Secure Boot and lockdown, and how it handles the known processor flaws.
 
 **Why.** The kernel can't be updated without a restart. A long uptime means old holes, however new the packages are.
 
-**Look for.** "Vulnerable" among the processor flaws, a taint that says an unsigned or foreign module was loaded, and a newer kernel installed than the one that runs.
+**Look for.** "Vulnerable" among the processor flaws, a taint that says an unsigned or foreign module was loaded, and Secure Boot off on a machine that supports it. The Dashboard says when a newer kernel waits for a restart.
 
-**Do.** Tuning and Security › Checks change the settings; this page reports.
+**Do.** This page reports. Tuning and Security › Checks change the settings, Startup › Boot the command line, the firmware's own menu Secure Boot.
 
-**More.** https://docs.kernel.org/admin-guide/tainted-kernels.html, https://docs.kernel.org/admin-guide/hw-vuln/index.html, T1068
+**More.** https://docs.kernel.org/admin-guide/tainted-kernels.html, https://docs.kernel.org/admin-guide/hw-vuln/index.html, kernel_lockdown(7), T1068, T1542.003
 
 ### Modules
 
@@ -1044,33 +1046,33 @@ What each service, user session and container uses: memory, processes and CPU ti
 
 **Why.** A service is often many processes. This is the sum, and it is where limits apply.
 
-**Look for.** Memory that only grows, and "throttled": a CPU limit that is reached.
+**Look for.** Memory that only grows, and a group with far more tasks than its neighbours.
 
-**Do.** Enter shows a group and its limits. A service's own limits are set in Services.
+**Do.** Sort by a column with `<` and `>`. A service's limits are set in Services, and Enter there shows its state.
 
 **More.** cgroups(7), systemd.resource-control(5), systemd-cgtop(1), https://docs.kernel.org/admin-guide/cgroup-v2.html
 
 ### Boot
 
-How the machine booted: the kernel's command line, Secure Boot, the TPM, and the lockdown mode.
+How long the last start took: firmware, boot loader, kernel and services as systemd counts them, and the units that took longest.
 
-**Why.** What starts before the system can't be checked by it. Secure Boot and lockdown keep unsigned code out of that part.
+**Why.** A slow start has few causes, and they are at the top of this list: a network that is waited for, a disk that isn't there, a service that does much before it says that it is ready.
 
-**Look for.** Secure Boot off on a machine that supports it, and parameters that switch protections off.
+**Look for.** Units above ten seconds, and "wait-online" units: something waits for a network it may not need. Units start side by side, so their times don't add up.
 
-**Do.** This page reports; Startup › Boot changes the command line, the firmware's own menu changes Secure Boot.
+**Do.** This page reports. Startup › At boot decides what starts, Startup › Boot has the menu and the kernel's command line.
 
-**More.** kernel_lockdown(7), bootctl(1), https://docs.kernel.org/admin-guide/kernel-parameters.html, T1542.003
+**More.** systemd-analyze(1), systemd.special(7), bootup(7)
 
 ### Hardware
 
-The hardware the kernel found, the driver of each device, and devices without one.
+The machine and its firmware's version, processor and memory, the PCI devices with the driver of each, and the USB devices.
 
 **Why.** "Doesn't work" is often "has no driver" or "misses its firmware file".
 
-**Look for.** Devices without a driver, and firmware the kernel asked for and didn't get.
+**Look for.** PCI devices without a driver, and USB devices nobody plugged in. A firmware file that the kernel asked for and didn't get is in its messages: Logs › Journal, `K`.
 
-**Do.** Enter shows a device's identifiers and its modules.
+**Do.** This page reports; `y` copies it. Names in place of numbers need `lspci` and `lsusb` (pciutils and usbutils).
 
 **More.** lspci(8), lsusb(8), dmidecode(8), T1200
 
@@ -1144,7 +1146,7 @@ Containers of Docker and Podman and libvirt's virtual machines: state, image, po
 
 **Look for.** "privileged", mounts of `/` or `/var/run/docker.sock`, ports published to everybody, and images nobody updates.
 
-**Do.** `s` `x` `r` start, stop and restart, `l` shows the log, `p` the restart policy, `D` deletes a stopped one. Enter shows everything and what is risky about it.
+**Do.** Enter shows its settings, the ones above among them, `l` its log. `s` `x` `r` start, stop and restart, `p` sets the restart policy (Docker), `D` deletes a stopped one.
 
 **More.** podman(1), https://docs.docker.com/engine/security/, T1610, T1611, T1613
 
@@ -1170,7 +1172,7 @@ Every resource with its use, its saturation (work that waits) and its errors. Th
 
 **Look for.** Errors first, saturation second, use last.
 
-**Do.** Enter explains the numbers and where they come from.
+**Do.** Enter shows a row in full, `r` measures again. Health says what the numbers mean and where to look next.
 
 **More.** vmstat(8), iostat(1), mpstat(1), https://docs.kernel.org/accounting/psi.html
 
@@ -1182,7 +1184,7 @@ What the machine did earlier: CPU, memory, disks and network over the day, from 
 
 **Look for.** The busiest rows, and "Started": a restart in the middle of the day.
 
-**Do.** `i` installs sysstat and starts recording, `n` sets how often, `d` how many days are kept, `[` `]` go through the days.
+**Do.** `i` installs sysstat where it is missing, and `e` then starts the recording: on Debian and Ubuntu it is off after the installation. Once it records, `[` `]` go through the days, Enter shows a sample, `n` sets how often one is taken, `d` how many days are kept, and `e` stops it.
 
 **More.** sar(1), sadc(8), sysstat(5)
 
@@ -1280,7 +1282,7 @@ The panel's own settings: colours, symbols, animations, where it opens, whether 
 
 **Why.** For a terminal that shows boxes where symbols should be, for eyes that see colours differently, and for a slow line.
 
-**Do.** Enter changes a setting at once and saves it for your account. "Symbols: console" suits the Linux console, "ascii" everything else that draws boxes wrongly.
+**Do.** Enter changes a setting and saves it for the account the panel runs as. "Symbols: console" suits the Linux console, "ascii" everything else that draws boxes wrongly.
 
 **More.** terminfo(5), console_codes(4)
 
@@ -1290,7 +1292,7 @@ A written report of the whole machine or one part of it, as Markdown.
 
 **Why.** For documentation, for a ticket, for a second pair of eyes, and to compare with the report of last month.
 
-**Do.** Enter asks where to write it. Passwords and keys are left out; names, addresses and versions are in it, so mind who gets it.
+**Do.** Enter asks where to write it, or opens one that was written before. Passwords and keys are left out; names, addresses and versions are in it, so mind who gets it.
 
 **More.** SP 800-123, https://www.cisecurity.org/cis-benchmarks
 
@@ -1308,13 +1310,13 @@ The panel's version, license and makers, and where it keeps what it writes: the 
 
 ### Overview
 
-One application the panel found on this machine: its services, version, ports, and what stands out.
+One application the panel found on this machine: its version and services, the ports it listens on, how many of its files were changed, and what checks and reloads its configuration.
 
 **Why.** Everything about one program in one place, in place of a service here, a log there and a file somewhere else.
 
-**Look for.** The findings at the top: a configuration that wasn't reloaded, a port that is open to everybody, a service that failed.
+**Look for.** A service that isn't running, a port you didn't expect, and files that differ from what the package shipped.
 
-**Do.** The tabs show its activity, configuration, logs and processes. The keys below reload and check it.
+**Do.** The tabs show its activity, configuration, logs and processes. `c` checks its configuration, `r` reloads it, `e` edits its main file.
 
 **More.** systemctl(1), systemd.service(5)
 
@@ -1326,7 +1328,7 @@ What the application is doing now, from its own statistics: requests, connection
 
 **Look for.** "What it means" explains each number and says when it is a problem.
 
-**Do.** Some applications only tell when their status page is on; the page says how to switch that on, for this machine only.
+**Do.** `l` goes to the next list, Enter shows a row in full; the keys at the bottom act on it where the application allows that. Some applications only tell when their status page is on; the page says how to switch that on, for this machine only.
 
 **More.** https://nginx.org/en/docs/http/ngx_http_stub_status_module.html, https://www.postgresql.org/docs/current/monitoring-stats.html
 
@@ -1350,19 +1352,19 @@ The configuration as the application itself reads it, after all includes and def
 
 **Look for.** Values that aren't what the file says: another file overrides it, or the program wasn't reloaded.
 
-**Do.** Search with `/`. To change something, go to Config.
+**Do.** Read it here, or copy it with `y` to search in it. `e` edits the main file; Config has them all.
 
 **More.** sshd(8), postconf(1), https://nginx.org/en/docs/switches.html
 
 ### Logs
 
-The application's own log files and its entries in the journal.
+The newest entries that the application's services wrote to the journal.
 
-**Why.** Its own log says what the journal doesn't: requests, queries, refused logins.
+**Why.** It is where a service says why it didn't start, and what it complains about.
 
-**Look for.** Errors that repeat, and requests for pages that don't exist, one after another: a scan.
+**Look for.** Errors that repeat, and restarts nobody asked for. Many applications write requests, queries and refused logins into files of their own under `/var/log`, which aren't shown here: Logs › Files lists them.
 
-**Do.** Enter opens a log at its end. Logs › Journal filters by time and text.
+**Do.** Read it here, or copy it with `y`. Logs › Journal filters by time, unit and text.
 
 **More.** journalctl(1), logrotate(8), T1190
 

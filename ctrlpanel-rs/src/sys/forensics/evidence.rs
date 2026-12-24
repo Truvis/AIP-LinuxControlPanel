@@ -2096,7 +2096,7 @@ mod tests {
     #[test]
     fn an_archive_made_to_harm_is_refused() {
         let t = Tree::new("hostile");
-        for kind in [b'x', b'L'] {
+        for kind in *b"xL" {
             let mut b = header(b"pax", HEADER_MAX + 1, 0o600, (0, 0), 0, kind);
             b.resize(4 << 20, b'1');
             t.put("/x.tar", &b);

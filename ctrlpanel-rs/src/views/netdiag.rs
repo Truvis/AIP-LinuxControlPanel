@@ -790,7 +790,7 @@ impl Diag {
             COMPARE => vec![Chip::button("▶ Compare all (r)", KeyCode::Char('r'))],
             LAN if self.lan_loader.busy() => vec![pick, Chip::button("■ Stop (x)", KeyCode::Char('x'))],
             LAN => vec![pick, Chip::button("▶ LAN test… (r)", KeyCode::Char('r'))],
-            TCP => vec![Chip::button("↻ Refresh (r)", KeyCode::Char('r'))],
+            TCP => vec![Chip::button("↻ Read again (r)", KeyCode::Char('r'))],
             _ => vec![],
         }
     }

@@ -550,3 +550,95 @@ pub(super) fn guard(ctx: &Ctx) -> Result<(), String> {
         if root_grants(ctx).commented { " (a %group line in /etc/sudoers is commented out here)" } else { "" }
     ))
 }
+
+/// What a change to an account or a group takes away, for [`leaves_an_admin`].
+#[derive(Clone, Copy, Debug)]
+pub enum Takes<'a> {
+    /// The use of this account: it is deleted, it expires, or its shell lets nobody in.
+    Login(&'a str),
+    /// The password of this account: it is locked.
+    Password(&'a str),
+    /// These groups from this account.
+    Groups(&'a str, &'a [String]),
+    /// This group from everybody in it.
+    Group(&'a str),
+}
+
+/// Refuse a change after which nobody could become root any more: not root itself, with its password
+/// or with a key over SSH, and no account that logs in and may run any command with sudo or doas. A
+/// change that takes it from nobody is never refused. Ok(Some): nobody could as far as this machine's
+/// own files say, but accounts or rules that aren't looked at here may name somebody.
+pub fn leaves_an_admin(ctx: &Ctx, takes: Takes) -> Result<Option<String>, String> {
+    let rules = Rules::read(ctx);
+    let gid = |g: &str| ctx.file("/etc/group").unwrap_or_default().lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f[0] == g).and_then(|f| f.get(2)?.parse::<u32>().ok());
+    let without = |a: &mut Account, groups: &[String]| {
+        let own = crate::sys::users::parse_passwd(&ctx.file("/etc/passwd").unwrap_or_default()).into_iter().find(|p| p.0 == a.name).map(|p| p.2);
+        for g in groups {
+            let id = gid(g);
+            // its primary group stays, whatever the list in /etc/group says
+            if id.is_none() || id != own {
+                a.groups.remove(g);
+                if let Some(id) = id {
+                    a.gids.remove(&id);
+                }
+            }
+        }
+    };
+    // Err: why not; empty where nothing says that it might
+    let may = |a: &Account| match rules.root(a) {
+        _ if a.uid == 0 => Ok(()),
+        Root::Yes => Ok(()),
+        Root::NoPassword(why) => Err(why.to_string()),
+        Root::No => Err(String::new()),
+    };
+    let can = |a: &Account| {
+        may(a)?;
+        // a password works at the console, whatever sshd says
+        if a.has_password() {
+            return Ok(());
+        }
+        if a.uid == 0 && !ctx.sshd().as_ref().is_ok_and(|s| s.values.get("permitrootlogin").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "yes" | "prohibit-password" | "without-password"))) {
+            return Err("it has no password that works, and sshd doesn't let it in".into());
+        }
+        // (what it says of passwords is about this question, which leaves them out, not about sshd)
+        lets_in_with(ctx, a, false).map_err(|e| format!("it has no password that works, and over SSH {}", e.trim_end_matches(", and password logins are off")))
+    };
+    let (mut lost, mut left) = (false, Vec::new());
+    for mut a in logins(ctx) {
+        let before = may(&a).is_ok();
+        let touched = match takes {
+            Takes::Login(n) | Takes::Password(n) | Takes::Groups(n, _) => n == a.name,
+            Takes::Group(g) => a.groups.contains(g),
+        };
+        if touched {
+            match takes {
+                Takes::Login(_) => {
+                    lost |= before;
+                    continue;
+                }
+                Takes::Password(_) => a.hash.insert(0, '!'),
+                Takes::Groups(_, g) => without(&mut a, g),
+                Takes::Group(g) => without(&mut a, &[g.to_string()]),
+            }
+            lost |= before && can(&a).is_err();
+        }
+        left.push(a);
+    }
+    if !lost || left.iter().any(|a| can(a).is_ok()) {
+        return Ok(None);
+    }
+    let why: Vec<String> = left.iter().filter_map(|a| can(a).err().filter(|w| !w.is_empty()).map(|w| format!("{}: {w}", a.name))).take(4).collect();
+    let why = if why.is_empty() { String::new() } else { format!(" ({})", crate::util::sanitize(&why.join("; "))) };
+    // who else there may be: accounts from a directory, and rules that name people another way
+    let elsewhere = ctx.file("/etc/nsswitch.conf").unwrap_or_default().lines().find_map(|l| l.trim().strip_prefix("passwd:").map(str::to_string)).unwrap_or_default();
+    let elsewhere: Vec<&str> = elsewhere.split_whitespace().take_while(|w| !w.starts_with('#')).filter(|w| !w.starts_with('[') && !matches!(*w, "files" | "compat" | "systemd" | "altfiles" | "db" | "extrausers")).collect();
+    let unresolved = rules.sudo.iter().filter(|r| r.gives).flat_map(|r| &r.who).map(|w| w.trim_start_matches('!')).any(|w| w.starts_with('+') || w.starts_with("%:") || (w != "ALL" && is_alias(w)));
+    let maybe = match (elsewhere.is_empty(), unresolved) {
+        (true, false) => {
+            return Err(format!("refusing: nobody could become root here afterwards{why}. First give root a password (passwd root), or give another account a password and the right to use sudo"));
+        }
+        (false, _) => format!("accounts from {}", elsewhere.join(", ")),
+        (true, true) => "a sudo rule that names an alias or a netgroup".to_string(),
+    };
+    Ok(Some(format!("CHECK FIRST: as far as this machine's own files say, nobody could become root here afterwards{why}. Only {maybe} may still let somebody, which isn't looked at here: log in as that account and try sudo before you go on")))
+}

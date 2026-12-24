@@ -750,7 +750,7 @@ impl View for Packages {
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
             0 => {
-                let mut v = vec![("r", "refresh the package lists"), ("U", "upgrade"), ("S", "security only"), ("D", "full upgrade"), ("f", "find"), ("l", "install a file")];
+                let mut v = vec![("r", "refresh the package lists"), ("U", "upgrade all"), ("S", "all security updates"), ("D", "full upgrade of all"), ("f", "find"), ("l", "install a file")];
                 if self.dpkg {
                     v.push(("F", "finish an interrupted install"));
                 }

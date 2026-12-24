@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 use crate::distro::Family;
 use crate::engine::{Plan, Step};
 use crate::security::Ctx;
+use crate::security::admins::{Takes, leaves_an_admin};
 
 /// `&[&str]` to owned strings.
 fn owned(v: &[&str]) -> Vec<String> {
@@ -168,8 +169,10 @@ pub fn lock_plan(ctx: &Ctx, name: &str, lock: bool) -> Result<Plan, String> {
             _ => {}
         }
     }
+    let warning = if lock { leaves_an_admin(ctx, Takes::Password(name))? } else { None };
     let (a, b) = if lock { ("-L", "-U") } else { ("-U", "-L") };
     let mut plan = Plan::new(format!("{} the password of {name}", if lock { "Lock" } else { "Unlock" }), "users").step(Step::run_undo(&["usermod", a, "--", name], &["usermod", b, "--", name]));
+    plan.notes.extend(warning);
     if lock {
         plan.notes.push("locking blocks password logins only; SSH keys keep working (expire the account with chage -E0 to block those)".into());
     }
@@ -191,7 +194,9 @@ pub fn delete_user(ctx: &Ctx, name: &str) -> Result<Plan, String> {
     if std::env::var("SUDO_USER").is_ok_and(|u| u == name) {
         return Err(format!("{name} is running this ctrlpanel through sudo"));
     }
+    let warning = leaves_an_admin(ctx, Takes::Login(name))?;
     let mut plan = Plan::new(format!("Delete the user {name}"), "users");
+    plan.notes.extend(warning);
     snapshot(&mut plan, ctx, &ACCOUNT_FILES, name, false);
     plan.steps.push(Step::run(&["userdel", "--", name]));
     plan.notes.push(format!("the home directory {} and the files {name} owns elsewhere stay; a rollback brings the account back with the same UID ({uid})", f[5]));
@@ -211,6 +216,8 @@ pub fn set_groups(ctx: &Ctx, name: &str, groups: &str) -> Result<Plan, String> {
     if want == have {
         return Err("nothing changes".into());
     }
+    let gone: Vec<String> = have.difference(&want).cloned().collect();
+    let warning = leaves_an_admin(ctx, Takes::Groups(name, &gone))?;
     let mut plan = Plan::new(format!("Groups of {name}: {}", if want.is_empty() { "none".into() } else { want.iter().cloned().collect::<Vec<_>>().join(", ") }), "users");
     for g in want.difference(&have) {
         plan.steps.push(Step::run_undo(&["gpasswd", "--add", name, g], &["gpasswd", "--delete", name, g]));
@@ -221,6 +228,9 @@ pub fn set_groups(ctx: &Ctx, name: &str, groups: &str) -> Result<Plan, String> {
     let admin = admin_group(ctx);
     if have.contains(&admin) && !want.contains(&admin) && std::env::var("SUDO_USER").is_ok_and(|u| u == name) {
         plan.notes.insert(0, format!("you are taking yourself out of {admin}: your next sudo will be refused (this session keeps root)"));
+    }
+    if let Some(w) = warning {
+        plan.notes.insert(0, w);
     }
     if want.contains(&admin)
         && !have.contains(&admin)
@@ -243,7 +253,9 @@ pub fn set_shell(ctx: &Ctx, name: &str, shell: &str) -> Result<Plan, String> {
     if f[6] == shell {
         return Err("nothing changes".into());
     }
+    let warning = if shell.ends_with("nologin") || shell.ends_with("false") { leaves_an_admin(ctx, Takes::Login(name))? } else { None };
     let mut plan = Plan::new(format!("Shell of {name}: {shell}"), "users");
+    plan.notes.extend(warning);
     snapshot(&mut plan, ctx, &["/etc/passwd"], name, false);
     Ok(plan.step(Step::run(&["usermod", "--shell", shell, "--", name])))
 }
@@ -270,7 +282,9 @@ pub fn delete_group(ctx: &Ctx, name: &str) -> Result<Plan, String> {
     if let Some(u) = ctx.file("/etc/passwd").unwrap_or_default().lines().find(|l| l.split(':').nth(3) == Some(gid)) {
         return Err(format!("{name} is the primary group of {}", u.split(':').next().unwrap_or("")));
     }
+    let warning = leaves_an_admin(ctx, Takes::Group(name))?;
     let mut plan = Plan::new(format!("Delete the group {name}"), "users");
+    plan.notes.extend(warning);
     snapshot(&mut plan, ctx, &["/etc/group", "/etc/gshadow"], name, true);
     plan.steps.push(Step::run(&["groupdel", "--", name]));
     Ok(plan)
@@ -1353,6 +1367,80 @@ mod tests {
         }
     }
 
+    /// The last account that can become root isn't deleted, locked, given a shell that lets nobody in,
+    /// expired or taken out of its group, and the refusal says why nobody else can. The guide promised
+    /// this, and nothing looked.
+    #[test]
+    fn somebody_can_always_become_root() {
+        use crate::sys::aging::{self, Aging};
+        let ssh = "port 22\npermitrootlogin prohibit-password\npubkeyauthentication yes\npasswordauthentication no\nusepam yes\nstrictmodes no\nauthorizedkeysfile .ssh/authorized_keys\n";
+        let key = format!("ssh-ed25519 {} root@admin\n", crate::sys::sshkeys::b64_encode(&[&[0, 0, 0, 11], &b"ssh-ed25519"[..], &[0, 0, 0, 32], &[7; 32]].concat()));
+        // each change with its plan or refusal, and the plan of an expiry in the future
+        type Tried = (Vec<(&'static str, Result<Plan, String>)>, Plan);
+        // (files on top of the usual ones, an account file's text changed)
+        let tried = |shadow: &str, group: &str, more: &[(&str, &str)]| -> Tried {
+            let mut files = vec![("/etc/passwd", PASSWD), ("/etc/group", group), ("/etc/shadow", shadow), ("/etc/shells", "/bin/sh\n/bin/bash\n/usr/sbin/nologin\n"), ("/etc/login.defs", "UID_MIN 1000\n"), ("/etc/ssh/sshd_config", "UsePAM yes\n"), ("/usr/bin/sudo", ""), ("/etc/sudoers", "root ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\n%admins ALL=(ALL) ALL\n"), ("/bin/bash", ""), ("/bin/sh", "")];
+            files.extend_from_slice(more);
+            let root = tree("admins", &files);
+            for sh in ["/bin/bash", "/bin/sh"] {
+                std::fs::set_permissions(root.p(sh), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            }
+            let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, ssh)]);
+            let age = Aging { last: Some(20_000), max: Some(99_999), ..Default::default() };
+            let left = groups_of(&ctx, "alice").into_iter().filter(|g| g == "adm").collect::<Vec<_>>().join(",");
+            let plans = vec![
+                ("delete", delete_user(&ctx, "alice")),
+                ("lock", lock_plan(&ctx, "alice", true)),
+                ("groups", set_groups(&ctx, "alice", &left)),
+                ("shell", set_shell(&ctx, "alice", "/usr/sbin/nologin")),
+                ("expire", aging::plan(&ctx, "alice", &age, &Aging { expire: Some(20_100), ..age.clone() }, false, 20_200, "root")),
+                ("run out", aging::plan(&ctx, "alice", &age, &Aging { max: Some(90), inactive: Some(5), ..age.clone() }, false, 20_200, "root")),
+            ];
+            let later = aging::plan(&ctx, "alice", &age, &Aging { expire: Some(20_300), ..age.clone() }, false, 20_200, "root").unwrap();
+            let harmless = [set_groups(&ctx, "alice", "sudo,adm,team,admins"), set_shell(&ctx, "alice", "/bin/sh"), delete_user(&ctx, "bob"), lock_plan(&ctx, "bob", true)];
+            for p in harmless.into_iter().flatten() {
+                assert!(!p.notes.iter().any(|n| n.contains("become root")), "{:?}", p.notes);
+            }
+            let _ = std::fs::remove_dir_all(&root.0);
+            (plans, later)
+        };
+        let refused = |what: &str, r: &Tried, why: &str| {
+            for (how, p) in &r.0 {
+                let e = p.as_ref().err().unwrap_or_else(|| panic!("{what}: {how} is offered"));
+                assert!(e.contains("nobody could become root here afterwards") && e.contains(why), "{what}, {how}: {e}");
+            }
+            assert!(r.1.notes[0].contains("nobody else can become root here: from 2025-07-31"), "{what}: {:?}", r.1.notes);
+        };
+        let offered = |what: &str, r: &Tried| {
+            for (how, p) in &r.0 {
+                let p = p.as_ref().unwrap_or_else(|e| panic!("{what}, {how}: {e}"));
+                assert!(!p.notes.iter().any(|n| n.contains("become root")), "{what}, {how}: {:?}", p.notes);
+            }
+        };
+        let (locked, open) = ("root:*:20000::::::\nalice:$6$a$b:20000::::::\nbob:$6$c$d:20000::::::\n", "root:$6$r$s:20000::::::\nalice:$6$a$b:20000::::::\nbob:$6$c$d:20000::::::\n");
+        refused("alice alone", &tried(locked, GROUP, &[]), "root: it has no password that works");
+        offered("root has a password", &tried(open, GROUP, &[]));
+        offered("root has a key", &tried(locked, GROUP, &[("/root/.ssh/authorized_keys", key.as_str())]));
+        let two = GROUP.replace("sudo:x:27:alice", "sudo:x:27:alice,bob");
+        offered("bob is one as well", &tried(locked, &two, &[]));
+        refused("bob has no password", &tried("root:*:20000::::::\nalice:$6$a$b:20000::::::\nbob:!:20000::::::\n", &two, &[]), "bob: sudo asks for a password, and it has none that works");
+        // no sudo here: nobody loses anything
+        let r = tried(locked, GROUP, &[("/etc/sudoers", "# nothing\n")]);
+        offered("sudo gives nobody anything", &r);
+        // accounts from a directory may: said, not refused
+        let r = tried(locked, GROUP, &[("/etc/nsswitch.conf", "passwd:         files systemd sss\n")]);
+        for (how, p) in &r.0 {
+            assert!(p.as_ref().unwrap().notes.iter().any(|n| n.starts_with("CHECK FIRST") && n.contains("accounts from sss")), "{how}");
+        }
+        // a group of one's own that sudoers names: deleting it takes the same from everybody in it
+        let own = GROUP.replace("sudo:x:27:alice", "sudo:x:27:\nadmins:x:1600:alice");
+        refused("a group of their own", &tried(locked, &own, &[]), "root: it has no password");
+        let root = tree("admins-group", &[("/etc/passwd", PASSWD), ("/etc/group", &own), ("/etc/shadow", locked), ("/etc/login.defs", "UID_MIN 1000\n"), ("/usr/bin/sudo", ""), ("/etc/sudoers", "%admins ALL=(ALL) ALL\n")]);
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+        assert!(delete_group(&ctx, "admins").unwrap_err().contains("nobody could become root") && delete_group(&ctx, "team").is_ok());
+        let _ = std::fs::remove_dir_all(&root.0);
+    }
+
     /// Name rules, the admin group, useradd's exact command and undo, refusals, gpasswd's
     /// differences, shells and groups.
     #[test]
@@ -1593,7 +1681,7 @@ mod tests {
     fn what_was_changed_in_the_account_since_stays() {
         let aging = |root: &Root| {
             let cur = crate::sys::aging::parse(&root.read_string("/etc/shadow").unwrap(), "bob").unwrap();
-            crate::sys::aging::plan("bob", &cur, &crate::sys::aging::Aging { max: Some(30), ..cur.clone() }, false, 20900, "root").unwrap()
+            crate::sys::aging::plan(&Ctx::fake(root.clone(), Family::Debian, &[]), "bob", &cur, &crate::sys::aging::Aging { max: Some(30), ..cur.clone() }, false, 20900, "root").unwrap()
         };
         let sh = |r: &Root| Ctx::fake(r.clone(), Family::Debian, &[]);
         type Case<'a> = (&'a str, &'a dyn Fn(&Root) -> Plan, &'a str, [&'a str; 3], &'a [&'a str]);

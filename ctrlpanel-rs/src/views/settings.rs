@@ -202,6 +202,7 @@ impl View for Settings {
                 let lines = crate::app::about_page(area.width.saturating_sub(2) as usize, area.height.saturating_sub(2) as usize);
                 let max = (lines.len() as u16).saturating_sub(area.height.saturating_sub(2));
                 self.scroll = self.scroll.min(max);
+                lines.iter().for_each(|l| crate::refs::drawn(&l.to_string()));
                 f.render_widget(Paragraph::new(lines).block(block("About", true)).wrap(Wrap { trim: false }).scroll((self.scroll, 0)), area);
             }
         }
@@ -259,7 +260,7 @@ impl View for Settings {
     /// The keys.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.tab {
-            0 => vec![("Enter", "change it"), ("T", "next theme"), ("W", "wide columns")],
+            0 => vec![("Enter", "change or open it"), ("T", "next theme"), ("W", "wide columns")],
             REPORT => vec![("Enter", "write, or open")],
             _ => vec![("↑↓", "scroll")],
         }

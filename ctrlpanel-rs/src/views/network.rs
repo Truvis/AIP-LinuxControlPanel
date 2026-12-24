@@ -718,7 +718,7 @@ impl View for Network {
                     None => self.table.render(
                         f,
                         body,
-                        &format!("Traffic by process: TCP byte counters, live (Enter: its connections){wait}"),
+                        &format!("Traffic by process: TCP byte counters, live (Enter: the process · o: its connections){wait}"),
                         &["PROCESS", "PID", "↓ IN/S", "↑ OUT/S", "IN", "OUT", "TCP", "UDP", "TALKS TO MOST"],
                         &[Constraint::Length(18), Constraint::Length(8), Constraint::Length(11), Constraint::Length(11), Constraint::Length(10), Constraint::Length(10), Constraint::Length(4), Constraint::Length(4), Constraint::Min(16)],
                         true,
@@ -1084,6 +1084,7 @@ impl View for Network {
             }
             return Ok(Act::Background {
                 title: if remove { "Removing the panel's GeoIP databases".into() } else { "Downloading DB-IP Lite from download.db-ip.com".into() },
+                note: if remove { format!("deleting them from {}", crate::sys::geo::GEO_DIR) } else { format!("into {}; until both are here, what is there stays, and Esc leaves it so", crate::sys::geo::GEO_DIR) },
                 job: Box::new(move || if remove { crate::sys::geo::remove() } else { crate::sys::geo::update() }),
             });
         }
@@ -1340,7 +1341,7 @@ impl View for Network {
             return self.diag.hints();
         }
         match self.sub {
-            0 => vec![("Enter", "settings"), ("i", "info"), ("e", "edit file"), ("x", "remove"), ("u/d", "up/down"), ("b", "new bridge or bond")],
+            0 => vec![("Enter", "settings"), ("i", "info"), ("e", "edit file"), ("x", "remove its configuration"), ("u/d", "up/down"), ("b", "new bridge or bond")],
             2 => vec![("w", "WHOIS of the remote end"), ("G", "GeoIP databases")],
             3 => vec![("e", "edit DNS settings"), ("h", "edit /etc/hosts"), ("r", "edit the routes' interface file")],
             4 => {

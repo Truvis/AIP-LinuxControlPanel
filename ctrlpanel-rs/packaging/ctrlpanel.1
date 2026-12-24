@@ -227,10 +227,10 @@ also starts it now.
 .BI "startup disable" " UNIT" "\fR [" \-\-now "\fR]"
 Stop starting a unit at boot;
 .B \-\-now
-also stops it now.
+also stops it now. The preview names the units that need it.
 .TP
 .BR "startup mask" | unmask " \fIUNIT\fP"
-Block a unit from starting at all, or lift the block.
+Block a unit from starting at all, or lift the block. The preview names the units that need it.
 .TP
 .BR "startup on" | off " \fIID\fP"
 Turn an item from
@@ -676,10 +676,11 @@ It has no password until one is set with
 .TP
 \fBuser del\fP \fINAME\fP
 Delete an account; its home directory and files stay.
-Root, system accounts and the user running sudo are refused.
+Root, system accounts and the user running sudo are refused, and so is the last account that can
+become root where root itself can't log in.
 .TP
 \fBuser groups\fP \fINAME\fP \fIG\fP,...|\fBnone\fP
-Set its supplementary groups.
+Set its supplementary groups; refused when nobody could become root afterwards.
 .TP
 \fBuser shell\fP \fINAME PATH\fP
 Set its login shell (one of
@@ -716,7 +717,8 @@ Mount or unmount an entry, or turn swap on or off.
 .BR "user lock" | unlock " \fINAME\fP"
 Lock or unlock an account's password
 .RB ( "usermod \-L" / \-U );
-root is locked from the Security section, which first checks another admin can log in.
+root is locked from the Security section, which first checks another admin can log in, and the last
+account that can become root isn't locked at all.
 .TP
 .BI "user reset " NAME
 Reset its failed logins
@@ -1245,7 +1247,8 @@ Lift a fail2ban ban; a rollback bans the address again.
 .TP
 .BR "service start" | stop | restart " \fIUNIT\fP"
 Start, stop or restart a unit now; starting is undone by stopping and the reverse. Stopping
-the SSH server or a core service carries a warning in the preview.
+the SSH server or a core service carries a warning in the preview, which also names the units that
+need the one stopped or restarted.
 .TP
 \fBservice limits\fP \fIUNIT\fP [\fBmemory\fP \fISIZE\fP] [\fBcpu\fP \fIPERCENT\fP] [\fBtasks\fP \fIN\fP] [\fBnice\fP \fIN\fP] [\fBnofile\fP \fIN\fP]
 Resource limits of a service as ctrlpanel's drop-in

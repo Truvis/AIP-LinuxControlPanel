@@ -1479,6 +1479,11 @@ fn save_or_say(dir: &str, section: &str, ext: &str, text: &str, dry: bool) -> Re
     }
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    // given up on while the text was made: nothing is written at all
+    if crate::progress::cancelled() {
+        return Err("cancelled".into());
+    }
+    crate::progress::writing();
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| format!("{dir}: {e}"))?;
     let host: String = crate::util::read("/proc/sys/kernel/hostname").trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
     let stamp = crate::util::fmt_local(crate::util::now_epoch() as i64).replace([' ', ':'], "").replace('-', "");
@@ -1493,7 +1498,12 @@ fn save_or_say(dir: &str, section: &str, ext: &str, text: &str, dry: bool) -> Re
             Err(e) => return Err(format!("{path}: {e}")),
         }
     };
-    f.write_all(text.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
+    if let Err(e) = f.write_all(text.as_bytes()) {
+        // half a report looks like a whole one
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("{path}: {e}"));
+    }
+    crate::progress::wrote(path.as_str());
     Ok(path)
 }
 

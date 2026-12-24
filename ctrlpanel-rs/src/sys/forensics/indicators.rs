@@ -828,7 +828,15 @@ impl Place {
 
     /// Take `n` bytes from its share, if it has them.
     fn spend(&self, n: u64) -> bool {
-        let had = self.bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| b.checked_sub(n)).is_ok();
+        // the method for this was renamed after Rust 1.88, and its old name is deprecated since
+        let mut left = self.bytes.load(Ordering::Relaxed);
+        let had = loop {
+            let Some(rest) = left.checked_sub(n) else { break false };
+            match self.bytes.compare_exchange_weak(left, rest, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break true,
+                Err(now) => left = now,
+            }
+        };
         if !had {
             self.over.fetch_add(1, Ordering::Relaxed);
         }

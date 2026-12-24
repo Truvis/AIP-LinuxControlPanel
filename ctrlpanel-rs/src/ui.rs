@@ -1029,6 +1029,8 @@ impl TableView {
                 let marked = self.marked.contains(&r.key);
                 Row::new(cols.iter().map(|&(c, _)| {
                     let text = r.cells.get(c).map_or("", String::as_str);
+                    // cut where its column ends
+                    crate::refs::drawn(text);
                     // a marked row: a check mark before its first cell
                     let cell = if marked && c == 0 { Cell::from(format!("✓ {text}")) } else { Cell::from(text) };
                     match r.colors.get(c).copied().flatten() {
@@ -1259,6 +1261,39 @@ fn hang(l: &Line, w: usize) -> usize {
     if n * 3 > w { 0 } else { n }
 }
 
+/// Where a line of `cells` (each with its width last) is broken into rows of at most `full` columns: from
+/// and to which cell each row goes. The rows after the first have `hang` columns less.
+fn breaks<T>(cells: &[(char, T, usize)], full: usize, hang: usize) -> Vec<(usize, usize)> {
+    let (mut w, mut from, mut out) = (full, 0, Vec::new());
+    // the columns not in a row yet, counted down: added up anew for every row, one line of a megabyte
+    // took minutes
+    let mut left: usize = cells.iter().map(|c| c.2).sum();
+    while left > w {
+        let mut used = 0;
+        let fits = cells[from..].iter().take_while(|c| { used += c.2; used <= w }).count().max(1);
+        // the last space with a word before it, or the space right after the row
+        let word = cells[from..].iter().position(|c| c.0 != ' ').unwrap_or(0);
+        let cut = (word + 1..=fits).rev().find(|&i| cells.get(from + i).is_some_and(|c| c.0 == ' ')).unwrap_or(fits);
+        out.push((from, from + cut));
+        w = full - hang;
+        let start = from;
+        from += cut;
+        while cells.get(from).is_some_and(|c| c.0 == ' ') {
+            from += 1;
+        }
+        left -= cells[start..from].iter().map(|c| c.2).sum::<usize>();
+    }
+    if from < cells.len() || out.is_empty() {
+        out.push((from, cells.len()));
+    }
+    out
+}
+
+/// A line's characters, each with its style and its width in columns.
+fn cells_of(l: &Line) -> Vec<(char, Style, usize)> {
+    l.spans.iter().flat_map(|s| s.content.chars().map(|c| (c, s.style, Span::raw(c.to_string()).width()))).collect()
+}
+
 /// `l` broken into rows of at most `w` columns, at spaces (a longer word where the row ends),
 /// each part keeping its style; the rows after the first are indented as [`hang`] says. The boxes wrap their text with this and not while it is drawn, so
 /// they know how many rows it takes: how tall to be, and where its end is.
@@ -1273,36 +1308,47 @@ pub fn wrap_line(l: &Line, w: usize) -> Vec<Line<'static>> {
         }
         Line { style: l.style, alignment: l.alignment, spans }
     };
-    let cells: Vec<(char, Style, usize)> = l.spans.iter().flat_map(|s| s.content.chars().map(|c| (c, s.style, Span::raw(c.to_string()).width()))).collect();
+    let cells = cells_of(l);
     let full = w.max(1);
     let hang = hang(l, full);
-    let mut w = full;
-    let mut out: Vec<Line<'static>> = Vec::new();
-    let row = |cells: &[(char, Style, usize)], n: usize| {
-        let mut l = row(cells);
-        if n > 0 && hang > 0 {
-            l.spans.insert(0, Span::raw(" ".repeat(hang)));
+    breaks(&cells, full, hang)
+        .into_iter()
+        .enumerate()
+        .map(|(n, (from, to))| {
+            let mut l = row(&cells[from..to]);
+            if n > 0 && hang > 0 {
+                l.spans.insert(0, Span::raw(" ".repeat(hang)));
+            }
+            l
+        })
+        .collect()
+}
+
+/// Say where the documentation addresses in `lines` are on screen ([`crate::refs::drawn_at`]): the lines
+/// are drawn in `area`, broken as [`wrap_line`] breaks them, from their row `skip` on. An address broken
+/// over two rows so leads to the same page from both.
+pub fn note_addresses<'a>(lines: impl IntoIterator<Item = &'a Line<'a>>, area: Rect, skip: usize) {
+    let (w, end) = (area.width.max(1) as usize, skip + area.height as usize);
+    let mut top = 0;
+    for l in lines {
+        if top >= end {
+            break;
         }
-        l
-    };
-    let mut from = 0;
-    while cells[from..].iter().map(|c| c.2).sum::<usize>() > w {
-        let mut used = 0;
-        let fits = cells[from..].iter().take_while(|c| { used += c.2; used <= w }).count().max(1);
-        // the last space with a word before it, or the space right after the row
-        let word = cells[from..].iter().position(|c| c.0 != ' ').unwrap_or(0);
-        let cut = (word + 1..=fits).rev().find(|&i| cells.get(from + i).is_some_and(|c| c.0 == ' ')).unwrap_or(fits);
-        out.push(row(&cells[from..from + cut], out.len()));
-        w = full - hang;
-        from += cut;
-        while cells.get(from).is_some_and(|c| c.0 == ' ') {
-            from += 1;
+        let text: String = if l.spans.iter().any(|s| s.content.contains("https:")) { l.spans.iter().map(|s| s.content.as_ref()).collect() } else { String::new() };
+        let cells = cells_of(l);
+        let hang = hang(l, w);
+        let rows = breaks(&cells, w, hang);
+        for (at, url) in crate::refs::in_line(&text) {
+            for (n, &(from, to)) in rows.iter().enumerate() {
+                let (a, b) = (at.max(from), (at + url.len()).min(to));
+                if a < b && (skip..end).contains(&(top + n)) {
+                    let x = if n > 0 { hang } else { 0 } + cells[from..a].iter().map(|c| c.2).sum::<usize>();
+                    crate::refs::drawn_at(area.x + x as u16, area.y + (top + n - skip) as u16, cells[a..b].iter().map(|c| c.0).collect(), url);
+                }
+            }
         }
+        top += rows.len();
     }
-    if from < cells.len() || out.is_empty() {
-        out.push(row(&cells[from..], out.len()));
-    }
-    out
 }
 
 /// The scrollbar of a text (a pane's, a box's) in `track`, clickable and draggable: position
@@ -1375,6 +1421,7 @@ impl TextPane {
         let long = area.width > 2 && self.lines.iter().flat_map(|l| wrap_line(l, area.width as usize)).nth(area.height as usize).is_some();
         let text_area = if long { Rect { width: area.width - 1, ..area } } else { area };
         f.render_widget(Paragraph::new(Text::from(self.window(text_area.width))), text_area);
+        note_addresses(self.lines.iter().skip(self.scroll as usize), text_area, 0);
         if long {
             let track = Rect { x: area.x + area.width - 1, width: 1, ..area };
             self.bar(f, track);
@@ -1408,6 +1455,7 @@ impl TextPane {
         self.height = area.height.saturating_sub(2);
         let text = self.window(area.width.saturating_sub(2));
         f.render_widget(Paragraph::new(Text::from(text)).block(block(title, focused)), area);
+        note_addresses(self.lines.iter().skip(self.scroll as usize), area.inner(ratatui::layout::Margin { vertical: 1, horizontal: 1 }), 0);
         // on the right border, as a table's, when the text is longer than the pane
         if self.max() > 0 && area.height > 3 {
             let track = Rect { x: area.x + area.width - 1, y: area.y + 1, width: 1, height: area.height - 2 };
@@ -1717,5 +1765,15 @@ mod tests {
         assert_eq!(buf[(0, 0)].fg, Color::Rgb(200, 200, 200));
         fade(&mut buf, 1.0);
         assert_eq!((buf[(0, 0)].fg, buf[(0, 0)].bg), (BG, BG));
+    }
+
+    /// One line of a megabyte (a log's, or a file's that somebody made so) is broken into rows in a
+    /// moment: the rest of the line was added up again for every row, which took minutes for each frame.
+    #[test]
+    fn a_very_long_line_is_broken_quickly() {
+        let from = std::time::Instant::now();
+        let rows = wrap_line(&Line::from("ab ".repeat(350_000)), 80);
+        assert_eq!(rows.len(), 1_050_000_usize.div_ceil(81));
+        assert!(from.elapsed().as_secs() < 25, "{:?}", from.elapsed());
     }
 }

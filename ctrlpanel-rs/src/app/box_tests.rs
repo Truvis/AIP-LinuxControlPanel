@@ -468,3 +468,253 @@ fn a_popup_of_long_lines_shows_there_is_more() {
     frame(&mut app, (80, 24));
     assert!(find((80, 24), |h| matches!(h, Hit::Bar { .. })).is_some());
 }
+
+// --------------------------------------------------------------------------- closing, and what is lost by it
+
+/// What the status line says.
+fn status(app: &App) -> &str {
+    app.status.as_ref().map_or("", |s| s.0.as_str())
+}
+
+/// Ctrl-W.
+fn ctrl_w(app: &mut App) {
+    app.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+}
+
+/// A click on the ✕ of the box on top.
+fn click_close(app: &mut App) {
+    frame(app, (140, 40));
+    let (x, y) = find((140, 40), |h| *h == Hit::Close).expect("no ✕ on the box");
+    app.click(x, y);
+}
+
+/// Poll until the job the box waits for has answered.
+fn settled(app: &mut App) {
+    for _ in 0..500 {
+        app.poll_dialog();
+        if !matches!(app.dialog, Some(Dialog::Preparing { .. })) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the job never answered");
+}
+
+/// A job that writes a file, waited for in the box "Working": Esc, Ctrl-W and the ✕ stop it, say so,
+/// and leave no file; the box says that it writes, and where. Before, Ctrl-W let it go on unseen, and
+/// Esc said "cancelled" of an export that was there a moment later.
+#[test]
+fn a_job_that_writes_is_stopped_however_its_box_is_closed() {
+    let _alone = crate::progress::alone();
+    let dir = std::env::temp_dir().join(format!("cp-close-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = app();
+    let files = |dir: &std::path::Path| std::fs::read_dir(dir).unwrap().count();
+    let esc = |app: &mut App| press(app, KeyCode::Esc);
+    for (how, close) in [("Esc", &esc as &dyn Fn(&mut App)), ("Ctrl-W", &ctrl_w), ("the ✕", &click_close)] {
+        // from a form, as they are asked for
+        let form = Dialog::Form { title: "Report".into(), fields: vec![Field::new("Save in", "/x", "")], focus: 0, tag: "x", error: String::new(), edit: false };
+        let (go, wait) = channel::<()>();
+        let d = dir.display().to_string();
+        let into = d.clone();
+        app.handle_from(form, Act::write("Writing the report", &into, move || {
+            let written = crate::report::save_as(&d, "test", "txt", "text")?;
+            let _ = wait.recv();
+            Ok(format!("saved: {written}"))
+        }));
+        assert_eq!(files(&dir), 1);
+        let rows = frame(&mut app, (140, 40));
+        let said = words(&rows);
+        assert!(said.contains("writing a file into") && !said.contains("nothing changes"), "{how}: {said}");
+        close(&mut app);
+        assert_eq!(status(&app), "cancelled: Writing the report", "{how}");
+        assert!(!matches!(app.dialog, Some(Dialog::Preparing { .. })), "{how}");
+        assert_eq!(app.dialog.is_some(), how == "Esc", "Esc goes back to the form");
+        let _ = go.send(());
+        crate::progress::leave();
+        assert_eq!(files(&dir), 0, "{how} leaves the file");
+        app.dialog = None;
+        app.back.clear();
+        app.status = None;
+    }
+    // past stopping: it says so, and what came of it follows
+    let (go, wait) = channel::<()>();
+    app.handle(Act::Background { title: "Removing it".into(), note: "deleting it".into(), job: Box::new(move || {
+        assert!(crate::progress::seal());
+        let _ = wait.recv();
+        Ok("removed".into())
+    }) });
+    for close in [&esc as &dyn Fn(&mut App), &ctrl_w] {
+        close(&mut app);
+        assert!(status(&app).contains("too late to stop it") && matches!(app.dialog, Some(Dialog::Preparing { .. })));
+    }
+    go.send(()).unwrap();
+    settled(&mut app);
+    assert_eq!((status(&app), app.dialog.is_none()), ("removed", true));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Unsaved text isn't thrown away by a click: the ✕ and Ctrl-W refuse, as Esc asks twice.
+#[test]
+fn unsaved_text_stays() {
+    let mut app = app();
+    for close in [&click_close as &dyn Fn(&mut App), &ctrl_w] {
+        let mut text = crate::textedit::TextEdit::new("one\n");
+        let detail = || super::detail("/etc/x".into(), vec![Line::from("one")], Vec::new(), Some("/etc/x".into()));
+        app.back = vec![detail()];
+        app.dialog = Some(Dialog::Editor { path: "/etc/x".into(), text: crate::textedit::TextEdit::new("one\n"), existed: true, warned: false });
+        close(&mut app);
+        assert!(app.dialog.is_none() && app.back.is_empty(), "unchanged: closed");
+        text.paste("UNSAVED");
+        app.back = vec![detail()];
+        app.dialog = Some(Dialog::Editor { path: "/etc/x".into(), text, existed: true, warned: false });
+        close(&mut app);
+        assert!(matches!(&app.dialog, Some(Dialog::Editor { text, .. }) if text.text().contains("UNSAVED")) && app.back.len() == 1);
+        assert!(status(&app).contains("unsaved changes"), "{}", status(&app));
+        app.dialog = None;
+    }
+}
+
+/// Work asked for from a form that fails brings the form back with what was typed in it, whether it
+/// fails at once or later; one that works closes it.
+#[test]
+fn what_was_typed_survives_a_failure() {
+    let _alone = crate::progress::alone();
+    let mut app = app();
+    let form = || Dialog::Form { title: "Collect evidence".into(), fields: vec![Field::new("Case", "2026-17", "")], focus: 0, tag: "x", error: String::new(), edit: false };
+    for ms in [0, 250] {
+        for works in [false, true] {
+            app.dialog = None;
+            app.back = vec![Dialog::Input { title: "A question", prompt: "under it".into(), value: String::new(), tag: "x" }];
+            app.handle_from(form(), Act::Background { title: "Collecting".into(), note: String::new(), job: Box::new(move || {
+                thread::sleep(Duration::from_millis(ms));
+                if works { Ok("done".into()) } else { Err("the disk is full".into()) }
+            }) });
+            assert_eq!(matches!(app.dialog, Some(Dialog::Preparing { .. })), ms > 0);
+            settled(&mut app);
+            if works {
+                assert!(app.dialog.is_none() && app.back.is_empty(), "{ms} ms: done, and every box closed");
+            } else {
+                assert!(matches!(&app.dialog, Some(Dialog::Form { fields, .. }) if fields[0].value == "2026-17"), "{ms} ms: the form is gone");
+                assert_eq!((app.back.len(), status(&app)), (1, "the disk is full"));
+            }
+        }
+    }
+}
+
+/// A refusal keeps the form, or the editor, open with what was typed in it, whichever way it is said.
+#[test]
+fn a_refusal_keeps_what_was_typed() {
+    let mut app = app();
+    app.handle(Act::Panel(Panel::Setting("ssh")));
+    if let Some(Dialog::Form { fields, .. }) = &mut app.dialog {
+        fields[0].value = AUTOSTART_MODES[2].into();
+        fields[1].value = "root,x;y".into();
+    }
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(&app.dialog, Some(Dialog::Form { fields, error, .. }) if fields[1].value == "root,x;y" && error.contains("Open on SSH login")), "{}", status(&app));
+    // an interface's file whose interface isn't there any more
+    app.dialog = None;
+    app.origin = crate::views::NETWORK;
+    let mut text = crate::textedit::TextEdit::new("");
+    text.paste("a long edit");
+    app.dialog = Some(Dialog::Editor { path: "/etc/netplan/x.yaml".into(), text, existed: false, warned: false });
+    app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    assert!(status(&app).contains("is gone"), "{}", status(&app));
+    assert!(matches!(&app.dialog, Some(Dialog::Editor { text, .. }) if text.text().contains("a long edit")));
+}
+
+/// F5 reads the page again on every page, also where the page's own key for it is the panel's R.
+#[test]
+fn f5_reads_every_page_again() {
+    let mut app = app();
+    let mut tried = 0;
+    for i in 0..app.fixed {
+        for t in 0..app.views[i].tabs().len().max(1) {
+            if !app.views[i].tabs().is_empty() {
+                app.views[i].set_tab(t, &app.sh);
+            }
+            if !app.views[i].hints().contains(&("R", "read again")) {
+                continue;
+            }
+            tried += 1;
+            app.cur = i;
+            app.dialog = None;
+            app.status = None;
+            app.on_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE));
+            assert_eq!(status(&app), "reading again", "{} › {t}", app.views[i].name());
+        }
+    }
+    assert!(tried >= 9, "only {tried} pages have that key");
+}
+
+// --------------------------------------------------------------------------- addresses
+
+/// The box of a reference says to Ctrl+click the address above: where it takes two rows, each of them
+/// leads to the whole address.
+#[test]
+fn a_reference_s_address_is_whole_on_every_row() {
+    let mut app = app();
+    let url = "https://docs.docker.com/engine/containers/start-containers-automatically/#use-a-restart-policy-for-this";
+    for size in SIZES {
+        app.dialog = Some(Dialog::Link { url: url.into(), note: "docs.docker.com".into() });
+        let rows = frame(&mut app, size);
+        assert!(app.addresses.len() >= 2, "{size:?}: {:?}\n{}", app.addresses, rows.join("\n"));
+        assert!(app.addresses.iter().all(|(.., u)| u == url), "{size:?}: {:?}", app.addresses);
+        let shown: String = app.addresses.iter().map(|(x, y, n, _)| rows[*y as usize].chars().skip(*x as usize).take(*n as usize).collect::<String>()).collect();
+        assert_eq!(shown, url, "{size:?}: every part of it");
+    }
+}
+
+/// An address on a page or in a box opens with a click on any of its rows, over the box it is in: a form
+/// is there again afterwards.
+#[test]
+fn a_click_on_an_address_opens_all_of_it() {
+    let mut app = app();
+    let url = "https://docs.kernel.org/admin-guide/sysctl/kernel.html#kptr-restrict";
+    let size = (60, 17);
+    app.dialog = Some(super::detail("A check".into(), vec![Line::from(format!("Read more: {url}"))], Vec::new(), None));
+    frame(&mut app, size);
+    let parts = app.addresses.clone();
+    assert!(parts.iter().filter(|p| p.3 == url).count() >= 2, "{parts:?}");
+    for (x, y, ..) in parts {
+        app.click(x, y);
+        assert!(matches!(&app.dialog, Some(Dialog::Link { url: u, .. }) if u == url), "row {y}");
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.dialog, Some(Dialog::Detail { .. })));
+        frame(&mut app, size);
+    }
+    open(&mut app, "A form", &[Field::new("Value", "typed", "see https://docs.kernel.org/x, which explains it")], 0);
+    frame(&mut app, (100, 30));
+    let (x, y, ..) = app.addresses[0];
+    app.click(x, y);
+    assert!(matches!(app.dialog, Some(Dialog::Link { .. })));
+    press(&mut app, KeyCode::Esc);
+    assert!(matches!(&app.dialog, Some(Dialog::Form { fields, .. }) if fields[0].value == "typed"));
+}
+
+// --------------------------------------------------------------------------- what a box offers
+
+/// The box of one package offers nothing that is done to all of them: it had "U Upgrade", which worked
+/// out the upgrade of every package. Keys that show the page's lists aren't about a row either.
+#[test]
+fn a_row_s_box_is_about_the_row() {
+    let mut app = app();
+    let mut boxed = |section: usize, tab: usize| {
+        app.cur = section;
+        app.views[section].set_tab(tab, &app.sh);
+        let t = app.views[section].table().expect("a page with a list");
+        t.set_rows(vec![TRow::new("binutils", (0..7).map(|i| format!("cell {i}")).collect())]);
+        t.select_pos(0);
+        app.about_row = true;
+        app.asked = KeyCode::Enter;
+        app.open_row_popup();
+        let Some(Dialog::Detail { actions, .. }) = app.dialog.take() else { panic!("no box") };
+        actions.into_iter().map(|(l, _)| l).collect::<Vec<_>>()
+    };
+    let none: [String; 0] = [];
+    assert_eq!(boxed(crate::views::PACKAGES, 0), none);
+    let installed = boxed(crate::views::PACKAGES, 1);
+    assert!(installed.iter().any(|l| l.contains("Remove")) && !installed.iter().any(|l| l.contains("Install")), "{installed:?}");
+    assert_eq!(boxed(crate::views::SECURITY, 4), none, "auditd's lists, a new rule, its rule sets");
+}

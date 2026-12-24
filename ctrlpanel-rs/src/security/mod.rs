@@ -35,7 +35,7 @@ pub mod script;
 /// Sudoers as sudo reads it: includes followed, continued lines joined.
 pub mod sudoers;
 /// Who is certain to become root when root itself can't log in.
-mod admins;
+pub mod admins;
 /// Whether a PAM stack refuses somebody without credentials, walked as libpam walks it.
 pub mod pamstack;
 

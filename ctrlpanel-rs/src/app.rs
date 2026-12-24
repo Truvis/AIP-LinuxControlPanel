@@ -126,11 +126,14 @@ pub enum Act {
     /// One of the process popup's actions on a process (export, priority, a signal), from the
     /// popup or from a process row's key; the panel does it, whatever section asked.
     ProcAction(crate::views::procpop::ProcRef, KeyCode),
-    /// Work that only reads or writes the panel's own output (a report): run on a background
-    /// thread with a progress dialog; what it returns goes to the status line.
+    /// Work that only writes the panel's own output (a report): run on a background thread with a
+    /// progress dialog; what it returns goes to the status line. Esc stops it, and what it wrote goes
+    /// (see [`crate::progress`]).
     Background {
         /// What is running, shown while it does.
         title: String,
+        /// What it writes and where, under the title.
+        note: String,
         /// The work: a message for the status line, or why it failed.
         job: Box<dyn FnOnce() -> Result<String, String> + Send>,
     },
@@ -354,6 +357,10 @@ impl Act {
     /// would hold up the screen.
     pub fn read(title: impl Into<String>, job: impl FnOnce() -> Result<(String, Vec<Line<'static>>), String> + Send + 'static) -> Act {
         Act::Lookup { title: title.into(), note: "reading the system; nothing changes", job: Box::new(job) }
+    }
+    /// Write a file into the folder `dir` on a background thread; the job's answer names it.
+    pub fn write(title: impl Into<String>, dir: &str, job: impl FnOnce() -> Result<String, String> + Send + 'static) -> Act {
+        Act::Background { title: title.into(), note: format!("writing a file into {dir}; Esc stops it and takes the file away"), job: Box::new(job) }
     }
     /// Preview a plan, or say why there is none (the builder's error).
     pub fn plan(r: Result<Plan, String>) -> Act {
@@ -711,7 +718,7 @@ pub(crate) fn about_page(width: usize, room: usize) -> Vec<Line<'static>> {
     for (k, v) in kept {
         text.push(Line::from(vec![Span::raw(pad.clone()), Span::styled(format!("{k:<10}"), fg(MUTED)), Span::styled(v, fg(FG))]));
     }
-    text.extend([Line::from(""), Line::from(Span::styled("To open a link: Shift-click it, or copy it", fg(DIM))).centered()]);
+    text.extend([Line::from(""), Line::from(Span::styled("A click on a link shows ways to open it", fg(DIM))).centered()]);
     // the mark on top, when there is room for it as well
     let mark = crate::logo::lines();
     if room > text.len() + mark.len() {
@@ -778,7 +785,7 @@ enum Dialog {
         /// Brings the plan (or, for background work, its message), or why there is none.
         rx: Receiver<Result<Ready, String>>,
         /// What the dialog says under the title.
-        note: &'static str,
+        note: String,
     },
     /// The countdown after a guarded change: k keeps it, r rolls it back, and so does the
     /// deadline passing. `unit` is the timer that would undo it if this session dropped.
@@ -948,6 +955,8 @@ pub struct App {
     mouse_off: bool,
     /// Where the section was last drawn.
     view_area: Rect,
+    /// The documentation addresses the last frame shows, for the terminal's own hyperlinks.
+    addresses: Vec<crate::refs::Shown>,
     /// The settings while the theme follows the time of day (Settings: Auto).
     auto_theme: Option<Config>,
     /// The person asked to restart the panel as root: run_tui says so once it has left.
@@ -1019,7 +1028,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, form_top: 0, form_follow: true, form_page: 0, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), copy_screen: None, mouse_off: false, view_area: Rect::default(), auto_theme: None, restart_sudo: false, asked: KeyCode::Null, about_row: true, nesting: false, meters: Default::default() }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, form_top: 0, form_follow: true, form_page: 0, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), copy_screen: None, mouse_off: false, view_area: Rect::default(), addresses: Vec::new(), auto_theme: None, restart_sudo: false, asked: KeyCode::Null, about_row: true, nesting: false, meters: Default::default() }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -1033,17 +1042,18 @@ impl App {
     fn dialog_links(&self) -> &[Link] {
         match &self.dialog {
             Some(Dialog::Detail { links, .. }) => links,
-            Some(Dialog::Link { .. }) => &[],
             _ => &[],
         }
     }
 
     /// Leaving because the terminal went away (an SSH session dropped) or SIGTERM arrived: let
-    /// a change that is being applied or rolled back finish, so it is complete and recorded.
+    /// a change that is being applied or rolled back finish, so it is complete and recorded, and a
+    /// file that is being written be taken away.
     fn finish_busy(&mut self) {
         if let Some(Dialog::Busy { rx, .. }) = &self.dialog {
             let _ = rx.recv();
         }
+        crate::progress::leave();
     }
 
     /// Draw and handle events until the person quits. A terminal that went away returns an
@@ -1157,7 +1167,7 @@ impl App {
                     self.draw(f);
                     crate::glyphs::apply(f.buffer_mut());
                     if hyperlinks {
-                        over = overlay.frame(f.buffer_mut(), self.dialog_links());
+                        over = overlay.frame(f.buffer_mut(), &self.addresses);
                     }
                 })?;
                 if !over.is_empty() {
@@ -1492,9 +1502,9 @@ impl App {
                 },
             },
             Act::Copy(text) => self.copy(text),
-            Act::Prepare { title, job } => self.wait_for(title, "working out the preview; nothing changes until you confirm it", move || job().map(Ready::Plan)),
-            Act::Background { title, job } => self.wait_for(title, "reading the system; nothing changes", move || job().map(Ready::Done)),
-            Act::Lookup { title, note, job } => self.wait_for(title, note, move || job().map(|(t, l)| Ready::Show(t, l))),
+            Act::Prepare { title, job } => self.wait_for(title, "working out the preview; nothing changes until you confirm it".into(), move || job().map(Ready::Plan)),
+            Act::Background { title, note, job } => self.wait_for(title, note, move || job().map(Ready::Done)),
+            Act::Lookup { title, note, job } => self.wait_for(title, note.into(), move || job().map(|(t, l)| Ready::Show(t, l))),
             // a refusal that says root is needed, in a panel without it: the offer to restart as root
             Act::Status(s, Level::Warn) if !self.sh.is_root && says_root_needed(&s) => self.need_root(&s),
             Act::Status(s, l) => self.set_status(s, l),
@@ -1590,18 +1600,33 @@ impl App {
 
     /// Run `job` on a background thread, with a progress box up until its answer is there. Most
     /// answer at once: those are waited for a moment, so that no box flashes by first.
-    fn wait_for(&mut self, title: String, note: &'static str, job: impl FnOnce() -> Result<Ready, String> + Send + 'static) {
+    fn wait_for(&mut self, title: String, note: String, job: impl FnOnce() -> Result<Ready, String> + Send + 'static) {
         self.origin = self.cur;
         let (tx, rx) = channel();
         let n = crate::progress::begin();
         thread::spawn(move || {
             crate::progress::enter(n);
-            let _ = tx.send(job());
+            let _ = tx.send(crate::progress::finish(job()));
         });
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(r) => self.ready(r),
+            Ok(r) => self.answer(r),
             // still at it, or gone: poll_dialog says so
             Err(_) => self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx, note }),
+        }
+    }
+
+    /// Background work is done. What it opens goes on top of the box it was asked from, which comes
+    /// back, with what was typed in it, when it didn't work: the reason is on the status line.
+    fn answer(&mut self, r: Result<Ready, String>) {
+        let failed = r.is_err();
+        if matches!(r, Ok(Ready::Done(_))) {
+            self.back.clear();
+        }
+        self.nesting = !self.back.is_empty();
+        self.ready(r);
+        self.nesting = false;
+        if failed && self.dialog.is_none() {
+            self.dialog = self.back.pop();
         }
     }
 
@@ -1661,15 +1686,7 @@ impl App {
             };
             if let Some(r) = got {
                 self.dialog = None;
-                // asked for from a box: what opens goes on top of that one, as it does at once
-                self.nesting = matches!(r, Ok(Ready::Plan(_) | Ready::Show(..))) && !self.back.is_empty();
-                // it didn't work: the reason is on the status line, and the box it was asked from is back
-                let failed = r.is_err();
-                self.ready(r);
-                self.nesting = false;
-                if failed && self.dialog.is_none() {
-                    self.dialog = self.back.pop();
-                }
+                self.answer(r);
             }
             return;
         }
@@ -1989,8 +2006,9 @@ impl App {
             }
             KeyCode::Char('A') => self.open_settings_tab(crate::views::settings::ABOUT),
             // the page read again: by the section's own key for it, else as if it were opened anew
+            // (R does that itself: no section has that key)
             KeyCode::F(5) => {
-                let own = self.views[self.cur].hints().iter().find(|(_, d)| *d == "read again").and_then(|(k, _)| hint_key(k));
+                let own = self.views[self.cur].hints().iter().find(|(_, d)| *d == "read again").and_then(|(k, _)| hint_key(k)).filter(|c| *c != KeyCode::Char('R'));
                 if let Some(code) = own {
                     let a = self.views[self.cur].key(KeyEvent::new(code, KeyModifiers::NONE), &self.sh);
                     self.handle(a);
@@ -2063,17 +2081,9 @@ impl App {
     /// A key while a dialog is open. The dialog is taken out and put back, unless the key closes
     /// it.
     fn dialog_key(&mut self, k: KeyEvent) {
-        // Ctrl-W: close every box at once (not while a change runs, the lockout guard waits, or
-        // the editor holds unsaved text)
+        // Ctrl-W: close every box at once
         if k.code == KeyCode::Char('w') && k.modifiers.contains(KeyModifiers::CONTROL) {
-            let busy = matches!(self.dialog, Some(Dialog::Busy { .. } | Dialog::Keep { .. })) || matches!(&self.dialog, Some(Dialog::Editor { text, .. }) if text.changed());
-            if !busy {
-                self.dialog = None;
-                self.back.clear();
-                self.dropdown = None;
-                self.set_status("closed", Level::Info);
-            }
-            return;
+            return self.close_all();
         }
         self.dialog_key_top(k);
         // the top box closed: cancelled, the one under it comes back; done, they all close
@@ -2084,6 +2094,41 @@ impl App {
                 self.back.clear();
             }
         }
+    }
+
+    /// Close every box at once (Ctrl-W, the ✕ of a box, a click beside one that only shows something):
+    /// not while a change runs or the lockout guard waits, nor with unsaved text in the editor. A job
+    /// that is waited for is given up, as Esc does.
+    fn close_all(&mut self) {
+        match &self.dialog {
+            Some(Dialog::Busy { .. } | Dialog::Keep { .. }) => return,
+            Some(Dialog::Editor { path, text, .. }) if text.changed() => {
+                let s = format!("{path} has unsaved changes: Ctrl-S saves them, Esc twice closes without saving");
+                return self.set_status(s, Level::Warn);
+            }
+            Some(Dialog::Preparing { title, .. }) => {
+                let title = title.clone();
+                if !self.give_up(&title) {
+                    return;
+                }
+            }
+            _ => self.set_status("closed", Level::Info),
+        }
+        self.dialog = None;
+        self.back.clear();
+        self.dropdown = None;
+    }
+
+    /// Nobody waits for the job `title` any more: it stops, and takes away what it wrote. False when it
+    /// is past stopping, which its answer, a moment later, says more about.
+    fn give_up(&mut self, title: &str) -> bool {
+        let stopped = crate::progress::cancel();
+        if stopped {
+            self.set_status(format!("cancelled: {title}"), Level::Info);
+        } else {
+            self.set_status(format!("{title}: too late to stop it, it is being completed"), Level::Warn);
+        }
+        stopped
     }
 
     /// Handle an Act that came from box `from`: `from` stays under whatever box it opens.
@@ -2123,11 +2168,12 @@ impl App {
             // Nothing to do while a change runs.
             d @ Dialog::Busy { .. } => self.dialog = Some(d),
             // Nothing has changed yet: Esc gives up (the thread's result is dropped).
-            Dialog::Preparing { title, .. } if matches!(k.code, KeyCode::Esc | KeyCode::Char('q')) => {
-                crate::progress::cancel();
-                self.set_status(format!("cancelled: {title}"), Level::Info);
+            Dialog::Preparing { title, since, rx, note } => {
+                let gone = matches!(k.code, KeyCode::Esc | KeyCode::Char('q')) && self.give_up(&title);
+                if !gone {
+                    self.dialog = Some(Dialog::Preparing { title, since, rx, note });
+                }
             }
-            d @ Dialog::Preparing { .. } => self.dialog = Some(d),
             Dialog::Keep { rec, unit, deadline } => match k.code {
                 // Keep it: stop the revert timer, then note the confirmation in the history. If the timer
                 // won't stop it could still undo the change, so the person is told how to stop it.
@@ -2281,7 +2327,10 @@ impl App {
             },
             Dialog::Link { url, note } => match k.code {
                 KeyCode::Char('o') if crate::refs::has_browser() => match crate::refs::browser(&url) {
-                    Ok(()) => self.set_status(format!("opening {url} in your browser"), Level::Ok),
+                    Ok(()) => {
+                        self.set_status(format!("opening {url} in your browser"), Level::Ok);
+                        self.dialog = self.back.pop();
+                    }
                     Err(e) => {
                         self.set_status(e, Level::Warn);
                         self.dialog = Some(Dialog::Link { url, note });
@@ -2418,7 +2467,7 @@ impl App {
                                     crate::sysprofile::export_plan(&p, &format!("{}/{name}.json", crate::sysprofile::DIR))
                                 }),
                             };
-                            self.handle(a);
+                            self.handle_from(Dialog::Form { title, fields, focus, tag, error: String::new(), edit }, a);
                             return;
                         }
                         if tag == PROFILE_LOAD_TAG {
@@ -2433,37 +2482,36 @@ impl App {
                                     if firewall { crate::sysprofile::firewall_plan(&ctx, &p) } else { crate::sysprofile::load_plan(&ctx, fam, &p) }
                                 }),
                             };
-                            self.handle(a);
+                            self.handle_from(Dialog::Form { title, fields, focus, tag, error: String::new(), edit }, a);
                             return;
                         }
                         if tag == REPORT_TAG {
                             let section = values.first().map(|v| v.split(':').next().unwrap_or("full").trim().to_string()).unwrap_or_else(|| "full".into());
                             let dir = values.get(1).cloned().filter(|d| d.starts_with('/')).unwrap_or_else(crate::report::default_dir);
                             let d = self.sh.distro.clone();
-                            let a = Act::Background {
-                                title: format!("Writing the {section} report"),
-                                job: Box::new(move || {
-                                    let md = crate::report::build(&d, &section)?;
-                                    crate::report::save(&dir, &section, &md).map(|p| format!("report saved: {p} (Markdown; diagrams in Mermaid)"))
-                                }),
-                            };
-                            self.handle(a);
+                            let into = dir.clone();
+                            let a = Act::write(format!("Writing the {section} report"), &into, move || {
+                                let md = crate::report::build(&d, &section)?;
+                                crate::report::save(&dir, &section, &md).map(|p| format!("report saved: {p} (Markdown; diagrams in Mermaid)"))
+                            });
+                            self.handle_from(Dialog::Form { title, fields, focus, tag, error: String::new(), edit }, a);
                             return;
                         }
                         if is_setting(tag) {
-                            if let Some(a) = self.save_setting(tag, &values) {
-                                self.handle(a);
+                            match self.save_setting(tag, &values) {
+                                Some(Act::Status(e, Level::Warn | Level::Err)) if self.sh.is_root || !says_root_needed(&e) => error = e,
+                                Some(a) => return self.handle(a),
+                                None => return,
                             }
-                            return;
-                        }
-                        if tag == COPY_TAG {
+                        } else if tag == COPY_TAG {
                             self.do_copy(values.first().map_or("", String::as_str), values.get(1).map_or(COPY_TO[0], String::as_str));
                             return;
-                        }
-                        // the process form's own error stays; any other form goes to its view
-                        if tag != crate::views::procpop::CONTROL_TAG {
+                        } else if tag != crate::views::procpop::CONTROL_TAG {
+                            // the process form's own error stays; any other form goes to its view
                             self.about_row = false;
                             match self.views[self.origin].form(tag, values, &self.sh) {
+                                // a refusal, whichever way the view says it: the form stays, and says why
+                                Ok(Act::Status(e, Level::Warn | Level::Err)) if self.sh.is_root || !says_root_needed(&e) => error = e,
                                 Ok(a) => {
                                     self.handle_from(Dialog::Form { title, fields, focus, tag, error: String::new(), edit }, a);
                                     return;
@@ -2700,15 +2748,15 @@ impl App {
                     f.value = if f.is_check() { if f.value == "yes" { "no".into() } else { "yes".into() } } else { v.clone() };
                 }
             }
-            Hit::Close => {
-                self.back.clear();
-                self.dialog = None;
-            }
+            Hit::Close => self.close_all(),
             // a documentation address: the box with the ways to open it, over the one it is in
             Hit::Url(url) => {
                 let d = Dialog::Link { url, note: String::new() };
                 match self.dialog.take() {
-                    Some(under @ Dialog::Detail { .. }) => self.back.push(under),
+                    Some(under @ (Dialog::Detail { .. } | Dialog::Confirm { .. } | Dialog::Rollback { .. } | Dialog::Form { .. })) => {
+                        self.dropdown = None;
+                        self.back.push(under);
+                    }
                     Some(other) => {
                         self.dialog = Some(other);
                         return;
@@ -2795,7 +2843,12 @@ impl App {
             Act::None => Act::Confirm(crate::sys::confedit::plan(&path, &content, existed)),
             a => a,
         };
+        // refused (not valid, not to be written): the text stays open to be put right
+        let refused = matches!(a, Act::Status(_, Level::Warn | Level::Err));
         self.handle(a);
+        if refused && self.dialog.is_none() {
+            self.dialog = Some(Dialog::Editor { path, text, existed, warned: false });
+        }
     }
 
     /// The selected row's actions: the view's keys (Enter, which opened it, and Esc left out),
@@ -2809,7 +2862,8 @@ impl App {
         // the key bar, and the key that opened the box isn't offered in it
         let toggles: Vec<KeyCode> = self.views[self.cur].chips().iter().filter(|c| !c.button).map(|c| c.key).collect();
         let asked = self.asked;
-        hint_actions(&hints).into_iter().filter(|(l, c)| *c != KeyCode::Esc && *c != asked && !toggles.contains(c) && !page_action(l.split_once("  ").map_or("", |(_, t)| t)) && !(*c == KeyCode::Enter && asked == KeyCode::Enter)).collect()
+        // (several keys on one cap show the page's lists: "l L m f s")
+        hint_actions(&hints).into_iter().filter(|(l, _)| !l.split("  ").next().is_some_and(|k| k.contains(' '))).filter(|(l, c)| *c != KeyCode::Esc && *c != asked && !toggles.contains(c) && !page_action(l.split_once("  ").map_or("", |(_, t)| t)) && !(*c == KeyCode::Enter && asked == KeyCode::Enter)).collect()
     }
 
     /// The popup for a row its view opens nothing for: each column's header and value, and the
@@ -3179,6 +3233,8 @@ impl App {
         // relies on the 17 rows too.)
         // Clicks act only on what this frame draws: none when the panel doesn't fit.
         clear_hits();
+        crate::refs::new_frame();
+        self.addresses.clear();
         self.too_small.set(area.width < 60 || area.height < 17);
         if area.width < 60 || area.height < 17 {
             f.render_widget(Paragraph::new("ctrlpanel needs at least 60x17; enlarge the terminal (q quits)").style(fg(YELLOW)).wrap(Wrap { trim: true }), area);
@@ -3328,7 +3384,9 @@ impl App {
         }
         self.draw_hints(f, hints, bar_name, bar_keys);
         // the documentation addresses on screen: a click opens one (see refs)
-        for (x, y, w, url) in crate::refs::on_screen(f.buffer_mut(), self.dialog_links()) {
+        // (found now: with the symbols of a plain terminal a scrollbar's arrow is a letter)
+        self.addresses = crate::refs::on_screen(f.buffer_mut(), self.dialog_links());
+        for (x, y, w, url) in self.addresses.clone() {
             // one behind a box, or in the terminal panel, stays text
             if matches!(hit_at(x, y), Some(Hit::Close | Hit::Terminal | Hit::EditorText)) || matches!(hit_at(x, y), Some(Hit::Key(KeyCode::Esc))) {
                 continue;
@@ -3734,6 +3792,9 @@ impl App {
 
     /// The status line: help while filtering, else the last message, dimmed after 12 seconds.
     fn draw_status(&self, f: &mut Frame, area: Rect) {
+        if let Some((s, ..)) = &self.status {
+            crate::refs::drawn(s);
+        }
         // The box's colour: the filter's, the message's level, or dim with nothing to say.
         let (edge, fresh) = if self.filtering {
             (ACCENT, false)
@@ -4397,6 +4458,7 @@ fn popup(f: &mut Frame, r: Rect, title: &str, color: Color, want: usize, buttons
 /// within `r`, centred there. What doesn't fit scrolls: `scroll` rows are above the box, never more
 /// than there are, and a scrollbar shows where that is.
 fn text_popup(f: &mut Frame, r: Rect, title: &str, color: Color, text: &[Line], scroll: &mut u16, buttons: &[(&str, KeyCode, Color)]) {
+    let lines = text;
     let text: Vec<Line> = text.iter().flat_map(|l| wrap_line(l, text_width(r))).collect();
     let body = popup(f, fit_rows(r, text.len(), buttons), title, color, text.len(), buttons);
     let over = text.len().saturating_sub(body.height as usize);
@@ -4405,6 +4467,7 @@ fn text_popup(f: &mut Frame, r: Rect, title: &str, color: Color, text: &[Line], 
         text_bar(f, Rect { x: body.x + body.width, width: 1, ..body }, *scroll as usize, over + 1);
     }
     f.render_widget(Paragraph::new(text.into_iter().skip(*scroll as usize).take(body.height as usize).collect::<Vec<_>>()), body);
+    note_addresses(lines, body, *scroll as usize);
 }
 
 /// The columns of text in a popup `r`: its borders and its text's inset taken off.
@@ -4599,7 +4662,8 @@ fn draw_link(f: &mut Frame, area: Rect, url: &str, note: &str) {
     text.push(Line::from(""));
     if browser {
         text.push(Line::from(Span::styled("o opens it in the browser of your desktop session, as you, not as root.", fg(FG))));
-    } else if crate::refs::hyperlinks() {
+    }
+    if crate::refs::hyperlinks() {
         text.push(Line::from(Span::styled("Most terminals open the address above on their own: Ctrl+click it (Cmd+click on a Mac; some want Shift as well).", fg(FG))));
     }
     if here {
@@ -4832,7 +4896,12 @@ fn form_verb(tag: &str) -> &'static str {
         "cap-start" => "capture",
         "cap-open" => "open",
         "ldap-lookup" => "look up",
-        "geo-db" => "download",
+        // it downloads the databases or deletes them, as chosen
+        "geo-db" => "go ahead",
+        "login" => "log in",
+        "loginfile" => "open in the editor",
+        // a second form comes first
+        "fw-set" | "nd-iscsi" => "next",
         "sweep" => "search",
         "collect" => "collect",
         _ => "preview",
@@ -4860,9 +4929,16 @@ pub(crate) fn button_text(key: &str, what: &str) -> String {
 /// Whether what a key does is about the page rather than the selected row: make a new one, find, read
 /// again. A row's box leaves those out.
 fn page_action(what: &str) -> bool {
-    const STARTS: &[&str] = &["new ", "add a ", "add rule", "add module", "add the ", "read again", "find", "install a ", "install all", "import", "details", "everything about", "export over", "share with", "mount a ", "connect an ", "log in to an ", "tcp buffers", "join ", "look a ", "send to a ", "upload the ", "all", "run a tool", "undo last"];
+    const STARTS: &[&str] = &[
+        "new ", "add a ", "add rule", "add module", "add the ", "read again", "find", "install a ", "install all", "import", "details", "everything about", "export over", "share with", "mount a ", "connect an ", "log in to an ", "tcp buffers", "join ", "look a ", "send to a ", "upload the ", "all", "run a tool", "undo last",
+        // every package, not the one the box is about
+        "upgrade all", "full upgrade", "update all", "remove unused", "refresh the package lists", "finish an interrupted",
+        // the page's own settings, and what it measures or watches as a whole
+        "filters", "test message", "geoip", "rule set", "by interface", "masquerade", "ip forwarding", "what is left", "run the checks", "compare all", "target", "monitoring", "prometheus", "alert log", "open a file", "deep scan", "what was checked", "next group", "start recording", "stop recording", "every n", "keep ", "apply all", "save current", "fail2ban bans",
+    ];
+    const WHOLE: &[&str] = &["new", "add", "interface", "window", "export", "capture / stop", "clear"];
     let w = what.to_lowercase();
-    w == "new" || w == "add" || STARTS.iter().any(|s| w.starts_with(s))
+    WHOLE.contains(&w.as_str()) || STARTS.iter().any(|s| w.starts_with(s))
 }
 
 /// Where a form field was drawn: its index, the row of its label, and each option's row (from

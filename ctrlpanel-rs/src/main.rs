@@ -6116,7 +6116,7 @@ fn service_cmd(rest: &[String], o: &Opts) -> ExitCode {
             return fail(format!("ctrlpanel service {verb} needs root (try --dry-run to preview)"));
         }
         let unit = if unit.contains('.') { unit.clone() } else { format!("{unit}.service") };
-        return match sys::systemd::unit_here(&util::run, &unit).and_then(|()| sys::systemd::unit_action_plan(verb, &unit, sys::systemd::unit_now(&util::run, &unit).active)) {
+        return match sys::systemd::unit_here(&util::run, &unit).and_then(|()| sys::systemd::unit_action_now(&util::run, verb, &unit)) {
             Ok(p) => apply(&Engine::new(fsys::Root::default(), o.dry), &p, o),
             Err(e) => fail(e),
         };

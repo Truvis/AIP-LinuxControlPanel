@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use super::*;
 use crate::engine::{Keep, Step};
+use crate::sys::systemd;
 use crate::util::{bin_path, now_epoch, run, sanitize};
 
 /// A unit file that can start by itself (service, socket, timer or path), as the Startup view
@@ -57,6 +58,10 @@ pub struct UnitFile {
     /// A System V init script turned into a unit by systemd-sysv-generator (systemd < 260).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sysv: bool,
+    /// The units that need it, for the preview of taking it away. None: not looked up, or systemctl
+    /// didn't say.
+    #[serde(skip)]
+    pub needed: Option<systemd::Needed>,
 }
 
 impl UnitFile {
@@ -353,7 +358,7 @@ pub fn lookup_unit(name: &str) -> Result<UnitFile, String> {
         }
     }
     let (conflicts_running, conflicts_at_boot) = conflicts(name);
-    let mut u = UnitFile { name: name.to_string(), kind: kind_of(name), state: st, active, description, triggers_active, conflicts_running, conflicts_at_boot, ..Default::default() };
+    let mut u = UnitFile { name: name.to_string(), kind: kind_of(name), state: st, active, description, triggers_active, conflicts_running, conflicts_at_boot, needed: systemd::needed(&run, name), ..Default::default() };
     // is-enabled already answers for SysV scripts (through systemd-sysv-install); keep that.
     let sysv_state = u.state.clone();
     let root = Root::default();
@@ -754,6 +759,16 @@ pub fn unit_plan(root: &Root, u: &UnitFile, action: UnitAction) -> Result<Plan, 
             Plan::new(format!("Unmask: {n}"), "startup").step(step).note("unmasking doesn't enable or start it")
         }
     };
+    // who needs it, those that require it first
+    let taken = match action {
+        UnitAction::Disable => Some(systemd::Taken::Disabled),
+        UnitAction::DisableNow => Some(systemd::Taken::Stopped),
+        UnitAction::Mask => Some(systemd::Taken::Masked),
+        UnitAction::Enable | UnitAction::EnableNow | UnitAction::Unmask => None,
+    };
+    if let Some(t) = taken {
+        plan.notes.splice(0..0, systemd::need_notes(u.needed.as_ref(), t));
+    }
     // the risk comes first among the notes
     if blocks && let Some((_, r)) = boot_risk(n) {
         plan.notes.insert(0, r.into());
@@ -1025,6 +1040,13 @@ mod tests {
         assert!(unit_plan(&Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), &uf("getty@.service", "enabled", ""), UnitAction::Disable).unwrap_err().contains("template"));
         assert!(unit_plan(&Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), &uf("getty@.service", "enabled", ""), UnitAction::Mask).is_ok(), "masking a template is fine");
         assert!(unit_plan(&Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), &uf("-x.service", "enabled", ""), UnitAction::Mask).is_err());
+        // who needs it is named, after the risk
+        let mut db = uf("nftables.service", "enabled", "active");
+        db.needed = Some(systemd::Needed { require: vec!["fail2ban.service".into()], ..Default::default() });
+        for (a, says) in [(UnitAction::Disable, "still starts"), (UnitAction::DisableNow, "stopped with it"), (UnitAction::Mask, "can't start")] {
+            let p = unit_plan(&Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), &db, a).unwrap();
+            assert!(p.notes[0].contains("firewall") && p.notes[1].starts_with("fail2ban.service") && p.notes[1].contains(says), "{a:?}: {:?}", p.notes);
+        }
         // stopping the SSH server now gets the 180 s revert timer, first
         let p = unit_plan(&Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), &uf("ssh.service", "enabled", "active"), UnitAction::DisableNow).unwrap();
         assert!(matches!(&p.steps[0], Step::Guard { argv } if argv.iter().any(|a| a == "--on-active=195") && argv.ends_with(&["enable".to_string(), "--now".to_string(), "ssh.service".to_string()])));
