@@ -161,24 +161,31 @@ pub fn investigate_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             Err(e) => fail(e),
         },
         ["sweep", first, ..] => {
-            let text = match *first {
+            // the list's own bytes, where it is a file or comes through a pipe: a file with the same isn't a
+            // find
+            let source = match *first {
                 "-" => {
                     use std::io::Read;
                     let mut b = Vec::new();
                     if let Err(e) = std::io::stdin().lock().take(4 << 20).read_to_end(&mut b) {
                         return fail(format!("standard input: {e}"));
                     }
-                    String::from_utf8_lossy(&b).into_owned()
+                    b
                 }
                 // a path that is a file here holds the indicators; one to look for goes after `path`
-                "path" if words.len() > 2 => words[2..].join("\n"),
                 p if words.len() == 2 && std::path::Path::new(p).is_file() => match crate::fsys::read_file(std::path::Path::new(p)) {
-                    Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-                    Err(e) => return fail(util::unreadable(p, &e)),
+                    Ok(b) => b,
+                    Err(e) => return fail(util::unreadable(&sanitize(p), &e)),
                 },
-                _ => words[1..].join("\n"),
+                _ => Vec::new(),
             };
-            sweep_cmd(&ctx, &text, o)
+            let mut want = match *first {
+                _ if !source.is_empty() => indicators::parse(&String::from_utf8_lossy(&source)),
+                "path" if words.len() > 2 => indicators::parse(&words[2..].join("\n")),
+                _ => indicators::parse(&words[1..].join("\n")),
+            };
+            want.source = source;
+            sweep_cmd(&ctx, want, o)
         }
         ["collect", args @ ..] => collect_cmd(&ctx, args, o),
         ["list"] | ["list", _] => {
@@ -276,16 +283,18 @@ fn commands_cmd(ctx: &Ctx, o: &Opts) -> ExitCode {
     found(v.iter().any(|c| c.level == Level::Alert) || notes.iter().any(|n| n.1 == Level::Alert))
 }
 
-/// Look for the indicators in `text` on this machine.
-fn sweep_cmd(ctx: &Ctx, text: &str, o: &Opts) -> ExitCode {
-    let list = indicators::parse(text);
-    if list.is_empty() {
+/// Look for the indicators on this machine.
+fn sweep_cmd(ctx: &Ctx, want: indicators::Wanted, o: &Opts) -> ExitCode {
+    if want.list.is_empty() && want.ordinary.is_empty() {
         return fail("no indicator in that: a checksum, an address, a domain, a path or a file name");
     }
-    if !o.json {
-        eprintln!("looking for {} indicators: {}", list.len(), util::ellipsize(&list.iter().map(|i| i.value.as_str()).collect::<Vec<_>>().join(", "), 200));
+    if !o.json && !want.list.is_empty() {
+        eprintln!("looking for {} indicators: {}", want.list.len(), util::ellipsize(&want.list.iter().map(|i| i.value.as_str()).collect::<Vec<_>>().join(", "), 200));
     }
-    let s = indicators::sweep(ctx, list);
+    let s = indicators::sweep(ctx, want);
+    if s.indicators.is_empty() {
+        return fail(format!("nothing to look for: {}", s.answer().first().map_or("", String::as_str)));
+    }
     if o.json {
         json(&s);
     } else {
@@ -293,9 +302,13 @@ fn sweep_cmd(ctx: &Ctx, text: &str, o: &Opts) -> ExitCode {
             println!("{}  {} ({}) in {}", shade(&format!("{:<6}", m.level.label()), m.level), m.indicator.value, m.indicator.kind.label(), m.place);
             println!("{:8}{}", "", paint(&m.what, "2"));
         }
-        println!("{} found; looked at {}", s.matches.len(), s.looked.iter().map(|(w, n, note)| format!("{n} {w}{}", if note.is_empty() { String::new() } else { format!(" ({note})") })).collect::<Vec<_>>().join(", "));
+        s.answer().iter().for_each(|l| println!("{l}"));
     }
-    found(s.matches.iter().any(|m| m.level == Level::Alert))
+    match s.matches.iter().any(|m| m.level == Level::Alert) {
+        // a script that asks many machines has to know which of them gave half an answer
+        false if !s.left_out.is_empty() => ExitCode::from(3),
+        alert => found(alert),
+    }
 }
 
 /// Collect the evidence into one archive.

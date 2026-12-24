@@ -408,7 +408,9 @@ fn by_dpkg(ctx: &Ctx, names: &[String], content: bool, same: &dyn Fn(&str) -> Op
     let bare = |p: &str| p.split(':').next().unwrap_or("").to_string();
     let record = |pkgs: &[String], names: &[String]| {
         if !content {
-            return pkgs.first().map(|p| Record { pkg: bare(p), ..Default::default() });
+            // a directory: many packages have the same
+            let more = if pkgs.len() > 1 { format!(" and {} more", pkgs.len() - 1) } else { String::new() };
+            return pkgs.first().map(|p| Record { pkg: bare(p) + &more, ..Default::default() });
         }
         let mut all = pkgs.iter().map(|p| recorded_by_dpkg(ctx, p, names));
         // several packages can list one file
@@ -521,7 +523,10 @@ fn by_rpm(ctx: &Ctx, names: &[String], same: &dyn Fn(&str) -> Option<bool>) -> R
     if v.is_empty() {
         return Ok(None);
     }
+    // a directory is in as many packages as have files there
+    let more = if v.len() > 1 && v.iter().all(|r| r.sum.is_none()) { format!(" and {} more", v.len() - 1) } else { String::new() };
     let mut r = v.swap_remove(at);
+    r.pkg += &more;
     // the rest by rpm itself, without the content, for which it would read every file of the package
     let o = ctx.cmd(&["rpm", "-Vf", "--nofiledigest", "--nodeps", "--noscripts", "--", path]);
     r.differs = crate::sys::pkgverify::parse_verify(&o.out).into_iter().find(|(f, w)| is_it(f) && w != "missing").map_or(String::new(), |(_, w)| w);
@@ -888,6 +893,7 @@ mod tests {
         std::os::unix::fs::symlink("x", root.p("/usr/bin/l")).unwrap();
         let (pkg, _, why) = asked(&root, Family::Debian, "/usr/bin/l", &[("dpkg -S -- /usr/bin/l /bin/l", 0, "x: /usr/bin/l\n")]);
         assert!(pkg == "x" && !why.contains("can write"), "{pkg} {why}");
+        assert_eq!(asked(&root, Family::Debian, "/usr/bin", &[("dpkg -S -- /usr/bin", 0, "bash, coreutils, dash: /usr/bin\n")]).0, "bash and 2 more");
         let _ = std::fs::remove_dir_all(&root.0);
     }
 
