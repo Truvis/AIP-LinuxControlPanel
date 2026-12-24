@@ -963,6 +963,11 @@ pub fn firewall_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
             if input == "allow" {
                 plan.steps.push(Step::run_undo(&[&ufw, "default", "deny", "incoming"], &[&ufw, "default", &input, "incoming"]));
             }
+            // Debian's and Ubuntu's package turns the unit on; Arch's leaves it off, and `ufw enable`
+            // doesn't: the firewall was gone after the next boot
+            if ctx.cmd(&["systemctl", "is-enabled", "ufw.service"]).out.trim() == "disabled" {
+                plan.steps.push(Step::run_undo(&[&ctx.bin("systemctl"), "enable", "ufw.service"], &[&ctx.bin("systemctl"), "disable", "ufw.service"]));
+            }
             plan.steps.push(Step::run_undo(&[&ufw, "--force", "enable"], &[&ufw, "--force", "disable"]));
             plan.notes.push("enabling ufw also applies its kernel network settings from /etc/ufw/sysctl.conf; ufw doesn't revert those when disabled (they reset at reboot)".into());
             plan
