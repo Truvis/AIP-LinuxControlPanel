@@ -34,7 +34,6 @@ type Counters = HashMap<String, (u64, u64)>;
 
 /// The slower facts, loaded in the background: host name, platform, time settings, failed
 /// units and this boot's errors.
-#[derive(Default)]
 struct Info {
     /// The kernel's host name (/proc/sys/kernel/hostname).
     hostname: String,
@@ -42,10 +41,10 @@ struct Info {
     virt: String,
     /// Time zone and NTP state from timedatectl.
     time: systemd::TimeSettings,
-    /// Units in the failed state.
-    failed: Vec<String>,
-    /// The last 40 journal entries of this boot at priority err or worse.
-    problems: Vec<systemd::Entry>,
+    /// Units in the failed state, or why they couldn't be read.
+    failed: Result<Vec<String>, String>,
+    /// The last 40 journal entries of this boot at priority err or worse, or why there are none to see.
+    problems: Result<Vec<systemd::Entry>, String>,
     /// Failed SSH authentication lines in the last 24 hours (None: the journal can't be read).
     logins: Option<usize>,
     /// The newest package changes from the package manager's log.
@@ -256,8 +255,8 @@ impl Dashboard {
             hostname: read_trim("/proc/sys/kernel/hostname"),
             virt: crate::util::virt(),
             time: systemd::time_settings(),
-            failed: run(&["systemctl", "list-units", "--failed", "--plain", "--no-legend", "--no-pager"]).out.lines().filter_map(|l| l.split_whitespace().next()).map(sanitize).collect(),
-            problems: systemd::journal(&systemd::JournalQuery { lines: 40, priority: Some(3), unit: None, kernel: false, since: None, boot: true, ..Default::default() }).unwrap_or_default(),
+            failed: failed_units(&run(&["systemctl", "list-units", "--failed", "--plain", "--no-legend", "--no-pager"])),
+            problems: systemd::journal(&systemd::JournalQuery { lines: 40, priority: Some(3), unit: None, kernel: false, since: None, boot: true, ..Default::default() }),
             logins: if heavy { crate::sys::users::failed_logins().ok().map(|v| v.iter().map(|f| f.count).sum()) } else { None },
             pkg_changes: if heavy { packages::recent_changes(fam, 20) } else { Vec::new() },
             sessions: crate::sys::users::sessions(),
@@ -494,7 +493,7 @@ impl View for Dashboard {
     /// Pick up the slower facts, and share the failed-unit count with the sidebar.    /// Pick up the slower facts, and share the failed-unit count with the sidebar.
     fn poll(&mut self, sh: &Shared) {
         if let Some(mut i) = self.loader.poll() {
-            sh.summary.borrow_mut().failed_units = Some(i.failed.len());
+            sh.summary.borrow_mut().failed_units = i.failed.as_ref().ok().map(Vec::len);
             // a light load keeps the costlier facts of the load before
             if let (false, Some(old)) = (i.heavy, self.info.take()) {
                 (i.logins, i.pkg_changes, i.recent_logins) = (old.logins, old.pkg_changes, old.recent_logins);
@@ -574,7 +573,7 @@ impl View for Dashboard {
             lines.push(kv("Platform", match i.virt.as_str() { "none" => "bare metal".into(), "" => "unknown (systemd-detect-virt isn't available)".into(), v => v.to_string() }, FG));
             let ntp = if i.time.synced == "yes" { ("synchronized", GREEN) } else if i.time.ntp == "yes" { ("NTP on, not synced yet", YELLOW) } else { ("NTP off", RED) };
             lines.push(Line::from(vec![Span::styled(format!("{:<14}", "Time"), fg(MUTED)), Span::styled(format!("{}  ", i.time.timezone), fg(FG)), Span::styled(ntp.0, fg(ntp.1))]));
-            let failed = if i.failed.is_empty() { ("none".to_string(), GREEN) } else { (format!("{}: {}", i.failed.len(), i.failed.join(", ")), RED) };
+            let failed = failed_line(&i.failed);
             // a click on the line opens Services
             hit(Rect { x: sys.x + 1, y: sys.y + 1 + lines.len() as u16, width: sys.width.saturating_sub(2), height: 1 }, Hit::Section(SERVICES));
             lines.push(kv("Failed units", failed.0, failed.1));
@@ -727,23 +726,7 @@ impl View for Dashboard {
         self.draw_changes(f, recent);
         self.draw_sessions(f, who);
         self.draw_logins(f, logins);
-        let errs: Vec<Line> = match &self.info {
-            Some(i) if i.problems.is_empty() => vec![Line::from(Span::styled("no errors logged since boot", fg(GREEN)))],
-            Some(i) => i
-                .problems
-                .iter()
-                .rev()
-                .take(problems.height.saturating_sub(2) as usize)
-                .map(|e| {
-                    Line::from(vec![
-                        Span::styled(format!("{} ", e.time.get(11..16).unwrap_or("")), fg(DIM)),
-                        Span::styled(format!("{}: ", if e.ident.is_empty() { &e.unit } else { &e.ident }), fg(MUTED)),
-                        Span::styled(e.message.clone(), fg(if e.priority <= 2 { RED } else { YELLOW })),
-                    ])
-                })
-                .collect(),
-            None => vec![],
-        };
+        let errs: Vec<Line> = self.info.as_ref().map_or(Vec::new(), |i| error_lines(&i.problems, problems.height.saturating_sub(2) as usize));
         // each panel in its own colour, so the dashboard reads at a glance
         set_section(RED);
         f.render_widget(Paragraph::new(errs).block(block("Recent errors (journal, this boot)", false)), problems);
@@ -860,6 +843,43 @@ impl View for Dashboard {
     }
 }
 
+/// The units in the failed state, from `systemctl list-units --failed`.
+fn failed_units(o: &crate::util::Output) -> Result<Vec<String>, String> {
+    if !o.ok() {
+        return Err(o.reason());
+    }
+    Ok(o.out.lines().filter_map(|l| l.split_whitespace().next()).map(sanitize).collect())
+}
+
+/// The failed units for the System panel, with their colour.
+fn failed_line(failed: &Result<Vec<String>, String>) -> (String, ratatui::style::Color) {
+    match failed {
+        Err(e) => (format!("couldn't be read: {e}"), YELLOW),
+        Ok(v) if v.is_empty() => ("none".to_string(), GREEN),
+        Ok(v) => (format!("{}: {}", v.len(), v.join(", ")), RED),
+    }
+}
+
+/// The newest `n` of this boot's errors, newest first.
+fn error_lines(problems: &Result<Vec<systemd::Entry>, String>, n: usize) -> Vec<Line<'static>> {
+    match problems {
+        Err(e) => vec![Line::from(Span::styled(format!("couldn't be read: {e}"), fg(YELLOW)))],
+        Ok(v) if v.is_empty() => vec![Line::from(Span::styled("no errors logged since boot", fg(GREEN)))],
+        Ok(v) => v
+            .iter()
+            .rev()
+            .take(n)
+            .map(|e| {
+                Line::from(vec![
+                    Span::styled(format!("{} ", e.time.get(11..16).unwrap_or("")), fg(DIM)),
+                    Span::styled(format!("{}: ", if e.ident.is_empty() { &e.unit } else { &e.ident }), fg(MUTED)),
+                    Span::styled(e.message.clone(), fg(if e.priority <= 2 { RED } else { YELLOW })),
+                ])
+            })
+            .collect(),
+    }
+}
+
 /// A heat level's colour: green, yellow, red; critical is red too, shown reversed.
 fn heat_colour(h: Heat) -> Color {
     match h {
@@ -917,4 +937,24 @@ fn temps_detail(temps: &[Temp], hints: &[String]) -> Vec<Line<'static>> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What couldn't be read isn't an all-clear: with systemctl and journalctl failing, the Dashboard had
+    /// "none" and "no errors logged since boot" in green.
+    #[test]
+    fn unread_is_not_none() {
+        let no = |out: &str| crate::util::Output { code: 1, out: out.into(), err: "Failed to list units: Connection timed out".into() };
+        let ok = |out: &str| crate::util::Output { code: 0, out: out.into(), err: String::new() };
+        let (t, c) = failed_line(&failed_units(&no("")));
+        assert!(t.contains("couldn't be read") && t.contains("timed out") && c == YELLOW, "{t}");
+        assert_eq!(failed_line(&failed_units(&ok(""))), ("none".to_string(), GREEN));
+        assert_eq!(failed_line(&failed_units(&ok("a.service loaded failed failed A\nb.mount loaded failed failed B\n"))), ("2: a.service, b.mount".to_string(), RED));
+        let text = |l: Vec<Line>| l.iter().map(|l| l.spans.iter().map(|s| s.content.to_string()).collect::<String>()).collect::<Vec<_>>().join("|");
+        assert!(text(error_lines(&Err("the system journal needs root".into()), 5)).contains("couldn't be read: the system journal needs root"));
+        assert_eq!(text(error_lines(&Ok(vec![]), 5)), "no errors logged since boot");
+    }
 }
