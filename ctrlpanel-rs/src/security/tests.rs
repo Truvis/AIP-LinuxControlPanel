@@ -871,6 +871,7 @@ fn cron_su_and_sudo() {
     let p = plan_fix(&ctx, &[&check("su-restricted")]).unwrap();
     let t = format!("{p:?}");
     assert!(t.contains("pam_rootok.so\\nauth       required   pam_wheel.so use_uid group=sugroup\\n# auth"), "{t}");
+    assert!(p.steps.contains(&Step::SnapshotLines { path: "/etc/group".into(), name: "sugroup".into(), group: true }) && p.reversible(), "others' groups stay when it is rolled back: {t}");
     let s = evaluate(&ctx, &check("sudo-auth-required"));
     assert_eq!(s.status, Status::Fail);
     assert!(s.items[0].starts_with("/etc/sudoers.d/90-cloud:1:"));

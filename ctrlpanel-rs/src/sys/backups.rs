@@ -1242,7 +1242,8 @@ pub fn read(ctx: &Ctx) -> State {
         }
         // run-parts' scripts (cron.daily...) have no line of their own in cron's log
         if journal && !j.user.is_empty() && !j.schedule.starts_with("cron.") {
-            let msg = format!("MESSAGE=({}) CMD ({})", j.user, j.command);
+            // cron logs what it runs: up to the first bare %, with \% as % (Debian's cron and cronie)
+            let msg = format!("MESSAGE=({}) CMD ({})", j.user, cron_command(&j.command).0);
             j.last_start = journal_last(ctx, &[&msg]).map(|e| e.0);
         }
     }
@@ -1686,6 +1687,18 @@ mod tests {
         assert_eq!(cron_command(&st.jobs[1].command), ("restic -r /r backup \\\\".to_string(), Some("one%two".to_string())));
         for (l, want) in [("A=1", Some(("A", "1"))), ("  A = b c  ", Some(("A", "b c"))), ("\"A\"='b '", Some(("A", "b "))), ("A=", Some(("A", ""))), ("A='b' c", None), ("30 2 * * * root A=1", None), ("@daily root A=1 x", None), ("# A=1", None)] {
             assert_eq!(cron_env(l), want.map(|(k, v)| (k.to_string(), v.to_string())), "{l}");
+        }
+    }
+
+    /// cron's log line has the command as cron runs it, not as the crontab writes it: a job whose line has
+    /// `\%` (every `date +\%F`) had no last start.
+    #[test]
+    fn the_last_start_of_a_line_with_a_percent_sign() {
+        let entry = r#"{"__REALTIME_TIMESTAMP":"1796900000000000"}"#;
+        for (line, logged) in [(r"tar czf /srv/b-$(date +\%F).tgz /home", "tar czf /srv/b-$(date +%F).tgz /home"), ("borg create /srv/b::x /home%yes", "borg create /srv/b::x /home")] {
+            let q = format!("journalctl -o json -q --no-pager -r -n 1 MESSAGE=(root) CMD ({logged})");
+            let st = read(&ctx(Family::Debian, &[("/etc/cron.d/backup", &format!("30 2 * * * root {line}\n"), 0o644), ("/usr/bin/journalctl", "", 0o755)], &[(&q, 0, entry)]));
+            assert_eq!(st.jobs[0].last_start, Some(1_796_900_000), "{line}: {:?}", st.jobs);
         }
     }
 

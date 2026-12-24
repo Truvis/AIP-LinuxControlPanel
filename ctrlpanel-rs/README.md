@@ -1045,10 +1045,11 @@ Users adds accounts (`useradd --create-home`, with the sudo or wheel group for a
 deletes them (`userdel`, the home directory stays), and sets their groups (`gpasswd`) and
 shell (`usermod`); Groups adds and deletes groups. Before a tool rewrites the account files,
 ctrlpanel saves `/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc/subuid` and
-`/etc/subgid`, so a rollback puts them back byte for byte (a deleted account comes back with its
-UID and password hash). Rolled back after something else changed in them (another account added,
-another password set), it puts back that account's own lines and leaves the rest, or refuses,
-saying why, when they no longer fit: its name or its UID is somebody else's by then. Rolling
+`/etc/subgid`. A rollback takes the change to that one account back out of them, byte for byte
+where nothing else changed (a deleted account comes back with its UID and password hash). What
+somebody changed in the account since stays (a lock, an expiry, a newer password) and the rollback
+names it; other accounts' lines are never touched. It refuses, saying why, when the account no
+longer fits: its name or its UID is somebody else's by then. Rolling
 back a new account removes its home directory only while nothing was added to it. Root, system
 accounts and the user running sudo can't be deleted; a new account has no password until
 `passwd` sets one.

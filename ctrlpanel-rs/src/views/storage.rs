@@ -205,7 +205,7 @@ impl Storage {
                 .fstab
                 .iter()
                 .map(|e| {
-                    TRow::new(e.line.to_string(), vec![e.spec.clone(), e.target.clone(), e.fstype.clone(), e.options.clone(), e.dump.clone(), e.pass.clone(), if e.mounted { "yes".into() } else { "no".into() }])
+                    TRow::new(e.line.to_string(), vec![e.spec.clone(), e.target.clone(), e.fstype.clone(), crate::engine::hide_passwords(&e.options), e.dump.clone(), e.pass.clone(), if e.mounted { "yes".into() } else { "no".into() }])
                         .color(6, if e.mounted { GREEN } else { DIM })
                 })
                 .collect(),
@@ -818,7 +818,7 @@ impl Storage {
                         (None, _) => "-".to_string(),
                         (Some(a), up) => format!("{}{}", a.label(), match up { Some(true) => "; its server's port answers", Some(false) => "; its server's port doesn't answer either", None => "" }),
                     }, if matches!(m.answer, Some(crate::sys::storage::Answer::Yes) | None) { FG } else { RED }),
-                    kv("Options", m.options.clone(), MUTED),
+                    kv("Options", crate::engine::hide_passwords(&m.options), MUTED),
                 ];
                 if !m.credentials.is_empty() {
                     l.push(kv("Credentials", format!("{} (the password is kept there, not in fstab)", m.credentials), FG));

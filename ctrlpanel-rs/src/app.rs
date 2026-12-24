@@ -4787,7 +4787,7 @@ pub fn undo_lines(rec: &Record) -> Vec<String> {
             Undo::File { path, exact: true, .. } => format!("remove {path} (it didn't exist before), if it is still as this change left it"),
             Undo::File { path, existed: true, .. } => format!("restore {path} from the backup"),
             Undo::File { path, .. } => format!("remove {path} (it didn't exist before)"),
-            Undo::Lines { path, name, .. } if crate::sys::manage::has_lines(path) => format!("restore {path} from the backup, or only {name}'s lines if it changed since"),
+            Undo::Lines { path, name, .. } if crate::sys::manage::has_lines(path) => format!("{path}: take this change to {name} back; what was changed since, and everybody else's lines, stay"),
             Undo::Lines { path, .. } => format!("restore {path} from the backup, if nothing changed in it since"),
             Undo::Mode { path, mode } => format!("chmod {mode:04o} {path}"),
             Undo::Owner { path, uid, gid } => format!("chown {uid}:{gid} {path}"),
