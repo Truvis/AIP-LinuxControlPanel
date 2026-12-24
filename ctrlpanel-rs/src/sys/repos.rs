@@ -422,6 +422,9 @@ fn hold_plan_of(fam: Family, pkg: &str, hold: bool, held: Option<&[String]>) -> 
         _ => return Err("holding packages isn't supported here".into()),
     };
     let mut p = Plan::new(format!("{} {pkg}", if hold { "Hold" } else { "Release the hold on" }), "packages").step(Step::run_undo(&a, &b));
+    if held.is_none() {
+        p.notes.push(format!("which packages are held can't be read here, so whether {pkg} is already {} isn't known", if hold { "one of them" } else { "free" }));
+    }
     if hold {
         p.notes.push(format!("{pkg} stays at its version through upgrades, security fixes included, until the hold is released"));
     }
@@ -455,7 +458,9 @@ mod tests {
             assert!(hold_plan_of(fam, "bash", false, held).unwrap_err().contains("isn't held"));
             assert!(hold_plan_of(fam, "bash", true, held).is_ok() && hold_plan_of(fam, "openssl", false, held).is_ok());
             // the list couldn't be read: nothing is refused on a guess
-            assert!(hold_plan_of(fam, "bash", false, None).is_ok());
+            let p = hold_plan_of(fam, "bash", false, None).unwrap();
+            assert!(p.notes.iter().any(|n| n.contains("can't be read here")), "{:?}", p.notes);
+            assert!(!hold_plan_of(fam, "bash", true, held).unwrap().notes.iter().any(|n| n.contains("can't be read")));
         }
     }
 

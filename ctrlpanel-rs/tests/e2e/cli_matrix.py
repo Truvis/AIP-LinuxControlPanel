@@ -255,7 +255,8 @@ def run(args, timeout=180):
             argv[1:1] = ["-S", uid, "-G", uid]
             argv += [binary] + args
         else:
-            argv += ["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups", binary] + args
+            # with a home to write to, as a person has: without one dnf5 answers nothing
+            argv += ["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups", "env", "HOME=/tmp", binary] + args
     else:
         argv += [binary] + args
     try:

@@ -102,7 +102,8 @@ if command -v netplan >/dev/null; then
     # stdin is a FIFO a sleeping writer holds open: no answer ever comes
     mkfifo /tmp/never 2>/dev/null
     ( sleep 600 > /tmp/never & "$CP" net set tnp0 static 10.10.1.6/24 --yes < /tmp/never > /tmp/n7 2>&1 ) &
-    i=0; while [ "$(timers)" = 0 ] && [ $i -lt 60 ]; do sleep 0.5; i=$((i + 1)); done
+    i=0; while [ "$(timers)" = 0 ] && [ $i -lt 240 ]; do  # (an emulated guest plans for a minute)
+        sleep 0.5; i=$((i + 1)); done
     check "applied without an answer: the keep timer waits" wait_addr tnp0 10.10.1.6
     unit=$(systemctl list-timers --all --no-legend 'ctrlpanel-keep-*' | grep -o 'ctrlpanel-keep-[^ ]*\.timer' | head -1)
     pkill -9 -f "net set tnp0 static 10.10.1.6" ; pkill -f 'sleep 600'
