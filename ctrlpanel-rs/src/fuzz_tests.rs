@@ -569,7 +569,7 @@ fn app_repository_and_socket_readers_never_panic() {
 /// in no more time than its rules take, however its files include each other.
 #[test]
 fn audit_readers_never_panic() {
-    use crate::security::{pamstack, persist, sudoers, Ctx};
+    use crate::security::{pamstack, persist, script, sudoers, Ctx};
     use crate::sys::{footholds, rootscan, suspect};
     const PARTS: &[&str] = &[
         "alice", "%wheel", "#0", "#-1", "ALL", "ALL=", "(ALL)", "(ALL", ":ALL)", "NOPASSWD:", "PASSWD :", "ROLE=x", "CHROOT", "!", "!!", "^", "$", "/bin/x", "/usr/", "Defaults", "Defaults:", "Defaults!", "authenticate", "User_Alias",
@@ -588,7 +588,7 @@ fn audit_readers_never_panic() {
             let _ = (l.defaults(), l.root_rule(true), l.tag("NOPASSWD"));
             let _ = rootscan::ss_users(t);
         }
-        let _ = (persist::exec_signs(&a), suspect::programs(&a), suspect::runs_decoded(&a), persist::udev_programs(&a), footholds::logrotate_scripts(&a), persist::unit_execs(&a));
+        let _ = (persist::exec_signs(&a), suspect::programs(&a), script::judge(&a, true), suspect::startup_signs(&a), persist::udev_programs(&a), footholds::logrotate_scripts(&a), persist::unit_execs(&a));
         if seed % 8 == 0 {
             let root = crate::sys::startup::testutil::tree(&format!("fuzzaudit{seed}"), &[("/etc/pam.d/sshd", &a), ("/etc/pam.d/sub", &b), ("/etc/sudoers", &a), ("/etc/sudoers.d/x", &b)]);
             let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);

@@ -17,26 +17,74 @@
 
 use super::extra::{items_of, verdict};
 use super::pamstack::{self, Verdict};
-use super::{Check, Ctx, Finding};
-use crate::sys::suspect::{programs, runs_decoded, startup_signs};
+use super::{script, Check, Ctx, Finding, Status};
+use crate::sys::suspect::{out_of_sight, programs, startup_signs};
 
-/// Signs on a command line, split by weight: (strong, weak). Where a program lives is judged
-/// only for the words that run (see [`programs`]): running from /tmp is strong, from a hidden
-/// directory weak (toolchains live in ~/.cargo, ~/.bun, ~/.nvm); `rm -f /tmp/x` or a hidden file
-/// as an argument is neither. The shapes of a download run at once, base64 decoded to run, or a
-/// reverse shell are judged on the whole line, and are strong; a line too long to judge is weak.
+/// Signs on a command line, split by weight: (strong, weak), as [`script`] finds them in the words
+/// that run: `rm -f /tmp/x` or a hidden file as an argument is no sign. Running from a hidden
+/// directory is weak (toolchains live in ~/.cargo, ~/.bun, ~/.nvm), and so is a line too long to
+/// be judged to its end.
 pub(crate) fn exec_signs(cmd: &str) -> (Vec<String>, Vec<String>) {
-    let whole = startup_signs(cmd).into_iter().filter(|s| !s.starts_with("uses a hidden") && !s.starts_with("runs something from a temporary"));
-    let (mut weak, mut strong): (Vec<String>, Vec<String>) = whole.partition(|s| s.ends_with("out of sight"));
-    for t in programs(cmd) {
-        for s in startup_signs(&t) {
-            let v = if s.starts_with("uses a hidden") { &mut weak } else { &mut strong };
-            if !v.contains(&s) {
-                v.push(s);
-            }
+    let (mut strong, mut weak) = (Vec::new(), Vec::new());
+    for s in script::judge(cmd, false) {
+        let v = if s.sure { &mut strong } else { &mut weak };
+        if !v.iter().any(|x| x == s.what) {
+            v.push(s.what.to_string());
         }
     }
+    weak.extend(out_of_sight(cmd));
     (strong, weak)
+}
+
+/// How much of one account's own files a check reads: whatever somebody puts into their home, the
+/// audit root runs over it has to end. What goes past that is named, and is no pass.
+const THEIRS_MAX: u64 = 1 << 20;
+
+/// What was read of each account's files, by uid, and the files that went past [`THEIRS_MAX`].
+#[derive(Default)]
+struct Theirs {
+    read: std::collections::HashMap<u32, u64>,
+    over: std::collections::BTreeSet<String>,
+}
+
+impl Theirs {
+    /// Whether `len` bytes more of `path`, which is `uid`'s, are read; root's always are.
+    fn take(&mut self, uid: u32, path: &str, len: u64) -> bool {
+        if uid == 0 {
+            return true;
+        }
+        let read = self.read.entry(uid).or_default();
+        *read = read.saturating_add(len);
+        if *read > THEIRS_MAX {
+            self.over.insert(format!("{path} (uid {uid})"));
+            // the first of them is enough to look at
+            if self.over.len() > 20 {
+                self.over.pop_last();
+            }
+            return false;
+        }
+        true
+    }
+
+    /// The text of a file in `uid`'s home, unless they have had their share. Each counts for 1 KB at
+    /// least, so that a million small ones end too.
+    fn file(&mut self, ctx: &Ctx, uid: u32, path: &str) -> Option<String> {
+        let len = ctx.root.stat(path)?.len;
+        if self.take(uid, path, len.max(1024)) { ctx.file(path) } else { None }
+    }
+
+    /// `f`, but no pass where something was left out.
+    fn finding(&self, mut f: Finding) -> Finding {
+        if self.over.is_empty() {
+            return f;
+        }
+        let what = format!("not read to the end, more than {} KB of one account's files", THEIRS_MAX >> 10);
+        if f.status == Status::Pass {
+            return Finding::error(format!("{what}; nothing found in the rest")).items(items_of(self.over.iter().cloned().collect(), self.over.len()));
+        }
+        f.items.push(format!("{what}: {}", self.over.iter().take(3).cloned().collect::<Vec<_>>().join(", ")));
+        f
+    }
 }
 
 /// `p` without its empty and "." parts, and each ".." taken with the part before it:
@@ -487,30 +535,34 @@ pub fn units_detect(ctx: &Ctx, _: &Check) -> Finding {
     let look = |file: &str, text: &str, bad: &mut Vec<String>, warn: &mut Vec<String>| {
         for (k, _, cmd) in unit_execs(text) {
             let (strong, weak) = exec_signs(&cmd);
+            let shown = crate::util::ellipsize(&cmd, 400);
             if !strong.is_empty() {
-                bad.push(format!("{file} {k}={cmd}: {}", strong.join("; ")));
+                bad.push(format!("{file} {k}={shown}: {}", strong.join("; ")));
             } else if let Some(p) = unowned_program(ctx, &cmd) {
-                bad.push(format!("{file} {k}={cmd}: {p} is in a package directory, but no package installed it"));
+                bad.push(format!("{file} {k}={shown}: {p} is in a package directory, but no package installed it"));
             } else if !weak.is_empty() {
-                warn.push(format!("{file} {k}={cmd}: {}", weak.join("; ")));
+                warn.push(format!("{file} {k}={shown}: {}", weak.join("; ")));
             }
         }
     };
     // a user's own units run as that user: a hidden directory there is a toolchain's as a rule
-    let homes = login_accounts(ctx).into_iter().flat_map(|(_, _, home)| HOME_UNIT_DIRS.map(|d| (format!("{}/{d}", home.trim_end_matches('/')), true)));
-    for (d, own) in UNIT_DIRS.iter().map(|d| (d.to_string(), false)).chain(homes) {
+    let homes = login_accounts(ctx).into_iter().flat_map(|(_, uid, home)| HOME_UNIT_DIRS.map(|d| (format!("{}/{d}", home.trim_end_matches('/')), Some(uid))));
+    let mut share = Theirs::default();
+    for (d, own) in UNIT_DIRS.iter().map(|d| (d.to_string(), None)).chain(homes) {
         // merged /usr: /lib/systemd is /usr/lib/systemd, read once
         let canon = std::fs::canonicalize(ctx.root.p(&d)).unwrap_or_else(|_| ctx.root.p(&d));
         if !seen.insert(canon) {
             continue;
         }
         let mut theirs = Vec::new();
-        let warn = if own { &mut theirs } else { &mut warn };
+        let all = &mut warn;
+        let warn = if own.is_some() { &mut theirs } else { &mut *all };
+        let uid = own.unwrap_or(0);
         for n in ctx.list(&d) {
             let file = format!("{d}/{n}");
             let is_unit = [".service", ".socket", ".timer", ".path", ".mount"].iter().any(|s| n.ends_with(s));
             if is_unit && ctx.root.p(&file).is_file() {
-                let Some(text) = ctx.file(&file) else { continue };
+                let Some(text) = share.file(ctx, uid, &file) else { continue };
                 units += 1;
                 look(&file, &text, &mut bad, warn);
                 if package_tree(&file) && ctx.owner(&file) == Some(None) && !n.contains('@') {
@@ -520,12 +572,14 @@ pub fn units_detect(ctx: &Ctx, _: &Check) -> Finding {
                 // drop-ins can replace ExecStart= of a packaged unit
                 for c in ctx.list(&file).into_iter().filter(|c| c.ends_with(".conf")) {
                     let p = format!("{file}/{c}");
-                    if let Some(text) = ctx.file(&p) {
+                    if let Some(text) = share.file(ctx, uid, &p) {
                         look(&p, &text, &mut bad, warn);
                     }
                 }
             }
         }
+        // but not what couldn't be judged
+        all.extend(theirs.into_iter().filter(|w| w.ends_with("out of sight")));
     }
     for d in GEN_DIRS {
         for n in ctx.list(d) {
@@ -548,7 +602,8 @@ pub fn units_detect(ctx: &Ctx, _: &Check) -> Finding {
     if units == 0 {
         return Finding::na("no systemd unit files");
     }
-    verdict(bad, warn, "a unit or generator runs something no package vouches for", "a unit or generator to review", &format!("the programs {units} unit files run come from packages or an admin's own directories"))
+    share
+        .finding(verdict(bad, warn, "a unit or generator runs something no package vouches for", "a unit or generator to review", &format!("the programs {units} unit files run come from packages or an admin's own directories")))
         .unless_blocked(ctx.blocked(crate::sys::preload::homes(&ctx.root).iter().map(|h| format!("{h}/.config/systemd/user"))))
 }
 
@@ -563,14 +618,16 @@ const LINK_HOOK_FILES: [&str; 7] = ["/etc/dhcp/dhclient-enter-hooks", "/etc/dhcp
 const MORE_SYSTEM_RC: [&str; 6] = ["/etc/bash.bash_logout", "/etc/zsh/zprofile", "/etc/zsh/zlogin", "/etc/zsh/zlogout", "/etc/zprofile", "/etc/zlogin"];
 const MORE_USER_RC: [&str; 6] = [".bash_logout", ".zlogin", ".zlogout", ".xprofile", ".xsession", ".xinitrc"];
 
-/// A shell script's commands, its comment lines left out; None for a script of another language
-/// and for a program, which can't be read as commands.
-fn shell_commands(text: &str) -> Option<String> {
+/// A shell script's text; None for a script of another language and for a program, which can't be
+/// read as commands. A NUL in its first line makes it a program to a shell; one further on is left
+/// out, as a shell does (check_binary_file in bash's general.c), and `true` says there was one.
+fn shell_text(text: String) -> Option<(String, bool)> {
     let first = text.lines().next().unwrap_or("");
-    if text.contains('\0') || first.strip_prefix("#!").is_some_and(|s| !s.split(['/', ' ']).any(|w| ["sh", "bash", "dash", "zsh", "ksh", "ash", "run-parts"].contains(&w))) {
+    if first.contains('\0') || first.strip_prefix("#!").is_some_and(|s| !s.split(['/', ' ']).any(|w| ["sh", "bash", "dash", "zsh", "ksh", "ash", "run-parts"].contains(&w))) {
         return None;
     }
-    Some(text.lines().filter(|l| !l.trim_start().starts_with('#')).collect::<Vec<_>>().join("\n"))
+    let nul = text.contains('\0');
+    Some((if nul { text.replace('\0', "") } else { text }, nul))
 }
 
 /// Nothing that starts by itself (cron, at, anacron, periodic scripts, profile.d, motd, desktop
@@ -582,49 +639,56 @@ pub fn suspicious_detect(ctx: &Ctx, _: &Check) -> Finding {
     let all: Vec<_> = autostart_items(&ctx.root, ctx.family).into_iter().chain(scheduled_items(&ctx.root, ctx.family)).collect();
     let mut bad = Vec::new();
     let mut warn = Vec::new();
-    for it in &all {
+    let mut share = Theirs::default();
+    // the scripts among them, to their last line, and those Startup doesn't list. That a start file
+    // runs something from a hidden directory is no sign: every toolchain adds such a line
+    let mut scripts: Vec<(&str, String, bool, u32)> = all
+        .iter()
+        .filter(|i| i.enabled && matches!(i.kind, ItemKind::Periodic | ItemKind::LoginScript | ItemKind::RcLocal | ItemKind::NetHook | ItemKind::MotdScript | ItemKind::CloudInit | ItemKind::SshRc))
+        .map(|i| (i.kind.label(), i.path.clone(), true, ctx.root.stat(&i.path).map_or(0, |m| m.uid)))
+        .collect();
+    let hooks = LINK_HOOK_DIRS.iter().flat_map(|d| ctx.list(d).into_iter().map(move |n| format!("{d}/{n}"))).chain(LINK_HOOK_FILES.map(str::to_string));
+    scripts.extend(hooks.map(|p| ("network hook", p, true, 0)));
+    let own = login_accounts(ctx).into_iter().flat_map(|(_, uid, home)| USER_RC.iter().chain(&MORE_USER_RC).map(|f| (format!("{}/{f}", home.trim_end_matches('/')), uid)).collect::<Vec<_>>());
+    scripts.extend(SYSTEM_RC.iter().chain(&MORE_SYSTEM_RC).map(|p| (p.to_string(), 0)).chain(own).map(|(p, uid)| ("shell start file", p, false, uid)));
+    let mut read = std::collections::HashSet::new();
+    for (label, path, hidden, uid) in scripts {
+        let Some((text, nul)) = share.file(ctx, uid, &path).and_then(shell_text) else { continue };
+        for s in script::judge(&text, true) {
+            if !s.sure && s.what == script::HIDDEN && !hidden {
+                continue;
+            }
+            let shown = crate::util::ellipsize(text.lines().nth(s.line.saturating_sub(1)).unwrap_or("").trim(), 120);
+            let line = format!("{label} {path}:{}: {}: {shown}", s.line, s.what);
+            if s.sure { bad.push(line) } else { warn.push(line) }
+        }
+        if nul {
+            warn.push(format!("{label} {path}: has NUL bytes in it, which a shell passes over and a reader takes for a program's"));
+        }
+        warn.extend(out_of_sight(&text).map(|w| format!("{label} {path}: {w}")));
+        read.insert(path);
+    }
+    // the others by the command Startup shows
+    for it in all.iter().filter(|i| !read.contains(&i.path) || matches!(i.kind, ItemKind::Cron | ItemKind::AtJob | ItemKind::Anacron)) {
+        let uid = ctx.root.stat(&it.path).map_or(0, |m| m.uid);
+        if !share.take(uid, &it.path, (it.name.len() + it.detail.len()).max(1024) as u64) {
+            continue;
+        }
         // cron and at items carry the command as their name, the others in the detail
         let (mut strong, mut weak) = exec_signs(&it.name);
         let (s2, w2) = exec_signs(&it.detail);
         strong.extend(s2.into_iter().filter(|x| !strong.contains(x)).collect::<Vec<_>>());
         weak.extend(w2.into_iter().filter(|x| !weak.contains(x)).collect::<Vec<_>>());
-        let line = |v: &[String]| format!("{} {}: {} ({})", it.kind.label(), it.name, it.detail, v.join("; "));
+        let line = |v: &[String]| format!("{} {}: {} ({})", it.kind.label(), crate::util::ellipsize(&it.name, 400), crate::util::ellipsize(&it.detail, 400), v.join("; "));
         if !strong.is_empty() {
             bad.push(line(&strong));
         } else if !weak.is_empty() {
             warn.push(line(&weak));
         }
     }
-    // the scripts among them to their last line, and those Startup doesn't list. That a start file
-    // runs something from a hidden directory is no sign: every toolchain adds such a line
-    let mut scripts: Vec<(String, String, bool)> = all
-        .iter()
-        .filter(|i| i.enabled && matches!(i.kind, ItemKind::Periodic | ItemKind::LoginScript | ItemKind::RcLocal | ItemKind::NetHook | ItemKind::MotdScript | ItemKind::CloudInit | ItemKind::SshRc))
-        .map(|i| (i.kind.label().to_string(), i.path.clone(), true))
-        .collect();
-    let hooks = LINK_HOOK_DIRS.iter().flat_map(|d| ctx.list(d).into_iter().map(move |n| format!("{d}/{n}"))).chain(LINK_HOOK_FILES.map(str::to_string));
-    scripts.extend(hooks.map(|p| ("network hook".to_string(), p, true)));
-    let own = login_accounts(ctx).into_iter().flat_map(|(_, _, home)| USER_RC.iter().chain(&MORE_USER_RC).map(|f| format!("{}/{f}", home.trim_end_matches('/'))).collect::<Vec<_>>());
-    scripts.extend(SYSTEM_RC.iter().chain(&MORE_SYSTEM_RC).map(|p| p.to_string()).chain(own).map(|p| ("shell start file".to_string(), p, false)));
-    let mut read = 0;
-    for (label, path, hidden) in scripts {
-        let Some(commands) = ctx.file(&path).and_then(|t| shell_commands(&t)) else { continue };
-        read += 1;
-        let (mut strong, weak) = exec_signs(&commands);
-        // a script may decode a password; one that starts by itself is odd when it runs the result
-        strong.retain(|s| !s.starts_with("decodes base64") || runs_decoded(&commands));
-        // named once: Startup's line may have shown the same sign
-        let new = |v: &[String]| v.iter().filter(|s| !bad.iter().chain(&warn).any(|b: &String| b.contains(base(&path)) && b.contains(s.as_str()))).cloned().collect::<Vec<_>>();
-        let (strong, mut weak) = (new(&strong), new(&weak));
-        weak.retain(|s| hidden || s.ends_with("out of sight"));
-        if !strong.is_empty() {
-            bad.push(format!("{label} {path}: {}", strong.join("; ")));
-        } else if !weak.is_empty() {
-            warn.push(format!("{label} {path}: {}", weak.join("; ")));
-        }
-    }
+    let read = read.len();
     let ok = format!("none of the {} startup and scheduled items, and nothing in {read} scripts that run on their own, shows those signs", all.len());
-    verdict(bad, warn, "something that starts by itself looks like an intruder's", "something that starts by itself uses a hidden directory (often a toolchain's; check it's one you know)", &ok).unless_blocked(ctx.blocked(
+    share.finding(verdict(bad, warn, "something that starts by itself looks like an intruder's", "something that starts by itself is worth a look: check it's one you know", &ok)).unless_blocked(ctx.blocked(
         ["/var/spool/cron", "/var/spool/cron/crontabs", "/var/spool/cron/atjobs", "/var/spool/at"].map(str::to_string).into_iter().chain(crate::sys::preload::homes(&ctx.root).iter().flat_map(|h| [format!("{h}/.config/autostart"), format!("{h}/.bashrc")])),
     ))
 }
@@ -667,7 +731,9 @@ pub fn history_detect(ctx: &Ctx, _: &Check) -> Finding {
     let mut bad = Vec::new();
     let mut rc: Vec<String> = SYSTEM_RC.iter().map(|s| s.to_string()).collect();
     rc.extend(ctx.list("/etc/profile.d").into_iter().filter(|n| n.ends_with(".sh")).map(|n| format!("/etc/profile.d/{n}")));
-    for (_, _, home) in login_accounts(ctx) {
+    let mut share = Theirs::default();
+    let mut theirs = Vec::new();
+    for (_, uid, home) in login_accounts(ctx) {
         for h in HISTORIES {
             let p = format!("{}/{h}", home.trim_end_matches('/'));
             let Ok(m) = std::fs::symlink_metadata(ctx.root.p(&p)) else { continue };
@@ -681,10 +747,10 @@ pub fn history_detect(ctx: &Ctx, _: &Check) -> Finding {
                 bad.push(format!("{p} is a device: the history is thrown away"));
             }
         }
-        rc.extend(USER_RC.iter().map(|f| format!("{}/{f}", home.trim_end_matches('/'))));
+        theirs.extend(USER_RC.iter().map(|f| (format!("{}/{f}", home.trim_end_matches('/')), uid)));
     }
-    for f in rc {
-        for (i, l) in ctx.file(&f).unwrap_or_default().lines().enumerate() {
+    for (f, uid) in rc.into_iter().map(|f| (f, 0)).chain(theirs) {
+        for (i, l) in share.file(ctx, uid, &f).unwrap_or_default().lines().enumerate() {
             if let Some(what) = history_off(l) {
                 bad.push(format!("{f}:{}: {what}", i + 1));
             }
@@ -693,7 +759,7 @@ pub fn history_detect(ctx: &Ctx, _: &Check) -> Finding {
     if !ctx.is_root && bad.is_empty() {
         return Finding::info("other accounts' homes need root to read");
     }
-    verdict(bad, Vec::new(), "shell history is turned off or thrown away", "", "shell history is kept for every login account")
+    share.finding(verdict(bad, Vec::new(), "shell history is turned off or thrown away", "", "shell history is kept for every login account"))
 }
 
 // --------------------------------------------------------------------------------- capabilities
@@ -1084,6 +1150,60 @@ mod tests {
             let f = run(&format!("script-ok-{i}"), p, text, *mode);
             assert_eq!(f.status, Status::Pass, "{p} {text}: {f:?}");
         }
+    }
+
+    /// A NUL byte doesn't make a script a program: a shell passes over it and runs the rest.
+    #[test]
+    fn a_nul_hides_no_script() {
+        use crate::security::Status;
+        let run = |tag: &str, p: &str, text: &str| {
+            let ctx = with_db(tag, &[("/etc/passwd", "root:x:0:0::/root:/bin/bash\n"), (p, text)], &[]);
+            ctx.root.chmod(p, 0o755).unwrap();
+            let f = suspicious_detect(&ctx, &crate::security::catalog::all().remove(0));
+            let _ = std::fs::remove_dir_all(&ctx.root.0);
+            f
+        };
+        for (i, p) in ["/etc/cron.daily/zz", "/root/.bashrc"].iter().enumerate() {
+            let f = run(&format!("nul-{i}"), p, "#!/bin/sh\necho\n/tmp/.x/run\n# \0\n");
+            assert!(f.status == Status::Fail && f.items[0].contains(&format!("{p}:3: ")) && f.items.iter().any(|x| x.contains("has NUL bytes")), "{p}: {f:?}");
+        }
+        assert_eq!(run("nul-elf", "/etc/cron.daily/zz", "\u{7f}ELF\0\0\n/tmp/.x/run\n").status, Status::Pass, "a program is no script");
+    }
+
+    /// Whatever somebody puts into their home, the checks root runs over it end, and say what they
+    /// didn't read; that is no pass, and hides nothing found before it.
+    #[test]
+    fn an_accounts_files_have_a_limit() {
+        use crate::security::Status;
+        let users = "root:x:0:0::/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\nbob:x:1001:1001::/home/bob:/bin/bash\n";
+        let run = |tag: &str, files: &[(&str, &str)], detect: fn(&Ctx, &Check) -> Finding| {
+            let mut all = vec![("/etc/passwd", users), ("/usr/lib/systemd/system/a.service", "[Service]\nExecStart=/usr/bin/ls\n")];
+            all.extend(files);
+            let ctx = with_db(tag, &all, &["/usr/lib/systemd/system/a.service"]);
+            let t = std::time::Instant::now();
+            let f = detect(&ctx, &crate::security::catalog::all().remove(0));
+            assert!(t.elapsed().as_secs() < 20, "{tag}: {:?}", t.elapsed());
+            let _ = std::fs::remove_dir_all(&ctx.root.0);
+            f
+        };
+        let line = format!("ExecStart=/bin/sh -c \"cd /{};{}\"\n", "a".repeat(4000), "./x;".repeat(31_000));
+        let long = format!("[Service]\n{}", line.repeat(40));
+        let (hers, his) = ("/home/alice/.config/systemd/user/x.service", "/home/bob/.config/systemd/user/x.service");
+        let f = run("share-units", &[(hers, &long)], units_detect);
+        assert!(f.status == Status::Error && f.items[0].contains(hers), "{f:?}");
+        // another account's are read all the same
+        let f = run("share-two", &[(hers, &long), (his, "[Service]\nExecStart=/tmp/.x/run\n")], units_detect);
+        assert!(f.status == Status::Fail && f.items[0].starts_with(his) && f.items.last().unwrap().contains(hers), "{f:?}");
+        // the system's own have no limit
+        assert_eq!(run("share-own", &[("/etc/systemd/system/x.service", &format!("[Service]\n{}", "ExecStart=/usr/bin/ls\n".repeat(60_000)))], units_detect).status, Status::Pass);
+        let rc = "alias a=b\n".repeat(150_000);
+        for (tag, detect) in [("share-rc", suspicious_detect as fn(&Ctx, &Check) -> Finding), ("share-history", history_detect)] {
+            assert_eq!(run(tag, &[("/home/alice/.bashrc", &rc)], detect).status, Status::Error, "{tag}");
+        }
+        // a line too long to be judged is said to be in a user's own unit as well
+        let pad = format!("[Service]\nExecStart=/usr/bin/env A={} /tmp/.x/run\n", "x".repeat(140_000));
+        let f = run("share-pad", &[(hers, &pad)], units_detect);
+        assert!(f.status == Status::Warn && f.items[0].ends_with("out of sight"), "{f:?}");
     }
 
     /// The same for udev: what a packaged shell is given counts; Debian's and systemd's own rules

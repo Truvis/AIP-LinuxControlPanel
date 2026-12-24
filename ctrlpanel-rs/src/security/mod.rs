@@ -28,6 +28,8 @@ pub mod extra;
 pub mod baseline;
 /// Persistence and tampering checks grounded in real intrusions, with package ownership.
 pub mod persist;
+/// What a shell script runs, read as a shell reads it, and whether that looks like an intruder's.
+pub mod script;
 /// Sudoers as sudo reads it: includes followed, continued lines joined.
 pub mod sudoers;
 /// Who is certain to become root when root itself can't log in.

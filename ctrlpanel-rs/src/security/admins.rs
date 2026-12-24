@@ -408,7 +408,7 @@ fn lets_in(ctx: &Ctx, a: &Account) -> Result<(), String> {
     let password = by_password && a.has_password();
     let locked = if by_password { "it has no password that works" } else { "password logins are off" };
     if !set("authenticationmethods") {
-        return if key.is_ok() || password { Ok(()) } else { Err(format!("{}, and {locked}", key.unwrap_err())) };
+        return if password { Ok(()) } else { key.map_err(|e| format!("{e}, and {locked}")) };
     }
     // each list of methods is one way in; every method of it is asked for
     let mut why = String::new();
@@ -454,10 +454,10 @@ fn has_key<'a>(ctx: &Ctx, a: &Account, get: &dyn Fn(&str) -> &'a str, lax: bool)
             continue;
         }
         for k in keys {
-            let taken = |a: &&str| **a == k.kind || (k.kind == "ssh-rsa" && a.starts_with("rsa-sha2-"));
+            let taken = |a: &&str| *a == k.kind || (k.kind == "ssh-rsa" && a.starts_with("rsa-sha2-"));
             let no = if let Some(o) = limiting(&k.options) {
                 format!("its key in {f} is limited ({o})")
-            } else if !algorithms.is_empty() && !algorithms.iter().any(|a| taken(&a)) {
+            } else if !algorithms.is_empty() && !algorithms.iter().any(taken) {
                 format!("its key in {f} is of a kind sshd doesn't take here ({})", k.kind)
             } else if k.kind == "ssh-rsa" && rsa_bits(&k.line).is_none_or(|b| b < smallest) {
                 format!("its RSA key in {f} is shorter than the {smallest} bits sshd asks for")

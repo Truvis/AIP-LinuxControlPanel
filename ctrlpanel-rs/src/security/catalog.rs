@@ -812,7 +812,7 @@ pub fn all() -> Vec<Check> {
             .refs(r("", "", "", "", "", "").also("ATT&CK T1543.002; 360 Netlab (RotaJakiro); Mandiant (UNC3886)")),
         Check::new("persist-suspicious", "Nothing that starts by itself looks like an intruder's", C::Integrity, High,
             Custom { detect: crate::security::persist::suspicious_detect, fix: None },
-            "Cron and at jobs, anacron, periodic scripts, profile.d, the shells' start files of the system and each account, motd scripts, desktop autostart, rc.local, network hooks (ifupdown, NetworkManager, DHCP clients, pppd) and udev in /etc, each shell script to its last line: run from a temporary or hidden place, download and run, decode base64, or look like a reverse shell (Kinsing, Rocke, GoldMax).")
+            "Cron and at jobs, anacron, periodic scripts, profile.d, the shells' start files of the system and each account, motd scripts, desktop autostart, rc.local, network hooks (ifupdown, NetworkManager, DHCP clients, pppd) and udev in /etc, each shell script read as a shell reads it, to its last line: what runs from a temporary or hidden place, runs what it downloads or decodes, or gives a shell to the network (Kinsing, Rocke, GoldMax). What leaves little doubt fails; what an installer or an administrator does as well, such as running a vendor's script fetched over HTTPS, is for review, with its line.")
             .refs(r("", "", "", "", "", "").also("ATT&CK T1053.002, T1053.003, T1546, T1546.004, T1547.013, T1037, T1105, T1059.004")),
         Check::new("log-shell-history", "Shell history is kept", C::Logging, Medium,
             Custom { detect: crate::security::persist::history_detect, fix: None },
