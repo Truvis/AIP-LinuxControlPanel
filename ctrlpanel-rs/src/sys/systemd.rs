@@ -608,6 +608,12 @@ pub struct Now {
     pub active: bool,
 }
 
+/// Err when systemd knows no unit of this name; Ok where it can't be asked.
+pub fn unit_here(cmd: &dyn Fn(&[&str]) -> Output, unit: &str) -> Result<(), String> {
+    let o = cmd(&["systemctl", "show", "--property=LoadState", "--", unit]);
+    if o.out.trim() == "LoadState=not-found" { Err(format!("no unit {} here (ctrlpanel startup --all lists them)", sanitize(unit))) } else { Ok(()) }
+}
+
 /// Ask systemd about `unit`, with `cmd` to run systemctl (neither, when it can't be asked).
 pub fn unit_now(cmd: &dyn Fn(&[&str]) -> Output, unit: &str) -> Now {
     let o = cmd(&["systemctl", "show", "--property=UnitFileState,ActiveState", "--", unit]);
@@ -697,6 +703,22 @@ mod tz_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A unit systemd has never heard of is refused: limits for a misspelt one were written to a drop-in
+    /// that nothing reads, and called applied.
+    #[test]
+    fn a_unit_that_is_not_there() {
+        let says = |state: &'static str| move |a: &[&str]| {
+            assert_eq!(a.join(" "), "systemctl show --property=LoadState -- cpnone.service");
+            Output { code: 0, out: format!("LoadState={state}\n"), err: String::new() }
+        };
+        assert!(unit_here(&says("not-found"), "cpnone.service").unwrap_err().contains("no unit cpnone.service"));
+        for state in ["loaded", "masked", "bad-setting"] {
+            assert!(unit_here(&says(state), "cpnone.service").is_ok(), "{state}");
+        }
+        let none = |_: &[&str]| Output { code: 127, out: String::new(), err: "systemctl: command not found".into() };
+        assert!(unit_here(&none, "cpnone.service").is_ok(), "no systemd to ask: not refused on a guess");
+    }
 
     /// A JSON entry, and one whose message is an array of bytes with an escape character in it.
     #[test]

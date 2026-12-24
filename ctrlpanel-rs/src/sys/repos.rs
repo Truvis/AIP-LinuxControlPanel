@@ -380,6 +380,9 @@ pub fn parse_holds(fam: Family, out: &str) -> Vec<String> {
 /// The plan that holds `pkg` at its version, or lets it be updated again. Refused where it is so
 /// already: nothing would change, but the rollback would do the opposite.
 pub fn hold_plan(fam: Family, pkg: &str, hold: bool) -> Result<Plan, String> {
+    if hold && crate::sys::manage::valid_package(pkg) {
+        crate::sys::manage::not_installed(&crate::security::Ctx::system(fam), pkg)?;
+    }
     hold_plan_of(fam, pkg, hold, holds_read(fam).as_deref())
 }
 

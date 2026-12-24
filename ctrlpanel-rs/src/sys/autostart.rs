@@ -237,6 +237,8 @@ fn with_block(text: &str) -> String {
 
 /// Turn it on (or change who it opens for): the configuration and a hook for each shell here.
 pub fn on_plan(ctx: &Ctx, who: &Who) -> Result<Plan, String> {
+    let names: Vec<String> = who.users.iter().cloned().chain(who.groups.iter().map(|g| format!("@{g}"))).collect();
+    crate::sys::manage::known_names(ctx, &names.iter().map(String::as_str).collect::<Vec<_>>())?;
     let mut plan = Plan::new(format!("Open ctrlpanel on SSH logins for {}", if who.all { "everyone".to_string() } else { who.describe() }), "settings");
     plan.steps.push(Step::Mkdir { path: "/etc/ctrlpanel".into(), mode: 0o755 });
     plan.steps.push(Step::Write { path: CONF.into(), content: conf_text(who), mode: 0o644 });
@@ -255,13 +257,6 @@ pub fn on_plan(ctx: &Ctx, who: &Who) -> Result<Plan, String> {
     }
     plan.notes.push("only interactive SSH logins with a terminal: ssh host command, scp, sftp and rsync are untouched; quitting the panel leaves the shell".into());
     plan.notes.push(format!("anyone can opt out for themselves: ctrlpanel autostart me off (creates ~/{OPT_OUT})"));
-    if !who.all {
-        let known: Vec<String> = crate::sys::users::accounts().into_iter().map(|a| a.name).collect();
-        let unknown: Vec<&String> = who.users.iter().filter(|u| !known.contains(u)).collect();
-        if !unknown.is_empty() {
-            plan.notes.push(format!("no account named {} here (yet)", unknown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
-        }
-    }
     Ok(plan)
 }
 
@@ -304,6 +299,22 @@ pub fn me(home: &str, on: bool) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A misspelt account or group is refused: the panel would open for nobody, with only a note to say
+    /// so, and for a group nothing at all.
+    #[test]
+    fn it_opens_for_accounts_that_exist() {
+        let dir = std::env::temp_dir().join(format!("cp-autostart-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("etc")).unwrap();
+        std::fs::write(dir.join("etc/passwd"), "alice:x:1000:1000::/home/alice:/bin/sh\n").unwrap();
+        std::fs::write(dir.join("etc/group"), "wheel:x:10:alice\n").unwrap();
+        let ctx = Ctx::fake(crate::fsys::Root(dir.clone()), crate::distro::Family::Rhel, &[]);
+        let on = |w: &str| on_plan(&ctx, &parse_who(w).unwrap());
+        assert!(on("all").is_ok() && on("alice @wheel").is_ok());
+        assert!(on("alcie").unwrap_err().contains("no account named alcie"));
+        assert!(on("alice @weel").unwrap_err().contains("no group named weel"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Who it opens for: all, users and @groups; names checked; all alone.
     #[test]

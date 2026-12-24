@@ -673,6 +673,11 @@ fn is_installed(ctx: &Ctx, pkg: &str) -> bool {
     }
 }
 
+/// Err when a package isn't installed: there is nothing to remove, or to hold at its version.
+pub fn not_installed(ctx: &Ctx, pkg: &str) -> Result<(), String> {
+    if is_installed(ctx, pkg) { Ok(()) } else { Err(format!("{pkg} isn't installed")) }
+}
+
 /// Plan installing a package from a file on this machine (a download, a vendor's package): the
 /// package manager installs it with what it depends on from the repositories (apt-get install
 /// FILE, dnf install FILE, pacman -U FILE), and the undo removes it by the name the file
@@ -822,6 +827,7 @@ pub fn remove(ctx: &Ctx, pkg: &str) -> Result<Plan, String> {
         return Err(format!("{pkg:?} isn't a package name"));
     }
     let pm = pm(ctx).ok_or("no package manager found (apt, dnf or pacman)")?;
+    not_installed(ctx, pkg)?;
     let mut rm = pm.remove.clone();
     rm.push(pkg);
     let mut inst = pm.install.clone();
@@ -1123,9 +1129,75 @@ pub fn fw_iface_check(iface: &str) -> Result<String, String> {
     Ok(i.to_string())
 }
 
+/// The accounts and groups (@group, and Samba's +group and &group) of `names` that don't exist here, as
+/// an error.
+pub fn known_names(ctx: &Ctx, names: &[&str]) -> Result<(), String> {
+    let here = |file: &str, db: &str, n: &str| ctx.file(file).is_some_and(|t| t.lines().any(|l| l.split(':').next() == Some(n))) || ctx.cmd(&["getent", db, n]).ok();
+    let (mut users, mut groups) = (Vec::new(), Vec::new());
+    // DOMAIN\\user: a Windows domain's, which only winbind knows
+    for n in names.iter().filter(|n| !n.contains('\\')) {
+        match n.trim_start_matches(['@', '+', '&']) {
+            g if g != *n => groups.extend((!here("/etc/group", "group", g)).then_some(g)),
+            u => users.extend((!here("/etc/passwd", "passwd", u)).then_some(u)),
+        }
+    }
+    match (users.join(", "), groups.join(", ")) {
+        (u, g) if u.is_empty() && g.is_empty() => Ok(()),
+        (u, g) if g.is_empty() => Err(format!("no account named {u} here")),
+        (u, g) if u.is_empty() => Err(format!("no group named {g} here")),
+        (u, g) => Err(format!("no account named {u} here, and no group named {g}")),
+    }
+}
+
+/// What to know about a rule for an interface that isn't here: it can be one that comes and goes (wg0,
+/// ppp0), so it isn't refused, but a misspelt name would never match and nothing would say so.
+pub fn iface_note(ctx: &Ctx, iface: &str) -> Option<String> {
+    (!iface.is_empty() && !iface.ends_with(['+', '*']) && !ctx.exists(&format!("/sys/class/net/{iface}"))).then(|| format!("there is no interface {iface} here now: this counts for nothing until there is"))
+}
+
 /// Account, fstab, package and firewall plans against temporary trees and scripted output.
 #[cfg(test)]
 mod tests {
+    /// Accounts and groups are looked up in the files and through nsswitch.conf (LDAP); one that is in
+    /// neither is named.
+    #[test]
+    fn names_that_are_not_there() {
+        let r = tree("names", &[("/etc/passwd", "root:x:0:0::/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\n"), ("/etc/group", "root:x:0:\nstaff:x:50:alice\n")]);
+        let ctx = Ctx::fake(r, Family::Debian, &[("getent passwd ldapuser", 0, "ldapuser:x:9000:9000::/home/ldapuser:/bin/sh\n"), ("getent group ldapgroup", 0, "ldapgroup:x:9000:\n")]);
+        assert_eq!(known_names(&ctx, &["alice", "@staff", "ldapuser", "@ldapgroup", "+staff"]), Ok(()));
+        // an account of a Windows domain is winbind's to know
+        assert_eq!(known_names(&ctx, &["DOM\\bob"]), Ok(()));
+        assert_eq!(known_names(&ctx, &["alice", "alcie"]), Err("no account named alcie here".into()));
+        assert_eq!(known_names(&ctx, &["alice", "alcie", "bob", "@wheel"]), Err("no account named alcie, bob here, and no group named wheel".into()));
+        assert_eq!(known_names(&ctx, &["@wheel"]), Err("no group named wheel here".into()));
+    }
+
+    /// A rule for an interface that isn't there says so, one for a pattern or for all doesn't.
+    #[test]
+    fn a_rule_for_no_interface_says_so() {
+        let ctx = Ctx::fake(tree("ifnote", &[("/sys/class/net/eth0/mtu", "1500\n")]), Family::Debian, &[]);
+        assert!(iface_note(&ctx, "wg0").unwrap().contains("no interface wg0"));
+        for i in ["eth0", "", "*", "eth+", "veth*"] {
+            assert_eq!(iface_note(&ctx, i), None, "{i:?}");
+        }
+        let p = crate::sys::netmon::rule_plan(&ctx, None, Some("down eht0 for 2")).unwrap();
+        assert!(p.notes.iter().any(|n| n.contains("no interface eht0")), "{:?}", p.notes);
+        assert!(!crate::sys::netmon::rule_plan(&ctx, None, Some("down eth0 for 2")).unwrap().notes.iter().any(|n| n.contains("no interface")));
+    }
+
+    /// Removing or holding a package that isn't installed is refused: dnf says "nothing to do" and
+    /// succeeds, and the rollback would then have installed it.
+    #[test]
+    fn a_package_that_is_not_installed() {
+        let r = tree("notinst", &[]);
+        let deb = Ctx::fake(r.clone(), Family::Debian, &[("apt-get", 0, ""), ("dpkg-query -W -f=${db:Status-Abbrev} -- rc", 0, "rc "), ("dpkg-query -W -f=${db:Status-Abbrev} -- bc", 0, "ii ")]);
+        for (ctx, pkg) in [(&deb, "cpnone"), (&deb, "rc"), (&Ctx::fake(r.clone(), Family::Rhel, &[("dnf", 0, "")]), "cpnone"), (&Ctx::fake(r.clone(), Family::Arch, &[("pacman", 0, "")]), "cpnone")] {
+            assert_eq!(remove(ctx, pkg).unwrap_err(), format!("{pkg} isn't installed"));
+            assert_eq!(not_installed(ctx, pkg).unwrap_err(), format!("{pkg} isn't installed"));
+        }
+        assert!(remove(&deb, "bc").is_ok() && not_installed(&deb, "bc").is_ok());
+    }
+
     /// Who needs a package: apt-cache rdepends (alternatives and repeats folded) and pacman's
     /// Required By ("None" is nobody).
     #[test]
@@ -1806,7 +1878,7 @@ mod tests {
     /// rules.
     #[test]
     fn packages() {
-        let ctx = Ctx::fake(Root::default(), Family::Debian, &[("apt-get", 0, ""), ("apt-cache search --names-only sl", 0, "sl - Correct you if you type `sl' by mistake\nslop - select\n"), ("apt-get -s install -- sl", 0, "Inst libgpm2 (1.20)\nInst sl (5.02)\nConf sl (5.02)\n"), ("apt-get -s remove -- cron", 0, "Remv ubuntu-server [1]\nRemv cron [3.0]\n")]);
+        let ctx = Ctx::fake(Root::default(), Family::Debian, &[("apt-get", 0, ""), ("apt-cache search --names-only sl", 0, "sl - Correct you if you type `sl' by mistake\nslop - select\n"), ("apt-get -s install -- sl", 0, "Inst libgpm2 (1.20)\nInst sl (5.02)\nConf sl (5.02)\n"), ("apt-get -s remove -- cron", 0, "Remv ubuntu-server [1]\nRemv cron [3.0]\n"), ("dpkg-query -W -f=${db:Status-Abbrev} -- cron", 0, "ii ")]);
         assert_eq!(search(&ctx, "sl").unwrap()[0], ("sl".to_string(), "Correct you if you type `sl' by mistake".to_string()));
         let p = install(&ctx, "sl").unwrap();
         assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "apt-get install -y -- sl" && u.join(" ") == "apt-get remove -y -- sl"));

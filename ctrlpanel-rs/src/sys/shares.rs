@@ -870,6 +870,7 @@ pub fn smb_add_plan(ctx: &Ctx, st: &State, name: &str, path: &str, writable: boo
     if !valid_users(users) {
         return Err("Users: user names and @groups, separated by spaces or commas".into());
     }
+    crate::sys::manage::known_names(ctx, &users.split([',', ' ']).filter(|u| !u.is_empty()).collect::<Vec<_>>()).map_err(|e| format!("Users: {e}"))?;
     if let Some(s) = st.shares.iter().find(|s| s.name.eq_ignore_ascii_case(name)) {
         return Err(format!("[{}] is shared already ({})", s.name, s.path));
     }
@@ -1277,9 +1278,10 @@ mod tests {
     #[test]
     fn smb_plans() {
         let conf = "[global]\n\tworkgroup = HOME\n\n[printers]\n\tpath = /var/tmp\n";
-        let r = root(&[(SMB_CONF, conf), ("/srv/team/.keep", ""), ("/etc/passwd", "root:x:0:0::/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\n")]);
+        let r = root(&[(SMB_CONF, conf), ("/srv/team/.keep", ""), ("/etc/passwd", "root:x:0:0::/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\nbob:x:1001:1001::/home/bob:/bin/sh\n"), ("/etc/group", "staff:x:50:\n")]);
         let ctx = Ctx::fake(r.clone(), Family::Debian, &[]);
         let s = st();
+        assert!(smb_add_plan(&ctx, &s, "team", "/srv/team", true, "alcie", false).unwrap_err().contains("no account named alcie"), "nobody could open it");
         let p = smb_add_plan(&ctx, &s, "team", "/srv/team", true, "alice, @staff bob", false).unwrap();
         let w = p.steps.iter().find_map(|x| match x { Step::Write { path, content, .. } if path == SMB_CONF => Some(content.clone()), _ => None }).unwrap();
         assert!(w.starts_with(conf) && w.ends_with("# >>> ctrlpanel share team\n[team]\n\tpath = /srv/team\n\tread only = no\n\tvalid users = alice @staff bob\n# <<< ctrlpanel share team\n"), "{w}");

@@ -235,6 +235,18 @@ pub fn read() -> Mac {
     Mac::default()
 }
 
+/// Where the kernel shows the policy's booleans, a file each.
+pub const BOOLEANS: &str = "/sys/fs/selinux/booleans";
+
+/// Err when the policy has no boolean `name` (a file in `dir`), or SELinux isn't active.
+pub fn boolean_here(dir: &str, name: &str) -> Result<(), String> {
+    let dir = std::path::Path::new(dir);
+    if !dir.is_dir() {
+        return Err("SELinux isn't active here".into());
+    }
+    if dir.join(name).is_file() { Ok(()) } else { Err(format!("no SELinux boolean {name} here (getsebool -a lists them)")) }
+}
+
 /// The plan that turns SELinux boolean `name` on or off, for good (-P), undone by the other.
 pub fn boolean_plan(name: &str, on: bool) -> Result<Plan, String> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -980,6 +992,15 @@ mod tests {
         let p = boolean_plan("httpd_can_network_connect", true).unwrap();
         assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "setsebool -P httpd_can_network_connect on" && u.join(" ") == "setsebool -P httpd_can_network_connect off"));
         assert!(boolean_plan("x; rm", true).is_err());
+        // one the policy doesn't have, and a system without SELinux
+        let on = std::env::temp_dir().join(format!("cp-booleans-{}", std::process::id()));
+        std::fs::create_dir_all(&on).unwrap();
+        std::fs::write(on.join("httpd_can_network_connect"), "0 0").unwrap();
+        let dir = on.to_str().unwrap();
+        assert!(boolean_here(dir, "httpd_can_network_connect").is_ok());
+        assert!(boolean_here(dir, "httpd_can_netwrok_connect").unwrap_err().contains("no SELinux boolean httpd_can_netwrok_connect"));
+        assert!(boolean_here(&format!("{dir}/none"), "httpd_can_network_connect").unwrap_err().contains("isn't active"));
+        std::fs::remove_dir_all(&on).unwrap();
         let r = Rule { name: "/usr/sbin/cupsd".into(), state: "enforce".into(), file: "/etc/apparmor.d/usr.sbin.cupsd".into() };
         assert!(profile_plan_for(&r, false).unwrap().steps.iter().any(|s| matches!(s, Step::Run { argv, .. } if argv.join(" ") == "aa-complain /etc/apparmor.d/usr.sbin.cupsd")));
         assert!(profile_plan_for(&Rule { file: String::new(), ..r.clone() }, false).is_err());

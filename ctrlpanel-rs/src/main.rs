@@ -2963,6 +2963,7 @@ fn controls_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             [w @ ("on" | "off"), jail] => controls::jail_plan(&ctx, jail, *w == "on"),
+            ["unban", ..] if !ctx.have("fail2ban-client") => Err("fail2ban isn't installed".into()),
             ["unban", jail, ip] => controls::unban_plan(jail, ip),
             _ => return fail("usage: ctrlpanel controls fail2ban [jails | on JAIL | off JAIL | unban JAIL IP]".into()),
         },
@@ -3211,7 +3212,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             } else if !util::which("faillock") {
                 Err("faillock isn't installed: failed logins aren't counted here".into())
             } else {
-                Ok(sys::aging::faillock_plan(&arg(1)))
+                m::known_names(&ctx, &[&arg(1)]).map(|()| sys::aging::faillock_plan(&arg(1)))
             }
         }
         ("group", Some("add")) => m::add_group(&ctx, &arg(1)),
@@ -3514,6 +3515,10 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             use sys::fwrules::{Dir, on_tab};
             let s = sys::fwrules::read(&ctx);
             let tab = rest.get(1).filter(|t| *t != "all").cloned();
+            // one some rule names, or that is here
+            if let Some(t) = tab.as_ref().filter(|t| !s.tabs.contains(t) && !sys::netdiag::links().iter().any(|l| l.name == **t)) {
+                return fail(format!("no interface {} here, and no rule names it", util::sanitize(t)));
+            }
             let shown = on_tab(&s.placed, tab.as_deref());
             if o.json {
                 println!("{}", serde_json::to_string_pretty(&serde_json::json!({"interface": tab, "interfaces": s.tabs, "sources": s.sources, "notes": s.notes, "rules": shown, "policies": s.policies})).unwrap_or_default());
@@ -3575,6 +3580,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
+        ("fw", Some("unban")) if !ctx.have("fail2ban-client") => Err("fail2ban isn't installed".into()),
         ("fw", Some("unban")) => sys::diag::unban_plan(&arg(1), &arg(2)),
         ("fw", Some("preset")) if rest.len() == 1 => {
             use sys::fwpresets;
@@ -3645,7 +3651,19 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
         _ => Err(format!("unknown command: ctrlpanel {cmd} {}; see `ctrlpanel --help`", util::sanitize(sub.unwrap_or("")))),
     };
     match plan {
-        Ok(p) => apply(&engine(), &p, o),
+        Ok(mut p) => {
+            // the interface a new firewall rule names: `on IFACE`, `in IFACE`, `masquerade add IFACE`
+            let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+            let after = |w: &str| words.windows(2).find(|x| x[0] == w).map(|x| x[1]);
+            let iface = match (cmd, words.as_slice()) {
+                ("fw", ["add" | "edit", ..]) => after("on"),
+                ("fw", ["forward", "add", ..]) => after("in"),
+                ("fw", ["masquerade", "add", i]) => Some(*i),
+                _ => None,
+            };
+            p.notes.extend(iface.filter(|i| *i != "any").and_then(|i| m::iface_note(&ctx, i)));
+            apply(&engine(), &p, o)
+        }
         Err(e) => fail(e),
     }
 }
@@ -4434,6 +4452,11 @@ fn netdiag_cmd(verb: &str, rest: &[String], o: &Opts) -> ExitCode {
     {
         return fail(format!("{} isn't an interface name", util::sanitize(n)));
     }
+    // a word too many is an interface that isn't here: left out, the test ran over another one
+    let hosts = usize::from(verb == "path" || (verb == "lan" && !flags.iter().any(|f| f == "serve")));
+    if let Some(w) = free.get(hosts) {
+        return fail(format!("no interface {}; `ctrlpanel net` lists them", util::sanitize(w)));
+    }
     let num = |k: &str, d: u32, lo: u32, hi: u32| -> Result<u32, String> {
         match kv.get(k) {
             None => Ok(d),
@@ -4453,9 +4476,6 @@ fn netdiag_cmd(verb: &str, rest: &[String], o: &Opts) -> ExitCode {
     };
     match verb {
         "diagnose" => {
-            if let Some(w) = free.first() {
-                return fail(format!("no interface {}; `ctrlpanel net` lists them", util::sanitize(w)));
-            }
             let Some(name) = iface.or_else(|| nd::default_iface(&links)) else {
                 return fail("no interface has a default route: name one".into());
             };
@@ -4478,9 +4498,6 @@ fn netdiag_cmd(verb: &str, rest: &[String], o: &Opts) -> ExitCode {
             if checks.iter().any(|c| c.st == nd::St::Fail) { ExitCode::from(2) } else { ExitCode::SUCCESS }
         }
         "speed" => {
-            if let Some(w) = free.first() {
-                return fail(format!("no interface {}; `ctrlpanel net` lists them", util::sanitize(w)));
-            }
             let server = match sp::Server::parse(kv.get("server").map(String::as_str).unwrap_or("")) {
                 Ok(s) => s,
                 Err(e) => return fail(e),
@@ -4865,6 +4882,12 @@ fn preload_cmd(rest: &[String], o: &Opts) -> ExitCode {
 /// (--all: every module); block and unblock edit ctrlpanel's own modprobe.d file.
 fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     let root = fsys::Root::default();
+    // why there is no such module: not in the kernel, loaded or built in, and modinfo finds no file
+    let no_module = |n: &str| {
+        let m = sys::modules::norm(n);
+        let here = !sys::modules::valid_name(&m) || root.exists(&format!("/sys/module/{m}")) || util::run(&["modinfo", "--", &m]).ok();
+        (!here).then(|| format!("this kernel has no module {m} (modinfo can't find it)"))
+    };
     match rest.first().map(String::as_str) {
         None | Some("list") => {
             let inv = sys::modules::with_provenance(&root, d.family, sys::modules::inventory(&root));
@@ -4987,7 +5010,9 @@ fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 eprintln!("loading or unloading a module needs root (try --dry-run to preview)");
                 return ExitCode::from(1);
             }
-            let plan = if verb == "load" {
+            let plan = if let Some(e) = names.iter().filter(|_| verb == "load").find_map(|n| no_module(n)) {
+                Err(e)
+            } else if verb == "load" {
                 sys::modules::load_many_plan(&names, &|m| sys::modules::proc_modules(&fsys::Root::default()).contains(m), &sys::modules::requires)
             } else {
                 let dir = sys::modules::module_dir(&root, &sys::modules::release(&root)).unwrap_or_default();
@@ -5002,6 +5027,10 @@ fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 return ExitCode::from(1);
             };
             let loaded = sys::modules::proc_modules(&root);
+            if let Some(e) = no_module(name) {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
             let state = |m: &str| if loaded.contains(m) { "loaded".to_string() } else { String::new() };
             let req = sys::modules::dep_tree(name, &sys::modules::requires, 6);
             let users = sys::modules::dep_tree(name, &|m| sys::modules::holders(&root, m), 6);
@@ -5503,7 +5532,7 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         ("mac", Some("bool")) => match arg(2).as_str() {
-            v @ ("on" | "off") => sys::mac::boolean_plan(&arg(1), v == "on"),
+            v @ ("on" | "off") => sys::mac::boolean_plan(&arg(1), v == "on").and_then(|p| sys::mac::boolean_here(sys::mac::BOOLEANS, &arg(1)).map(|()| p)),
             _ => Err("usage: ctrlpanel mac bool NAME on|off".into()),
         },
         ("mac", Some("mode")) => {
@@ -6021,7 +6050,7 @@ fn service_cmd(rest: &[String], o: &Opts) -> ExitCode {
             return fail(format!("ctrlpanel service {verb} needs root (try --dry-run to preview)"));
         }
         let unit = if unit.contains('.') { unit.clone() } else { format!("{unit}.service") };
-        return match sys::systemd::unit_action_plan(verb, &unit, sys::systemd::unit_now(&util::run, &unit).active) {
+        return match sys::systemd::unit_here(&util::run, &unit).and_then(|()| sys::systemd::unit_action_plan(verb, &unit, sys::systemd::unit_now(&util::run, &unit).active)) {
             Ok(p) => apply(&Engine::new(fsys::Root::default(), o.dry), &p, o),
             Err(e) => fail(e),
         };
@@ -6032,6 +6061,9 @@ fn service_cmd(rest: &[String], o: &Opts) -> ExitCode {
     let unit = if unit.contains('.') { unit.clone() } else { format!("{unit}.service") };
     if !unit.ends_with(".service") || unit.contains("@.") || !unit.chars().all(|c| c.is_ascii_alphanumeric() || "-_.@:".contains(c)) {
         return fail(format!("{} isn't a service unit", util::sanitize(&unit)));
+    }
+    if let Err(e) = sys::systemd::unit_here(&util::run, &unit) {
+        return fail(e);
     }
     if !util::is_root() && !o.dry {
         return fail("writing a drop-in needs root (try --dry-run to preview)".into());

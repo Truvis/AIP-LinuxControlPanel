@@ -1691,6 +1691,9 @@ pub fn rule_plan(ctx: &Ctx, line: Option<usize>, new: Option<&str>) -> Result<Pl
     }
     plan.steps.push(Step::Write { path: RULES.into(), content: lines.join("\n") + "\n", mode: 0o644 });
     plan.notes.push("checked from the next sample (each minute while monitoring is on)".into());
+    if let Some((_, iface, _)) = new.as_deref().and_then(|n| parse_rule(n).ok()) {
+        plan.notes.extend(crate::sys::manage::iface_note(ctx, &iface));
+    }
     Ok(plan)
 }
 
