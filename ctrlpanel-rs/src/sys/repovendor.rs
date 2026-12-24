@@ -472,14 +472,15 @@ pub fn grafana(e: &Env) -> Option<Setup> {
 /// Plex Media Server from Plex's repository at repo.plex.tv (since Plex Media Server 1.43.0; the
 /// old downloads.plex.tv/repo address no longer serves a Release file), signed by Plex's v2
 /// key (support.plex.tv article 235974187). One suite, "public", for every release; the RPM
-/// repository is signed too (repomd.xml.asc).
+/// repository is signed too (repomd.xml.asc). Not on the 8 releases: the key is Ed25519, which their rpm
+/// (4.14) can't import, so no package would install ("GPG check FAILED").
 pub fn plex(e: &Env) -> Option<Setup> {
     let url = "https://downloads.plex.tv/plex-keys/PlexSign.v2.key";
     if e.family == Family::Debian {
         apt_dist(e, &[], &[], &["amd64", "arm64", "armhf", "i386"])?;
         return Some(apt("Plex Media Server", "/etc/apt/sources.list.d/plexmediaserver.sources", "/etc/apt/keyrings/plexmediaserver.v2.asc", url.into(), "https://repo.plex.tv/deb", "public", "main", &e.arch));
     }
-    if !(fedora(e, &[]) || el(e, &["8", "9", "10"])) {
+    if !(fedora(e, &[]) || el(e, &["9", "10"])) {
         return None;
     }
     let key = "/etc/pki/rpm-gpg/PlexSign.v2.key";
