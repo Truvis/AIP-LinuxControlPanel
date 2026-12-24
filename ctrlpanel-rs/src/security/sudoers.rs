@@ -174,13 +174,18 @@ pub struct Sudoers {
 
 impl Sudoers {
     /// Read the files `mains` that are there and all they include; None when none of them can be
-    /// read (no sudo, or not root). `file` reads a file, `list` names a directory's entries.
+    /// read (no sudo, or not root). `file` reads a file, `list` names a directory's entries. Where two
+    /// of them include the same files (/etc/sudoers.d), each line of those counts once.
     pub fn read(mains: &[&str], file: &dyn Fn(&str) -> Option<String>, list: &dyn Fn(&str) -> Vec<String>) -> Option<Sudoers> {
         let mut s = Sudoers::default();
         for m in mains {
             if let Some(text) = file(m) {
                 s.walk(m, &text, 0, file, list);
             }
+        }
+        if mains.len() > 1 {
+            let mut seen = std::collections::HashSet::new();
+            s.lines.retain(|l| seen.insert((l.file.clone(), l.no)));
         }
         (!s.files.is_empty()).then_some(s)
     }
@@ -459,6 +464,16 @@ mod tests {
         assert_eq!((s.unread, s.lines.len()), (vec!["/etc/gone".to_string()], 1));
         let s = read(&[("/etc/sudoers", "Defaults x\n@include /etc/sudoers\n@include /etc/sudoers\n")]).unwrap();
         assert!(s.files.len() <= MAX_FILES && !s.unread.is_empty());
+    }
+
+    /// /etc/sudoers and /etc/sudoers-rs that both include sudoers.d: a rule in there is one rule.
+    #[test]
+    fn files_of_both_sudos_are_read_once() {
+        let files = [(MAIN, "root ALL=(ALL) ALL\n@includedir /etc/sudoers.d\n"), (RS, "%wheel ALL=(ALL) ALL\n@includedir /etc/sudoers.d\n"), ("/etc/sudoers.d/90-cloud", "ubuntu ALL=(ALL) NOPASSWD:ALL\n")];
+        let file = |p: &str| files.iter().find(|(f, _)| *f == p).map(|(_, t)| t.to_string());
+        let list = |d: &str| if d == "/etc/sudoers.d" { vec!["90-cloud".to_string()] } else { Vec::new() };
+        let s = Sudoers::read(&[MAIN, RS], &file, &list).unwrap();
+        assert_eq!(s.lines.iter().map(Line::place).collect::<Vec<_>>(), ["/etc/sudoers:1", "/etc/sudoers.d/90-cloud:1", "/etc/sudoers-rs:1"]);
     }
 
     /// Defaults: options split at commas outside quotes, for everyone or not; tags told from
