@@ -70,10 +70,11 @@ pub fn timesync() -> Vec<String> {
     let mut v = Vec::new();
     if which("chronyc") {
         v.push("chrony".to_string());
-        v.extend(run(&["chronyc", "tracking"]).out.lines().map(|l| format!("  {}", sanitize(l))));
+        // -n: addresses as they are; a name for each is a DNS query, which can take seconds
+        v.extend(run(&["chronyc", "-n", "tracking"]).out.lines().map(|l| format!("  {}", sanitize(l))));
         v.push(String::new());
         v.push("Sources (^ server, = peer; * the one in use, + combined, - not combined, ? unreachable)".into());
-        v.extend(run(&["chronyc", "sources"]).out.lines().map(|l| format!("  {}", sanitize(l))));
+        v.extend(run(&["chronyc", "-n", "sources"]).out.lines().map(|l| format!("  {}", sanitize(l))));
         v.push(String::new());
         for f in ["/etc/chrony/chrony.conf", "/etc/chrony.conf"] {
             if std::path::Path::new(f).exists() {

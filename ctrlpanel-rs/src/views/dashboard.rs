@@ -41,6 +41,8 @@ struct Info {
     virt: String,
     /// Time zone and NTP state from timedatectl.
     time: systemd::TimeSettings,
+    /// The locale and the console keymap (localectl), for the form that sets them.
+    locale: (String, String),
     /// Units in the failed state, or why they couldn't be read.
     failed: Result<Vec<String>, String>,
     /// The last 40 journal entries of this boot at priority err or worse, or why there are none to see.
@@ -57,7 +59,7 @@ struct Info {
     scheduled: Option<(String, u64)>,
     /// Software RAID arrays: name, level, health, whether it needs attention.
     raid: Vec<(String, String, String, bool)>,
-    /// Whether this load read the costlier facts too (logins, package changes, last): every 5
+    /// Whether this load read the costlier facts too (logins, package changes, last, locale): every 5
     /// minutes and on a visit; in between they are kept from the load before.
     heavy: bool,
 }
@@ -257,6 +259,7 @@ impl Dashboard {
             time: systemd::time_settings(),
             failed: failed_units(&run(&["systemctl", "list-units", "--failed", "--plain", "--no-legend", "--no-pager"])),
             problems: systemd::journal(&systemd::JournalQuery { lines: 40, priority: Some(3), unit: None, kernel: false, since: None, boot: true, ..Default::default() }),
+            locale: if heavy { crate::sys::locale::current() } else { Default::default() },
             logins: if heavy { crate::sys::users::failed_logins().ok().map(|v| v.iter().map(|f| f.count).sum()) } else { None },
             pkg_changes: if heavy { packages::recent_changes(fam, 20) } else { Vec::new() },
             sessions: crate::sys::users::sessions(),
@@ -496,7 +499,7 @@ impl View for Dashboard {
             sh.summary.borrow_mut().failed_units = i.failed.as_ref().ok().map(Vec::len);
             // a light load keeps the costlier facts of the load before
             if let (false, Some(old)) = (i.heavy, self.info.take()) {
-                (i.logins, i.pkg_changes, i.recent_logins) = (old.logins, old.pkg_changes, old.recent_logins);
+                (i.logins, i.pkg_changes, i.recent_logins, i.locale) = (old.logins, old.pkg_changes, old.recent_logins, old.locale);
                 i.heavy = old.heavy;
             }
             self.info = Some(i);
@@ -767,14 +770,14 @@ impl View for Dashboard {
             // who is using the disks: Processes at Disk I/O
             KeyCode::Char('d') => Act::Open(crate::views::PROCESSES, crate::views::processes::DISK_IO),
             KeyCode::Char('l') => {
-                let (lang, keymap) = crate::sys::locale::current();
+                let (lang, keymap) = self.info.as_ref().map(|i| i.locale.clone()).unwrap_or_default();
                 Act::Form {
                     title: " Language and keyboard ".into(),
                     tag: "locale",
                     fields: vec![Field::new("Locale", lang, "such as en_US.UTF-8, de_DE.UTF-8 (localectl list-locales)"), Field::new("Keymap", keymap, "the console keyboard: us, de, fr, uk... (localectl list-keymaps)")],
                 }
             }
-            KeyCode::Char('s') => Act::Detail("Time synchronization".into(), crate::views::plain(&crate::sys::locale::timesync(), FG)),
+            KeyCode::Char('s') => Act::read("Time synchronization", || Ok(("Time synchronization".into(), crate::views::plain(&crate::sys::locale::timesync(), FG)))),
             KeyCode::Char('c') => Act::Detail("Temperatures and their limits".into(), temps_detail(&self.temps, self.slow.as_ref().map_or(&[][..], |s| &s.hints))),
             KeyCode::Char('r') => {
                 let Some(n) = &self.needs else { return Act::Status("still checking what needs a restart".into(), Level::Info) };
@@ -799,7 +802,8 @@ impl View for Dashboard {
         use crate::sys::power::{self, When};
         if tag == "locale" {
             let get = |i: usize| v.get(i).map(|s| s.trim().to_string()).unwrap_or_default();
-            return crate::sys::locale::plan(&crate::sys::locale::current(), &get(0), &get(1)).map(Act::Confirm);
+            let (lang, keymap) = (get(0), get(1));
+            return Ok(Act::Prepare { title: "Set the system language and keyboard".into(), job: Box::new(move || crate::sys::locale::plan(&crate::sys::locale::current(), &lang, &keymap)) });
         }
         if tag != "power" {
             return Ok(Act::None);
@@ -956,5 +960,15 @@ mod tests {
         let text = |l: Vec<Line>| l.iter().map(|l| l.spans.iter().map(|s| s.content.to_string()).collect::<String>()).collect::<Vec<_>>().join("|");
         assert!(text(error_lines(&Err("the system journal needs root".into()), 5)).contains("couldn't be read: the system journal needs root"));
         assert_eq!(text(error_lines(&Ok(vec![]), 5)), "no errors logged since boot");
+    }
+
+    /// chronyc can take seconds (it asks DNS for each source's name): read in the background, not on the
+    /// screen's own thread, which stood still for as long.
+    #[test]
+    fn time_sync_is_read_in_the_background() {
+        let sh = Shared { distro: crate::distro::detect(), is_root: false, dry_run: true, summary: Default::default(), notice: None };
+        let mut d = Dashboard::default();
+        assert!(matches!(d.key(KeyEvent::from(KeyCode::Char('s')), &sh), Act::Lookup { .. }));
+        assert!(matches!(d.form("locale", vec!["de_DE.UTF-8".into(), String::new()], &sh), Ok(Act::Prepare { .. })));
     }
 }
