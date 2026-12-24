@@ -1895,12 +1895,13 @@ fn check_block(net: &Net, i: &Iface) -> Result<(), String> {
 }
 
 /// systemd-networkd-wait-online for one interface, as an `after` command: if the interface
-/// isn't `min` (routable) within 30 seconds it fails, and the change is undone.
+/// isn't `min` (routable) within 45 seconds it fails, and the change is undone. (A switch port with
+/// spanning tree forwards nothing for 30 seconds, and only then can DHCP answer.)
 fn wait_online(ctx: &Ctx, name: &str, min: &str) -> Option<Vec<String>> {
     ["/usr/lib/systemd/systemd-networkd-wait-online", "/lib/systemd/systemd-networkd-wait-online"]
         .iter()
         .find(|p| ctx.exists(p) || ctx.is_fake())
-        .map(|p| vec![p.to_string(), format!("--interface={name}:{min}"), "--timeout=30".into()])
+        .map(|p| vec![p.to_string(), format!("--interface={name}:{min}"), "--timeout=45".into()])
 }
 
 /// `&[&str]` to owned strings.

@@ -166,7 +166,7 @@ if ! { command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q 'Status: ac
 fi
 section "firewall rules (ufw)"
 keep fw add allow 8443 tcp >/tmp/m7 2>&1
-check "fw add: kept, and ufw has it" sh -c 'grep -q kept /tmp/m7 && ufw show added | grep -qx "ufw allow 8443/tcp"'
+check "fw add: kept, and ufw has it" sh -c 'grep -q kept..the.automatic /tmp/m7 && ufw show added | grep -qx "ufw allow 8443/tcp"'
 n=$("$CP" fw | awk '/allow 8443\/tcp/ { print $1 }')
 check "fw lists it" [ -n "$n" ]
 # answering anything but keep rolls the change back at once

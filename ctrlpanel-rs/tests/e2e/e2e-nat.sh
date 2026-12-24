@@ -84,7 +84,7 @@ t "nothing answers on 8080 yet" 'gets 10.99.0.1:8080 none'
 
 section "a forward to a port here"
 keep forward add tcp 8080 :8000 >/tmp/n1 2>&1
-check "added and kept" grep -q kept /tmp/n1
+check "added and kept" grep -q kept..the.automatic /tmp/n1
 t "listed" 'listed "forward tcp 8080 to :8000"'
 t "the client gets this machine's page on 8080" 'gets 10.99.0.1:8080 LOCAL-PAGE'
 case "$TOOL" in
@@ -98,7 +98,7 @@ t "removed, not kept: rolled back, exit 1, still answering" '[ $rc = 1 ] && list
 
 section "a forward to another machine, and masquerading"
 keep forward add tcp 8081 10.98.0.2:8000 >/tmp/n3 2>&1
-check "added and kept" grep -q kept /tmp/n3
+check "added and kept" grep -q kept..the.automatic /tmp/n3
 t "IPv4 forwarding is on" '[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ]'
 t "the client gets the server's page on 8081" 'gets 10.99.0.1:8081 REMOTE-PAGE'
 case "$TOOL" in
@@ -108,7 +108,7 @@ esac
 ip -n srv route del default
 t "the server's way back cut: nothing answers" 'gets 10.99.0.1:8081 none'
 if [ "$TOOL" = firewalld ]; then keep masquerade add >/tmp/n4 2>&1; M=masquerade; else keep masquerade add tns0 >/tmp/n4 2>&1; M="masquerade out tns0"; fi
-check "masquerading added and kept" grep -q kept /tmp/n4
+check "masquerading added and kept" grep -q kept..the.automatic /tmp/n4
 t "listed" 'listed "$M"'
 t "the server answers again (it sees this machine)" 'gets 10.99.0.1:8081 REMOTE-PAGE'
 
@@ -127,7 +127,7 @@ section "taken away"
 keep forward remove tcp 8081 10.98.0.2:8000 >/tmp/n5 2>&1
 keep forward remove tcp 8080 :8000 >/tmp/n6 2>&1
 if [ "$TOOL" = firewalld ]; then keep masquerade remove >/tmp/n7 2>&1; else keep masquerade remove tns0 >/tmp/n7 2>&1; fi
-t "all three kept" 'grep -q kept /tmp/n5 && grep -q kept /tmp/n6 && grep -q kept /tmp/n7'
+t "all three kept" 'grep -q kept..the.automatic /tmp/n5 && grep -q kept..the.automatic /tmp/n6 && grep -q kept..the.automatic /tmp/n7'
 t "none listed" '"$CP" fw nat | grep -q "no port forward or masquerading"'
 t "nothing answers on 8080 or 8081" 'gets 10.99.0.1:8080 none && gets 10.99.0.1:8081 none'
 case "$TOOL" in

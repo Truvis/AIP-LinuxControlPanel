@@ -62,7 +62,7 @@ if command -v nmcli >/dev/null && systemctl is-active -q NetworkManager; then
     nmcli --wait 20 connection up tnm7 >/dev/null
     r4() { nmcli -g ipv4.routes connection show tnm7; }
     keep set tnm7 static routes '10.70.0.0/16 via 10.10.7.1 metric 50, 10.71.0.0/16 via 10.10.7.254' >/tmp/m1 2>&1
-    check "two routes: kept" grep -q kept /tmp/m1
+    check "two routes: kept" grep -q kept..the.automatic /tmp/m1
     t "ipv4.routes has both" '[ "$(r4)" = "10.70.0.0/16 10.10.7.1 50, 10.71.0.0/16 10.10.7.254" ]'
     t "the kernel has both, the first with metric 50" 'rt tnm7 10.70.0.0/16 10.10.7.1 50 && rt tnm7 10.71.0.0/16 10.10.7.254'
     t "net show lists them" 'shows tnm7 "10.70.0.0/16 via 10.10.7.1 metric 50, 10.71.0.0/16 via 10.10.7.254"'
@@ -72,7 +72,7 @@ if command -v nmcli >/dev/null && systemctl is-active -q NetworkManager; then
     t "replaced: ipv4.routes has the new one only" '[ "$(r4)" = "10.72.0.0/16 10.10.7.1" ]'
     t "  the kernel: the new route, the old ones gone" 'rt tnm7 10.72.0.0/16 10.10.7.1 && nort tnm7 10.70.0.0/16 && nort tnm7 10.71.0.0/16'
     keep set tnm7 static 10.10.7.3/24 >/tmp/m4 2>&1
-    t "an IPv4 change leaves the routes" 'grep -q kept /tmp/m4 && [ "$(r4)" = "10.72.0.0/16 10.10.7.1" ]'
+    t "an IPv4 change leaves the routes" 'grep -q kept..the.automatic /tmp/m4 && [ "$(r4)" = "10.72.0.0/16 10.10.7.1" ]'
     if [ $KV6 = 1 ]; then
         keep set tnm7 static routes '10.72.0.0/16 via 10.10.7.1, 2001:db8:77::/48 via fe80::1' >/tmp/m5 2>&1
         t "an IPv6 route: ipv6.routes" 'nmcli -g ipv6.routes connection show tnm7 | grep -q "2001\\\\:db8\\\\:77\\\\:\\\\:/48"'
@@ -85,7 +85,7 @@ if command -v nmcli >/dev/null && systemctl is-active -q NetworkManager; then
     "$CP" net set tnm7 static routes none --dry-run >/tmp/m6 2>&1; rc=$?
     t "  a change of routes is refused" '[ $rc != 0 ] && grep -q "doesn.t model" /tmp/m6'
     keep set tnm7 static 10.10.7.4/24 >/tmp/m7 2>&1
-    t "  an IPv4 change still works and keeps it" 'grep -q kept /tmp/m7 && r4 | grep -q "table=200"'
+    t "  an IPv4 change still works and keeps it" 'grep -q kept..the.automatic /tmp/m7 && r4 | grep -q "table=200"'
     check "no keep timer is left" [ "$(timers)" = 0 ]
     nmcli connection delete tnm7 >/dev/null 2>&1
 fi
@@ -104,7 +104,7 @@ if command -v netplan >/dev/null; then
     chmod 600 $Y
     netplan apply >/dev/null 2>&1; networkctl reload; sleep 1
     keep set tnp7 static routes '10.80.0.0/16 via 10.10.8.1 metric 30, 10.81.0.0/16 via 10.10.8.254' >/tmp/p1 2>&1
-    check "two routes: kept" grep -q kept /tmp/p1
+    check "two routes: kept" grep -q kept..the.automatic /tmp/p1
     t "the YAML has both, with the metric" 'grep -q "to: \"10.80.0.0/16\"" $Y && grep -q "metric: 30" $Y && grep -q "to: \"10.81.0.0/16\"" $Y'
     t "rendered: [Route] with Destination=, Gateway=, Metric=" 'grep -A2 -x "Destination=10.80.0.0/16" $R | grep -qx "Metric=30"'
     t "the kernel has both" 'rt tnp7 10.80.0.0/16 10.10.8.1 30 && rt tnp7 10.81.0.0/16 10.10.8.254'
@@ -115,14 +115,14 @@ if command -v netplan >/dev/null; then
     t "replaced: the YAML has the new one only" 'grep -q "10.82.0.0/16" $Y && ! grep -q -e 10.80.0.0 -e 10.81.0.0 $Y'
     t "  the kernel: the new route, the old ones gone" 'rt tnp7 10.82.0.0/16 10.10.8.1 && nort tnp7 10.80.0.0/16 && nort tnp7 10.81.0.0/16'
     keep set tnp7 static 10.10.8.3/24 >/tmp/p4 2>&1
-    t "an IPv4 change leaves the routes" 'grep -q kept /tmp/p4 && grep -q "10.82.0.0/16" $Y && grep -q 10.10.8.3/24 $Y'
+    t "an IPv4 change leaves the routes" 'grep -q kept..the.automatic /tmp/p4 && grep -q "10.82.0.0/16" $Y && grep -q 10.10.8.3/24 $Y'
     "$CP" net set tnp7 static routes '10.82.0.0/16 via 10.10.8.1, 2001:db8:88::/48 via fe80::1' --dry-run >/tmp/p5 2>&1
     t "an IPv6 route (dry run): in the YAML" 'grep -q "2001:db8:88::/48" /tmp/p5'
     printf 'network:\n  version: 2\n  renderer: networkd\n  ethernets:\n    tnp7:\n      addresses: [10.10.8.3/24]\n      routes:\n        - to: 10.83.0.0/16\n          via: 10.10.8.1\n          table: 100\n' > $Y
     netplan apply >/dev/null 2>&1
     t "a route in another table: not modelled, a change of routes refused" '"$CP" net show tnp7 | grep -q "set in the file" && ! "$CP" net set tnp7 static routes none --dry-run >/dev/null 2>&1'
     keep set tnp7 static 10.10.8.4/24 >/tmp/p6 2>&1
-    t "  an IPv4 change keeps it" 'grep -q kept /tmp/p6 && grep -q "table: 100" $Y'
+    t "  an IPv4 change keeps it" 'grep -q kept..the.automatic /tmp/p6 && grep -q "table: 100" $Y'
     check "the file stays private (0600)" [ "$(stat -c %a $Y)" = 600 ]
     check "no keep timer is left" [ "$(timers)" = 0 ]
     rm -f $Y; netplan apply >/dev/null 2>&1
@@ -137,7 +137,7 @@ if systemctl is-active -q systemd-networkd 2>/dev/null; then
     networkctl reload; sleep 1
     since=$(date '+%Y-%m-%d %H:%M:%S')
     keep set tnd7 static routes '10.90.0.0/16 via 10.10.9.1 metric 40, 10.91.0.0/16 via 10.10.9.254' >/tmp/d1 2>&1
-    check "two routes: kept" grep -q kept /tmp/d1
+    check "two routes: kept" grep -q kept..the.automatic /tmp/d1
     t "two [Route] sections, the first with Metric=40" '[ "$(grep -cx "\[Route\]" $F)" = 2 ] && grep -A3 -x "Destination=10.90.0.0/16" $F | grep -qx "Metric=40"'
     t "the kernel has both" 'rt tnd7 10.90.0.0/16 10.10.9.1 40 && rt tnd7 10.91.0.0/16 10.10.9.254'
     t "net show lists them" 'shows tnd7 "10.90.0.0/16 via 10.10.9.1 metric 40, 10.91.0.0/16 via 10.10.9.254"'
@@ -148,14 +148,14 @@ if systemctl is-active -q systemd-networkd 2>/dev/null; then
     t "replaced: one [Route]" '[ "$(grep -cx "\[Route\]" $F)" = 1 ] && grep -qx "Destination=10.92.0.0/16" $F'
     t "  the kernel: the new route, the old ones gone" 'rt tnd7 10.92.0.0/16 10.10.9.1 && nort tnd7 10.90.0.0/16 && nort tnd7 10.91.0.0/16'
     keep set tnd7 static 10.10.9.3/24 >/tmp/d4 2>&1
-    t "an IPv4 change leaves the [Route]" 'grep -q kept /tmp/d4 && grep -qx "Destination=10.92.0.0/16" $F && grep -qx "Address=10.10.9.3/24" $F'
+    t "an IPv4 change leaves the [Route]" 'grep -q kept..the.automatic /tmp/d4 && grep -qx "Destination=10.92.0.0/16" $F && grep -qx "Address=10.10.9.3/24" $F'
     keep set tnd7 static routes none >/tmp/d5 2>&1
-    t "none: no [Route] left, the kernel's route gone" 'grep -q kept /tmp/d5 && ! grep -q "\[Route\]" $F && nort tnd7 10.92.0.0/16'
+    t "none: no [Route] left, the kernel's route gone" 'grep -q kept..the.automatic /tmp/d5 && ! grep -q "\[Route\]" $F && nort tnd7 10.92.0.0/16'
     printf '\n[Route]\nDestination=10.93.0.0/16\nGateway=10.10.9.1\nTable=100\n' >> $F
     networkctl reload; sleep 1
     t "a route in another table: not modelled, a change of routes refused" '"$CP" net show tnd7 | grep -q "set in the file" && ! "$CP" net set tnd7 static routes none --dry-run >/dev/null 2>&1'
     keep set tnd7 static 10.10.9.4/24 >/tmp/d6 2>&1
-    t "  an IPv4 change keeps it" 'grep -q kept /tmp/d6 && grep -qx "Table=100" $F'
+    t "  an IPv4 change keeps it" 'grep -q kept..the.automatic /tmp/d6 && grep -qx "Table=100" $F'
     check "networkd took every key (no warnings in its journal)" sh -c "! journalctl -u systemd-networkd --since '$since' --no-pager | grep -E 'tnd7.network.*(Unknown|Failed to parse|Invalid)'"
     check "no keep timer is left" [ "$(timers)" = 0 ]
     rm -f $F; networkctl reload
@@ -171,7 +171,7 @@ if command -v ifquery >/dev/null; then
     printf 'auto tif7\niface tif7 inet static\n    address 10.10.10.2/24\n' > $F
     if [ $two = 1 ]; then ifreload -a >/dev/null 2>&1; else ifup tif7 >/dev/null 2>&1; fi
     keep set tif7 static routes '10.100.0.0/16 via 10.10.10.1 metric 60, 10.101.0.0/16 via 10.10.10.254' >/tmp/f1 2>&1
-    check "two routes: kept" grep -q kept /tmp/f1
+    check "two routes: kept" grep -q kept..the.automatic /tmp/f1
     t "up ip route replace lines in the stanza" 'grep -qx "    up ip route replace 10.100.0.0/16 via 10.10.10.1 metric 60" $F && grep -qx "    up ip route replace 10.101.0.0/16 via 10.10.10.254" $F'
     t "the kernel has both" 'rt tif7 10.100.0.0/16 10.10.10.1 60 && rt tif7 10.101.0.0/16 10.10.10.254'
     t "net show lists them" 'shows tif7 "10.100.0.0/16 via 10.10.10.1 metric 60, 10.101.0.0/16 via 10.10.10.254"'
@@ -184,13 +184,13 @@ if command -v ifquery >/dev/null; then
     t "  the kernel: the new route, the old ones gone$([ $two = 1 ] && echo ' (ifreload alone leaves them)')" 'rt tif7 10.102.0.0/16 10.10.10.1 && nort tif7 10.100.0.0/16 && nort tif7 10.101.0.0/16'
     check "$name's own check passes" sh -c "if [ $two = 1 ]; then ifup -a -s; else ifquery --list; fi"
     keep set tif7 static 10.10.10.3/24 >/tmp/f4 2>&1
-    t "an IPv4 change leaves the route" 'grep -q kept /tmp/f4 && grep -q "10.102.0.0/16" $F && rt tif7 10.102.0.0/16 10.10.10.1'
+    t "an IPv4 change leaves the route" 'grep -q kept..the.automatic /tmp/f4 && grep -q "10.102.0.0/16" $F && rt tif7 10.102.0.0/16 10.10.10.1'
     "$CP" net set tif7 static routes '10.102.0.0/16 via 10.10.10.1, 2001:db8:aa::/48 via fe80::1' --dry-run >/tmp/f5 2>&1
     t "an IPv6 route (dry run): up ip -6 route replace" 'grep -q "up ip -6 route replace 2001:db8:aa::/48 via fe80::1" /tmp/f5'
     printf '    up ip route add 10.103.0.0/16 via 10.10.10.1 table 5\n' >> $F
     t "a route in another table: not modelled, a change of routes refused" '"$CP" net show tif7 | grep -q "set in the file" && ! "$CP" net set tif7 static routes none --dry-run >/dev/null 2>&1'
     keep set tif7 static 10.10.10.4/24 >/tmp/f6 2>&1
-    t "  an IPv4 change keeps it" 'grep -q kept /tmp/f6 && grep -q "table 5" $F'
+    t "  an IPv4 change keeps it" 'grep -q kept..the.automatic /tmp/f6 && grep -q "table 5" $F'
     check "no keep timer is left" [ "$(timers)" = 0 ]
     ifdown --force tif7 >/dev/null 2>&1; rm -f $F
 fi

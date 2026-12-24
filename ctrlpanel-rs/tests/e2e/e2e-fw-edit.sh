@@ -30,7 +30,7 @@ keep fw add allow 8081 tcp > /tmp/fe1 2>&1
 check "add allow 8081/tcp" listed 8081
 n=$(num 8081)
 keep fw edit "$n" allow 8082 tcp from 192.0.2.0/24 > /tmp/fe2 2>&1
-check "edit it to 8082/tcp from 192.0.2.0/24: kept" sh -c "grep -q kept /tmp/fe2"
+check "edit it to 8082/tcp from 192.0.2.0/24: kept" sh -c "grep -q kept..the.automatic /tmp/fe2"
 check "  the new rule is there" listed 8082
 check "  and the old one is gone" sh -c "! $CP fw | grep -qF 8081"
 n=$(num 8082)
@@ -48,7 +48,7 @@ case $TOOL in
     check "a hand-made interface rule with a comment is listed" listed "allow in on lo to any port 8090 proto tcp comment 'web test'"
     n=$(num 8090)
     keep fw edit "$n" as "allow in on lo to any port 8091 proto tcp comment 'web test 2'" > /tmp/fe4 2>&1
-    check "fw edit N as: kept" sh -c "grep -q kept /tmp/fe4"
+    check "fw edit N as: kept" sh -c "grep -q kept..the.automatic /tmp/fe4"
     check "  ufw has the new rule, its comment whole" sh -c "ufw show added | grep -qxF \"ufw allow in on lo to any port 8091 proto tcp comment 'web test 2'\""
     check "  and not the old one" sh -c "! ufw show added | grep -qF 8090"
     n=$(num 8091)
@@ -64,7 +64,7 @@ case $TOOL in
     n=$(num 'port="8090"')
     R2=${R//8090/8091}
     keep fw edit "$n" as "$R2" > /tmp/fe4 2>&1
-    check "fw edit N as: kept" sh -c "grep -q kept /tmp/fe4"
+    check "fw edit N as: kept" sh -c "grep -q kept..the.automatic /tmp/fe4"
     check "  firewalld has the new rich rule, runtime and permanent" sh -c "firewall-cmd --list-rich-rules | grep -qF 'port=\"8091\"' && firewall-cmd --permanent --list-rich-rules | grep -qF 'port=\"8091\"'"
     check "  and not the old one" sh -c "! firewall-cmd --list-rich-rules | grep -qF 'port=\"8090\"' && ! firewall-cmd --permanent --list-rich-rules | grep -qF 'port=\"8090\"'"
     n=$(num 'port="8091"')

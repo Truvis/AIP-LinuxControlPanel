@@ -12,7 +12,7 @@
 # RHEL), and lingering is checked with systemd-logind masked where the image masks it.
 # Each test changes something through the CLI, checks the effect with the system's own tools,
 # rolls back, and checks the original state. About 8 minutes: the cron test waits for cron's
-# minute ticks, and the last test waits for a 180-second revert timer.
+# minute ticks, and the last test waits for the revert timer (195 seconds).
 # Helpers: t DESC CMD... passes when the command succeeds, tn when it fails; state_of ID reads
 # an item's state; en and ac ask systemd whether a unit is enabled or active; rb rolls back
 # the newest change.
@@ -348,7 +348,7 @@ t "ssh.socket stopped while unconfirmed" test "$(ac ssh.socket)" = inactive
 T=$(systemctl list-timers --all --no-legend | grep -o 'ctrlpanel-startup-revert-[0-9]*.timer' | head -1)
 [ -n "$T" ] && ok "revert timer $T is waiting" || bad "no revert timer"
 tn "port 22 closed while unconfirmed" port22
-sleep 185
+sleep 200
 t "the timer re-enabled and restarted ssh.socket" test "$(en ssh.socket) $(ac ssh.socket)" = "enabled active"
 t "port 22 answers again (socket activation)" port22
 fi
