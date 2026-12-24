@@ -925,7 +925,13 @@ pub fn package_data(ctx: &Ctx, pkgs: &BTreeSet<String>) -> BTreeMap<String, Pack
             // "S.5....T.  c /etc/nginx/nginx.conf": 5 is the content digest
             // (rpm(8), VERIFY). `missing` stands in for the nine characters when the file is gone; a `?`
             // (the test couldn't run, say on a file unreadable without root) counts as unchanged here.
-            for l in ask(&["rpm", "-V"]).lines() {
+            // It reads every file of all of them, which takes minutes on a slow disk.
+            let o = ctx.cmd_metadata(&["rpm", "-V"].into_iter().chain(pkgs.iter().map(String::as_str)).collect::<Vec<_>>());
+            if o.code == 124 {
+                // out of time: only what it had come to is known
+                v.values_mut().flat_map(|d| d.confs.values_mut()).for_each(|c| *c = None);
+            }
+            for l in o.out.lines() {
                 let Some(path) = l.find(" /").map(|i| l[i + 1..].trim_end()) else { continue };
                 let flags = l.split_whitespace().next().unwrap_or("");
                 if let Some(e) = of.get(path).and_then(|p| v.get_mut(p)).and_then(|d| d.confs.get_mut(path)) {
@@ -1760,6 +1766,24 @@ mod tests {
         assert!(!nginx_includes(arch, "/etc/nginx/conf.d/zz-e2e.conf"), "a commented include doesn't count");
         assert!(nginx_includes(arch, "/etc/nginx/mime.types"), "relative to /etc/nginx");
         assert!(nginx_includes("include sites-enabled/*;", "/etc/nginx/sites-enabled/default"));
+    }
+
+    /// `rpm -V` of big packages on a slow disk can run out of time: what it hadn't come to isn't
+    /// called unchanged.
+    #[test]
+    fn rpm_verify_cut_short_is_unknown() {
+        let root = tree("rpm-cut", &[]);
+        let ctx = Ctx::fake(
+            root.clone(),
+            Family::Rhel,
+            &[
+                ("rpm -q --qf %{NAME}\\t%{VERSION}-%{RELEASE}\\n[\\t%{FILEFLAGS:fflags}\\t%{FILENAMES}\\n] big nginx", 0, "big\t1-1\n\tc\t/etc/big.conf\nnginx\t2-1\n\tc\t/etc/nginx.conf\n"),
+                ("rpm -V big nginx", 124, "S.5....T.  c /etc/big.conf\n"),
+            ],
+        );
+        let d = package_data(&ctx, &["big", "nginx"].map(String::from).into());
+        assert_eq!((d["big"].confs["/etc/big.conf"], d["nginx"].confs["/etc/nginx.conf"]), (Some(true), None));
+        let _ = std::fs::remove_dir_all(&root.0);
     }
 
     /// rpm's files with their flags and rpm -V, rpm -qf through the /usr-merge twin, and
