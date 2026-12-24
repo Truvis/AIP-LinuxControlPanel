@@ -1209,6 +1209,50 @@ impl TableView {
     }
 }
 
+/// `l` broken into rows of at most `w` columns, at spaces (a longer word where the row ends),
+/// each part keeping its style. The boxes wrap their text with this and not while it is drawn, so
+/// they know how many rows it takes: how tall to be, and where its end is.
+pub fn wrap_line(l: &Line, w: usize) -> Vec<Line<'static>> {
+    let row = |cells: &[(char, Style, usize)]| {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for (c, st, _) in cells {
+            match spans.last_mut() {
+                Some(s) if s.style == *st => s.content.to_mut().push(*c),
+                _ => spans.push(Span::styled(c.to_string(), *st)),
+            }
+        }
+        Line { style: l.style, alignment: l.alignment, spans }
+    };
+    let cells: Vec<(char, Style, usize)> = l.spans.iter().flat_map(|s| s.content.chars().map(|c| (c, s.style, Span::raw(c.to_string()).width()))).collect();
+    let w = w.max(1);
+    let mut out = Vec::new();
+    let mut from = 0;
+    while cells[from..].iter().map(|c| c.2).sum::<usize>() > w {
+        let mut used = 0;
+        let fits = cells[from..].iter().take_while(|c| { used += c.2; used <= w }).count().max(1);
+        // the last space with a word before it, or the space right after the row
+        let word = cells[from..].iter().position(|c| c.0 != ' ').unwrap_or(0);
+        let cut = (word + 1..=fits).rev().find(|&i| cells.get(from + i).is_some_and(|c| c.0 == ' ')).unwrap_or(fits);
+        out.push(row(&cells[from..from + cut]));
+        from += cut;
+        while cells.get(from).is_some_and(|c| c.0 == ' ') {
+            from += 1;
+        }
+    }
+    if from < cells.len() || out.is_empty() {
+        out.push(row(&cells[from..]));
+    }
+    out
+}
+
+/// The scrollbar of a text (a pane's, a box's) in `track`, clickable and draggable: position
+/// `pos` of `total`.
+pub fn text_bar(f: &mut Frame, track: Rect, pos: usize, total: usize) {
+    let mut sb = ScrollbarState::new(total).position(pos);
+    f.render_stateful_widget(Scrollbar::new(ScrollbarOrientation::VerticalRight).thumb_style(fg(ACCENT)).track_style(fg(BORDER)), track, &mut sb);
+    hit(track, Hit::Bar { track, pos, total, table: None, across: false });
+}
+
 // ------------------------------------------------------------------------------- text pane
 
 /// A scrollable pane of styled lines (details, logs, previews), wrapped to the pane's width.
@@ -1259,10 +1303,10 @@ impl TextPane {
     }
 
     /// Draw the pane's text alone (no border or title) at its scroll position: the body of a
-    /// popup. A scrollbar on its right edge when the text is longer than the area.
+    /// popup. A scrollbar on its right edge when the text is longer than the area once wrapped.
     pub fn render_bare(&mut self, f: &mut Frame, area: Rect) {
         self.height = area.height;
-        let long = self.lines.len() > area.height as usize && area.width > 2;
+        let long = area.width > 2 && self.lines.iter().flat_map(|l| wrap_line(l, area.width as usize)).nth(area.height as usize).is_some();
         let text_area = if long { Rect { width: area.width - 1, ..area } } else { area };
         f.render_widget(Paragraph::new(Text::from(self.window())).wrap(Wrap { trim: false }), text_area);
         if long {
@@ -1280,10 +1324,7 @@ impl TextPane {
 
     /// The pane's scrollbar in `track`, clickable and draggable.
     fn bar(&self, f: &mut Frame, track: Rect) {
-        let total = self.lines.len();
-        let mut sb = ScrollbarState::new(total).position(self.scroll as usize);
-        f.render_stateful_widget(Scrollbar::new(ScrollbarOrientation::VerticalRight).thumb_style(fg(ACCENT)).track_style(fg(BORDER)), track, &mut sb);
-        hit(track, Hit::Bar { track, pos: self.scroll as usize, total, table: None, across: false });
+        text_bar(f, track, self.scroll as usize, self.lines.len());
     }
 
     /// Scroll so line `line` is at the top (a scrollbar click or drag).
@@ -1419,6 +1460,22 @@ mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    /// Lines broken where a box ends: at a space (which goes), in a word longer than the row, with
+    /// the styles kept and the wide characters counted.
+    #[test]
+    fn lines_wrap_to_a_box() {
+        let text = |v: Vec<Line>| v.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>();
+        let wrap = |s: &str, w| text(wrap_line(&Line::from(s.to_string()), w));
+        assert_eq!(wrap("", 5), [""]);
+        assert_eq!(wrap("abcde", 5), ["abcde"]);
+        assert_eq!(wrap("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrap("one two three", 8), ["one two", "three"]);
+        assert_eq!(wrap("  $ command --with-options", 12), ["  $ command", "--with-optio", "ns"]);
+        assert_eq!(wrap("日本語日本語", 5), ["日本", "語日", "本語"]);
+        let l = wrap_line(&Line::from(vec![Span::styled("red words", fg(RED)), Span::raw(" plain")]), 11);
+        assert_eq!((l[0].spans[0].style, l[0].spans.len(), l[1].spans[0].content.as_ref()), (fg(RED), 1, "plain"));
+    }
 
     /// Numbers by value (sizes with their units), before text; text with digit runs by value.
     #[test]

@@ -548,9 +548,9 @@ Storage:
 
 | Dialog | Keys |
 |---|---|
-| Preview of a change | Enter or `y` (or the Apply button) apply, Esc, `n` or `q` (or Cancel) cancel, arrows scroll |
-| Roll back | Enter or `y` (or the Roll back button) roll back, Esc, `n` or `q` cancel |
-| Form (interface settings, new user, fstab entry, firewall rule) | Tab, Shift-Tab, ↑ ↓ (or a click) move between fields; options (◉ ○) and checkboxes change with ← →, space or a click; fields that don't apply are hidden and sent empty; Ctrl-U clears a text field; Enter (or Preview) previews the change; F2 (or Edit file, where a file is behind the form) opens the file instead; Esc cancels; a value that doesn't check out keeps the form open with the reason |
+| Preview of a change | Enter or `y` (or the Apply button) apply, Esc, `n` or `q` (or Cancel) cancel, arrows, PgUp, PgDn, Home, End, the wheel and the scrollbar scroll |
+| Roll back | Enter or `y` (or the Roll back button) roll back, Esc, `n` or `q` cancel, scrolled as a preview |
+| Form (interface settings, new user, fstab entry, firewall rule) | Tab, Shift-Tab, ↑ ↓ (or a click) move between fields; options (◉ ○) and checkboxes change with ← →, space or a click; fields that don't apply are hidden and sent empty; one longer than the screen follows the field being edited, and PgUp, PgDn, the wheel and the scrollbar scroll it; Ctrl-U clears a text field; Enter (or Preview) previews the change; F2 (or Edit file, where a file is behind the form) opens the file instead; Esc cancels; a value that doesn't check out keeps the form open with the reason |
 | Keep this change? (firewall, SSH server, networking) | `k` or `y` keep, `r`, `n` or Esc roll back now; after 180 seconds a timer rolls it back |
 | Details, help | Esc, Enter or `q` close; so does a click beside them |
 | About | Enter, Esc, space, `q` or `A` close |
