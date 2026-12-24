@@ -6,10 +6,13 @@
 """Investigate, System settings, the guide and the references in the panel, as root with pyte: every
 way to each action (key, click, button), and what came of it on the system.
 
-  python3 investigate_ui.py [path to ctrlpanel]"""
+  python3 investigate_ui.py [path to ctrlpanel]
+
+SLOW=5 waits five times as long (an emulated machine)."""
 import fcntl, glob, os, pty, re, select, struct, subprocess, sys, termios, time, pyte
 CP = sys.argv[1] if len(sys.argv) > 1 else "/work/ctrlpanel"
 ROWS, COLS = 46, 180
+SLOW = float(os.environ.get("SLOW", "1"))
 os.environ.update(TERM="xterm-256color", LANG="C.UTF-8", CTRLPANEL_THEME="Night")
 EV = "/var/lib/ctrlpanel/evidence"
 OUT = "/var/tmp/inv-ui"
@@ -29,7 +32,7 @@ passed = failed = 0
 
 def pump(t):
     global raw
-    end = time.time() + t
+    end = time.time() + t * SLOW
     while time.time() < end:
         r, _, _ = select.select([fd], [], [], 0.05)
         if r:
@@ -82,9 +85,9 @@ def check(desc, cond):
 
 
 def wait_for(*words, t=40, gone=()):
-    end = time.time() + t
+    end = time.time() + t * SLOW
     while time.time() < end:
-        pump(0.3)
+        pump(0.3 / SLOW)
         s = text()
         if all(w in s for w in words) and not any(w in s for w in gone):
             return True
@@ -156,7 +159,7 @@ page("Evidence"); before = names()
 key("n", 0.8); key("UI-1", 0.3)
 check("n: the form, and a button that says collect", wait_for("Collected by", "Enter  Collect"))
 key("\r", 0.4); key("\x1b", 1.0)
-check("Esc while it collects: nothing is left behind", wait_for("cancelled") and (time.sleep(3) or names() == before))
+check("Esc while it collects: nothing is left behind", wait_for("cancelled") and (time.sleep(3 * SLOW) or names() == before))
 esc(); page("Evidence")
 key("n", 0.8); key("UI-2", 0.3); key("\r", 1.0)
 check("collected, with its checksum", wait_for("Evidence collected", "SHA-256", t=90))

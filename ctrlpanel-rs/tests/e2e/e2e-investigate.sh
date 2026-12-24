@@ -33,7 +33,7 @@ echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtoPc3KLUyV5uFre+GfimIZkgQbX22KmBUHmG
 printf '#!/bin/sh\n# inert: only prints\necho would fetch http://203.0.113.9:8080/stage2\n' > /tmp/.kworkerd; chmod 755 /tmp/.kworkerd; touch -d '2024-01-01 00:00:00' /tmp/.kworkerd
 mkdir -p /etc/cron.d; echo '17 3 * * * root /tmp/.kworkerd' > /etc/cron.d/apt-compat2
 # (bash and getent: programs of their own everywhere, where sleep and true can be one with many names)
-cp /bin/bash /tmp/upd-inv; (sleep 300 | setsid /tmp/upd-inv -c 'read -r x') >/dev/null 2>&1 &
+cp /bin/bash /tmp/upd-inv; (sleep 7200 | setsid /tmp/upd-inv -c 'read -r x') >/dev/null 2>&1 &
 sleep 0.5; pid=$(pidof upd-inv); rm -f /tmp/upd-inv
 cp /usr/bin/getent /usr/local/bin/helper-inv; chmod 4755 /usr/local/bin/helper-inv
 cp /usr/bin/getent /var/tmp/holiday.jpg; chmod 755 /var/tmp/holiday.jpg
@@ -113,11 +113,11 @@ t "files off: only what a restart would erase" sh -c "! grep -q 'files/etc/passw
 cat > $X/stop.py <<'PY'
 import glob, signal, subprocess, sys, time
 p = subprocess.Popen([sys.argv[1], "investigate", "collect", sys.argv[2], "case", "INV-9"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
-end = time.time() + 20
+end = time.time() + 300
 while not glob.glob(sys.argv[2] + "/*.part") and time.time() < end:
     time.sleep(0.01)
 p.send_signal(getattr(signal, sys.argv[3]))
-out = p.communicate(timeout=60)[0].decode(errors="replace")
+out = p.communicate(timeout=600)[0].decode(errors="replace")
 print(p.returncode, out[-300:])
 sys.exit(p.returncode == 0 or bool(glob.glob(sys.argv[2] + "/*.part")))
 PY
