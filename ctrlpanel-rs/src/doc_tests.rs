@@ -239,3 +239,92 @@ fn completions_parse_in_their_shells() {
     let _ = std::fs::remove_dir_all(&dir);
     eprintln!("completions parsed by: {}", ran.join(", "));
 }
+
+/// docs/OPTIONS.md's command tables, a row at a time: the row, and the words of each command form in
+/// its first column, a value in place of each argument that has to be given and without its options.
+fn command_rows() -> Vec<(&'static str, Vec<Vec<String>>)> {
+    let tables = OPTIONS.split("\n## Commands\n").nth(1).and_then(|t| t.split("\n## Options\n").next()).unwrap_or("");
+    let mut out = Vec::new();
+    for row in tables.lines().filter(|l| l.starts_with("| `")) {
+        // cells end at a | that isn't escaped
+        let first = row.replace("\\|", "\u{1}").split('|').nth(1).unwrap_or("").to_string();
+        let forms = first.split('`').skip(1).step_by(2).map(|form| {
+            // what may be left out goes: [ADDR/PREFIX], [status], [--json]
+            let (mut depth, mut given) = (0, String::new());
+            for c in form.chars() {
+                match c {
+                    '[' => depth += 1,
+                    ']' => depth -= 1,
+                    c if depth == 0 => given.push(c),
+                    _ => {}
+                }
+            }
+            given.split_whitespace().filter(|w| !w.starts_with("--")).map(|w| w.split('\u{1}').next().unwrap_or("")).map(|w| if w.starts_with(|c: char| c.is_ascii_uppercase()) { "x" } else { w }.to_string()).collect()
+        });
+        out.push((row, forms.collect()));
+    }
+    out
+}
+
+/// An option a command's row in docs/OPTIONS.md lists is taken by that command, and one it doesn't
+/// list is refused: `checks --json` printed text and exited 0, which a script read as the answer.
+#[test]
+fn commands_take_the_options_their_row_lists() {
+    let rows = command_rows();
+    assert!(rows.len() > 150, "only {} command rows found in docs/OPTIONS.md", rows.len());
+    let mut wrong = Vec::new();
+    for (row, forms) in rows {
+        for opt in ["--json", "--fail-only", "--failed", "--markdown", "--now", "--all", "--boot", "--wake", "--http"] {
+            // the text of the description can name an option too: only the other columns count
+            let cells: Vec<&str> = row.split(" | ").collect();
+            let listed = cells[0].contains(opt) || cells.get(2).is_some_and(|c| has_word(c, opt));
+            let taken = forms.iter().any(|f| crate::takes(opt, &f.iter().map(String::as_str).collect::<Vec<_>>()));
+            if listed != taken {
+                wrong.push(format!("{opt} {}: {}", if listed { "is listed, and refused" } else { "is taken, and not listed" }, cells[0]));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "docs/OPTIONS.md and the program differ:\n  {}", wrong.join("\n  "));
+}
+
+/// The bash completion offers an option after a command exactly where the command takes it.
+#[test]
+fn bash_offers_the_options_a_command_takes() {
+    if !crate::util::which("bash") {
+        eprintln!("bash isn't installed: the options its completion offers weren't checked");
+        return;
+    }
+    let forms: Vec<Vec<String>> = command_rows().into_iter().flat_map(|(_, f)| f).collect();
+    let mut script = format!("{BASH}\noffers() {{ COMP_LINE=\"ctrlpanel $1 --\"; COMP_POINT=${{#COMP_LINE}}; COMPREPLY=(); _ctrlpanel; echo \"${{COMPREPLY[*]}}\"; }}\n");
+    for f in &forms {
+        script.push_str(&format!("offers '{}'\n", f.join(" ")));
+    }
+    let out = std::process::Command::new("bash").args(["--norc", "-c", &script]).output().unwrap();
+    let out = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), forms.len(), "a line for each form");
+    let mut wrong = Vec::new();
+    for (f, offered) in forms.iter().zip(lines) {
+        let words: Vec<&str> = f.iter().map(String::as_str).collect();
+        // --http is what the metrics socket runs, not something to type
+        for opt in ["--json", "--fail-only", "--failed", "--markdown", "--now", "--all", "--boot", "--wake"] {
+            let (taken, shown) = (crate::takes(opt, &words), offered.split(' ').any(|o| o == opt));
+            if taken != shown {
+                wrong.push(format!("{} {opt}: {}", words.join(" "), if shown { "offered, and refused" } else { "taken, and not offered" }));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "the bash completion and the program differ:\n  {}", wrong.join("\n  "));
+}
+
+/// A number after a dash is an argument, not an option: a nice value, an OOM adjustment, a day of
+/// `troubleshoot history`, all of them documented and all refused as unknown options.
+#[test]
+fn a_negative_number_is_an_argument() {
+    for a in ["-5", "-1000", "-1", "-", "nice", "10"] {
+        assert!(!crate::is_option(a), "{a}");
+    }
+    for a in ["-y", "--yes", "--5", "-x5", "--"] {
+        assert!(crate::is_option(a), "{a}");
+    }
+}

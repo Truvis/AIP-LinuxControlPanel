@@ -200,31 +200,62 @@ _ctrlpanel() {
     argument)
       # a context per command (...:ctrlpanel-audit:), so zstyle settings can target one command
       curcontext=${curcontext%:*:*}:ctrlpanel-$words[1]:
+      # --json goes with what lists or shows something: not after a word that changes something
+      local -a json=('--json[JSON output]') own=()
+      case "${(j: :)${(M)words[1,CURRENT-1]:#[^-]*}} " in
+        (cleanup\ run\ *|preload\ off\ *|smart\ (test|abort|on)\ *|apps\ (act|setup|check|edit|reload)\ *) json=() ;;
+        (net\ (set|add|edit|remove|up|down|bridge|bond)\ *|net\ alerts\ (add|remove)\ *) json=() ;;
+        (net\ monitor\ (on|off|keep|prometheus|textfile)\ *|net\ geoip\ (update|remove)\ *) json=() ;;
+        (sshkey\ (add|remove|fix|new|import|export|passphrase|delete)\ *|tune\ (apply|set|profile|buffers)\ *) json=() ;;
+        (mac\ (bool|mode|profile|new-profile)\ *|mac\ (port|fcontext|permissive|module|lsm)\ ?*) json=() ;;
+        (fw\ (setup|add|edit|delete|preset|forward|masquerade|ipforward|unban)\ *) json=() ;;
+        (pkg\ (install|remove|hold|unhold|repo|refresh|upgrade|repair)\ *|pkg\ recommended\ install\ *) json=() ;;
+        (netdisk\ (nbd|iscsi|boot|up|down)\ *|shares\ (nfs|smb|mount|unmount|remount)\ *) json=() ;;
+        (controls\ install\ *|controls\ fail2ban\ (on|off|unban)\ *|controls\ aide\ update\ *) json=() ;;
+        (controls\ auditd\ (get-samples|add|pick|watch|rule|stig|privileged|syscalls-on|remove)\ *) json=() ;;
+        (autostart\ (on|off|me|allowed)\ *|troubleshoot\ history\ (on|off|every|keep)\ *) json=() ;;
+        (logs\ forward\ (add|remove|upload|test)\ *|(pv|vg|lv)\ (add|remove|extend|grow)\ *|system\ ?*) json=() ;;
+        (container\ (start|stop|restart|policy|rm)\ *|ldap\ (join|leave|lookup|flush)\ *) json=() ;;
+        (fstab\ (add|remove|edit|mount|umount)\ *|autofs\ (add-dir|add|add-direct|remove|start)\ *) json=() ;;
+        (raid\ (check|repair|idle|remove|add|conf|monitor|schedule)\ *|backups\ (run|enable|disable)\ *) json=() ;;
+        (btrfs\ (scrub|scrub-cancel|balance|snapshot|delete|reset)\ *) json=() ;;
+        (flatpak\ (remote-add|remote-delete|install|remove|update|unused)\ *) json=() ;;
+        (modules\ (block|unblock|load|unload|add)\ *|disk\ (table|part|format|delete|umount|remount)\ *) json=() ;;
+      esac
+      # the options only some forms of a command take
+      case "${(j: :)${(M)words[1,CURRENT-1]:#[^-]*}} " in
+        fix\ ) own=('--failed[every failing check that is safe in bulk]') ;;
+        smart\ (test|abort|on)\ *) ;;
+        smart\ *) own=('--wake[read a spun-down drive too]') ;;
+        fstab\ add\ *) own=('--now[mount it too]') ;;
+        modules\ add\ *) own=('--now[load it now]' '--boot[load it at every boot]') ;;
+        modules\ (|list\ |idle\ )) own=('--all[every module]') ;;
+      esac
       # an option, wherever it is typed, for the commands whose words are completed by position below
       if [[ $PREFIX == -* && $words[1] == (net|logs|shares|sshkey|mac|tune|fw|pkg|netdisk|controls|autostart|troubleshoot) && $words[2] != metrics ]]; then
-        _arguments $common '--json[JSON output]' '*:argument: '
+        _arguments $common $json '*:argument: '
         return
       fi
       case $words[1] in
-        audit) _arguments $common '--json[JSON output]' '--fail-only[only failing checks]' && ret=0 ;;
-        fix) _arguments $common '--failed[every failing check that is safe in bulk]' '*:check:_ctrlpanel_checks' && ret=0 ;;
+        audit) _arguments $common $json '--fail-only[only failing checks]' && ret=0 ;;
+        fix) _arguments $common $own '*:check:_ctrlpanel_checks' && ret=0 ;;
         rollback) _arguments $common '1:change:_ctrlpanel_changes' && ret=0 ;;
-        history) _arguments '--json[JSON output]' && ret=0 ;;
-        temps) _arguments '--json[JSON output]' && ret=0 ;;
-        smart) _arguments $common '--json[JSON output]' '--wake[read a spun-down drive too]' '1:drive or subcommand:((test\:"start a self-test" abort\:"stop the self-test" on\:"turn SMART on"))' '2:drive:_files -W /dev -g "sd*~*[0-9]|nvme<->"' '3:kind:(short long)' && ret=0 ;;
+        history) _arguments $json && ret=0 ;;
+        temps) _arguments $json && ret=0 ;;
+        smart) _arguments $common $json $own '1:drive or subcommand:((test\:"start a self-test" abort\:"stop the self-test" on\:"turn SMART on"))' '2:drive:_files -W /dev -g "sd*~*[0-9]|nvme<->"' '3:kind:(short long)' && ret=0 ;;
         cleanup)
-          _arguments $common '--json[JSON output]' '1:subcommand:(run)' \
+          _arguments $common $json '1:subcommand:(run)' \
             '2:task:(pkg-cache orphans old-kernels journal tmp crash-dumps rotated-logs containers snap-revisions journal-size dpkg-configs flatpak-unused thumbnails dev-caches trash)' && ret=0 ;;
         checks) _arguments '--markdown[Markdown table]' && ret=0 ;;
         profile) _arguments $common '1:subcommand:(list show export load)' '2:file or name:_files -g "*.json"' '*:area:(tuning checks modules holds limits firewall)' && ret=0 ;;
         report) _arguments '1:section:(full summary security firewall network users services packages storage hardware certificates modules tuning process)' '2:process ID:_pids' && ret=0 ;;
-        sshkey) _arguments $common '--json[JSON output]' '1:user or subcommand:(add remove fix pairs new import export passphrase delete hostkeys)' '*::argument:' && ret=0 ;;
+        sshkey) _arguments $common $json '1:user or subcommand:(add remove fix pairs new import export passphrase delete hostkeys)' '*::argument:' && ret=0 ;;
         ca) _arguments $common '1:subcommand:(trust untrust)' '2:certificate:_files' && ret=0 ;;
-        mac) _arguments $common '--json[JSON output]' '1:subcommand:(summary bool mode profile new-profile port fcontext permissive module lsm)' '*::argument:(on off enforcing permissive complain enforce disable enable remove edit local add set install reset)' && ret=0 ;;
+        mac) _arguments $common $json '1:subcommand:(summary bool mode profile new-profile port fcontext permissive module lsm)' '*::argument:(on off enforcing permissive complain enforce disable enable remove edit local add set install reset)' && ret=0 ;;
         swap) _arguments $common '1:subcommand:(add)' '2:path:_files' '3:size: ' && ret=0 ;;
-        lv) _arguments $common '--json[JSON output]' '1:subcommand:(add remove grow)' '2:volume group or VG/LV: ' '*:name or size: ' && ret=0 ;;
-        vg) _arguments $common '--json[JSON output]' '1:subcommand:(add extend remove)' '*:name or device:_files -W /dev' && ret=0 ;;
-        pv) _arguments $common '--json[JSON output]' '1:subcommand:(add remove)' '2:device:_files -W /dev' && ret=0 ;;
+        lv) _arguments $common $json '1:subcommand:(add remove grow)' '2:volume group or VG/LV: ' '*:name or size: ' && ret=0 ;;
+        vg) _arguments $common $json '1:subcommand:(add extend remove)' '*:name or device:_files -W /dev' && ret=0 ;;
+        pv) _arguments $common $json '1:subcommand:(add remove)' '2:device:_files -W /dev' && ret=0 ;;
         disk)
           case $words[2] in
             table) _arguments $common '1:subcommand:' '2:disk:_files -W /dev' '3:table:(gpt dos)' && ret=0 ;;
@@ -232,27 +263,27 @@ _ctrlpanel() {
             format) _arguments $common '1:subcommand:' '2:partition:_files -W /dev' '3:file system:(ext4 xfs btrfs vfat swap)' '4:label: ' && ret=0 ;;
             mount) _arguments $common '--boot[add an /etc/fstab line too]' '1:subcommand:' '2:partition:_files -W /dev' '3:mount point:_files -/' '4:options: ' && ret=0 ;;
             remount) _arguments $common '1:subcommand:' '2:mount point:_directories' && ret=0 ;;
-            *) _arguments $common '--json[JSON output]' '1:subcommand:(table part format delete mount umount remount)' '2:partition or disk:_files -W /dev' && ret=0 ;;
+            *) _arguments $common $json '1:subcommand:(table part format delete mount umount remount)' '2:partition or disk:_files -W /dev' && ret=0 ;;
           esac
           ;;
-        container) _arguments $common '--json[JSON output]' '1:subcommand:(start stop restart policy rm)' '2:name: ' '3:policy:(no always unless-stopped on-failure)' && ret=0 ;;
+        container) _arguments $common $json '1:subcommand:(start stop restart policy rm)' '2:name: ' '3:policy:(no always unless-stopped on-failure)' && ret=0 ;;
         power) _arguments $common '1:subcommand:(reboot poweroff cancel)' '2:when:(now +5 +15 +60)' '*:message: ' && ret=0 ;;
         service) _arguments $common '1:subcommand:(start stop restart limits)' '2:service: ' '*:limit:(memory cpu tasks nice nofile)' && ret=0 ;;
         system)
           case $words[2] in
             ntp) _arguments $common '1:subcommand: ' '2:state:(on off)' && ret=0 ;;
             timezone) _arguments $common '1:subcommand: ' '2:time zone:(${(f)"$(timedatectl list-timezones 2>/dev/null)"})' && ret=0 ;;
-            *) _arguments $common '--json[JSON output]' '1:subcommand:(hostname timezone ntp locale keymap restart-services)' '2:value: ' && ret=0 ;;
+            *) _arguments $common $json '1:subcommand:(hostname timezone ntp locale keymap restart-services)' '2:value: ' && ret=0 ;;
           esac
           ;;
         proc)
           case $words[2] in
             signal) _arguments $common '1:subcommand: ' '2:process ID:_pids' '3:signal:(TERM KILL HUP INT QUIT USR1 USR2 STOP CONT)' && ret=0 ;;
             set) _arguments $common '1:subcommand: ' '2:process ID:_pids' '*:setting:(nice policy rt io io-level cpus oom nofile)' && ret=0 ;;
-            *) _arguments $common '--json[JSON output]' '1:process ID or subcommand:(signal set)' && ret=0 ;;
+            *) _arguments $common $json '1:process ID or subcommand:(signal set)' && ret=0 ;;
           esac
           ;;
-        tune) _arguments $common '--json[JSON output]' '1:subcommand:(suggest check apply set profiles profile buffers)' '*::argument:' && ret=0 ;;
+        tune) _arguments $common $json '1:subcommand:(suggest check apply set profiles profile buffers)' '*::argument:' && ret=0 ;;
         completions) _arguments '1:shell:(bash zsh fish)' && ret=0 ;;
         manpage) ret=0 ;;
         startup) _ctrlpanel_startup && ret=0 ;;
@@ -269,7 +300,7 @@ _ctrlpanel() {
             local -a files=(${(f)"$(_ctrlpanel_run apps show $words[3] | awk '$NF ~ /^\// && $1 != "listening:" { print $2 }')"})
             _wanted files expl 'configuration file' compadd -a files && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:subcommand:((show\:"one app" stats\:"what it is doing, its findings and lists" act\:"an action on a row of its stats" setup\:"turn on a status page or control socket" check\:"run its configuration check" edit\:"edit a configuration file" reload\:"check, then reload"))' && ret=0
+            _arguments $common $json '1:subcommand:((show\:"one app" stats\:"what it is doing, its findings and lists" act\:"an action on a row of its stats" setup\:"turn on a status page or control socket" check\:"run its configuration check" edit\:"edit a configuration file" reload\:"check, then reload"))' && ret=0
           fi
           ;;
         user)
@@ -290,10 +321,10 @@ _ctrlpanel() {
           if (( CURRENT == 5 )) && [[ $words[2] == add ]]; then
             _values 'type' ext4 xfs btrfs vfat nfs cifs tmpfs swap && ret=0
           else
-            _arguments $common '--json[JSON output]' '--now[mount it too]' '1:subcommand:((list\:"entries" add\:"add an entry" remove\:"remove an entry" edit\:"edit the file" mount\:"mount an entry" umount\:"unmount an entry"))' && ret=0
+            _arguments $common $json $own '1:subcommand:((list\:"entries" add\:"add an entry" remove\:"remove an entry" edit\:"edit the file" mount\:"mount an entry" umount\:"unmount an entry"))' && ret=0
           fi
           ;;
-        autofs) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"mount points, maps and shares" add-dir\:"a new automount directory" add\:"a share under a mount point" add-direct\:"a direct mount" remove\:"remove a share or a mount point" start\:"start autofs and at boot"))' && ret=0 ;;
+        autofs) _arguments $common $json '1:subcommand:((list\:"mount points, maps and shares" add-dir\:"a new automount directory" add\:"a share under a mount point" add-direct\:"a direct mount" remove\:"remove a share or a mount point" start\:"start autofs and at boot"))' && ret=0 ;;
         logs)
           # words[1] is logs: CURRENT 2 is forward, 3 its action, 4 a host (add) or a forward (remove)
           if (( CURRENT == 2 )); then
@@ -308,7 +339,7 @@ _ctrlpanel() {
           elif (( CURRENT == 6 )) && [[ $words[3] == add ]]; then
             _files && ret=0
           else
-            _arguments $common '--json[JSON output]' && ret=0
+            _arguments $common $json && ret=0
           fi
           ;;
         shares)
@@ -334,10 +365,10 @@ _ctrlpanel() {
           elif (( CURRENT == 5 )) && [[ $words[2] == mount ]]; then
             _directories && ret=0
           else
-            _arguments $common '--json[JSON output]' && ret=0
+            _arguments $common $json && ret=0
           fi
           ;;
-        raid) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"md arrays and their members" check\:"start a check of an array" repair\:"start a repair of an array" idle\:"stop a check or repair" remove\:"take a member out" add\:"add a disk" conf\:"record the arrays in mdadm.conf" monitor\:"start mdadm'"'"'s monitor" schedule\:"check the arrays on a schedule"))' '2:array:_files -W /dev -g "md*"' '3:device:_files -W /dev' && ret=0 ;;
+        raid) _arguments $common $json '1:subcommand:((list\:"md arrays and their members" check\:"start a check of an array" repair\:"start a repair of an array" idle\:"stop a check or repair" remove\:"take a member out" add\:"add a disk" conf\:"record the arrays in mdadm.conf" monitor\:"start mdadm'"'"'s monitor" schedule\:"check the arrays on a schedule"))' '2:array:_files -W /dev -g "md*"' '3:device:_files -W /dev' && ret=0 ;;
         netdisk)
           if (( CURRENT == 3 )) && [[ $words[2] == nbd ]]; then
             _values 'action' 'connect[connect an NBD export]' 'disconnect[disconnect a device]' && ret=0
@@ -348,19 +379,19 @@ _ctrlpanel() {
           elif (( CURRENT >= 6 )); then
             _values 'option' 'port[the NBD port]' 'device[the nbdN device]' 'noboot[not at boot]' && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:subcommand:((list\:"NBD devices and iSCSI targets" nbd\:"connect or disconnect an NBD export" iscsi\:"discover, log in, log out" boot\:"at boot on or off" up\:"connect or log in now, as configured" down\:"disconnect or log out for now"))' && ret=0
+            _arguments $common $json '1:subcommand:((list\:"NBD devices and iSCSI targets" nbd\:"connect or disconnect an NBD export" iscsi\:"discover, log in, log out" boot\:"at boot on or off" up\:"connect or log in now, as configured" down\:"disconnect or log out for now"))' && ret=0
           fi
           ;;
         ldap)
           if (( CURRENT > 4 )) && [[ $words[2] == join ]]; then
             _values 'setting' 'tls[starttls, ldaps or none]' 'ca[the CA certificate file]' 'name[the SSSD domain name]' 'nohome[no home directories at first login]' 'nocache[no offline logins]' && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:subcommand:((show\:"where accounts come from, SSSD, PAM" join\:"join an LDAP directory through SSSD" leave\:"remove an SSSD domain" lookup\:"look a user up as logins do" flush\:"clear SSSD cache"))' && ret=0
+            _arguments $common $json '1:subcommand:((show\:"where accounts come from, SSSD, PAM" join\:"join an LDAP directory through SSSD" leave\:"remove an SSSD domain" lookup\:"look a user up as logins do" flush\:"clear SSSD cache"))' && ret=0
           fi
           ;;
-        backups) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"backup jobs, last success, schedule, destination" run\:"run a job now" enable\:"turn its timer on" disable\:"turn its timer off"))' '2:job:' && ret=0 ;;
-        btrfs) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"btrfs file systems, space, errors, scrub, snapshots" scrub\:"start a scrub" scrub-cancel\:"cancel the scrub running" balance\:"relocate partly used data chunks" snapshot\:"a read-only snapshot" delete\:"delete a snapshot" reset\:"reset the device error counters"))' '2:mount point:_files -/' '3:name or usage:' && ret=0 ;;
-        flatpak) _arguments $common '--json[JSON output]' '1:subcommand:((list\:"remotes, apps and runtimes" available\:"the apps a remote offers" remote-add\:"add a remote" remote-delete\:"delete a remote" install\:"install an app" remove\:"remove an app or runtime" update\:"update every app and runtime" unused\:"remove runtimes no app uses"))' && ret=0 ;;
+        backups) _arguments $common $json '1:subcommand:((list\:"backup jobs, last success, schedule, destination" run\:"run a job now" enable\:"turn its timer on" disable\:"turn its timer off"))' '2:job:' && ret=0 ;;
+        btrfs) _arguments $common $json '1:subcommand:((list\:"btrfs file systems, space, errors, scrub, snapshots" scrub\:"start a scrub" scrub-cancel\:"cancel the scrub running" balance\:"relocate partly used data chunks" snapshot\:"a read-only snapshot" delete\:"delete a snapshot" reset\:"reset the device error counters"))' '2:mount point:_files -/' '3:name or usage:' && ret=0 ;;
+        flatpak) _arguments $common $json '1:subcommand:((list\:"remotes, apps and runtimes" available\:"the apps a remote offers" remote-add\:"add a remote" remote-delete\:"delete a remote" install\:"install an app" remove\:"remove an app or runtime" update\:"update every app and runtime" unused\:"remove runtimes no app uses"))' && ret=0 ;;
         pkg)
           if (( CURRENT == 3 )) && [[ $words[2] == upgrade ]]; then
             _values 'what' 'security[security updates only]' 'full[may remove packages]' && ret=0
@@ -369,7 +400,7 @@ _ctrlpanel() {
           elif (( CURRENT == 3 )) && [[ $words[2] == recommended ]]; then
             _values 'action' 'install[install the missing ones]' && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:subcommand:((search\:"search package names" install\:"install a package" remove\:"remove a package" hold\:"keep it at its version" unhold\:"let it update again" repos\:"the distribution'"'"'s repositories and common third-party ones" repo\:"turn a repository on or off" recommended\:"tools that let the panel show more" refresh\:"refresh the package metadata" upgrade\:"upgrade every package, the security updates, or in full" repair\:"finish an interrupted install"))' '2:kind:(security full)' && ret=0
+            _arguments $common $json '1:subcommand:((search\:"search package names" install\:"install a package" remove\:"remove a package" hold\:"keep it at its version" unhold\:"let it update again" repos\:"the distribution'"'"'s repositories and common third-party ones" repo\:"turn a repository on or off" recommended\:"tools that let the panel show more" refresh\:"refresh the package metadata" upgrade\:"upgrade every package, the security updates, or in full" repair\:"finish an interrupted install"))' '2:kind:(security full)' && ret=0
           fi
           ;;
         fw)
@@ -390,7 +421,7 @@ _ctrlpanel() {
           elif (( CURRENT == 3 )) && [[ $words[2] == rules ]]; then
             _values 'interface' all ${(f)"$(ls /sys/class/net 2>/dev/null)"} && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:subcommand:((status\:"is there a firewall, and who runs it" setup\:"turn a firewall on" list\:"the rules" rules\:"every rule by interface" add\:"add a rule" edit\:"change a rule in place" delete\:"delete a rule" preset\:"a rule set: by task, or what listens" bans\:"what fail2ban bans" unban\:"lift a fail2ban ban" nat\:"port forwards and masquerading" forward\:"add or remove a port forward" masquerade\:"add or remove masquerading" ipforward\:"IPv4 forwarding on or off"))' && ret=0
+            _arguments $common $json '1:subcommand:((status\:"is there a firewall, and who runs it" setup\:"turn a firewall on" list\:"the rules" rules\:"every rule by interface" add\:"add a rule" edit\:"change a rule in place" delete\:"delete a rule" preset\:"a rule set: by task, or what listens" bans\:"what fail2ban bans" unban\:"lift a fail2ban ban" nat\:"port forwards and masquerading" forward\:"add or remove a port forward" masquerade\:"add or remove masquerading" ipforward\:"IPv4 forwarding on or off"))' && ret=0
           fi
           ;;
         net)
@@ -440,7 +471,7 @@ _ctrlpanel() {
           elif (( CURRENT > 4 )) && [[ $words[2] == (set|add) ]]; then
             _values 'setting' 'gw[default gateway, or none]' 'dns[name servers, comma-separated, or none]' 'mtu[MTU, or default]' 'ipv6[keep, auto, static or off]' 'addr6[an IPv6 address with prefix]' 'gw6[IPv6 default gateway]' 'routes[static routes: NET/PREFIX via IP, comma-separated, or none]' && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:subcommand:((list\:"interfaces and who configures them" show\:"one interface" set\:"change its IPv4 settings" add\:"configure an unconfigured interface" edit\:"edit the file behind it" remove\:"remove its configuration" up\:"bring it up" down\:"bring it down" bridge\:"make a bridge of interfaces" bond\:"make a bond of interfaces" diagnose\:"check an interface layer by layer" speed\:"speed test" path\:"loss and latency per hop" compare\:"every interface side by side" lan\:"iperf3 test with another machine" tcp\:"TCP health per connection" history\:"past tests" usage\:"traffic per interface from the samples" alerts\:"alert rules and their state" monitor\:"network monitoring on or off" sample\:"take one sample now" egress\:"programs that connect out, and where to" metrics\:"the metrics for Prometheus" capture\:"capture packets, or read a capture file" geoip\:"where addresses are, from GeoIP databases" whois\:"the registry record of an address, AS or domain"))' && ret=0
+            _arguments $common $json '1:subcommand:((list\:"interfaces and who configures them" show\:"one interface" set\:"change its IPv4 settings" add\:"configure an unconfigured interface" edit\:"edit the file behind it" remove\:"remove its configuration" up\:"bring it up" down\:"bring it down" bridge\:"make a bridge of interfaces" bond\:"make a bond of interfaces" diagnose\:"check an interface layer by layer" speed\:"speed test" path\:"loss and latency per hop" compare\:"every interface side by side" lan\:"iperf3 test with another machine" tcp\:"TCP health per connection" history\:"past tests" usage\:"traffic per interface from the samples" alerts\:"alert rules and their state" monitor\:"network monitoring on or off" sample\:"take one sample now" egress\:"programs that connect out, and where to" metrics\:"the metrics for Prometheus" capture\:"capture packets, or read a capture file" geoip\:"where addresses are, from GeoIP databases" whois\:"the registry record of an address, AS or domain"))' && ret=0
           fi
           ;;
         controls)
@@ -455,7 +486,7 @@ _ctrlpanel() {
           elif (( CURRENT == 4 )) && [[ $words[2] == auditd && $words[3] == rule ]]; then
             _values 'rule' 'add[one rule as written, after --]' 'remove[by key or text]' && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:subcommand:((list\:"every control and its state" install\:"install a control" auditd\:"audit rules and sample rule sets" fail2ban\:"jails and banned addresses" aide\:"file integrity database"))' && ret=0
+            _arguments $common $json '1:subcommand:((list\:"every control and its state" install\:"install a control" auditd\:"audit rules and sample rule sets" fail2ban\:"jails and banned addresses" aide\:"file integrity database"))' && ret=0
           fi
           ;;
         autostart)
@@ -466,7 +497,7 @@ _ctrlpanel() {
           elif (( CURRENT == 3 )) && [[ $words[2] == allowed ]]; then
             _users && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:subcommand:((status\:"whether it is on, and for whom" on\:"open it on SSH logins" off\:"stop opening it" me\:"opt yourself out or back in" allowed\:"does it open for a user"))' && ret=0
+            _arguments $common $json '1:subcommand:((status\:"whether it is on, and for whom" on\:"open it on SSH logins" off\:"stop opening it" me\:"opt yourself out or back in" allowed\:"does it open for a user"))' && ret=0
           fi
           ;;
         troubleshoot)
@@ -475,11 +506,11 @@ _ctrlpanel() {
           elif (( CURRENT == 4 )) && [[ $words[3] == every ]]; then
             _values 'minutes' 1 2 5 10 15 20 30 60 && ret=0
           else
-            _arguments $common '--json[JSON output]' '1:seconds to sample, or history:(history)' && ret=0
+            _arguments $common $json '1:seconds to sample, or history:(history)' && ret=0
           fi
           ;;
-        preload) _arguments $common '--json[JSON output]' '1:subcommand:((off\:"turn /etc/ld.so.preload off"))' && ret=0 ;;
-        scan) _arguments $common '--json[JSON output]' '1:subcommand:((deep\:"every PID and port probed, packages verified"))' && ret=0 ;;
+        preload) _arguments $common $json '1:subcommand:((off\:"turn /etc/ld.so.preload off"))' && ret=0 ;;
+        scan) _arguments $common $json '1:subcommand:((deep\:"every PID and port probed, packages verified"))' && ret=0 ;;
         modules)
           if (( CURRENT == 3 )) && [[ $words[2] == block ]]; then
             # modules from the full list whose state column says loaded, can (load) or blacklisted
@@ -490,7 +521,7 @@ _ctrlpanel() {
             local -a mods=(${(f)"$(awk '$1 == "blacklist" { print $2 }' /etc/modprobe.d/60-ctrlpanel-hardening.conf 2>/dev/null)"})
             _wanted modules expl 'blocked module' compadd -a mods && ret=0
           else
-            _arguments $common '--json[JSON output]' '--all[every module]' '1:subcommand:((idle\:"what uses each loaded module" block\:"stop a module from loading" unblock\:"let a blocked module load again" load\:"load a module now" unload\:"unload a module now" tree\:"what a module requires and what uses it" add\:"load a module now and/or at every boot"))' '--now[load it now]' '--boot[load it at every boot]' && ret=0
+            _arguments $common $json $own '1:subcommand:((idle\:"what uses each loaded module" block\:"stop a module from loading" unblock\:"let a blocked module load again" load\:"load a module now" unload\:"unload a module now" tree\:"what a module requires and what uses it" add\:"load a module now and/or at every boot"))' && ret=0
           fi
           ;;
       esac

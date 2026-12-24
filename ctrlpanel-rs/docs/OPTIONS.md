@@ -379,7 +379,7 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `smart on DRIVE` | Turn SMART on, with attribute autosave (ATA and SCSI) | `--yes`, `--dry-run` | yes |
 | `troubleshoot [SECONDS]` | What is wrong right now, worst first (errors, then saturation, then utilization), each with why and where to look next, and the USE grid, from a SECONDS-long sample (default 3); exits 2 on a critical finding | `--json` | to read every process and the kernel log |
 | `troubleshoot history [DAY]` | Performance history from sysstat (sar): a day's samples (CPU, I/O wait, memory in use, swapping, load, blocked tasks, the busiest disk, the network) with peaks and restarts. DAY: the newest (default), `today`, `yesterday`, `-N` days back or `YYYY-MM-DD`; `--json` gives the status and the day | `--json` | no |
-| `troubleshoot history days` | The days recorded, with their files and sizes | | no |
+| `troubleshoot history days` | The days recorded, with their files and sizes | `--json` | no |
 | `troubleshoot history on\|off` | Start or stop recording (sysstat's timers; ENABLED in /etc/default/sysstat on Debian and Ubuntu); off keeps the days | `--yes`, `--dry-run` | yes |
 | `troubleshoot history every MIN` | A sample every MIN minutes (1, 2, 5, 10, 15, 20, 30 or 60): a drop-in for sysstat-collect.timer, removed again at 10 | `--yes`, `--dry-run` | yes |
 | `troubleshoot history keep DAYS` | Keep DAYS days (HISTORY in sysstat's configuration file) | `--yes`, `--dry-run` | yes |
@@ -432,8 +432,10 @@ root or systemd).
 | `--version` | `-V` | | the version |
 | `--` | | | end of options: `ctrlpanel startup disable -- -.mount` |
 
-Options can go anywhere on the line. Arguments with control characters are refused, and an
-unknown option or command exits 1 with a pointer to `--help`.
+Options can go anywhere on the line. A negative number is an argument, not an option (`proc set PID
+nice -5`, `troubleshoot history -1`). Arguments with control characters are refused, and an unknown
+option or command, or an option the command doesn't have (`checks --json`), exits 1 with a pointer to
+`--help`.
 
 ## The panel
 

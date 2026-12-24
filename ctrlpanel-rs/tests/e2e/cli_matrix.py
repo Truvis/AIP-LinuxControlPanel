@@ -82,6 +82,12 @@ CASES = [
     (RO, ["startup"]), (RO, ["startup", "--all"]), (RO, ["startup", "--json"]), (RO, ["startup", "--all", "--json"]),
     (RO, ["startup", "list"]), (RO, ["startup", "boot"]), (RO, ["startup", "boot", "--json"]), (RO, ["startup", "target"]),
     (RO, ["startup", "entries"]), (RO, ["startup", "entries", "--json"]), (RO, ["startup", "guests"]), (RO, ["startup", "guests", "--json"]),
+    # an option the command doesn't have is refused, not left out: text with exit 0 reads as the
+    # answer to a script that asked for JSON, and `fix ID --failed` would have fixed everything
+    (BAD, ["checks", "--json"]), (BAD, ["report", "summary", "--json"]), (BAD, ["profile", "list", "--json"]), (BAD, ["startup", "target", "--json"]), (BAD, ["fw", "preset", "--json"]),
+    (BAD, ["user", "add", "cpmatrix", "--json", "--yes"]), (BAD, ["fix", "ssh-x11", "--failed", "--yes"]), (BAD, ["service", "start", "cron", "--now", "--yes"]), (BAD, ["--json"]),
+    # a negative number is an argument: a day back, a nice value
+    (MAYBE, ["troubleshoot", "history", "-1"]), (DRY, ["proc", "set", "1", "nice", "-5", "--dry-run"]), (BAD, ["startup", "timeout", "-5", "--yes"]),
     # after --, --version is an argument (so an unknown command), not the option
     (BAD, ["--", "--version"]),
     # every kind of change, previewed only (-n is --dry-run)

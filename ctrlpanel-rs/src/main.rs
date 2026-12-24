@@ -136,7 +136,8 @@ USAGE
                                               CPU, memory, load, the busiest disk and the network, with
                                               peaks and restarts; DAY: the newest (default), today,
                                               yesterday, -N (days back) or YYYY-MM-DD
-  ctrlpanel troubleshoot history days         the days recorded
+  ctrlpanel troubleshoot history days [--json]
+                                              the days recorded
   ctrlpanel troubleshoot history on|off       start or stop recording (sysstat's timers; ENABLED in
                                               /etc/default/sysstat on Debian and Ubuntu)
   ctrlpanel troubleshoot history every MIN    a sample every MIN minutes: 1 2 5 10 15 20 30 60
@@ -617,6 +618,7 @@ OPTIONS
   -h, --help      this help
   -V, --version   version
   --              end of options: what follows is an argument even if it starts with -
+                  (a negative number is one without it: proc set PID nice -5)
 
 EXIT STATUS
   0 done; 1 refused, failed, cancelled, rolled back or a usage error; 2 something was found:
@@ -681,6 +683,46 @@ struct Opts {
     http: bool,
 }
 
+/// Whether an argument is an option: it starts with a dash, and is neither a dash alone nor a negative
+/// number (a nice value, `troubleshoot history -1` for yesterday).
+fn is_option(a: &str) -> bool {
+    a.len() > 1 && a.strip_prefix('-').is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Whether the command `words` has option `opt`, for the options that not every command has (--yes
+/// and --dry-run are taken anywhere).
+fn takes(opt: &str, words: &[&str]) -> bool {
+    match (opt, words) {
+        ("--json", ["audit" | "history" | "cleanup" | "temps" | "scan" | "system" | "preload" | "pv" | "vg" | "lv" | "container" | "disk" | "mac" | "tune" | "startup" | "apps" | "net" | "fstab" | "fw" | "flatpak" | "autofs" | "raid" | "btrfs" | "backups" | "shares" | "netdisk" | "ldap" | "controls" | "autostart" | "modules" | "troubleshoot" | "smart"])
+        | ("--json", ["startup" | "apps" | "net" | "fstab" | "fw" | "flatpak" | "autofs" | "raid" | "btrfs" | "backups" | "shares" | "netdisk" | "controls" | "preload" | "modules" | "disk", "list"])
+        | ("--json", ["scan", "deep"] | ["tune", "suggest" | "check" | "profiles"] | ["proc", _] | ["ldap", "show"] | ["autostart", "status"])
+        | ("--json", ["mac", "summary" | "port" | "fcontext" | "permissive" | "module" | "lsm"])
+        | ("--json", ["startup", "boot" | "entries" | "guests"] | ["apps", "show" | "stats", ..] | ["flatpak", "available", _])
+        | ("--json", ["pkg", "search", ..] | ["pkg", "repos" | "recommended"] | ["logs", "forward"] | ["logs", "forward", "list"])
+        | ("--json", ["fw", "status" | "nat" | "bans"] | ["fw", "rules", ..] | ["modules", "idle"] | ["modules", "tree", _])
+        | ("--json", ["controls", "auditd"] | ["controls", "auditd", "summary" | "rules" | "mine" | "files" | "samples"])
+        | ("--json", ["controls", "fail2ban"] | ["controls", "fail2ban", "jails"] | ["controls", "aide"] | ["controls", "aide", "rules" | "check"])
+        | ("--json", ["net", "show" | "diagnose" | "speed" | "path" | "compare" | "lan" | "tcp" | "history" | "usage" | "sample" | "egress" | "capture" | "whois", ..])
+        | ("--json", ["net", "alerts" | "monitor"] | ["net", "alerts", "log"] | ["net", "monitor", "status"])
+        | ("--fail-only", ["audit"])
+        | ("--failed", ["fix"])
+        | ("--markdown", ["checks"])
+        | ("--now", ["startup", "enable" | "disable", ..] | ["modules", "add", ..] | ["fstab", "add", ..])
+        | ("--all", ["startup" | "modules"] | ["startup" | "modules", "list"] | ["modules", "idle"])
+        | ("--boot", ["modules", "add", ..] | ["disk", "mount", ..])
+        | ("--wake", ["smart"])
+        | ("--http", ["net", "metrics"]) => true,
+        // where addresses are, but not the download or its removal
+        ("--json", ["net", "geoip", rest @ ..]) => !matches!(rest, ["update" | "remove"]),
+        // a user's keys, and a drive: anything but the words that change something
+        ("--json", ["sshkey", what, ..]) => !matches!(*what, "add" | "remove" | "fix" | "new" | "import" | "export" | "passphrase" | "delete"),
+        ("--json" | "--wake", ["smart", drive]) => !matches!(*drive, "test" | "abort" | "on"),
+        // a day, or a sample's length
+        ("--json", ["troubleshoot", what, rest @ ..]) => *what != "history" || !matches!(rest, ["on" | "off" | "every" | "keep", ..]),
+        _ => false,
+    }
+}
+
 /// Parse the options, refuse control characters in arguments, detect the distribution, and
 /// run the command (or the panel when there is none).
 fn main() -> ExitCode {
@@ -728,8 +770,7 @@ fn main() -> ExitCode {
                 println!("ctrlpanel {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
-            // Any other word that starts with - is an unknown option; a lone "-" is an argument.
-            s if s.starts_with('-') && s.len() > 1 => {
+            s if is_option(s) => {
                 eprintln!("unknown option {}; see `ctrlpanel --help` (put arguments that start with - after --)", util::sanitize(s));
                 return ExitCode::from(1);
             }
@@ -740,6 +781,15 @@ fn main() -> ExitCode {
     // pasted junk and escape sequences out of plans and out of the messages that echo arguments.
     if let Some(a) = pos.iter().find(|a| a.chars().any(char::is_control)) {
         eprintln!("arguments can't contain control characters (newlines, tabs, escape sequences): {}", util::sanitize(a));
+        return ExitCode::from(1);
+    }
+    // An option the command doesn't have is refused, not left out: a script that asks for --json and
+    // gets text, with exit status 0, takes it for the answer.
+    let words: Vec<&str> = pos.iter().map(String::as_str).collect();
+    let given = [("--json", o.json), ("--fail-only", o.fail_only), ("--failed", o.failed), ("--markdown", o.markdown), ("--now", o.now), ("--all", o.all), ("--boot", o.boot), ("--wake", o.wake), ("--http", o.http)];
+    if let Some((opt, _)) = given.iter().find(|(opt, on)| *on && !takes(opt, &words)) {
+        let what = if words.is_empty() { "the panel".to_string() } else { format!("`ctrlpanel {}`", util::sanitize(&words[..words.len().min(2)].join(" "))) };
+        eprintln!("{opt} isn't an option of {what}; see `ctrlpanel --help`");
         return ExitCode::from(1);
     }
     let d = distro::detect();
