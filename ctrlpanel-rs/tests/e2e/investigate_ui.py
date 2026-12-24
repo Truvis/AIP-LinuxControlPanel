@@ -159,7 +159,12 @@ page("Evidence"); before = names()
 key("n", 0.8); key("UI-1", 0.3)
 check("n: the form, and a button that says collect", wait_for("Collected by", "Enter  Collect"))
 key("\r", 0.4); key("\x1b", 1.0)
-check("Esc while it collects: nothing is left behind", wait_for("cancelled") and (time.sleep(3 * SLOW) or names() == before))
+said = wait_for("cancelled")
+# it stops after the file or the command it is at
+end = time.time() + 30 * SLOW
+while names() != before and time.time() < end:
+    pump(0.5)
+check("Esc while it collects: nothing is left behind", said and names() == before)
 esc(); page("Evidence")
 key("n", 0.8); key("UI-2", 0.3); key("\r", 1.0)
 check("collected, with its checksum", wait_for("Evidence collected", "SHA-256", t=90))
