@@ -579,7 +579,7 @@ pub fn unit_action_plan(verb: &str, unit: &str, active: bool) -> Result<crate::e
         return Err(format!("{} isn't a unit name", sanitize(unit)));
     }
     let step = match verb {
-        "start" if active => return Err(format!("{unit} runs already")),
+        "start" if active => return Err(format!("{unit} runs already, or is on its way up: restart starts it afresh")),
         "stop" if !active => return Err(format!("{unit} isn't running")),
         "start" => Step::run_undo(&["systemctl", "start", unit], &["systemctl", "stop", unit]),
         "stop" => Step::run_undo(&["systemctl", "stop", unit], &["systemctl", "start", unit]),
@@ -603,7 +603,8 @@ pub fn unit_action_plan(verb: &str, unit: &str, active: bool) -> Result<crate::e
 pub struct Now {
     /// Enabled (systemctl(1), is-enabled): static and generated units aren't, nothing turned them on.
     pub enabled: bool,
-    /// Active, or reloading.
+    /// Active, reloading, or on its way up: a service that crashes and is started again and again is
+    /// "activating" between two starts, and stopping it is what ends that.
     pub active: bool,
 }
 
@@ -611,7 +612,7 @@ pub struct Now {
 pub fn unit_now(cmd: &dyn Fn(&[&str]) -> Output, unit: &str) -> Now {
     let o = cmd(&["systemctl", "show", "--property=UnitFileState,ActiveState", "--", unit]);
     let is = |k: &str, any: &[&str]| o.out.lines().filter_map(|l| l.strip_prefix(k)).any(|v| any.contains(&v.trim()));
-    Now { enabled: is("UnitFileState=", &["enabled"]), active: is("ActiveState=", &["active", "reloading"]) }
+    Now { enabled: is("UnitFileState=", &["enabled"]), active: is("ActiveState=", &["active", "activating", "reloading", "refreshing"]) }
 }
 
 /// [`unit_now`] through a [`crate::security::Ctx`].
@@ -768,6 +769,19 @@ mod tests {
         let show = |t: &'static str| move |_: &[&str]| Output { code: 0, out: t.into(), err: String::new() };
         assert_eq!(unit_now(&show("UnitFileState=enabled\nActiveState=inactive\n"), "x"), Now { enabled: true, active: false });
         assert_eq!(unit_now(&show("ActiveState=active\nUnitFileState=static\n"), "x"), Now { enabled: false, active: true });
+    }
+
+    /// A service that crashes and is started again and again is "activating" between two starts, as is one
+    /// that takes its time to start: it can be stopped, and that is the moment somebody wants to.
+    #[test]
+    fn a_service_on_its_way_up_can_be_stopped() {
+        for state in ["active", "activating", "reloading", "refreshing", "inactive", "failed"] {
+            let show = |_: &[&str]| Output { code: 0, out: format!("UnitFileState=enabled\nActiveState={state}\n"), err: String::new() };
+            let up = !["inactive", "failed"].contains(&state);
+            let active = unit_now(&show, "flapping.service").active;
+            assert_eq!(unit_action_plan("stop", "flapping.service", active).is_ok(), up, "{state}");
+            assert_eq!(unit_action_plan("start", "flapping.service", active).is_ok(), !up, "{state}");
+        }
     }
 
     /// The text fallback's column split keeps the description whole.
