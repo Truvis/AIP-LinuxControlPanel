@@ -60,7 +60,9 @@ confirmed, is waiting for confirmation, or was never confirmed and undone by its
 .BR rollback " " \fIID\fP | latest " [" \-\-yes ]
 Undo a recorded change.
 .B latest
-is the newest change that can still be undone.
+is the newest change that can still be undone. A file edited since keeps the later edits; where they can't
+be told from this change's lines, the preview says so, the old version replaces the file and the edited one
+is kept with the change.
 .SS System profiles
 .TP
 .B profile list
@@ -2582,9 +2584,13 @@ Kernel settings kept after reboot by Kernel > sysctl and Tuning.
 .TP
 .I /var/lib/ctrlpanel/changes/ID/
 One directory per change (mode 0700, root only): the undo manifest
-.I manifest.json
-and the originals of the files it changed
-.RI ( N .orig).
+.IR manifest.json ,
+the originals of the files it changed
+.RI ( N .orig),
+what it left of them
+.RI ( N .after),
+and later edits that a rollback replaced
+.RI ( N .later).
 They can hold secrets.
 .TP
 .I /var/lib/ctrlpanel/changes.log

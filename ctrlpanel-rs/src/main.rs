@@ -1289,8 +1289,8 @@ fn rollback(id: Option<&str>, o: &Opts) -> ExitCode {
         return ExitCode::from(1);
     };
     println!("{} {}  ({})", paint("Roll back:", "1"), rec.title, rec.id);
-    for l in app::undo_lines(&rec) {
-        println!("  {l}");
+    for l in app::undo_lines(&engine, &rec) {
+        println!("  {}", if l.starts_with('!') { paint(&l, "33") } else { l });
     }
     if o.dry {
         println!("{}", paint("dry run: nothing was changed", "33"));

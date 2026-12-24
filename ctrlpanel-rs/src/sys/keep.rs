@@ -70,7 +70,8 @@ pub fn files_with(plan: &mut Plan, name: &str, files: &[Touched], before: &[Stri
     for (i, t) in files.iter().enumerate() {
         // The still-check: a written file must still hash to what this change wrote, a removed one
         // must still be gone. If anything changed it since (a rollback, a later edit), the timer
-        // leaves every file alone.
+        // leaves every file alone. (Where lines that aren't UTF-8 are written back as they were, the engine
+        // puts the hash of those bytes here: Engine::armed.)
         match &t.new {
             Some(c) => still.push(format!("[ \"$(sha256sum < {} | cut -d' ' -f1)\" = {} ]", sq(&t.path), sha256(c.as_bytes()))),
             None => still.push(format!("[ ! -e {} ]", sq(&t.path))),

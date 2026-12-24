@@ -422,7 +422,7 @@ someone else on the host, who could then change the installer before `sudo` runs
 | `.../man/man1/ctrlpanel.1` | the same | `man ctrlpanel` |
 | bash, zsh and fish completions | the same | see the table above |
 | `/var/lib/ctrlpanel/` | created at install, or at the first change | 0700, root only |
-| `/var/lib/ctrlpanel/changes/ID/` | each change | manifest and the originals of changed files (can hold secrets) |
+| `/var/lib/ctrlpanel/changes/ID/` | each change | manifest, and changed files as they were before and after (can hold secrets) |
 | `/var/lib/ctrlpanel/changes.log`, `lock` | changes | JSON lines; one change at a time |
 | journal entries, `SYSLOG_IDENTIFIER=ctrlpanel` | each change | see below |
 | `ctrlpanel-*-revert-*.timer` | firewall or SSH-server changes, for 180 seconds | gone once kept or rolled back |

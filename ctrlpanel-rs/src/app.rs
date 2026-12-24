@@ -1537,7 +1537,7 @@ impl App {
                     self.need_root("Rolling a change back");
                     return;
                 }
-                let lines = undo_lines(&rec);
+                let lines = undo_lines(&self.sh.engine(), &rec);
                 self.origin = self.cur;
                 self.dialog = Some(Dialog::Rollback { rec, lines, scroll: 0 });
             }
@@ -5174,14 +5174,25 @@ fn scroll_code(scroll: u16, code: KeyCode) -> u16 {
     }
 }
 
-/// What a rollback will do, from the record's undo list.
-/// Newest first, the order they run in, then the `after` commands.
-pub fn undo_lines(rec: &Record) -> Vec<String> {
+/// What a rollback will do, from the record's undo list and the files as they are now.
+/// Newest first, the order they run in, then the `after` commands. A line that starts with ! is a warning.
+pub fn undo_lines(engine: &crate::engine::Engine, rec: &Record) -> Vec<String> {
+    use crate::engine::Since;
+    let edited = engine.edited_since(rec);
     let mut v: Vec<String> = rec
         .undo
         .iter()
+        .enumerate()
         .rev()
-        .map(|u| match u {
+        .map(|(n, u)| match u {
+            Undo::File { path, .. } if edited.get(&n) == Some(&Since::Stays) => format!("{path}: take this change's own lines back; what was edited since stays"),
+            Undo::File { path, .. } if edited.get(&n) == Some(&Since::Removed) => format!("! {path} was removed since: it comes back as it was before this change"),
+            Undo::File { path, existed, .. } if edited.get(&n) == Some(&Since::Lost) => {
+                let later = engine.later_changes(rec, path);
+                let by = if later.is_empty() { String::new() } else { format!(", also by: {}", crate::util::sanitize(&later.iter().take(3).map(String::as_str).collect::<Vec<_>>().join("; "))) };
+                let end = if *existed { "it is restored from the backup" } else { "it is removed, as it didn't exist before" };
+                format!("! {path} was edited since{by}. Those edits can't be told from this change's: {end}, and the edited version is kept in /var/lib/ctrlpanel/changes/{}", rec.id)
+            }
             Undo::File { path, existed: true, exact: true, .. } => format!("restore {path} from the backup, if it is still as this change left it"),
             Undo::File { path, exact: true, .. } => format!("remove {path} (it didn't exist before), if it is still as this change left it"),
             Undo::File { path, existed: true, .. } => format!("restore {path} from the backup"),
