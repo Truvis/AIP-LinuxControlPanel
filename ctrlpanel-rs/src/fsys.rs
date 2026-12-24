@@ -203,6 +203,14 @@ impl Root {
         Ok(At { dir: cur, name: CString::new(name)? })
     }
 
+    /// Open the directory `abs` to list it and to open what is in it by name: links are followed as
+    /// [`Root::at`] does, and its access time stays as it is.
+    pub(crate) fn open_dir(&self, abs: &str) -> io::Result<File> {
+        // at() opens the directory a name is in; which name doesn't matter
+        let dir = self.at(&format!("{abs}/x"), false)?.dir;
+        untouched(|quiet| openat(&dir, c".", libc::O_RDONLY | libc::O_DIRECTORY | quiet, 0))
+    }
+
     /// Atomically replace `abs` with `data`, creating parent directories (0755) if needed.
     pub fn write_atomic(&self, abs: &str, data: &[u8], mode: u32, owner: Option<(u32, u32)>) -> io::Result<()> {
         // The temp file goes in the target's own directory: rename(2) is only atomic within one
@@ -391,8 +399,14 @@ fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r) }
 }
 
+/// Open without changing the access time: `open` gets O_NOATIME to add, which only the owner and root may
+/// ask for, and without it where that is refused.
+pub(crate) fn untouched(open: impl Fn(libc::c_int) -> io::Result<File>) -> io::Result<File> {
+    open(libc::O_NOATIME).or_else(|e| if e.raw_os_error() == Some(libc::EPERM) { open(0) } else { Err(e) })
+}
+
 /// openat(2), close-on-exec; tried again when a signal interrupts it.
-fn openat(dir: &File, name: &CStr, flags: libc::c_int, mode: libc::mode_t) -> io::Result<File> {
+pub(crate) fn openat(dir: &File, name: &CStr, flags: libc::c_int, mode: libc::mode_t) -> io::Result<File> {
     loop {
         // SAFETY: an open directory and a NUL-terminated name; mode is passed as the unsigned int
         // a variadic call promotes it to.
@@ -405,8 +419,13 @@ fn openat(dir: &File, name: &CStr, flags: libc::c_int, mode: libc::mode_t) -> io
     }
 }
 
-/// readlinkat(2); an empty name reads the link `dir` itself is open on (O_PATH).
+/// [`link_bytes`] as text.
 fn link_target(dir: &File, name: &CStr) -> io::Result<String> {
+    String::from_utf8(link_bytes(dir, name)?).map_err(|_| io::Error::other("a symbolic link whose target isn't UTF-8"))
+}
+
+/// readlinkat(2); an empty name reads the link `dir` itself is open on (O_PATH).
+pub(crate) fn link_bytes(dir: &File, name: &CStr) -> io::Result<Vec<u8>> {
     let mut buf = vec![0u8; libc::PATH_MAX as usize];
     // SAFETY: an open descriptor, a NUL-terminated name and a buffer as long as the length passed.
     let n = unsafe { libc::readlinkat(dir.as_raw_fd(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
@@ -414,7 +433,7 @@ fn link_target(dir: &File, name: &CStr) -> io::Result<String> {
         return Err(io::Error::last_os_error());
     }
     buf.truncate(n as usize);
-    String::from_utf8(buf).map_err(|_| io::Error::other("a symbolic link whose target isn't UTF-8"))
+    Ok(buf)
 }
 
 /// A directory only this process can enter, removed with everything in it when this is dropped.
@@ -461,9 +480,10 @@ pub fn read_file(p: &Path) -> io::Result<Vec<u8>> {
 const START_MAX: u64 = 16 << 20;
 
 /// [`read_file`] with this limit: a larger file is an error where it has to be read `whole`, and else its
-/// start is enough.
+/// start is enough. The access time stays as it is: when a history or a program was last read is a trace
+/// that an investigation needs.
 fn read_up_to(p: &Path, max: u64, whole: bool) -> io::Result<Vec<u8>> {
-    let f = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(p)?;
+    let f = untouched(|quiet| OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | quiet).open(p))?;
     let m = f.metadata()?;
     if m.is_dir() {
         return Err(io::Error::from_raw_os_error(libc::EISDIR));
@@ -542,6 +562,30 @@ mod tests {
         let t = root.read_start("/home/u/.ssh/rc").unwrap();
         assert!(t.starts_with("xauth\n") && t.len() as u64 == START_MAX);
         assert!(root.read("/home/u/.ssh/rc").unwrap_err().to_string().contains("larger than"));
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// Reading a file leaves the time it was last read alone, and so does listing a directory opened for it;
+    /// a directory is reached through the links that root made.
+    #[test]
+    fn reading_leaves_the_access_time() {
+        let root = Root(std::env::temp_dir().join(format!("ctrlpanel-atime-{}", std::process::id())));
+        let _ = fs::remove_dir_all(&root.0);
+        root.write_atomic("/d/history", b"id\n", 0o600, None).unwrap();
+        std::os::unix::fs::symlink("d", root.p("/link")).unwrap();
+        // older than a day: relatime would write a new one
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for p in ["/d/history", "/d"] {
+            File::open(root.p(p)).unwrap().set_times(fs::FileTimes::new().set_accessed(old)).unwrap();
+        }
+        assert_eq!(root.read_string("/d/history").as_deref(), Some("id\n"));
+        assert_eq!(root.read_start("/d/history").as_deref(), Some("id\n"));
+        let d = root.open_dir("/link").unwrap();
+        assert_eq!(d.metadata().unwrap().ino(), fs::metadata(root.p("/d")).unwrap().ino());
+        for p in ["/d/history", "/d"] {
+            assert_eq!(fs::metadata(root.p(p)).unwrap().accessed().unwrap(), old, "{p}");
+        }
+        assert!(root.open_dir("/d/history").is_err() && root.open_dir("/none").is_err());
         let _ = fs::remove_dir_all(&root.0);
     }
 

@@ -1362,13 +1362,18 @@ the only thing they write is the evidence archive. Nothing is sent anywhere.
 | Commands | `investigate commands` | what people typed (bash, zsh, fish, the database consoles), compared with what intruders do; passwords are left out |
 | Files | `investigate files`, `file PATH` | which files deserve a look, and what one is: content by its magic number, MD5, SHA-1 and SHA-256, its four times and whether they were set back, its package and whether it differs, who runs or opens it, what starts it, how an ELF program was built or packed, addresses and commands inside |
 | Indicators | `investigate sweep FILE\|-\|...` | whether this machine has, runs or talks to what a report names; `hxxp://evil[.]example` and `203.0.113[.]9:8080` are understood, and what every system has isn't looked for. The last line says what was left out, and the exit status is then 3 |
-| Evidence | `investigate collect`, `list`, `verify` | one archive in the order of volatility ([RFC 3227](https://www.rfc-editor.org/rfc/rfc3227)): kernel tables, connections, processes with their programs (also deleted ones), then logs, `/etc`, start-up entries, histories; `case.txt` with who, why, the clock and its error, `collection.log` with every step in UTC, `manifest.sha256`, and what couldn't be read |
+| Evidence | `investigate collect`, `list`, `verify` | one archive in the order of volatility ([RFC 3227](https://www.rfc-editor.org/rfc/rfc3227)): kernel tables, connections, processes, and those of their programs that were deleted, exist only in memory, run from a temporary directory or belong to no package (`programs.tsv` says it of each), then temporary files, logs, `/etc`, start-up entries, histories; `case.txt` with who, why, the clock and its error, `collection.log` with every step in UTC, `manifest.sha256`, and `not-collected.tsv` with what was left out and why |
 
-Reading leaves access times alone (`O_NOATIME`), links in the machine are listed and not made again in the
-archive, and password hashes, host keys and environments stay out unless `secrets on`. The commands exit 2
-on an alert, so a script can ask twenty machines for the same checksum. What it isn't: a memory image, a
-disk image, or proof that a machine is clean. Whoever is root can lie to every program on it; collect,
-then look at the copy elsewhere.
+The files that are read or copied keep their access times (`O_NOATIME`); the programs that are asked (ss,
+journalctl, the package manager) and what those read don't. Links in the machine are listed, not followed
+and not made again in the archive. Unless `secrets on`, known password files, files with a private key,
+the programs' environments and passwords on command lines stay out, and each file left out is listed;
+shell histories and logs are copied as they are. Every place has a share of its own (1 GiB of `/tmp`, 256
+MiB of a home), so nobody can crowd the rest out by filling one, and no file is copied that would leave
+less than 512 MiB where the archive goes: what doesn't fit is listed too, and the archive is whole all
+the same. The commands exit 2 on an alert, so a script can ask twenty machines for the same checksum.
+What it isn't: a memory image, a disk image, or proof that a machine is clean. Whoever is root can lie to
+every program on it; collect, then look at the copy elsewhere.
 
 ## Loader hijacks and kernel modules
 

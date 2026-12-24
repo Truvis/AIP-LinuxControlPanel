@@ -1260,15 +1260,15 @@ A search for known things: checksums, addresses, domains, paths and file names f
 
 ### Evidence
 
-A copy of the evidence in one archive, taken in the order in which it disappears: processes and connections, the kernel's state, temporary files, then logs and configuration. With checksums of everything and a log of every step.
+A copy of the evidence in one archive, taken in the order in which it disappears: processes and connections, the kernel's state, temporary files, then logs and configuration. With checksums of everything, a log of every step and a list of what was left out. Of the running programs it copies those that were deleted, exist only in memory, run from a temporary directory or belong to no package of this machine, as those in a container.
 
 **Why.** It has to be there before anybody changes something, and it has to hold up later: what was taken, when, by whom, and that it is still the same.
 
-**Look for.** The list of what couldn't be collected, and the clock's error in `volatile/time`.
+**Look for.** The list of what wasn't collected (`not-collected.tsv`): too large, unreadable, a secret, no room. Each place has its own share, so a full `/tmp` can't crowd out the logs. And the clock's error in `volatile/time`.
 
 **Do.** `n` collects, after asking for the case, the reason and where to. Write the SHA-256 it shows down elsewhere. Enter checks an archive member by member, `f` one from somewhere else.
 
-**Careful.** Better write to another disk than to the machine itself. The archive holds personal data, and with "Secrets" also password hashes: treat it so. It is no memory image and no disk image; for a court, take those as well, with a write blocker.
+**Careful.** Better write to another disk than to the machine itself. The archive holds personal data, histories and logs in which somebody may have typed a password, and with "Secrets" also password files and private keys: treat it so. It is no memory image and no disk image; for a court, take those as well, with a write blocker.
 
 **More.** RFC 3227, SP 800-86, sha256sum(1), https://github.com/Truvis/AIP-LinuxControlPanel
 

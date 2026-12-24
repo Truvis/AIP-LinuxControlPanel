@@ -8,6 +8,7 @@
 //! given up on never answers for the one that came after it.
 
 use std::cell::Cell;
+use std::io;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -48,6 +49,20 @@ pub fn cancelled() -> bool {
     if n == 0 { crate::engine::stopped() } else { WAITED.load(Ordering::SeqCst) != n }
 }
 
+/// What a job that was given up on ends with.
+pub const CANCELLED: &str = "cancelled";
+
+/// [`cancelled`] as an error, for a loop that hashes, lists or copies to stop with: a file of some
+/// gigabytes takes longer than anybody waits for an answer to Esc.
+pub fn go_on() -> io::Result<()> {
+    if cancelled() { Err(io::Error::other(CANCELLED)) } else { Ok(()) }
+}
+
+/// The number of the job this thread works on, for [`enter`] on a thread that does a part of it.
+pub fn job() -> u64 {
+    MINE.with(Cell::get)
+}
+
 /// Say what the job of this thread is doing.
 pub fn say(what: &str) {
     let n = MINE.with(Cell::get);
@@ -72,7 +87,7 @@ mod tests {
         std::thread::spawn(move || {
             enter(a);
             say("one");
-            assert!(!cancelled());
+            assert!(!cancelled() && go_on().is_ok() && job() == a);
         })
         .join()
         .unwrap();
@@ -81,7 +96,7 @@ mod tests {
         let b = begin();
         std::thread::spawn(move || {
             enter(a);
-            assert!(cancelled());
+            assert!(cancelled() && go_on().unwrap_err().to_string() == CANCELLED);
             say("late");
             enter(b);
             assert!(!cancelled());

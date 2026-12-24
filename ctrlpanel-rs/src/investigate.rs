@@ -318,6 +318,8 @@ fn sweep_cmd(ctx: &Ctx, want: indicators::Wanted, o: &Opts) -> ExitCode {
 /// Collect the evidence into one archive.
 fn collect_cmd(ctx: &Ctx, words: &[&str], o: &Opts) -> ExitCode {
     const HOW: &str = "usage: ctrlpanel investigate collect [DIR] [case ID] [by NAME] [why TEXT] [files off] [secrets on]";
+    // so many lines of what wasn't collected: with more, the checksum below them would scroll out of sight
+    const MISSED: usize = 60;
     let mut order = Order { dir: evidence::DIR.into(), examiner: util::actor(), files: true, ..Order::default() };
     let mut w = words;
     if let [d, more @ ..] = w
@@ -347,15 +349,18 @@ fn collect_cmd(ctx: &Ctx, words: &[&str], o: &Opts) -> ExitCode {
             "copy {} into one archive in {}{}",
             if order.files { "processes, connections and the kernel's state, then logs, configuration and start-up entries" } else { "processes, connections and the kernel's state" },
             sanitize(&order.dir),
-            if order.secrets { ", with password hashes, private keys and the programs' environments" } else { "" }
+            if order.secrets { ", with password files, private keys and the programs' environments" } else { "" }
         ));
     }
     let r = crate::engine::held(|| evidence::collect(ctx, &order, &|s| if !o.json { eprintln!("{s}") }));
     match r {
         Ok(done) if o.json => json(&done),
         Ok(done) => {
-            for (what, why) in &done.missed {
+            for (what, why) in done.missed.iter().take(MISSED) {
                 eprintln!("not collected: {}: {why}", sanitize(what));
+            }
+            if done.missed.len() > MISSED {
+                eprintln!("and {} more: not-collected.tsv in the archive has them all", done.missed.len() - MISSED);
             }
             println!("{}", done.archive);
             println!("SHA-256  {}", paint(&done.sha256, "1"));

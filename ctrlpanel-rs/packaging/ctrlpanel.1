@@ -1755,11 +1755,14 @@ rest. Nothing is sent anywhere.
 .BR "investigate collect" " [\fIDIR\fP] [" case " \fIID\fP] [" by " \fINAME\fP] [" why " \fITEXT\fP] [" "files off" "] [" "secrets on" "] [" \-\-json ]
 Copy the evidence into one archive, in the order in which it disappears (RFC 3227): processes and
 connections, the kernel's state, temporary files, then logs, configuration and start\-up entries;
-with a checksum of each member and a log of every step. The archive goes to
+with a checksum of each member, a log of every step and a list of what was left out and why. The
+archive goes to
 .I DIR
-(default /var/lib/ctrlpanel/evidence), readable by root only. Without
+(default /var/lib/ctrlpanel/evidence), readable by root only; no file is copied that
+would leave less than 512 MiB there. Without
 .B secrets on
-password hashes, private host keys and the programs' environments are left out.
+known password files, files with a private key, the programs' environments and passwords on command
+lines are left out; shell histories and logs are copied as they are.
 .TP
 .BR "investigate list" " [\fIDIR\fP] [" \-\-json ]
 The evidence archives there.

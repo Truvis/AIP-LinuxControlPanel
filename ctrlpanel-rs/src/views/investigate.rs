@@ -579,8 +579,8 @@ impl View for Investigate {
                         Field::new("Collected by", if crate::util::actor() == "uid 0" { "root".into() } else { crate::util::actor() }, "who answers for this copy (the chain of custody starts here)"),
                         Field::new("Why", "", "in a line: what was noticed, and when"),
                         Field::new("Directory", evidence::DIR, "where the archive goes. Better on another disk or a share than on the machine itself: writing here can overwrite deleted files, and an intruder can read it"),
-                        Field::check("Logs and files", true, "also logs, /etc, start-up entries, temporary files and shell histories. Without them only what a restart would erase: processes, connections, the kernel's state"),
-                        Field::check("Secrets", false, "also password hashes, private host keys and the programs' environments. Leave them out unless the case needs them: then whoever gets the archive gets the passwords"),
+                        Field::check("Logs and files", true, "also logs, /etc, start-up entries, temporary files and shell histories, which are copied as they are and can hold a password somebody typed. Without them only what a restart would erase: processes, connections, the kernel's state"),
+                        Field::check("Secrets", false, "also password files, private keys and the programs' environments. Leave them out unless the case needs them: then whoever gets the archive gets the passwords. What is left out is listed"),
                     ],
                 }
             }
@@ -631,6 +631,9 @@ impl View for Investigate {
             }
             "export" => {
                 let (what, dir, line, fam) = (get(0), get(1), self.line.clone(), sh.distro.family);
+                if sh.dry_run {
+                    return Ok(Act::info(format!("dry run: the file would be written to {dir}")));
+                }
                 Ok(Act::Background {
                     title: "Exporting the time line".into(),
                     job: Box::new(move || {
@@ -675,6 +678,9 @@ impl View for Investigate {
                             l.push(Line::from("  Nothing was left out."));
                         }
                         l.extend(d.missed.iter().take(200).map(|(w, why)| Line::from(vec![Span::styled(format!("  {}  ", sanitize(w)), fg(FG)), Span::styled(why.clone(), fg(MUTED))])));
+                        if d.missed.len() > 200 {
+                            l.push(Line::from(format!("  and {} more: not-collected.tsv in the archive has them all.", d.missed.len() - 200)));
+                        }
                         l.push(Line::from(""));
                         l.push(Line::from("It is readable by root only. Copy it to a machine you trust, check it there (`sha256sum -c`), and work on a copy. RFC 3227, SP 800-86."));
                         Ok(("Evidence collected".into(), l))
@@ -698,4 +704,22 @@ fn bold_color() -> Color {
 /// Check an archive in the background, then show what came of it.
 fn check(p: String) -> Act {
     Act::read(format!("Checking {p}"), move || { let c = evidence::verify(&p)?; Ok((format!("Archive: {}", p.rsplit('/').next().unwrap_or(&p)), checked_lines(&p, &c))) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Neither the export of the time line nor a collection writes anything in a dry run, which says so instead.
+    #[test]
+    fn a_dry_run_writes_no_export() {
+        let sh = |dry_run| Shared { distro: crate::distro::detect(), is_root: true, dry_run, summary: Default::default(), notice: None };
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-export-dry-{}", std::process::id())).to_string_lossy().into_owned();
+        let mut v = Investigate::default();
+        for (tag, values) in [("export", vec!["body file".to_string(), dir.clone()]), ("export", vec!["CSV".into(), dir.clone()]), ("collect", vec![String::new(), String::new(), String::new(), dir.clone(), "yes".into(), "no".into()])] {
+            let Ok(Act::Status(said, _)) = v.form(tag, values, &sh(true)) else { panic!("{tag}: it would write") };
+            assert!(said.starts_with("dry run:") && said.contains(&dir), "{said}");
+        }
+        assert!(matches!(v.form("export", vec!["CSV".into(), dir], &sh(false)), Ok(Act::Background { .. })));
+    }
 }
