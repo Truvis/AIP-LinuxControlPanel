@@ -743,6 +743,7 @@ mod tests {
         for c in crate::security::catalog::all() {
             texts.push([c.title, c.why, c.risk, c.refs.other, crate::security::learn::more(c.id)].join("\n"));
         }
+        texts.extend(crate::sys::sysset::ITEMS.iter().map(|i| format!("{}\n{}", i.about, i.manual())));
         for t in texts {
             for l in t.lines() {
                 for r in find(l, true) {

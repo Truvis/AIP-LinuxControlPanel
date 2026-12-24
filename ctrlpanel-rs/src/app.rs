@@ -3234,7 +3234,8 @@ impl App {
             chips = rest;
             let tabs: Vec<(String, bool, Hit, u8)> = pages.iter().map(|c| (c.label.clone(), c.on, Hit::Key(c.key), c.tab)).collect();
             let [t, rest] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(main);
-            self.draw_show_bar(f, t, &tabs, "the key in brackets, or click a tab", "");
+            let how = if tabs.iter().any(|(l, ..)| l.ends_with(')')) { "the key in brackets, or click a tab" } else { "click a tab" };
+            self.draw_show_bar(f, t, &tabs, how, "");
             main = rest;
         }
         // the section's note (what needs root, counts...), shown beside its tabs before

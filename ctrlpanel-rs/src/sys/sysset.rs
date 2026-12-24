@@ -83,6 +83,13 @@ pub struct Item {
     pub doc: &'static str,
 }
 
+impl Item {
+    /// Its manual, at its own place where the page has one for each setting.
+    pub fn manual(&self) -> String {
+        if self.place == Place::Sshd { format!("{}#{}", self.doc, self.key) } else { self.doc.to_string() }
+    }
+}
+
 const YES_NO: Takes = Takes::One(&[("yes", ""), ("no", "")]);
 /// What logind can do about a key, a lid or idleness (logind.conf(5)).
 const POWER: Takes = Takes::One(&[

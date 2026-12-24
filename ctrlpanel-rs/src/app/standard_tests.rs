@@ -82,6 +82,24 @@ fn values_stand_in_one_column() {
     assert_eq!(button_text("e", "edit its file"), "e  Edit its file");
 }
 
+/// A tab of the Show bar names its key in brackets, as the bar says: "Logins (l)".
+#[test]
+fn tabs_name_their_keys() {
+    let sh = Shared { distro: crate::distro::detect(), is_root: true, dry_run: true, summary: Default::default(), notice: None };
+    for mut v in crate::views::all(&sh) {
+        for t in 0..v.tabs().len().max(1) {
+            if !v.tabs().is_empty() {
+                v.set_tab(t, &sh);
+            }
+            for c in v.chips().iter().filter(|c| c.tab > 0) {
+                if let KeyCode::Char(k) = c.key {
+                    assert!(c.label.ends_with(&format!("({k})")), "{} › {}: {:?} is chosen with {k}", v.name(), v.tabs().get(t).unwrap_or(&""), c.label);
+                }
+            }
+        }
+    }
+}
+
 /// A page's name fits the sidebar of a wide screen: cut names look alike and can't be searched for.
 #[test]
 fn page_names_fit_the_sidebar() {

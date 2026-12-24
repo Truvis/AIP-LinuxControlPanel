@@ -549,9 +549,16 @@ impl Chip {
         Chip { label: label.into(), key, on: false, button: true, tab: 0 }
     }
 
-    /// A page of set `set` (from 1) that `key` shows; `on` when it is the one shown.
+    /// A page of set `set` (from 1) that `key` shows; `on` when it is the one shown. The label names a
+    /// letter that chooses it: "Logins (l)".
     pub fn tab(set: u8, label: impl Into<String>, key: KeyCode, on: bool) -> Chip {
-        Chip { label: label.into(), key, on, button: false, tab: set.max(1) }
+        let mut label = label.into();
+        if let KeyCode::Char(k) = key
+            && !label.ends_with(&format!("({k})"))
+        {
+            label.push_str(&format!(" ({k})"));
+        }
+        Chip { label, key, on, button: false, tab: set.max(1) }
     }
 }
 

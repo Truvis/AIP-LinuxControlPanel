@@ -868,6 +868,10 @@ account.
 <td><img src="ctrlpanel-rs/screenshots/15-users.png" alt="Users"><br><b>Users.</b> Password state, privileged groups and why they matter, sudo rules, SSH keys.</td>
 </tr>
 <tr>
+<td><img src="ctrlpanel-rs/screenshots/33b-investigate-timeline.png" alt="Investigate Timeline"><br><b>Investigate, Timeline.</b> What deserves a look, from a dozen sources on one line of time (a made-up incident).</td>
+<td><img src="ctrlpanel-rs/screenshots/33c-investigate-file.png" alt="Investigate one file"><br><b>Investigate, Files.</b> One file in depth: what stands out first, with references that open.</td>
+</tr>
+<tr>
 <td><img src="ctrlpanel-rs/screenshots/29c-troubleshoot-history.png" alt="Troubleshoot History"><br><b>Troubleshoot, History.</b> What sysstat recorded, day by day: CPU, memory, load, the busiest disk and the network over the day, the samples, and when the machine started.</td>
 <td><img src="ctrlpanel-rs/screenshots/29b-troubleshoot-use.png" alt="Troubleshoot USE grid"><br><b>Troubleshoot, right now.</b> Utilization, saturation and errors per resource from 3 s of sampling.</td>
 </tr>

@@ -38,7 +38,7 @@ pub fn settings_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     };
     let as_json = |r: &Row| {
         let i = r.item();
-        serde_json::json!({ "id": r.id, "group": i.group, "name": i.name, "value": r.value, "default": r.default, "from": r.from, "changed": r.changed(), "takes": crate::views::takes_words(i.takes), "about": i.about, "doc": i.doc, "note": r.note })
+        serde_json::json!({ "id": r.id, "group": i.group, "name": i.name, "value": r.value, "default": r.default, "from": r.from, "changed": r.changed(), "takes": crate::views::takes_words(i.takes), "about": i.about, "doc": i.manual(), "note": r.note })
     };
     match words.as_slice() {
         [] => {
@@ -83,7 +83,7 @@ pub fn settings_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 } else {
                     println!("  takes    {}", crate::views::takes_words(i.takes));
                 }
-                println!("  {}", i.doc);
+                println!("  {}", i.manual());
                 ExitCode::SUCCESS
             }
             Err(e) => fail(e),

@@ -12,6 +12,9 @@ One way to do each thing, on every page and in every box. New pages follow this;
 | A long value or sentence continues under itself, not at the edge | the columns stay columns |
 | Files and references the text names are listed under it; Tab picks one, Enter or a click opens it on top, Esc comes back | nothing has to be copied out to be looked up |
 | Buttons read `key  What it does`, with a capital; the main one first, Esc last | the button teaches the key |
+| The main button of a form says what Enter does with it: Preview, or where nothing is changed the thing itself (Search, Collect, Show, Write) | "Preview" that doesn't lead to one is a broken promise |
+| What isn't possible for this row isn't offered: nothing to take back, no button that takes back | a button that only refuses teaches nothing |
+| In a form, the values stand in a column with what each means beside it | they are compared, not read |
 | A row's box offers what acts on that row. What acts on the page (a new one, find, read again) stays in the key bar | the box isn't a second menu |
 | Everything fits 80x24; what doesn't, scrolls, and the buttons stay in view | the smallest terminal is a real one |
 
@@ -46,6 +49,16 @@ Never colour alone: the word says it as well. Every theme is tested for contrast
 
 A page never offers one key for two things, or one thing on two keys.
 
+## Pages
+
+| Rule | Why |
+|---|---|
+| A page's name fits the sidebar whole, at most 17 characters | cut names look alike |
+| A tab of the Show bar names its key: `Logins (l)` | the bar says "the key in brackets" |
+| An empty list says why it is empty and what to do | nothing can mean "good", "not read" and "not installed" |
+| A list that something was just added to shows it, selected | what was made is where one looks |
+| A long job says what it is doing now, and Esc stops it and takes away what it wrote | half a result looks like a whole one |
+
 ## Changes
 
 A form says what each field means under it, starts with the values as they are, and ends in a preview. The preview shows the exact commands and a diff of every file, and says what can't be undone. Destroying data asks for the name of the thing. A change that can cut you off undoes itself unless it is confirmed.
@@ -56,8 +69,9 @@ Plain words, whole sentences, no jargon without an explanation beside it. A desc
 
 ## What holds it
 
-- `src/app/standard_tests.rs`: keys and their names, on every page.
+- `src/app/standard_tests.rs`: keys and their names, tabs, page names and columns, on every page.
 - `src/app/box_tests.rs`: every box at 60x17 and 80x24, with its buttons in view.
 - `src/guide.rs`: every page has a guide, and the keys it names exist.
 - `tests/e2e/popup_audit.py`: the title, the buttons and the text of every box on a real system.
-- `tests/e2e/ref_urls.py`: every reference still answers.
+- `src/security/tests.rs`: every check has a reference that opens.
+- `tests/e2e/ref_urls.py`: every reference still answers, and the place in the page it names is there.

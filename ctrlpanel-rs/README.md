@@ -135,6 +135,14 @@ export and an iSCSI target. A few highlights:
 <td><img src="screenshots/30-app.png" alt="An app section"><br><sub>An app's own section (nginx): units, ports, configuration files, logs, processes</sub></td>
 </tr>
 <tr>
+<td><img src="screenshots/33b-investigate-timeline.png" alt="Investigate, Timeline"><br><sub>Investigate › Timeline: what deserves a look, from a dozen sources on one line of time (a made-up incident)</sub></td>
+<td><img src="screenshots/33c-investigate-file.png" alt="Investigate, one file"><br><sub>Investigate › Files: one file in depth, what stands out first, with references that open</sub></td>
+</tr>
+<tr>
+<td><img src="screenshots/33-investigate.png" alt="Investigate"><br><sub>Investigate: what to do when something looks wrong, in the order that loses the least</sub></td>
+<td><img src="screenshots/27d-tuning-system-settings.png" alt="Tuning, System settings"><br><sub>Tuning › System settings: what a setting does, what each value means, which file decides</sub></td>
+</tr>
+<tr>
 <td><img src="screenshots/29c-troubleshoot-history.png" alt="Troubleshoot History"><br><sub>Troubleshoot › History: what sysstat recorded, day by day, and when the machine started</sub></td>
 <td><img src="screenshots/14f-storage-disks.png" alt="Storage, Disks"><br><sub>Storage › Disks: each disk drawn to scale, its table, file systems and what uses them (Fedora 44 VM)</sub></td>
 </tr>

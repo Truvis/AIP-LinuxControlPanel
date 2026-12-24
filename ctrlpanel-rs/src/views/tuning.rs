@@ -299,7 +299,7 @@ impl Tuning {
             }
             t => l.push(kv("Takes", takes_words(t), FG)),
         }
-        l.extend([Line::from(""), kv("Documented", i.doc, CYAN)]);
+        l.extend([Line::from(""), kv("Documented", i.manual(), CYAN)]);
         Act::Detail(i.name.into(), l)
     }
 
