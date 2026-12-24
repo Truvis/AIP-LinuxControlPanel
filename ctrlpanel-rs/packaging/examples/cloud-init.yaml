@@ -9,7 +9,7 @@ runcmd:
     # check; -u: an unset variable is an error
     set -eu
     # the folder on your web server that holds this release's files
-    base=https://repo.example.internal/ctrlpanel/0.6.2
+    base=https://repo.example.internal/ctrlpanel/0.6.3
     d=$(mktemp -d)
     cd "$d"
     # -f: fail on an HTTP error rather than save the error page; -sS: quiet, but show errors; -L:
