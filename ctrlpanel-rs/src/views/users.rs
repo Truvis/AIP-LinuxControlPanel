@@ -138,7 +138,7 @@ impl Users {
                 d.groups
                     .iter()
                     .filter(|g| self.all || !g.note.is_empty() || !g.members.is_empty())
-                    .map(|g| TRow::new(g.name.clone(), vec![g.name.clone(), g.gid.to_string(), g.members.join(", "), g.note.to_string()]).color(3, if g.note.contains("root") { RED } else { YELLOW }))
+                    .map(|g| TRow::new(g.name.clone(), vec![g.name.clone(), g.gid.to_string(), g.members.join(", "), g.note.to_string()]).named(format!("Group {}", g.name)).color(3, if g.note.contains("root") { RED } else { YELLOW }))
                     .collect(),
             ),
             FAILED => match &d.failed {
@@ -218,7 +218,7 @@ impl Users {
                             for k in crate::sys::sshkeys::keys(t) {
                                 let opt = if k.options.is_empty() { String::new() } else { crate::util::ellipsize(&k.options, 40) };
                                 rows.push(
-                                    TRow::new(format!("{path}\t{}", k.fingerprint), vec![user.clone(), k.kind.trim_end_matches("@openssh.com").to_string(), k.fingerprint.clone(), crate::util::sanitize(&k.comment), crate::util::sanitize(&opt), path.clone()])
+                                    TRow::new(format!("{path}\t{}", k.fingerprint), vec![user.clone(), k.kind.trim_end_matches("@openssh.com").to_string(), k.fingerprint.clone(), crate::util::sanitize(&k.comment), crate::util::sanitize(&opt), path.clone()]).named(format!("{user}'s key {}", if k.comment.trim().is_empty() { crate::util::ellipsize(&k.fingerprint, 24) } else { crate::util::sanitize(&k.comment) }))
                                         .color(0, if user == "root" { RED } else { FG })
                                         .color(4, YELLOW),
                                 );

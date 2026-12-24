@@ -519,14 +519,14 @@ impl View for AppView {
             h.push(("z", "freeze"));
             h
         } else if self.sub == CONFIG {
-            vec![("Enter", "view"), ("e", "edit"), ("n", "new"), ("x", "remove"), ("t", "on/off"), ("c", "check"), ("r", "reload")]
+            vec![("Enter", "view"), ("e", "edit"), ("n", "new"), ("x", "remove"), ("t", "on/off"), ("c", "check"), ("r", "reload the app")]
         } else if self.sub == ACTIVITY {
             let mut v = self.activity.hints(&self.app.id);
             v.push(("e", "edit config"));
             v.push(("r", "reload the app"));
             v
         } else {
-            vec![("e", "edit config"), ("c", "check config"), ("r", "reload")]
+            vec![("e", "edit config"), ("c", "check config"), ("r", "reload the app")]
         }
     }
 

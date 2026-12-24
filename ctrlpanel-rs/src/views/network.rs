@@ -333,7 +333,8 @@ impl Network {
                             } else {
                                 vec![l.proto.clone(), l.local.clone(), l.remote.clone(), labels.of(&l.remote), l.state.clone(), l.process.clone()]
                             };
-                            let r = TRow::new(format!("{}{}{}", l.proto, l.local, l.remote), cells);
+                            let who = l.process.split_once('/').map_or("a program", |(_, n)| n);
+                            let r = TRow::new(format!("{}{}{}", l.proto, l.local, l.remote), cells).named(if l.state == "LISTEN" || l.remote.ends_with(":0") || l.remote.ends_with(":*") { format!("{who} on {}", l.local) } else { format!("{who} to {}", l.remote) });
                             if self.sub == 1 { r.color(2, if l.exposed { YELLOW } else { GREEN }) } else { r.color(3, MUTED).color(4, if l.state == "ESTAB" { GREEN } else { DIM }) }
                         })
                         .collect(),
@@ -347,7 +348,7 @@ impl Network {
                     rows.push(TRow::new("blocked", vec![String::new(), b.clone()]).color(1, YELLOW));
                 }
                 for (i, e) in n.entries.iter().enumerate() {
-                    rows.push(TRow::new(format!("e{i}"), vec![if matches!(e, crate::sys::nat::Nat::Masquerade { .. }) { "masquerade".into() } else { "port forward".into() }, e.text()]).color(0, CYAN));
+                    rows.push(TRow::new(format!("e{i}"), vec![if matches!(e, crate::sys::nat::Nat::Masquerade { .. }) { "masquerade".into() } else { "port forward".into() }, e.text()]).color(0, CYAN).named(e.text()));
                 }
                 for (i, o) in n.others.iter().enumerate() {
                     rows.push(TRow::new(format!("o{i}"), vec!["not ctrlpanel's".into(), o.clone()]).color(0, DIM).color(1, DIM));

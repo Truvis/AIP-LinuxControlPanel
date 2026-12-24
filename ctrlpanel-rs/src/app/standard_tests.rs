@@ -1,0 +1,83 @@
+// Copyright (c) 2026 TRUValue Information Security
+// truvis.thornton@truv.is
+// https://truv.is
+// SPDX-License-Identifier: MIT
+
+//! The panel's one standard for keys, buttons and boxes, held by every page. What it says is in
+//! docs/UI-STANDARD.md; tests/e2e/popup_audit.py checks the boxes themselves on a real system.
+
+use super::*;
+
+/// The key bar's items for every page of every section, as (page, key, label).
+fn bars() -> Vec<(String, Vec<(String, String)>)> {
+    let mut out = Vec::new();
+    for root in [true, false] {
+        let sh = Shared { distro: crate::distro::detect(), is_root: root, dry_run: true, summary: Default::default(), notice: None };
+        let app = crate::sys::apps::App { id: "x".into(), title: "x".into(), package: String::new(), version: String::new(), units: vec![], profile: None, confs: vec![], dirs: vec![] };
+        let mut views = crate::views::all(&sh);
+        views.push(Box::new(crate::views::AppView::new(app)));
+        for v in &mut views {
+            for t in 0..v.tabs().len().max(1) {
+                if !v.tabs().is_empty() {
+                    v.set_tab(t, &sh);
+                }
+                let mut items: Vec<(String, String)> = v.hints().iter().flat_map(|(k, d)| pair_up(k, d)).collect();
+                let listed: Vec<KeyCode> = items.iter().flat_map(|(k, _)| hint_keys(k)).collect();
+                items.extend(v.chips().iter().filter(|c| c.button && !listed.contains(&c.key)).map(|c| (key_name(c.key), chip_text(&c.label))));
+                out.push((format!("{} › {}", v.name(), v.tabs().get(t).unwrap_or(&"")), items));
+            }
+        }
+    }
+    out
+}
+
+/// One word for one thing, and one key for one thing, on every page.
+#[test]
+fn keys_follow_the_standard() {
+    let mut wrong = Vec::new();
+    for (page, items) in bars() {
+        for (i, (k, l)) in items.iter().enumerate() {
+            if l.trim().is_empty() || l.chars().next().is_some_and(|c| c.is_uppercase()) && !l.chars().nth(1).is_some_and(|c| c.is_uppercase() || c == 'P') && !["Prometheus", "Samba password", "GeoIP databases"].contains(&l.as_str()) {
+                wrong.push(format!("{page}: {k} = {l:?}: say what it does, in lower case"));
+            }
+            if matches!(l.as_str(), "refresh" | "reload" | "look again" | "check again" | "again" | "rescan" | "measure again") {
+                wrong.push(format!("{page}: {k} = {l:?}: reading the page again is called \"read again\""));
+            }
+            if k == "space" || k == "enter" || k == "esc" || k == "Return" {
+                wrong.push(format!("{page}: the key {k:?} is written as on the key cap: Space, Enter, Esc"));
+            }
+            for (k2, l2) in &items[i + 1..] {
+                if k2 == k && l2 != l {
+                    wrong.push(format!("{page}: {k} is offered twice, as {l:?} and {l2:?}"));
+                }
+                if l2 == l && k2 != k {
+                    wrong.push(format!("{page}: {l:?} is offered twice, on {k} and {k2}"));
+                }
+            }
+        }
+        // a key means the same thing wherever it means a common thing
+        for (key, words) in [("n", &["new", "add", "label", "make", "connect", "export", "trust", "save", "every", "ntp"][..]), ("x", &["remove", "delete", "stop", "leave", "abort", "enforce", "unload", "disconnect", "take", "built-in", "term", "unmount"][..])] {
+            for (_, l) in items.iter().filter(|(k, _)| k == key) {
+                if !words.iter().any(|w| l.to_lowercase().starts_with(w)) {
+                    wrong.push(format!("{page}: {key} = {l:?}: that key {}", if key == "n" { "makes something new" } else { "takes something away or stops it" }));
+                }
+            }
+        }
+    }
+    wrong.sort();
+    wrong.dedup();
+    assert!(wrong.is_empty(), "docs/UI-STANDARD.md:\n  {}", wrong.join("\n  "));
+}
+
+/// A box's values stand in one column, whatever width each line was written with.
+#[test]
+fn values_stand_in_one_column() {
+    let l = aligned(vec![kv("Now", "60", FG), kv("Kernel default", "60", FG), Line::from("text"), kvw("A", "b", 4, FG)]);
+    let at = |l: &Line| l.spans[0].width();
+    assert_eq!((at(&l[0]), at(&l[1]), at(&l[3])), (16, 16, 12));
+    assert_eq!(sentence("how readily memory goes"), "How readily memory goes");
+    for s in ["vm.swappiness is", "sshd_config(5) says", "eBPF programs", "IPv6"] {
+        assert_eq!(sentence(s), s, "a name keeps its spelling");
+    }
+    assert_eq!(button_text("e", "edit its file"), "e  Edit its file");
+}

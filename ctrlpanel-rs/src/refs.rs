@@ -117,6 +117,8 @@ const NIST: &[(&str, &str)] = &[
     ("800-86", "https://csrc.nist.gov/pubs/sp/800/86/final"),
     ("800-92", "https://csrc.nist.gov/pubs/sp/800/92/final"),
     ("800-123", "https://csrc.nist.gov/pubs/sp/800/123/final"),
+    ("800-128", "https://csrc.nist.gov/pubs/sp/800/128/upd1/final"),
+    ("800-150", "https://csrc.nist.gov/pubs/sp/800/150/final"),
     ("800-207", "https://csrc.nist.gov/pubs/sp/800/207/final"),
     ("800-218", "https://csrc.nist.gov/pubs/sp/800/218/final"),
 ];
@@ -306,6 +308,11 @@ pub fn browser(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether [`read_here`] can work: it needs curl or wget.
+pub fn can_read() -> bool {
+    crate::util::which("curl") || crate::util::which("wget")
+}
+
 /// Fetch `url` (a documentation site only, https all the way) and show it as text: the box's title
 /// and lines. Runs on a background thread.
 pub fn read_here(url: &str) -> Result<(String, Vec<Line<'static>>), String> {
@@ -316,10 +323,14 @@ pub fn read_here(url: &str) -> Result<(String, Vec<Line<'static>>), String> {
         return Err("a PDF can't be shown here: open it in a browser, or copy the address".into());
     }
     let (page, frag) = url.split_once('#').map_or((url, ""), |(p, f)| (p, f));
-    let o = crate::util::run_timeout(&["curl", "-q", "-fsSL", "--compressed", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5", "--max-time", "20", "--max-filesize", "8388608", page], std::time::Duration::from_secs(25));
+    let wait = std::time::Duration::from_secs(25);
+    let o = if !crate::util::which("curl") {
+        crate::util::run_timeout(&["wget", "-q", "-O", "-", "--https-only", "--max-redirect=5", "--timeout=20", "--tries=1", page], wait)
+    } else { crate::util::run_timeout(&["curl", "-q", "-fsSL", "--compressed", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5", "--max-time", "20", "--max-filesize", "8388608", page], wait) };
     if !o.ok() {
+        // wget -q says nothing at all
         let why = o.reason();
-        return Err(if crate::util::which("curl") { format!("couldn't read {page}: {why}") } else { "curl isn't installed, so the page can't be read here".into() });
+        return Err(format!("couldn't read {page}{}{why}", if why.is_empty() { "" } else { ": " }));
     }
     let (title, mut lines) = page_lines(&o.out, frag);
     let head = Line::from(Span::styled(url.to_string(), fg(CYAN)));

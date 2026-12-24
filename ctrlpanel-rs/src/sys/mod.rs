@@ -128,6 +128,8 @@ pub mod speedtest;
 pub mod packages;
 // What the dynamic linker loads besides a program's own libraries.
 pub mod preload;
+// what an investigation needs: a time line, evidence, one file's facts, shell histories, indicators
+pub mod forensics;
 // The system's tools, core libraries and PAM modules checked against their packages.
 pub mod pkgverify;
 // /proc readers: CPU, memory, load, processes.

@@ -33,6 +33,8 @@ mod sysprofile;
 mod refs;
 // the guide to every page (docs/GUIDE.md)
 mod guide;
+// what a background job is doing, and whether it was given up on
+mod progress;
 // The terminal panel: a shell in a pseudo-terminal at the bottom of the screen.
 mod term;
 // Editing a file in the user's editor, the way sudoedit does it.

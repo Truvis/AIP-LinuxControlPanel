@@ -925,7 +925,6 @@ impl View for Kernel {
                 chips
             }
             COULD => vec![Chip::button("▶ Load now (l)", KeyCode::Char('l')), Chip::button("⊘ Block (b)", KeyCode::Char('b')), Chip::button("✓ Unblock (u)", KeyCode::Char('u')), Chip::button("＋ Add module (m)", KeyCode::Char('m'))],
-            SYSCTL => vec![Chip::button("✎ Change value (e)", KeyCode::Char('e'))],
             _ => Vec::new(),
         }
     }

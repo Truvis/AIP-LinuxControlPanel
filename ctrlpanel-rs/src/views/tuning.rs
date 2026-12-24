@@ -185,7 +185,7 @@ impl Tuning {
         }
         lines.push(kv("At boot", row.boot.as_ref().map_or("nothing sets it".to_string(), |(v, f)| format!("{v} (from {f})")), FG));
         lines.push(Line::from(""));
-        lines.push(Line::from(format!("{}.", k.about)));
+        lines.push(Line::from(format!("{}.", crate::app::sentence(k.about))));
         let now = row.value.clone().unwrap_or_default();
         let listed = value_list(row, &now);
         if listed.is_empty() {
@@ -411,7 +411,7 @@ impl View for Tuning {
 
     fn chips(&self) -> Vec<Chip> {
         match self.sub {
-            SETTINGS => vec![Chip::new("Changed only", KeyCode::Char('c'), self.changed_only), Chip::button("✎ Change", KeyCode::Char('e')), Chip::button("ⓘ Details", KeyCode::Char('i')), Chip::button("⇄ TCP buffers… (b)", KeyCode::Char('b'))],
+            SETTINGS => vec![Chip::new("Changed only", KeyCode::Char('c'), self.changed_only), Chip::button("ⓘ Details", KeyCode::Char('i')), Chip::button("⇄ TCP buffers… (b)", KeyCode::Char('b'))],
             SUGGEST => vec![Chip::button("▶ Preview", KeyCode::Enter), Chip::button("▶▶ Apply all", KeyCode::Char('a')), Chip::button("ⓘ Why", KeyCode::Char('i'))],
             _ => vec![
                 Chip::button("▶ Apply", KeyCode::Enter),

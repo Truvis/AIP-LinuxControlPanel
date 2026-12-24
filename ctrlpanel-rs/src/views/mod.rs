@@ -59,6 +59,8 @@ mod tuning;
 mod containers;
 // What is wrong right now, worst first, and where to look next.
 mod troubleshoot;
+// For the day something looks wrong: a time line, commands, one file, indicators, evidence.
+pub(crate) mod investigate;
 // The panel's own settings, the Markdown reports and About.
 pub(crate) mod settings;
 
@@ -98,7 +100,14 @@ pub const NETWORK: usize = 5;
 /// Network's Traffic tab.
 pub const NET_TRAFFIC: usize = 6;
 /// Settings' place in `all`: the last fixed section.
-pub const SETTINGS: usize = 15;
+pub const SETTINGS: usize = 16;
+/// Investigate's place in `all`.
+pub const INVESTIGATE: usize = 15;
+/// Startup's place in `all`.
+pub const STARTUP: usize = 3;
+/// Kernel's place in `all`, and its Rootkit scan page.
+pub const KERNEL: usize = 10;
+pub const ROOTKIT: usize = 3;
 
 /// The fixed sections, in the order of the section bar; the constants above must stay in step
 /// with it.
@@ -119,6 +128,7 @@ pub fn all(sh: &Shared) -> Vec<Box<dyn View>> {
         Box::new(tuning::Tuning::default()),
         Box::new(containers::Containers::default()),
         Box::new(troubleshoot::Troubleshoot::default()),
+        Box::new(investigate::Investigate::default()),
         Box::new(settings::Settings::default()),
     ]
 }

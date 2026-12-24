@@ -213,7 +213,7 @@ fn without_secrets(args: &[String]) -> Vec<String> {
 }
 
 /// [`without_secrets`] for a command line in one string, where a secret ends isn't known: at a space.
-fn line_without_secrets(line: &str) -> String {
+pub(crate) fn line_without_secrets(line: &str) -> String {
     Mask::default().line(line)
 }
 

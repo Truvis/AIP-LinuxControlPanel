@@ -1172,6 +1172,92 @@ What the machine did earlier: CPU, memory, disks and network over the day, from 
 
 **More.** sar(1), sadc(8), sysstat(5)
 
+## Investigate
+
+### Start here
+
+What to do when something looks wrong, in the order that loses the least: collect, look, then act. Each step leads to the page where it is done.
+
+**Why.** The first reaction (restart, delete, clean) destroys what would explain it. Processes, connections and the kernel's state are gone with a restart, and a deleted file rarely comes back.
+
+**Look for.** One thing you are sure of: a file, a login, a time. Work outwards from there.
+
+**Do.** Enter goes to a step's page. Write down every step with its time, in a place outside this machine.
+
+**Careful.** To contain it, take the machine off the network rather than switching it off, and only once you have the copy: some malware notices a lost connection. A machine on which somebody was root is installed anew from a clean source, with every password and key that it knew replaced: cleaning can't be proven complete. Tell whoever has to know: many incidents have reporting deadlines.
+
+**More.** SP 800-61, SP 800-86, RFC 3227, https://attack.mitre.org/matrices/enterprise/linux/
+
+### Timeline
+
+Everything that happened, from a dozen sources, on one line of time: logins and refused ones, sudo, accounts, packages, services, jobs, files created or changed in the places that matter, kernel events, clock changes.
+
+**Why.** Each log tells a part. What an intruder did shows in their order: a login, a file in `/tmp`, a new unit, a restarted service, all within two minutes.
+
+**Look for.** Yellow and red events, changes at hours when nobody works, and the same minute in several sources. A gap in a source that is usually busy says something, too.
+
+**Do.** `t` shows the ten minutes around an event with everything in them, and goes back. `w` chooses the window, `o` leaves only what deserves a look, `a` `l` `c` `p` `m` choose the kind, `E` writes it for Timesketch or mactime.
+
+**Careful.** A time can be set by hand, except a file's birth and change times. Trust what two independent sources say.
+
+**More.** SP 800-86, T1070.006, statx(2), wtmp(5), https://docs.kernel.org/filesystems/ext4/inodes.html
+
+### Commands
+
+What people typed, from the histories of bash, zsh, fish and the database consoles, compared with what intruders typically do. Passwords on command lines are left out.
+
+**Why.** It is the nearest thing to looking over somebody's shoulder.
+
+**Look for.** Downloads run at once, searches for setuid programs and keys, cleared histories, and commands of accounts that nobody logs in to.
+
+**Do.** Enter shows a command with those before and after it, `o` shows every command in place of the notable ones.
+
+**Careful.** A history is written when the shell ends, its owner can edit it, and most shells note no time. An empty one proves nothing. These are people's own words: read them only with a reason, and within your rules.
+
+**More.** bash(1), T1059.004, T1070.003, T1552.003
+
+### Files
+
+Files that deserve a look by where they are, and everything about one: content, checksums, all four times, rights, package, who runs it, what starts it, and the telling text inside.
+
+**Why.** "What is this, and should it be here?" takes ten commands by hand. Here it is one page, with what stands out at the top.
+
+**Look for.** No package, a birth date that doesn't fit the content's date, a program with a picture's name, a packed program, and an address you don't know inside.
+
+**Do.** Enter examines the file, `f` one that you name. The SHA-256 can be looked up elsewhere: the panel sends nothing anywhere.
+
+**Careful.** Looking a checksum up is harmless, uploading the file isn't: it can hold your data, and it tells its author that it was found.
+
+**More.** stat(1), elf(5), T1036.005, T1070.006, T1027.002, T1105
+
+### Indicators
+
+A search for known things: checksums, addresses, domains, paths and file names from a report, an advisory or another machine.
+
+**Why.** When one machine is hit, this answers which of the others are, in a minute each.
+
+**Look for.** Red: this machine has it, runs it or talks to it. Yellow: a log or a file name mentions it, which can be a failed attempt.
+
+**Do.** `n` takes pasted text or a file and picks the indicators out of it, also written as `hxxp://evil[.]example`. Enter shows where one was found.
+
+**Careful.** Nothing found doesn't mean clean: addresses and files change from victim to victim. What stays the same is behaviour, which the other pages look for.
+
+**More.** SP 800-150, T1071, T1105, https://www.cisa.gov/stopransomware
+
+### Evidence
+
+A copy of the evidence in one archive, taken in the order in which it disappears: processes and connections, the kernel's state, temporary files, then logs and configuration. With checksums of everything and a log of every step.
+
+**Why.** It has to be there before anybody changes something, and it has to hold up later: what was taken, when, by whom, and that it is still the same.
+
+**Look for.** The list of what couldn't be collected, and the clock's error in `volatile/time`.
+
+**Do.** `n` collects, after asking for the case, the reason and where to. Write the SHA-256 it shows down elsewhere. Enter checks an archive member by member, `f` one from somewhere else.
+
+**Careful.** Better write to another disk than to the machine itself. The archive holds personal data, and with "Secrets" also password hashes: treat it so. It is no memory image and no disk image; for a court, take those as well, with a write blocker.
+
+**More.** RFC 3227, SP 800-86, sha256sum(1), https://github.com/Truvis/AIP-LinuxControlPanel
+
 ## Settings
 
 ### Settings

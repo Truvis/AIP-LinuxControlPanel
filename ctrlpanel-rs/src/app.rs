@@ -947,6 +947,9 @@ pub struct App {
     restart_sudo: bool,
     /// The key the section on screen was given last: a box it opens doesn't offer that key again.
     asked: KeyCode,
+    /// What the section opens now is about the selected row (its actions belong in the box); not what
+    /// came of a form or a question.
+    about_row: bool,
     /// An Act from a box is being handled: a box it opens goes on top of that one (see `back`).
     nesting: bool,
     /// The header's live meters, sampled once a second.
@@ -1009,7 +1012,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, form_top: 0, form_follow: true, form_page: 0, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), copy_screen: None, mouse_off: false, view_area: Rect::default(), auto_theme: None, restart_sudo: false, asked: KeyCode::Null, nesting: false, meters: Default::default() }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, form_top: 0, form_follow: true, form_page: 0, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), copy_screen: None, mouse_off: false, view_area: Rect::default(), auto_theme: None, restart_sudo: false, asked: KeyCode::Null, about_row: true, nesting: false, meters: Default::default() }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -1583,7 +1586,9 @@ impl App {
     fn wait_for(&mut self, title: String, note: &'static str, job: impl FnOnce() -> Result<Ready, String> + Send + 'static) {
         self.origin = self.cur;
         let (tx, rx) = channel();
+        let n = crate::progress::begin();
         thread::spawn(move || {
+            crate::progress::enter(n);
             let _ = tx.send(job());
         });
         match rx.recv_timeout(Duration::from_millis(100)) {
@@ -1651,8 +1656,13 @@ impl App {
                 self.dialog = None;
                 // asked for from a box: what opens goes on top of that one, as it does at once
                 self.nesting = matches!(r, Ok(Ready::Plan(_) | Ready::Show(..))) && !self.back.is_empty();
+                // it didn't work: the reason is on the status line, and the box it was asked from is back
+                let failed = r.is_err();
                 self.ready(r);
                 self.nesting = false;
+                if failed && self.dialog.is_none() {
+                    self.dialog = self.back.pop();
+                }
             }
             return;
         }
@@ -1883,7 +1893,7 @@ impl App {
             }
             return;
         }
-        // 1-9, 0, -, =, +, * and ! jump to the fixed sections; apps are
+        // 1-9, 0, -, =, +, *, ! and @ jump to the fixed sections; apps are
         // reached with Tab or a click.
         let idx = match k.code {
             KeyCode::Char(c @ '1'..='9') => Some(c as usize - '1' as usize),
@@ -1893,6 +1903,7 @@ impl App {
             KeyCode::Char('+') => Some(crate::views::TUNING),
             KeyCode::Char('*') => Some(crate::views::CONTAINERS),
             KeyCode::Char('!') => Some(crate::views::TROUBLESHOOT),
+            KeyCode::Char('@') => Some(crate::views::INVESTIGATE),
             _ => None,
         };
         // a section's key takes the keyboard into it, so ↑ ↓ then move in its list (a click in
@@ -2024,6 +2035,7 @@ impl App {
             // Anything else goes to the view.
             _ => {
                 self.asked = k.code;
+                self.about_row = true;
                 let (a, row, idle) = view_key(self.views[self.cur].as_mut(), k, &self.sh);
                 if let Some(why) = idle {
                     self.set_status(why, Level::Info);
@@ -2104,7 +2116,10 @@ impl App {
             // Nothing to do while a change runs.
             d @ Dialog::Busy { .. } => self.dialog = Some(d),
             // Nothing has changed yet: Esc gives up (the thread's result is dropped).
-            Dialog::Preparing { title, .. } if matches!(k.code, KeyCode::Esc | KeyCode::Char('q')) => self.set_status(format!("cancelled: {title}"), Level::Info),
+            Dialog::Preparing { title, .. } if matches!(k.code, KeyCode::Esc | KeyCode::Char('q')) => {
+                crate::progress::cancel();
+                self.set_status(format!("cancelled: {title}"), Level::Info);
+            }
             d @ Dialog::Preparing { .. } => self.dialog = Some(d),
             Dialog::Keep { rec, unit, deadline } => match k.code {
                 // Keep it: stop the revert timer, then note the confirmation in the history. If the timer
@@ -2269,7 +2284,7 @@ impl App {
                     self.copy(url.clone());
                     self.dialog = Some(Dialog::Link { url, note });
                 }
-                KeyCode::Char('r') | KeyCode::Enter => {
+                KeyCode::Char('r') | KeyCode::Enter if crate::refs::can_read() => {
                     let u = url.clone();
                     let a = Act::Lookup { title: format!("Reading {url}"), note: "fetched over HTTPS from the documentation site; nothing changes here", job: Box::new(move || crate::refs::read_here(&u)) };
                     self.handle_from(Dialog::Link { url, note }, a);
@@ -2289,6 +2304,8 @@ impl App {
                     }
                 }
                 KeyCode::Enter => {
+                    // what it leads to is about what was typed, not about the selected row
+                    self.about_row = false;
                     let a = self.views[self.origin].input(tag, value.trim().to_string(), &self.sh);
                     self.handle(a);
                 }
@@ -2438,6 +2455,7 @@ impl App {
                         }
                         // the process form's own error stays; any other form goes to its view
                         if tag != crate::views::procpop::CONTROL_TAG {
+                            self.about_row = false;
                             match self.views[self.origin].form(tag, values, &self.sh) {
                                 Ok(a) => {
                                     self.handle_from(Dialog::Form { title, fields, focus, tag, error: String::new(), edit }, a);
@@ -2507,7 +2525,7 @@ impl App {
             out.push(row(&k, &l));
         }
         // the section's buttons its keys don't list (the key bar shows them the same way)
-        let listed: Vec<KeyCode> = hints.iter().flat_map(|(k, _)| k.split('/').filter_map(hint_key)).collect();
+        let listed: Vec<KeyCode> = hints.iter().flat_map(|(k, _)| hint_keys(k)).collect();
         for c in v.chips().into_iter().filter(|c| !listed.contains(&c.key)) {
             out.push(row(&key_name(c.key), &chip_text(&c.label)));
         }
@@ -2777,7 +2795,7 @@ impl App {
     /// as button labels and the keys they send. Empty with no row selected.
     fn row_actions(&mut self) -> Vec<(String, KeyCode)> {
         let hints = self.views[self.cur].hints();
-        if !self.views[self.cur].table().is_some_and(|t| t.selected().is_some()) {
+        if !self.about_row || !self.views[self.cur].table().is_some_and(|t| t.selected().is_some()) {
             return Vec::new();
         }
         // the box is about the row: what acts on the page (its toggles, a new one, read again) stays in
@@ -2800,7 +2818,8 @@ impl App {
             if cell.trim().is_empty() {
                 continue;
             }
-            let h = if h.is_empty() { "·".to_string() } else { h.to_lowercase() };
+            // a column without a header holds a mark or a state
+            let h = if h.trim().is_empty() { "State".to_string() } else { sentence(&h.trim().to_lowercase()) };
             lines.push(kvw(&h, cell.clone(), w, FG));
         }
         let title = t.row_name().unwrap_or_else(|| row.key.clone());
@@ -3619,7 +3638,7 @@ impl App {
     /// The section list with each one's key and badge, scrolled to keep the current section in
     /// view; the discovered apps follow an "Apps" separator.
     fn draw_sidebar(&mut self, f: &mut Frame, area: Rect) {
-        const KEYS: [&str; 16] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "+", "*", "!", ","];
+        const KEYS: [&str; 17] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "+", "*", "!", "@", ","];
         let w = area.width.saturating_sub(2) as usize;
         let rows = self.side_rows();
         let height = area.height.saturating_sub(2) as usize;
@@ -3789,7 +3808,7 @@ impl App {
             Some(Dialog::Keep { .. }) => vec![("k", "keep the change"), ("r", "roll back now")],
             Some(Dialog::Input { .. }) => vec![("Enter", "ok"), ("Ctrl-U", "clear"), ("Esc", if self.back.is_empty() { "cancel" } else { "back" })],
             Some(Dialog::Form { edit, tag, .. }) => {
-                let mut h = vec![("Tab ↑↓", "field"), ("← → space", "choose"), ("Ctrl-U", "clear"), ("Enter", if is_setting(tag) { "save" } else if *tag == COPY_TAG { "copy" } else { "preview" })];
+                let mut h = vec![("Tab ↑↓", "field"), ("← → space", "choose"), ("Ctrl-U", "clear"), ("Enter", form_verb(tag))];
                 if *edit {
                     h.push(("F2", "edit the file"));
                 }
@@ -3810,7 +3829,10 @@ impl App {
                 h
             }
             Some(Dialog::Link { .. }) => {
-                let mut h = vec![("r", "read it here"), ("y", "copy the address"), ("Esc", if self.back.is_empty() { "close" } else { "back" })];
+                let mut h = vec![("y", "copy the address"), ("Esc", if self.back.is_empty() { "close" } else { "back" })];
+                if crate::refs::can_read() {
+                    h.insert(0, ("r", "read it here"));
+                }
                 if crate::refs::has_browser() {
                     h.insert(0, ("o", "open in the browser"));
                 }
@@ -3847,9 +3869,7 @@ impl App {
         for (k, d) in hints {
             for (cap, text) in pair_up(k, d) {
                 let code = hint_key(&cap);
-                if let Some(c) = code {
-                    keys.push(c);
-                }
+                keys.extend(hint_keys(&cap));
                 items.push(BarItem::Key { cap, text, code, quiet: false });
             }
         }
@@ -3934,6 +3954,7 @@ impl App {
                     Line::from(Span::styled(format!("{} {title}", spinner()), bold(FG))),
                     Line::from(""),
                     Line::from(Span::styled(format!("{note} ({}s)", since.elapsed().as_secs()), fg(MUTED))),
+                    Line::from(Span::styled(sentence(&crate::progress::text()), fg(CYAN))),
                 ];
                 text_popup(f, columns(area, 76), "Working", ACCENT, &text, &mut 0, &[("Esc  Cancel", KeyCode::Esc, MUTED)]);
             }
@@ -4130,7 +4151,8 @@ impl App {
                 // the whole reason, wrapped: cut to one line it lost the part that says what to do
                 let mut reason = if error.is_empty() { Vec::new() } else { wrap_hint(error, box_w) };
                 // Settings saves at once; everything else is previewed before it changes anything.
-                let mut buttons = vec![(if is_setting(tag) { "Enter  Save" } else if *tag == COPY_TAG { "Enter  Copy" } else if *tag == REPORT_TAG { "Enter  Write" } else { "Enter  Preview" }, KeyCode::Enter, ACCENT)];
+                let enter = button_text("Enter", form_verb(tag));
+                let mut buttons = vec![(enter.as_str(), KeyCode::Enter, ACCENT)];
                 if *edit {
                     buttons.push(("F2  Edit file", KeyCode::F(2), CYAN));
                 }
@@ -4505,6 +4527,35 @@ fn draw_links(f: &mut Frame, area: Rect, links: &[Link], sel: Option<usize>) {
     }
 }
 
+/// Lines of "key   value" pairs with the values in one column: the keys of a run of such lines are
+/// padded to the longest among them (never beyond 28 columns), whoever wrote them with what width.
+fn aligned(mut lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    let key = |l: &Line| l.spans.first().filter(|s| l.spans.len() > 1 && s.style == fg(MUTED) && s.content.ends_with(' ') && !s.content.starts_with(' ')).map(|s| s.content.trim_end().chars().count()).filter(|n| (1..=26).contains(n));
+    let mut i = 0;
+    while i < lines.len() {
+        let n = lines[i..].iter().take_while(|l| key(l).is_some()).count();
+        let w = lines[i..i + n].iter().filter_map(key).max().unwrap_or(0).max(10) + 2;
+        for l in &mut lines[i..i + n] {
+            let t = l.spans[0].content.trim_end().to_string();
+            l.spans[0].content = format!("{t:<w$}").into();
+        }
+        i += n.max(1);
+    }
+    lines
+}
+
+/// `s` as a sentence: its first letter a capital. Descriptions are written to follow a colon in a
+/// table; in a box they stand alone.
+pub(crate) fn sentence(s: &str) -> String {
+    // a name that starts the text keeps its spelling (vm.swappiness, sshd)
+    let first = s.split([' ', ',', ':']).next().unwrap_or("");
+    if first.contains(['.', '_', '/', '(', '=', '-', '`']) || first.chars().skip(1).any(|c| c.is_uppercase() || c.is_ascii_digit()) {
+        return s.to_string();
+    }
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
 /// A Detail popup for `lines`, with the files they refer to listed under them. `file` is the
 /// file it shows, if any: relative includes start from its directory.
 fn detail(title: String, lines: Vec<Line<'static>>, actions: Vec<(String, KeyCode)>, file: Option<String>) -> Dialog {
@@ -4515,7 +4566,7 @@ fn detail(title: String, lines: Vec<Line<'static>>, actions: Vec<(String, KeyCod
     let mut links = crate::sys::links::find(&text, base.as_deref(), own.as_deref());
     links.extend(crate::refs::find(&text, own.is_none()));
     let mut pane = TextPane::default();
-    pane.set(lines);
+    pane.set(aligned(lines));
     Dialog::Detail { title, pane, actions, links, sel: None, file, proc: None }
 }
 
@@ -4531,7 +4582,7 @@ fn links_title(links: &[Link]) -> String {
 
 /// The box of a reference: the whole address, and the ways to read it.
 fn draw_link(f: &mut Frame, area: Rect, url: &str, note: &str) {
-    let browser = crate::refs::has_browser();
+    let (browser, here) = (crate::refs::has_browser(), crate::refs::can_read());
     let mut text = vec![Line::from(Span::styled(url.to_string(), Style::new().fg(CYAN).add_modifier(Modifier::UNDERLINED)))];
     if !note.is_empty() {
         text.push(Line::from(Span::styled(note.to_string(), fg(MUTED))));
@@ -4542,9 +4593,14 @@ fn draw_link(f: &mut Frame, area: Rect, url: &str, note: &str) {
     } else if crate::refs::hyperlinks() {
         text.push(Line::from(Span::styled("Most terminals open the address above on their own: Ctrl+click it (Cmd+click on a Mac; some want Shift as well).", fg(FG))));
     }
-    text.push(Line::from(Span::styled("r reads the page here, as text. This machine fetches it (HTTPS, documentation sites only).", fg(FG))));
+    if here {
+        text.push(Line::from(Span::styled("r reads the page here, as text. This machine fetches it (HTTPS, documentation sites only).", fg(FG))));
+    }
     text.push(Line::from(Span::styled("y copies the address, to paste it into a browser anywhere.", fg(FG))));
-    let mut buttons = vec![("r  Read it here", KeyCode::Char('r'), ACCENT), ("y  Copy address", KeyCode::Char('y'), CYAN), ("Esc  Close", KeyCode::Esc, MUTED)];
+    let mut buttons = vec![("y  Copy address", KeyCode::Char('y'), CYAN), ("Esc  Close", KeyCode::Esc, MUTED)];
+    if here {
+        buttons.insert(0, ("r  Read it here", KeyCode::Char('r'), ACCENT));
+    }
     if browser {
         buttons.insert(0, ("o  Open in browser", KeyCode::Char('o'), GREEN));
     }
@@ -4754,6 +4810,26 @@ fn hint_actions(hints: &[(&'static str, &'static str)]) -> Vec<(String, KeyCode)
     out
 }
 
+/// What Enter does with a form: a preview, or where nothing is changed and there is nothing to preview,
+/// the thing itself.
+fn form_verb(tag: &str) -> &'static str {
+    match tag {
+        t if is_setting(t) => "save",
+        COPY_TAG => "copy",
+        REPORT_TAG | "export" | "pair-export" => "write",
+        "journal" | "window" => "show",
+        "nd-speed" | "nd-lan" | "tool" => "run",
+        "nd-iface" => "use it",
+        "cap-start" => "capture",
+        "cap-open" => "open",
+        "ldap-lookup" => "look up",
+        "geo-db" => "download",
+        "sweep" => "search",
+        "collect" => "collect",
+        _ => "preview",
+    }
+}
+
 /// A help row: the keys in a column of their own, what they do beside it.
 fn kvs(k: &str, d: String) -> Line<'static> {
     Line::from(vec![Span::styled(format!("  {k:<20} "), bold(ACCENT)), Span::styled(d, fg(FG))])
@@ -4775,7 +4851,7 @@ pub(crate) fn button_text(key: &str, what: &str) -> String {
 /// Whether what a key does is about the page rather than the selected row: make a new one, find, read
 /// again. A row's box leaves those out.
 fn page_action(what: &str) -> bool {
-    const STARTS: [&str; 24] = ["new ", "add a ", "add rule", "add module", "add the ", "read again", "find", "install a ", "install all", "import", "details", "everything about", "export over", "share with", "mount a ", "connect an ", "log in to an ", "join ", "look a ", "send to a ", "upload the ", "all", "run a tool", "undo last"];
+    const STARTS: &[&str] = &["new ", "add a ", "add rule", "add module", "add the ", "read again", "find", "install a ", "install all", "import", "details", "everything about", "export over", "share with", "mount a ", "connect an ", "log in to an ", "tcp buffers", "join ", "look a ", "send to a ", "upload the ", "all", "run a tool", "undo last"];
     let w = what.to_lowercase();
     w == "new" || w == "add" || STARTS.iter().any(|s| w.starts_with(s))
 }
@@ -5065,6 +5141,11 @@ fn hint_key(k: &str) -> Option<KeyCode> {
     }
 }
 
+/// Every key a hint names, for telling whether a button repeats one: "[ ]" is two.
+fn hint_keys(k: &str) -> Vec<KeyCode> {
+    k.split(['/', ' ']).filter_map(hint_key).collect()
+}
+
 /// The scroll position after a key in the preview and rollback dialogs: by 1 or by 10, from 0 on.
 /// Drawing it stops it at the end, which only the wrapped text says.
 fn scroll_code(scroll: u16, code: KeyCode) -> u16 {
@@ -5124,6 +5205,8 @@ fn local_time() -> String {
     format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
+#[cfg(test)]
+mod standard_tests;
 #[cfg(test)]
 mod box_tests;
 
