@@ -3,7 +3,7 @@
 # of one version (build-rpm.sh passes PKG_RELEASE as pkg_release; 1 without it), followed by the
 # distribution's tag (the dist macro; build-rpm.sh empties it, as the package is for them all).
 Name:           ctrlpanel
-Version:        0.6.1
+Version:        0.6.2
 Release:        %{!?pkg_release:1}%{?pkg_release}%{?dist}
 Summary:        Linux control panel for the terminal
 License:        MIT
@@ -78,6 +78,22 @@ fi
 %dir %attr(0700,root,root) /var/lib/ctrlpanel
 
 %changelog
+* Thu Dec 24 2026 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.6.2-1
+- Release 0.6.2, with security fixes: update from any earlier version. In 0.6.1 a link in
+  a user's home could make root create a directory elsewhere, such as /etc/nologin, which
+  stops every login.
+- Data and access: the clean-up of removed packages deletes no databases; a cron job run
+  now keeps its variables; rolling back an account change leaves the other accounts; root
+  logins are turned off only while another admin is certain to become root; an undo
+  reverses only what its change did.
+- The audit runs login stacks through as PAM does, reads the whole disk, knows sudo-rs, and
+  one long line in a user's files can't stall it.
+- Processes with odd names are listed; command lines and answers from the network can't
+  fill the memory; passwords stay out of previews and reports.
+- Debian 13 and Ubuntu 26.04: upgrades no longer refused when apt finds a list at the
+  second try.
+- The panel and its terminal end when their terminal is gone.
+
 * Wed Dec 23 2026 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.6.1-1
 - Release 0.6.1, with security fixes: update from any earlier version. Files root changes
   in a user's home can't be sent elsewhere by a symbolic link there; copies on their way

@@ -73,7 +73,7 @@ gone() {
         pac) ! grep -q '^\[ctrlpanel\]' /etc/pacman.conf && ! pacman-key --list-keys "$fpr" ;;
     esac
 }
-rel1=0.6.1-1 rel2=0.6.1-2
+rel1=0.6.2-1 rel2=0.6.2-2
 
 section "not root"
 publish site1
@@ -88,8 +88,8 @@ out=$(curl -fsSL "$repo/install.sh" | REPO_URL="$repo" sh 2>&1); rc=$?
 check "exit 0" test "$rc" = 0
 [ "$rc" = 0 ] || echo "$out" | tail -n 15 | sed 's/^/        /'
 check "installed $(ver), from the repository" test "$(ver)" = "$rel1"
-check "says what it installed" sh -c 'echo "$1" | grep -q "installed ctrlpanel 0.6.1"' _ "$out"
-check "ctrlpanel --version" sh -c 'test "$(ctrlpanel --version)" = "ctrlpanel 0.6.1"'
+check "says what it installed" sh -c 'echo "$1" | grep -q "installed ctrlpanel 0.6.2"' _ "$out"
+check "ctrlpanel --version" sh -c 'test "$(ctrlpanel --version)" = "ctrlpanel 0.6.2"'
 check "binary in /usr/bin" test -x /usr/bin/ctrlpanel
 check "bash completion" test -s /usr/share/bash-completion/completions/ctrlpanel
 check "state directory /var/lib/ctrlpanel, 0700" sh -c 'test "$(stat -c %a /var/lib/ctrlpanel)" = 700'
