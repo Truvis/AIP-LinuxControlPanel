@@ -224,6 +224,20 @@ impl Step {
         }
     }
 
+    /// What a failure of this step says: the step, then why. A script of the panel's own says the reason
+    /// itself, and its text, a line or two of shell or awk, would only stand in front of it.
+    fn failed(&self, why: &str) -> String {
+        if let Step::Run { argv, .. } | Step::Check { argv } | Step::Guard { argv } = self
+            && let [sh, c, script, ..] = argv.as_slice()
+            && matches!(sh.rsplit('/').next(), Some("sh" | "bash" | "awk"))
+            && (c == "-c" && script.len() > 60 || c.len() > 60)
+            && !why.contains("exit ")
+        {
+            return why.trim_start_matches("validation failed: ").to_string();
+        }
+        format!("{}: {why}", self.describe())
+    }
+
     /// A one-line, shell-like description. The manifest's "step in progress", error messages and
     /// the audit log all use it.
     pub fn describe(&self) -> String {
@@ -926,7 +940,7 @@ impl Engine {
                 let rb = self.undo_all(&rec.undo, &dir);
                 let _ = fs::remove_dir_all(&dir);
                 self.log(&serde_json::json!({"event": "failed", "title": plan.title, "source": plan.source, "step": step.describe(), "error": e}));
-                return Err(format!("{}: {e}{rb}", step.describe()));
+                return Err(format!("{}{rb}", step.failed(&e)));
             }
         }
         // The `after` commands (reloads, daemon-reload) run once every step is done. One that fails
@@ -2126,6 +2140,17 @@ mod tests {
     }
 
     use super::*;
+
+    /// A check of the panel's own gives its reason, not a page of shell in front of it; a command somebody
+    /// knows is named, and so is a script that says nothing.
+    #[test]
+    fn a_failed_script_gives_its_reason() {
+        let long = "true # ".to_string() + &"x".repeat(80);
+        assert_eq!(Step::check(&["sh", "-c", &long]).failed("validation failed: logind isn't running"), "logind isn't running");
+        assert!(Step::check(&["sh", "-c", &long]).failed("validation failed: exit 1").starts_with("sh -c true"));
+        assert_eq!(Step::check(&["visudo", "-c"]).failed("validation failed: syntax error"), "visudo -c: validation failed: syntax error");
+        assert_eq!(Step::check(&["sh", "-n", "/etc/x"]).failed("bad"), "sh -n /etc/x: bad");
+    }
 
     /// What a failed change's message says about its rollback.
     #[test]
