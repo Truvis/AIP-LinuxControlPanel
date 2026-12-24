@@ -678,20 +678,30 @@ impl Ctx {
         self.cmd_within(argv, Some(METADATA_TIMEOUT))
     }
 
+    /// [`Ctx::cmd_metadata`] for an answer that can be hundreds of megabytes and is needed once (the
+    /// journal's): it isn't kept in memory.
+    pub fn cmd_once(&self, argv: &[&str]) -> Output {
+        self.answer(&argv.join(" "), argv, Some(METADATA_TIMEOUT))
+    }
+
     fn cmd_within(&self, argv: &[&str], timeout: Option<std::time::Duration>) -> Output {
         let key = argv.join(" ");
         if let Some(o) = self.cache.borrow().get(&key) {
             return o.clone();
         }
-        let o = match &self.fake {
-            Some(f) => f.get(&key).cloned().unwrap_or_else(|| Output { code: 127, out: String::new(), err: format!("{}: command not found", argv[0]) }),
+        let o = self.answer(&key, argv, timeout);
+        self.cache.borrow_mut().insert(key, o.clone());
+        o
+    }
+
+    fn answer(&self, key: &str, argv: &[&str], timeout: Option<std::time::Duration>) -> Output {
+        match &self.fake {
+            Some(f) => f.get(key).cloned().unwrap_or_else(|| Output { code: 127, out: String::new(), err: format!("{}: command not found", argv[0]) }),
             None => match timeout {
                 Some(t) => run_timeout(argv, t),
                 None => run(argv),
             },
-        };
-        self.cache.borrow_mut().insert(key, o.clone());
-        o
+        }
     }
 
     /// Whether a program is available (in tests: whether any scripted command runs it).

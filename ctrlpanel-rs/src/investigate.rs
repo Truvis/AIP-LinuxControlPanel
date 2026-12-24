@@ -128,7 +128,11 @@ pub fn investigate_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     match words.as_slice() {
         ["timeline", times @ ..] => timeline_cmd(&ctx, times, o),
         ["bodyfile"] => {
-            print!("{}", timeline::bodyfile(&timeline::walk(&ctx.root).0));
+            let (text, note) = timeline::bodyfile_of(&ctx.root);
+            print!("{text}");
+            if let Some(n) = note {
+                eprintln!("{n}");
+            }
             ExitCode::SUCCESS
         }
         ["commands"] => commands_cmd(&ctx, o),
@@ -253,11 +257,11 @@ fn timeline_cmd(ctx: &Ctx, words: &[&str], o: &Opts) -> ExitCode {
     }
     for (name, r) in &t.read {
         if let Err(e) = r {
-            eprintln!("not read: {name}: {e}");
+            eprintln!("not read, or not all of it: {name}: {e}");
         }
     }
     if t.cut {
-        eprintln!("only the newest 20,000 events: choose a shorter window");
+        eprintln!("more than 20,000 events: of some kinds only the newest are shown, choose a shorter window");
     }
     ExitCode::SUCCESS
 }
