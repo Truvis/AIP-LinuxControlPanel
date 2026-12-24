@@ -540,7 +540,12 @@ pub fn valid_package(p: &str) -> bool {
     !p.is_empty() && p.len() <= 128 && p.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) && p.chars().all(|c| c.is_ascii_alphanumeric() || "+-._:@".contains(c))
 }
 
-/// (name, summary) pairs for a search term.
+/// Why a search failed, if it did (pacman says nothing and exits 1 where nothing matches).
+fn search_failed(o: &crate::util::Output) -> Option<String> {
+    (!o.ok() && o.out.trim().is_empty() && !o.err.trim().is_empty() && !o.err.contains("No matches found")).then(|| o.reason())
+}
+
+/// (name, summary) pairs for a search term. Err where the search itself failed: that isn't "nothing found".
 pub fn search(ctx: &Ctx, term: &str) -> Result<Vec<(String, String)>, String> {
     if term.trim().is_empty() || term.contains(char::is_control) {
         return Err("type something to search for".into());
@@ -548,7 +553,11 @@ pub fn search(ctx: &Ctx, term: &str) -> Result<Vec<(String, String)>, String> {
     let pm = pm(ctx).ok_or("no package manager found (apt, dnf or pacman)")?;
     let mut argv = pm.search.clone();
     argv.push(term.trim());
-    let o = ctx.cmd(&argv);
+    // the first query of the day downloads dnf's metadata, longer than a command usually may take
+    let o = ctx.cmd_metadata(&argv);
+    if let Some(why) = search_failed(&o) {
+        return Err(why);
+    }
     let mut out = Vec::new();
     let lines: Vec<&str> = o.out.lines().collect();
     let mut i = 0;
@@ -583,7 +592,7 @@ pub fn search(ctx: &Ctx, term: &str) -> Result<Vec<(String, String)>, String> {
 fn simulated(ctx: &Ctx, sim: &[&str], pkg: &str, install: bool) -> Result<(Vec<String>, Vec<String>), String> {
     let mut argv = sim.to_vec();
     argv.push(pkg);
-    let o = ctx.cmd(&argv);
+    let o = ctx.cmd_metadata(&argv);
     // dnf's --assumeno answers no and exits 1 after listing the transaction
     if !o.ok() && !(sim[0] == "dnf" && o.out.contains("Transaction Summary")) {
         let first = o.err.lines().chain(o.out.lines()).find(|l| l.starts_with("E:") || l.starts_with("error") || l.starts_with("Error"));
@@ -1128,6 +1137,15 @@ mod tests {
         let arch = Ctx::fake(tree("need-arch", &[]), Family::Arch, &[("pacman -Qi -- acl", 0, qi), ("pacman -Qi -- lonely", 0, "Name            : lonely\nRequired By     : None\n")]);
         assert_eq!(needed_by(&arch, "acl"), ["coreutils", "sed", "tar"]);
         assert!(needed_by(&arch, "lonely").is_empty());
+    }
+
+    /// A search that failed (no network, or metadata that took too long) said that nothing was found.
+    #[test]
+    fn a_failed_search_is_not_an_empty_one() {
+        let o = |code: i32, out: &str, err: &str| search_failed(&crate::util::Output { code, out: out.into(), err: err.into() });
+        assert!(o(124, "", "timed out after 180 s").unwrap().contains("timed out"));
+        assert!(o(1, "", "Failed to download metadata (metalink: \"https://x\")").is_some());
+        assert!(o(0, "bc.x86_64 : GNU's bc\n", "").is_none() && o(0, "", "").is_none() && o(1, "", "").is_none() && o(1, "", "No matches found.").is_none());
     }
 
     /// A failed dry run: pacman's "target not found" on Arch points at the AUR; other families
