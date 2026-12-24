@@ -644,7 +644,33 @@ fn est_containers() -> Estimate {
     // images' whole sizes, layers they share with others included
     let alone = run(&[tool, "system", "df", "-v", "--format", "{{json .Images}}"]);
     let dangling = dangling_bytes(&alone.out).unwrap_or_else(|| run(&[tool, "images", "-f", "dangling=true", "--format", "{{.Size}}"]).out.lines().filter_map(parse_size).sum());
-    containers_estimate(tool, &o.out, dangling)
+    containers_estimate(tool, &o.out, dangling, &stopped_containers(tool))
+}
+
+/// The containers a prune deletes: every one that isn't running, paused or restarting.
+fn stopped_containers(tool: &str) -> Vec<String> {
+    stopped(&run(&[tool, "ps", "-a", "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}"]).out)
+}
+
+/// The stopped ones of `ps -a`'s rows (name, image, status), as "name (image, status)".
+fn stopped(ps: &str) -> Vec<String> {
+    ps.lines()
+        .filter_map(|l| {
+            let mut f = l.splitn(3, '\t');
+            let (name, image, status) = (f.next()?, f.next()?, f.next()?);
+            ["Exited", "Created", "Dead", "Stopped"].iter().any(|s| status.starts_with(s)).then(|| sanitize(&format!("{name} ({image}, {status})")))
+        })
+        .collect()
+}
+
+/// `system prune`, naming the containers it deletes: what was written in one is gone with it.
+fn prune_plan(mut p: Plan, tool: &str, stopped: &[String]) -> Plan {
+    p.notes.push(match stopped {
+        [] => "no container is stopped now; one that stops before this runs is deleted too".into(),
+        v => format!("deletes {} stopped container(s): {}", v.len(), v.join(", ")),
+    });
+    p.steps.push(Step::run(&[tool, "system", "prune", "-f"]));
+    p
 }
 
 /// What the dangling images (no name, no container) hold that no other image does, from the images
@@ -655,9 +681,10 @@ fn dangling_bytes(json: &str) -> Option<u64> {
     Some(v.iter().filter(|i| is(i, "Repository", "<none>") && is(i, "Containers", "0")).filter_map(|i| parse_size(i.get("UniqueSize")?.as_str()?)).sum())
 }
 
-/// The estimate from `system df`'s rows (type, reclaimable) and the size of the dangling images: df
-/// calls every image without a container reclaimable, but prune keeps the ones with a name.
-fn containers_estimate(tool: &str, df: &str, dangling: u64) -> Estimate {
+/// The estimate from `system df`'s rows (type, reclaimable), the size of the dangling images and the
+/// stopped containers: df calls every image without a container reclaimable, but prune keeps the ones
+/// with a name.
+fn containers_estimate(tool: &str, df: &str, dangling: u64, stopped: &[String]) -> Estimate {
     let mut items = Vec::new();
     let mut total = 0u64;
     for l in df.lines() {
@@ -674,6 +701,11 @@ fn containers_estimate(tool: &str, df: &str, dangling: u64) -> Estimate {
             }
             items.push(format!("{}: {} reclaimable", sanitize(ty), sanitize(rec)));
         }
+    }
+    // counted apart from the bytes: a container nothing was written in takes none, and is deleted
+    if !stopped.is_empty() {
+        items.extend(stopped.iter().map(|c| format!("Deletes {c}")));
+        return Estimate::some(Some(total), format!("{tool} system prune, with {} stopped container(s) (images and volumes in use are kept)", stopped.len()), items);
     }
     if total == 0 { Estimate::nothing(format!("{tool}: nothing to prune")) } else { Estimate::some(Some(total), format!("{tool} system prune (images and volumes in use are kept)"), items) }
 }
@@ -762,7 +794,7 @@ pub fn plan(t: &Task, f: Family) -> Result<Plan, String> {
         }
         "containers" => {
             let tool = container_tool().ok_or("no running docker or podman")?;
-            p.steps.push(Step::run(&[tool, "system", "prune", "-f"]));
+            p = prune_plan(p, tool, &stopped_containers(tool));
         }
         "snap-revisions" => {
             let v = snap_disabled();
@@ -988,10 +1020,30 @@ mod tests {
         assert_eq!(dangling_bytes(json), Some(4_024_000));
         assert_eq!(dangling_bytes("Images space usage:\n"), None);
         let df = "Images\t3.126GB (34%)\nContainers\t1.5kB (0%)\nLocal Volumes\t2GB\nBuild Cache\t0B\n";
-        let e = containers_estimate("docker", df, 4_024_000);
+        let e = containers_estimate("docker", df, 4_024_000, &[]);
         assert_eq!(e.bytes, Some(4_025_500));
         assert!(e.items.iter().any(|i| i.starts_with("Images: ") && i.contains("dangling")), "{:?}", e.items);
-        assert!(!containers_estimate("docker", "Images\t3.126GB (34%)\nContainers\t0B\nBuild Cache\t0B\n", 0).ready, "tagged images are kept: nothing to free");
+        assert!(!containers_estimate("docker", "Images\t3.126GB (34%)\nContainers\t0B\nBuild Cache\t0B\n", 0, &[]).ready, "tagged images are kept: nothing to free");
+    }
+
+    /// The stopped containers a prune deletes are named, before it and in its preview, whatever they
+    /// take up: with nothing written in them they are 0 bytes, and the estimate said "nothing to
+    /// prune" of what it then deleted.
+    #[test]
+    fn a_prune_names_the_containers_it_deletes() {
+        // docker 29, then podman 5
+        let ps = "web\tnginx:1.27\tUp 3 hours\nold\tnginx:1.25\tExited (0) 2 weeks ago\nnew\talpine\tCreated\nheld\talpine\tUp 2 days (Paused)\nlooping\talpine\tRestarting (1) 5 seconds ago\nstuck\talpine\tDead\n";
+        assert_eq!(stopped(ps), ["old (nginx:1.25, Exited (0) 2 weeks ago)", "new (alpine, Created)", "stuck (alpine, Dead)"]);
+        assert_eq!(stopped("a\tlocalhost/x:latest\tExited (137) 3 minutes ago\nb\ty\tUp 3 minutes ago\nc\ty\tInitialized\n"), ["a (localhost/x:latest, Exited (137) 3 minutes ago)"]);
+        let df = "Images\t0B\nContainers\t0B\nBuild Cache\t0B\n";
+        let e = containers_estimate("docker", df, 0, &stopped(ps));
+        assert!(e.ready && e.detail.contains("3 stopped container(s)"), "{} {}", e.ready, e.detail);
+        assert!(e.items.iter().any(|i| i.contains("old (nginx:1.25")), "{:?}", e.items);
+        assert!(!containers_estimate("docker", df, 0, &[]).ready);
+        let p = prune_plan(Plan::new("t", "t"), "docker", &stopped(ps));
+        assert!(p.notes.iter().any(|n| n.contains("old (nginx:1.25") && n.contains("stuck (alpine")), "{:?}", p.notes);
+        let p = prune_plan(Plan::new("t", "t"), "podman", &[]);
+        assert!(p.notes.iter().any(|n| n.contains("no container is stopped")), "{:?}", p.notes);
     }
 
     /// Ages from tmpfiles.d lines; the last rule for a path wins, and - means no age.
