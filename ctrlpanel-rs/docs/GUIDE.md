@@ -1208,11 +1208,11 @@ Everything that happened, from a dozen sources, on one line of time: logins and 
 
 **Why.** Each log tells a part. What an intruder did shows in their order: a login, a file in `/tmp`, a new unit, a restarted service, all within two minutes.
 
-**Look for.** Yellow and red events, changes at hours when nobody works, and the same minute in several sources. A gap in a source that is usually busy says something, too.
+**Look for.** Yellow and red events, a refused sudo, changes at hours when nobody works, and the same minute in several sources. A gap in a source that is usually busy says something, too.
 
 **Do.** `t` shows the ten minutes around an event with everything in them, and goes back. `w` chooses the window, `o` leaves only what deserves a look, `a` `l` `c` `p` `m` choose the kind, `E` writes it for Timesketch or mactime.
 
-**Careful.** A time can be set by hand, except a file's birth and change times. Trust what two independent sources say.
+**Careful.** A time can be set by hand, except a file's birth and change times. Trust what two independent sources say. Where there are more than 20,000 events, each kind keeps its newest, so that a flood of refused logins leaves room for the one that got in. The line above the list says what was cut and from when on a source is whole, also where the journal begins only at the last restart and no log file has what came before it.
 
 **More.** SP 800-86, T1070.006, statx(2), wtmp(5), https://docs.kernel.org/filesystems/ext4/inodes.html
 
@@ -1222,11 +1222,11 @@ What people typed, from the histories of bash, zsh, fish and the database consol
 
 **Why.** It is the nearest thing to looking over somebody's shoulder.
 
-**Look for.** Downloads run at once, searches for setuid programs and keys, cleared histories, and commands of accounts that nobody logs in to.
+**Look for.** Downloads run at once, searches for setuid programs and keys, cleared histories, a stopped audit log or firewall, and commands of accounts that nobody logs in to.
 
 **Do.** Enter shows a command with those before and after it, `o` shows every command in place of the notable ones.
 
-**Careful.** A history is written when the shell ends, its owner can edit it, and most shells note no time. An empty one proves nothing. These are people's own words: read them only with a reason, and within your rules.
+**Careful.** A history is written when the shell ends, its owner can edit it, and most shells note no time. An empty one proves nothing. Of a very large one only the newest part is read, which the list says: filler can hide what was typed before it. These are people's own words: read them only with a reason, and within your rules.
 
 **More.** bash(1), T1059.004, T1070.003, T1552.003
 

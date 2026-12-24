@@ -392,7 +392,8 @@ impl View for Investigate {
             INDICATORS => self.sweep_note.clone(),
             TIME if self.line_read => {
                 let bad: Vec<String> = self.line.read.iter().filter_map(|(n, r)| r.as_ref().err().map(|e| format!("{n}: {e}"))).collect();
-                if self.line.cut { "only the newest 20,000 events: choose a shorter window (w)".into() } else { bad.join("; ") }
+                let cut = self.line.cut.then(|| "more than 20,000 events, so of some kinds only the newest: choose a shorter window (w)".to_string());
+                cut.into_iter().chain(bad).collect::<Vec<_>>().join("; ")
             }
             _ => String::new(),
         }
@@ -525,7 +526,7 @@ impl View for Investigate {
                     return Act::Detail(p.clone(), vec![kv("File", p.clone(), FG), kv("What", w.clone(), color(*l)), Line::from(""), Line::from("A history can be switched off or cleared by its owner at any time. The audit log (Security › auditd) records commands where nobody but root can change them.")]);
                 }
                 let Some((i, c)) = key.strip_prefix('c').and_then(|i| i.parse::<usize>().ok()).and_then(|i| self.commands.get(i).map(|c| (i, c))) else { return Act::None };
-                let mut l = vec![kv("Command", c.text.clone(), color(c.level)), kv("Account", c.user.clone(), FG), kv("When", if c.at > 0 { crate::util::fmt_stamp(c.at) } else { "the shell didn't note it (bash does with HISTTIMEFORMAT set)".into() }, FG), kv("Written in", format!("{}, line {}", c.file, c.line), FG)];
+                let mut l = vec![kv("Command", c.text.clone(), color(c.level)), kv("Account", c.user.clone(), FG), kv("When", if c.at > 0 { crate::util::fmt_stamp(c.at) } else { "the shell didn't note it (bash does with HISTTIMEFORMAT set)".into() }, FG), kv("Written in", if c.line > 0 { format!("{}, line {}", c.file, c.line) } else { c.file.clone() }, FG)];
                 if !c.why.is_empty() {
                     l.extend([Line::from(""), Line::from(Span::styled(format!("Worth a look: {}.", crate::app::sentence(&c.why)), fg(color(c.level))))]);
                 }
@@ -630,7 +631,7 @@ impl View for Investigate {
                         let (name, ext, text) = match what.as_str() {
                             "JSON" => ("timeline", "json", serde_json::to_string_pretty(&line).map_err(|e| e.to_string())?),
                             "CSV" => ("timeline", "csv", timeline::csv(&line)),
-                            _ => ("bodyfile", "txt", timeline::bodyfile(&timeline::walk(&Ctx::system(fam).root).0)),
+                            _ => ("bodyfile", "txt", timeline::bodyfile_of(&Ctx::system(fam).root).0),
                         };
                         crate::report::save_as(&dir, name, ext, &text).map(|p| format!("written to {p}"))
                     }),
