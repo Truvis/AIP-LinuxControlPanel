@@ -262,7 +262,7 @@ The design principles that follow from that:
 
 ## What you get
 
-Fourteen fixed sections plus one section per piece of server software found on the host. Jump
+Seventeen fixed sections plus one section per piece of server software found on the host. Jump
 with the number keys or a click, cycle with `Tab`, move between the sidebar and the content with ← and →,
 filter any list in its toolbar (or with `/`), sort by clicking a column header, `?` for help.
 Everything on screen is clickable: tabs, rows (a double click opens one), column headers,
@@ -282,9 +282,10 @@ toggles, the hint bar's keys and every dialog button.
 | 0 | Security | 191 hardening checks with evidence, rationale, risk and references; the change history; TLS certificates (from server configs, Let's Encrypt and listening ports) with expiry and chain; AppArmor and SELinux under Controls: an overview of the one in force in words, then the recent denials grouped by program with why and the narrowest fix first (a port or file label before a boolean), booleans with their descriptions, ports, file contexts, permissive domains and modules (SELinux) or profiles with the processes they confine (AppArmor), and the LSM order; Controls: auditd, AppArmor, SELinux, fail2ban and AIDE, each installed or not, with its state, and under it a sub-section each for auditd (its rules by purpose, every rule, the files it watches, sample rule sets), fail2ban and AIDE | fix one, fix a reviewed selection, roll back any change; trust or stop trusting a CA; apply a denial's fix, flip a boolean, label a port or a path, put a profile in complain or enforce, set the SELinux mode or the LSM order; install a control, add audit rule sets (the STIG set), turn fail2ban jails on and off, unban, check or update AIDE's database |
 | - | Kernel | taint, LSMs, lockdown, Secure Boot, CPU mitigations, every loaded module with a verdict (ships with Linux, third-party with its package or DKMS build, no known file, odd taint, hidden, known rootkit name) and its kind (network, storage, graphics, firewall...), grouped as All, Check, Third-party and With Linux, every module that could load and what blocks it, preload libraries, hidden processes and modules, every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup tree, hardware (firmware, CPU, memory, PCI and USB devices); for each module, what uses it (a reference, a module that needs it, a device it drives, a mounted file system) and an Idle group of modules nothing uses | block or unblock a module, turn `/etc/ld.so.preload` off |
 | = | Clean-up | what each task would free, with candidates | run any of 15 tasks with the distribution's own tool |
-| + | Tuning | 82 kernel settings with the value now, the default and what each does (disk settings per disk); suggestions for this machine, each citing the software's own advice; 15 profiles (tuned's, KSPP hardening, desktop, gaming, laptop, databases, kernel defaults) and your own | change a setting now and at boot, apply suggestions or a profile as one reversible plan, save, edit and delete profiles |
+| + | Tuning | 82 kernel settings with the value now, the default and what each does (disk settings per disk); suggestions for this machine, each citing the software's own advice; 15 profiles (tuned's, KSPP hardening, desktop, gaming, laptop, databases, kernel defaults) and your own; 53 settings of the system's own services (SSH, passwords, journal, power, DNS, updates, encryption policy), each with what decides it and what every value means | change a setting now and at boot, apply suggestions or a profile as one reversible plan, save, edit and delete profiles; change a service's setting, or take it back |
 | * | Containers | Docker and Podman containers and libvirt VMs: state, image, ports, restart policy, logs, settings (environment values hidden) | start, stop, restart, set a Docker restart policy, delete a stopped container |
 | ! | Troubleshoot | what is wrong right now, worst first (errors, then saturation, then utilization), each with why it matters and where to look next; the USE grid from 3 s of sampling; History: what sysstat (sar) recorded, day by day (CPU, memory, load, the busiest disk, the network, charted over the day and listed, with the times the machine started) | go to the view that narrows a finding down; step through the days; turn recording on or off, set how often it samples and how many days it keeps |
+| @ | Investigate | for the day something looks wrong: the steps in order; a time line of everything that happened; commands that intruders type; one file in depth; a search for known indicators; the evidence | go to each step; the ten minutes around an event; examine a file; look for pasted indicators; collect the evidence into one archive with checksums and a log of every step, and check one; export the time line for Timesketch or mactime |
 | | Apps | nginx, Apache, sshd, HAProxy, Docker, Postfix and 22 more, or a service you wrote: units, ports, every config file and whether it differs from the package, the effective config (`nginx -T`, `sshd -T`); Activity: what each app is doing, from its own interfaces (requests and status codes, queries and sessions, servers, the mail queue, cache hits), what that means against its limits with whose threshold each is, its CPU, memory, I/O and connections | edit a file (checked, reloaded, undone on failure), toggle sites and modules; stop a query, end a session, drain a server, hold or delete a message, lift a ban; turn on a status page as one checked, reversible change |
 
 The editor copies, cuts, pastes and undoes with the usual Ctrl keys (copying uses the terminal's
@@ -702,7 +703,10 @@ so it works as a CI or golden-image gate.
 
 ### Persistence, loader hijacks and rootkit indicators
 
-For incident responders the Startup and Kernel sections double as a live-response triage view.
+For incident responders the Startup and Kernel sections double as a live-response triage view, and the
+Investigate section (`@`, `ctrlpanel investigate`) takes it from there: a time line from a dozen sources, the
+shell histories, one file in depth, a sweep for a report's indicators, and an evidence archive in the order of
+volatility with checksums ([details](ctrlpanel-rs/README.md#investigating-an-incident)).
 
 - **Persistence inventory.** Startup enumerates every location listed in
   [Why this exists](#why-this-exists), including the less obvious ones that commodity tooling
@@ -1148,7 +1152,7 @@ The short version; the full list is in
     │   └── doc_tests.rs, fuzz_tests.rs
     ├── tests/e2e/             systemd-nspawn end-to-end harness and screenshot capture
     ├── assets/                the logo: logo.svg, wordmark.svg, logo-64 to -512.png
-    ├── docs/                  DEPLOY.md, OPTIONS.md, deployment.svg and the logo, with their generators
+    ├── docs/                  DEPLOY.md, GUIDE.md, OPTIONS.md, UI-STANDARD.md, deployment.svg and the logo, with their generators
     ├── packaging/             bootstrap.sh, install.sh, release.sh, man page, completions, deb/, rpm/, arch/,
     │                          ansible/, examples/ (auditd, sudoers, Vector, cloud-init), SBOM
     ├── screenshots/           every section, plus apps/, hardening/, manage/, net/
@@ -1162,6 +1166,7 @@ The short version; the full list is in
 | [`ctrlpanel-rs/README.md`](ctrlpanel-rs/README.md) | the full reference: every section, command, key, check (with CIS/STIG IDs), clean-up task, test and limit |
 | [`ctrlpanel-rs/docs/DEPLOY.md`](ctrlpanel-rs/docs/DEPLOY.md) | install, packages, Ansible, Proxmox, cloud-init, verifying a release, audit trail and SIEM, upgrade and removal |
 | [`ctrlpanel-rs/docs/OPTIONS.md`](ctrlpanel-rs/docs/OPTIONS.md) | every command, option, key and file |
+| [`ctrlpanel-rs/docs/GUIDE.md`](ctrlpanel-rs/docs/GUIDE.md) | what each page is for, what to look for, what to do and what to mind, with references; the Help box's text |
 | [`ctrlpanel-rs/tests/e2e/README.md`](ctrlpanel-rs/tests/e2e/README.md) | running the end-to-end tests and capturing screenshots |
 | `man ctrlpanel` | the manual page (`ctrlpanel manpage \| man -l -` before installing) |
 

@@ -17,6 +17,8 @@
 
 // The checks themselves: id, title, kind, references.
 pub mod catalog;
+/// What to read about each check.
+pub mod learn;
 // The detectors and fixes of the Custom checks.
 pub mod checks;
 /// The checks added from the professional-practice research: PAM lockout and password

@@ -202,6 +202,15 @@ impl Security {
                 v.push(Line::from(vec![Span::styled(format!("  {k}: "), fg(MUTED)), Span::styled(val.to_string(), fg(CYAN))]));
             }
         }
+        // what opens: written out as addresses, which a click and the terminal's own links take
+        let links = crate::refs::find(&[c.why, c.risk, c.refs.other, security::learn::more(c.id)].join("\n"), true);
+        if !links.is_empty() {
+            v.push(Line::from(""));
+            v.push(heading("Read more (click an address)"));
+            for l in links {
+                v.push(Line::from(vec![Span::styled(format!("  {}", l.path), fg(CYAN)), Span::styled(format!("  {}", l.note), fg(MUTED))]));
+            }
+        }
         self.detail.scroll = 0;
         self.detail.set(v);
     }

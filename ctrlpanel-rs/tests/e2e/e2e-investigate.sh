@@ -128,5 +128,5 @@ t "the history wasn't touched" cmp /home/svcadm/.bash_history $X/hist.before
 echo "== cleaning up"
 kill "$pid" 2>/dev/null; userdel -r svcadm 2>/dev/null; rm -rf /tmp/.kworkerd /etc/cron.d/apt-compat2 /usr/local/bin/helper-inv /var/tmp/holiday.jpg $X/un $X/ev
 if [ -n "$k0" ]; then printf '%s\n' "$k0" > /root/.ssh/authorized_keys; else rm -f /root/.ssh/authorized_keys; fi
-echo "$pass ok, $fail failed"
+echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

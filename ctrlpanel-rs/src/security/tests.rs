@@ -1882,3 +1882,17 @@ fn sshd_settings_outside_the_global_section() {
     }
     let _ = std::fs::remove_dir_all(&root.0);
 }
+
+/// Every check gives its reader something that opens: a manual page, the kernel's or the vendor's
+/// documentation, a technique. A control's number alone can't be read without the paid document.
+#[test]
+fn every_check_has_a_reference_that_opens() {
+    let all = catalog::all();
+    let none: Vec<&str> = all.iter().filter(|c| crate::refs::find(&[c.title, c.why, c.risk, c.refs.other, learn::more(c.id)].join("\n"), true).is_empty()).map(|c| c.id).collect();
+    assert!(none.is_empty(), "nothing to open: {none:?}");
+    for (id, text) in learn::MORE {
+        assert!(all.iter().any(|c| c.id == *id), "no check {id}");
+        // each part of the line is found: a typo would drop a reference without a word
+        assert_eq!(crate::refs::find(text, true).len(), text.split(", ").count(), "{id}: {text}");
+    }
+}

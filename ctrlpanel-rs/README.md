@@ -20,6 +20,9 @@ terminal escape sequences before it is drawn.
   SIEM, upgrades and removal.
 - **Every command, option, key and file**: [docs/OPTIONS.md](docs/OPTIONS.md), and the manual
   page (`man ctrlpanel` once installed, or `ctrlpanel manpage | man -l -`).
+- **What each page is for**, what to look for and what to mind, with references:
+  [docs/GUIDE.md](docs/GUIDE.md), the same text as the Help box (`?`) and `ctrlpanel guide`.
+- **How boxes, keys and words are meant to look**: [docs/UI-STANDARD.md](docs/UI-STANDARD.md).
 
 ## Quick start
 
@@ -91,9 +94,10 @@ clone somewhere else. The install prints them at its end.
 | 0 | Security | 191 hardening checks with evidence, rationale, risk and references; the change history; TLS certificates (from server configs, Let's Encrypt and listening ports) with expiry and chain; AppArmor and SELinux under Controls: an overview of the one in force in words, then the recent denials grouped by program with why and the narrowest fix first (a port or file label before a boolean), booleans with their descriptions, ports, file contexts, permissive domains and modules (SELinux) or profiles with the processes they confine (AppArmor), and the LSM order; Controls: auditd, AppArmor, SELinux, fail2ban and AIDE, each installed or not, with its state, and under it a sub-section each for auditd (its rules by purpose, every rule, the files it watches, sample rule sets), fail2ban and AIDE | fix one, fix a reviewed selection, roll back any change; trust or stop trusting a CA; apply a denial's fix, flip a boolean, label a port or a path, put a profile in complain or enforce, set the SELinux mode or the LSM order; install a control, add audit rule sets (the STIG set), turn fail2ban jails on and off, unban, check or update AIDE's database |
 | - | Kernel | version, command line, taint, LSMs, lockdown, Secure Boot, CPU vulnerability mitigations, loaded modules with a verdict each, their kind and what uses them (in use, drives a device, loaded on demand, idle), grouped as All, Check, Third-party, With Linux and Idle (ships with Linux; third-party, with the package or DKMS build its file came from; no known file; odd taint on a kernel module; hidden; a known LKM rootkit's name), every module that could load and what blocks it (modprobe.d, command line, autoload helper), preload libraries and LD_PRELOAD in settings and running programs, hidden processes and modules; Rootkit scan: hidden processes and sockets, eBPF programs and ftrace hooks that hide, files of known rootkits, trojaned tools (S: a deep scan against the package database); every sysctl with its value now, its default (the kernel documentation's for common ones, else the distribution's sysctl.d) and what boot sets and from which file, cgroup v2 tree, boot time; Hardware: maker and model, firmware, CPU, memory, PCI and USB devices | block or unblock a module, turn /etc/ld.so.preload off |
 | = | Clean-up | what each task would free and the candidates | run any of 15 tasks with the distribution's own tool |
-| + | Tuning | 82 kernel settings in groups (memory, limits, network, security, crashes, CPU, disks; a disk setting has a row per disk), each with the value now, the kernel's documented default, the value upstream systemd sets, the value at boot, what it does and where it is documented; suggestions for this machine that fire only on evidence (Redis, PostgreSQL, MongoDB by version, Elasticsearch, OpenSearch, Kubernetes, IDEs, games, a laptop, a server, a nearly full connection tracking table, a spinning disk without a scheduler or an NVMe disk with bfq, zswap in front of zram), each citing the software's own advice and never lowering a limit; 15 profiles: tuned's own (throughput-performance, latency-performance, network-latency, network-throughput, virtual-guest, balanced, powersave, hpc-compute, postgresql, mssql; the one `tuned-adm recommend` would pick is starred), hardened-kspp, desktop-responsive, gaming, laptop-battery, kernel-defaults, and any saved in `/etc/ctrlpanel/profiles` | change a setting (now, and at boot through sysctl.d, a tmpfiles.d `w` line, or a udev rule for disk settings), apply one suggestion or all, apply a profile as one previewed, reversible plan, save the current values as a profile, edit or delete a saved one |
+| + | Tuning | 82 kernel settings in groups (memory, limits, network, security, crashes, CPU, disks; a disk setting has a row per disk), each with the value now, the kernel's documented default, the value upstream systemd sets, the value at boot, what it does and where it is documented; suggestions for this machine that fire only on evidence (Redis, PostgreSQL, MongoDB by version, Elasticsearch, OpenSearch, Kubernetes, IDEs, games, a laptop, a server, a nearly full connection tracking table, a spinning disk without a scheduler or an NVMe disk with bfq, zswap in front of zram), each citing the software's own advice and never lowering a limit; 15 profiles: tuned's own (throughput-performance, latency-performance, network-latency, network-throughput, virtual-guest, balanced, powersave, hpc-compute, postgresql, mssql; the one `tuned-adm recommend` would pick is starred), hardened-kspp, desktop-responsive, gaming, laptop-battery, kernel-defaults, and any saved in `/etc/ctrlpanel/profiles`; System settings: 53 settings of the system's own services (SSH server, passwords and lockouts, journal, lid and power key, sleep, DNS and time, crash dumps, time-outs, automatic updates, encryption policy), each with its value, the file that decides it, the default and what every value means | change a setting (now, and at boot through sysctl.d, a tmpfiles.d `w` line, or a udev rule for disk settings), apply one suggestion or all, apply a profile as one previewed, reversible plan, save the current values as a profile, edit or delete a saved one; change a service's setting in a drop-in of the panel's own that wins, and take it back |
 | * | Containers | Docker and Podman containers and libvirt VMs: state, image, ports, restart policy, logs, settings (environment values hidden) | start, stop, restart, set a Docker restart policy, delete a stopped container |
 | ! | Troubleshoot | what is wrong right now, worst first: errors (OOM kills, I/O errors, hung tasks, lockups, oopses, memory errors, failed units with why, full or read-only file systems), then saturation (memory, I/O and CPU pressure, swapping, disk queues, listen-queue drops, retransmits, CPU throttling, file and thread limits), each with why it matters and where to look next; Right now: the USE grid (utilization, saturation, errors per resource) from 3 s of sampling; History: what sysstat (sar) recorded, day by day, charted and listed, with restarts | Enter goes to the view that narrows it down; `i` why; `r` check again; History: `[` `]` another day, Enter a sample, `e` recording on or off, `n` how often, `d` days kept |
+| @ | Investigate | for the day something looks wrong: what to do in which order; a time line of logins, sudo, accounts, packages, services, jobs, files, kernel events and the panel's own changes, with what deserves a look and why (ATT&CK technique); the commands in the shell histories that intruders type; files that deserve a look, and one file in depth (content, checksums, all four times, package, who uses it, what starts it, telling text inside); a search for the indicators of a report; the evidence archives | go to each step; the ten minutes around an event; examine a file; look for pasted indicators; collect the evidence into one archive with checksums and a log of every step, and check one; export the time line for Timesketch or mactime |
 | (below) | one section per app | installed server software found from what systemd runs (nginx, Apache, sshd, HAProxy, Docker, Postfix, a service you wrote...): units, ports, every configuration file and whether it differs from what the package shipped, the configuration as the program reads it (`nginx -T`, `sshd -T`, `apache2ctl -S`...), its log | edit a file in your editor (checked with the app's own test, reloaded, undone if either fails; sshd changes wait for confirmation), add or remove a file, turn a site or module on or off, check, reload |
 
 ### Screenshots
@@ -450,7 +454,7 @@ and `ctrlpanel startup guests` one under each guest for `guest on`/`guest off`.
 
 ## Keys
 
-Everywhere: `1` to `9`, `0`, `-`, `=`, `+` jump to sections (or click them), `Tab` cycles. The
+Everywhere: `1` to `9`, `0`, `-`, `=`, `+`, `*`, `!`, `@`, `,` jump to sections (or click them), `Tab` cycles. The
 sidebar is a tree: the current section lists its sub-sections under it (click one, or `v` steps).
 A sub-section can have its own under it (Security › Controls › auditd, fail2ban, AIDE).
 The keyboard starts in the sidebar, where `↑`/`↓` walk the tree: from a section `↓` goes to its
@@ -1337,6 +1341,26 @@ and 12. saDD and saYYYYMMDD files are both read (sysstat switches to the longer 
 and compressed days are decompressed into a private temporary directory. Memory in use comes from
 what is available (kbavail): sysstat 12 left the cache out of kbmemused, so %memused alone reads
 differently across versions.
+
+## Investigating an incident
+
+The Investigate section (`@`) and `ctrlpanel investigate` are for the day something looks wrong. They read;
+the only thing they write is the evidence archive. Nothing is sent anywhere.
+
+| Page | Command | What it answers |
+|---|---|---|
+| Start here | | what to do, in the order that loses the least: collect, look, then act |
+| Timeline | `investigate timeline [FROM [TO]]` | what happened when: wtmp, btmp and wtmpdb, the journal and the logs, sudo and su, accounts, dpkg, rpm and pacman, services, cron jobs, coredumps, files created or changed where it matters (statx's birth time included), running programs, the panel's own changes; `t` shows the ten minutes around an event. `csv` has the columns [Timesketch](https://timesketch.org/guides/user/import-from-json-csv/) reads, `bodyfile` is for mactime |
+| Commands | `investigate commands` | what people typed (bash, zsh, fish, the database consoles), compared with what intruders do; passwords are left out |
+| Files | `investigate files`, `file PATH` | which files deserve a look, and what one is: content by its magic number, MD5, SHA-1 and SHA-256, its four times and whether they were set back, its package and whether it differs, who runs or opens it, what starts it, how an ELF program was built or packed, addresses and commands inside |
+| Indicators | `investigate sweep FILE\|-\|...` | whether this machine has, runs or talks to what a report names; `hxxp://evil[.]example` is understood |
+| Evidence | `investigate collect`, `list`, `verify` | one archive in the order of volatility ([RFC 3227](https://www.rfc-editor.org/rfc/rfc3227)): kernel tables, connections, processes with their programs (also deleted ones), then logs, `/etc`, start-up entries, histories; `case.txt` with who, why, the clock and its error, `collection.log` with every step in UTC, `manifest.sha256`, and what couldn't be read |
+
+Reading leaves access times alone (`O_NOATIME`), links in the machine are listed and not made again in the
+archive, and password hashes, host keys and environments stay out unless `secrets on`. The commands exit 2
+on an alert, so a script can ask twenty machines for the same checksum. What it isn't: a memory image, a
+disk image, or proof that a machine is clean. Whoever is root can lie to every program on it; collect,
+then look at the copy elsewhere.
 
 ## Loader hijacks and kernel modules
 
@@ -2481,7 +2505,8 @@ assets/                the logo: logo.svg (the mark), wordmark.svg (mark and nam
                        pages), logo-64.png to logo-512.png; docs/make_logo.py writes them, and
                        src/logo.rs draws the same mark in the About box with half-block characters,
                        and a three-row version of it (its sliders and knobs) at the header's left
-docs/                  DEPLOY.md (with deployment.svg and its generator), OPTIONS.md, make_logo.py
+docs/                  DEPLOY.md (with deployment.svg and its generator), GUIDE.md (the Help box's text),
+                       OPTIONS.md, UI-STANDARD.md, make_logo.py
 packaging/             install.sh, release.sh, the man page, completions, deb/, rpm/, arch/,
                        ansible/, examples/ (sudoers, auditd, Vector, cloud-init), the SBOM and
                        license scripts, the source tarball script

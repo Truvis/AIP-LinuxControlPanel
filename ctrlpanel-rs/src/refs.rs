@@ -741,7 +741,7 @@ mod tests {
         let mut texts = vec![crate::guide::TEXT.to_string()];
         texts.extend(crate::sys::tuning::KNOBS.iter().map(|k| format!("{} {} {}", k.about, k.values, k.doc)));
         for c in crate::security::catalog::all() {
-            texts.push([c.title, c.why, c.risk, c.refs.other].join("\n"));
+            texts.push([c.title, c.why, c.risk, c.refs.other, crate::security::learn::more(c.id)].join("\n"));
         }
         for t in texts {
             for l in t.lines() {

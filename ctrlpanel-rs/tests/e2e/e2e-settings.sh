@@ -169,5 +169,5 @@ if command -v journalctl >/dev/null; then
 fi
 etc > /tmp/set.after
 diff /tmp/set.before /tmp/set.after > /tmp/set.out && ok "/etc is as it was" || bad "/etc is as it was"
-echo "$pass ok, $fail failed"
+echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
