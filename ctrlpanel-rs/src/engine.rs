@@ -712,6 +712,18 @@ fn process_start(pid: u64) -> Option<u64> {
     crate::sys::proc::stat(pid).map(|s| s.6)
 }
 
+/// The lock of the change in progress. It is let go of explicitly: a command that another thread starts
+/// has a copy of the descriptor until it runs its own program, and closing this one alone would leave
+/// the lock with that copy for as long.
+struct Held(fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: flock on a descriptor we own.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 /// Applies, records and rolls back plans against a [`Root`].
 pub struct Engine {
     /// The file system the changes go to: `/` normally, a temporary directory in the tests.
@@ -1037,7 +1049,7 @@ impl Engine {
     /// two ctrlpanels (or a panel and a command) don't change the system at the same time. The
     /// kernel releases it when the process ends, however it ends. A file system without locks
     /// doesn't stop the change.
-    fn lock(&self) -> Result<Option<fs::File>, String> {
+    fn lock(&self) -> Result<Option<Held>, String> {
         let _ = fs::create_dir_all(self.state_dir());
         let _ = fs::set_permissions(self.state_dir(), fs::Permissions::from_mode(0o700));
         let path = self.state_dir().join("lock");
@@ -1047,7 +1059,7 @@ impl Engine {
         loop {
             // SAFETY: flock on a descriptor we own.
             if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(Some(f));
+                return Ok(Some(Held(f)));
             }
             match std::io::Error::last_os_error().raw_os_error() {
                 Some(libc::EWOULDBLOCK) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),

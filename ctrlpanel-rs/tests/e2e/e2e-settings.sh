@@ -50,7 +50,7 @@ while read -r name new <&3; do
     if [ "$old" = "$new" ]; then
         # (a number: one more)
         case $new in *[!0-9]*) ;; *) new=$((new + 1)) ;; esac
-        [ "$old" != "$new" ] || new=$(echo "$old" | sed 's/^no$/yes/; t; s/^yes$/no/; t; s/^ignore$/lock/')
+        [ "$old" != "$new" ] || new=$(echo "$old" | sed 's/^no$/yes/; t; s/^yes$/no/; t; s/^ignore$/lock/; t; s/^persistent$/auto/; t; s/^allow-downgrade$/no/; t; s/^opportunistic$/no/; t; s/^none$/external/; t; s/^security$/default/; t; s/^45s$/50s/; t; s/^20min$/25min/')
     fi
     # the ones that can lock somebody out wait for "keep"
     if ! echo keep | "$CP" settings set "$name" "$new" --yes > /tmp/set.out 2>&1; then
@@ -70,7 +70,7 @@ while read -r name new <&3; do
             "$sshd" -T 2>/dev/null | sed 's/without-password/prohibit-password/' | grep -qix "$key $new" || { bad "sshd -T doesn't report $key $new"; continue; } ;;
         apt.*) apt-config dump | grep -q "::$key \"$new\";" || { bad "apt-config doesn't report $key $new"; continue; } ;;
         crypto.*) [ "$(update-crypto-policies --show)" = "$new" ] || { bad "the policy is $(update-crypto-policies --show)"; continue; } ;;
-        system.DefaultTimeoutStopSec) systemctl show -p DefaultTimeoutStopUSec | grep -q '=45s' || { bad "systemd has $(systemctl show -p DefaultTimeoutStopUSec)"; continue; } ;;
+        system.DefaultTimeoutStopSec) systemctl show -p DefaultTimeoutStopUSec | grep -q "=$new" || { bad "systemd has $(systemctl show -p DefaultTimeoutStopUSec)"; continue; } ;;
         system.DefaultTimeoutStartSec) systemctl show -p DefaultTimeoutStartUSec | grep -q '=2min' || { bad "systemd has $(systemctl show -p DefaultTimeoutStartUSec)"; continue; } ;;
         logind.IdleActionSec) sleep 0.3; busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager IdleActionUSec 2>/dev/null | grep -q ' 1200000000$' || { systemctl is-active --quiet systemd-logind && { bad "logind has $(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager IdleActionUSec 2>&1)"; continue; }; } ;;
     esac
