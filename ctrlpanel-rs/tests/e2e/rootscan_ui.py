@@ -86,7 +86,9 @@ try:
     check("S starts the deep scan", wait_for("deep scan running", t=10))
     check("  and it finishes", wait_for("deep scan done", t=600))
     key("c", 1.5)
-    check("  c now lists the deep checks too", "Hidden processes" in text() and "Package verification" in text())
+    hidden = "Hidden processes" in text()
+    key("\x1b[F", 1)  # End: the list can be longer than the box
+    check("  c now lists the deep checks too", hidden and "Package verification" in text())
     key("\x1b", 0.8)
 finally:
     os.remove("/usr/include/certbot.h")

@@ -342,9 +342,9 @@ check("Network > Firewall says ufw is inactive", wait_for("Status: inactive", 10
 key("0", 2)
 find("svc-firewall")
 # The preview names the command, the rule that keeps SSH reachable and the revert timer
-# (systemd-run --on-active=180); y applies it and k keeps it.
+# (systemd-run --on-active=195); y applies it and k keeps it.
 key("f", 2)
-check("f previews enabling ufw, with SSH allowed and the 180 s safety timer", wait_for("ufw --force enable", 8) and "keep SSH reachable" in text() and "--on-active=180" in text())
+check("f previews enabling ufw, with SSH allowed and the 180 s safety timer", wait_for("ufw --force enable", 8) and "keep SSH reachable" in text() and "--on-active=195" in text())
 key("y")
 check("the keep dialog appears", wait_for("roll back now", 15))
 key("k")
@@ -382,7 +382,7 @@ key("\x1b[B", 0.3)  # down: the Addresses field
 key("\x15", 0.3)  # Ctrl-U clears it
 typed("10.10.9.5/24")
 key(ENTER, 1)
-check("Enter previews the stanza change with the keep timer", wait_for("edit /etc/network/interfaces.d/tui0", 8) and "address 10.10.9.5/24" in text() and "--on-active=180" in text())
+check("Enter previews the stanza change with the keep timer", wait_for("edit /etc/network/interfaces.d/tui0", 8) and "address 10.10.9.5/24" in text() and "--on-active=195" in text())
 dump("net-form-preview")
 key("y")
 check("the keep dialog appears", wait_for("roll back now", 20))

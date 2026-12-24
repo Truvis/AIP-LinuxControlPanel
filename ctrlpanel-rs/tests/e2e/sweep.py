@@ -41,7 +41,7 @@ COMMON = ["e2e.sh", "e2e-hooks.sh", "e2e-preload.sh", "e2e-checks.sh", "e2e-pers
           "e2e-report.sh", "e2e-apps.sh", "e2e-manage.sh", "e2e-perfhist.sh", "e2e-autofs.sh",
           "e2e-interrupt.py", "term_gone.py", "e2e-startup.sh", "e2e-sshkeys.sh", "sshkeys_ui.py", "password_ui.py", "settings_ui.py",
           "e2e-backups.sh", "e2e-dryrun.sh", "e2e-flatpak.sh", "e2e-autostart.py", "e2e-netmon-systemd.sh",
-          "e2e-fw.sh", "e2e-fwrules.sh", "e2e-fw-edit.sh", "popup_audit.py",
+          "e2e-keep.sh", "e2e-fw.sh", "e2e-fwrules.sh", "e2e-fw-edit.sh", "popup_audit.py",
           "tab_latency.py", "tab_latency_user.py"]
 EXTRA = {"rpm": ["e2e-rpm.sh", "e2e-rhel-checks.sh", "e2e-apps-rpm.sh"], "arch": ["e2e-arch.sh"],
          "deb": ["upgrades_ui.py"]}

@@ -99,6 +99,8 @@ if [ -d /etc/apt ]; then
         items=$($CP audit --json 2>/dev/null | python3 -c "import json,sys; print(next(c for c in json.load(sys.stdin)['checks'] if c['id']=='upd-repo-keys').get('items'))")
         case "$items" in
         *"ctrlpanel pkg repo refresh kubernetes"*) ok "upd-repo-keys: Kubernetes' expiring key names \`ctrlpanel pkg repo refresh kubernetes\`" ;;
+        # (renewed in December 2026, to 2029)
+        "[]" | None) ok "upd-repo-keys: Kubernetes' key isn't about to expire: nothing to refresh" ;;
         *) bad "upd-repo-keys: no refresh hint for Kubernetes ($items)" ;;
         esac
         "$CP" pkg repo off kubernetes --yes >/dev/null 2>&1

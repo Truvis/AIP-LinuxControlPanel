@@ -1071,6 +1071,15 @@ fn apply(engine: &Engine, plan: &Plan, o: &Opts) -> ExitCode {
                 }
             }
             if let Some(k) = &plan.keep {
+                use sys::keep;
+                if !keep::rearm(&k.unit) {
+                    println!("{}", paint(&format!("the change took longer than its {}s: the safety timer has undone it, rolling back the rest", k.secs), "33"));
+                    keep::wait_out(&k.unit);
+                    if let Err(e) = engine.rollback(&rec.id) {
+                        eprintln!("rollback: {e}");
+                    }
+                    return ExitCode::from(1);
+                }
                 println!("{}", paint(&format!("Open a NEW session and check that you can still connect. Type 'keep' within {}s or the change is rolled back.", k.secs), "33;1"));
                 print!("> ");
                 let _ = io::stdout().flush();
@@ -1082,18 +1091,20 @@ fn apply(engine: &Engine, plan: &Plan, o: &Opts) -> ExitCode {
                     let _ = io::stdin().lock().read_line(&mut s);
                     let _ = tx.send(s);
                 });
-                let kept = rx.recv_timeout(Duration::from_secs(k.secs)).is_ok_and(|s| matches!(s.trim(), "keep" | "k" | "y" | "yes"));
-                // Kept: stop the timer that would undo it, then note the confirmation in the history.
-                if kept {
-                    let r = if k.unit.is_empty() { util::Output::default() } else { util::run(&["systemctl", "stop", &k.unit]) };
-                    println!("{}", if r.ok() { paint("kept; the automatic revert is cancelled", "32") } else { format!("kept, but stopping {} failed: {}", k.unit, r.reason()) });
+                let yes = rx.recv_timeout(Duration::from_secs(k.secs)).is_ok_and(|s| matches!(s.trim(), "keep" | "k" | "y" | "yes"));
+                let cancelled = if yes { keep::cancel(&k.unit) } else { Ok(()) };
+                let late = cancelled == Err(keep::NotKept::Undone);
+                // Kept: the timer that would undo it is stopped; note the confirmation in the history.
+                if yes && !late {
+                    println!("{}", if let Err(keep::NotKept::StillArmed(why)) = cancelled { format!("kept, but stopping {} failed: {why}", k.unit) } else { paint("kept; the automatic revert is cancelled", "32") });
                     if let Err(e) = engine.confirm(&rec.id) {
                         eprintln!("the change stays, but the history doesn't record that it was kept: {e}");
                     }
                 } else {
                     // Not confirmed: roll back now, then stop the timer, which stays armed until the rollback
                     // has run.
-                    println!("{}", paint("not confirmed: rolling back", "33"));
+                    println!("{}", paint(if late { keep::TOO_LATE } else { "not confirmed: rolling back" }, "33"));
+                    keep::wait_out(&k.unit);
                     let r = engine.rollback(&rec.id);
                     if !k.unit.is_empty() {
                         let _ = util::run(&["systemctl", "stop", &k.unit]);

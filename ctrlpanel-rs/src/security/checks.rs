@@ -1047,12 +1047,12 @@ pub(crate) fn ufw_denies(added: &str, port: &str) -> Option<String> {
     }).map(str::to_string)
 }
 
-/// A transient timer that reverts the change by itself after 180 s unless it is stopped.
+/// A transient timer that reverts the change by itself unless it is stopped ([`crate::sys::keep::TIMER_SECS`]).
 fn revert_timer(ctx: &Ctx, unit: &str, cmd: &[&str]) -> Vec<String> {
     let mut v = vec![
         ctx.bin("systemd-run"),
         format!("--unit={unit}"),
-        "--on-active=180".into(),
+        format!("--on-active={}", crate::sys::keep::TIMER_SECS),
         "--timer-property=AccuracySec=1s".into(),
         "--description=ctrlpanel: undo the firewall change unless it is confirmed".into(),
     ];

@@ -576,7 +576,7 @@ pub struct Record {
 
 /// How long after a guarded change starts its confirmation is overdue: the guard's own time,
 /// plus room for a slow apply. By then it was kept, rolled back, or undone by its timer.
-const KEEP_GRACE_SECS: u64 = 60;
+const KEEP_GRACE_SECS: u64 = 75;
 
 /// For `skip_serializing_if`: a finished change's manifest leaves out `pid` and `pid_start`.
 fn is_zero(n: &u64) -> bool {
@@ -1961,10 +1961,10 @@ fn rollback_note(undo: &[Undo], problems: &[String]) -> String {
 /// menu or many profiles on a slow machine can need.
 const AFTER_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Run an `after` command.
+/// Run an `after` command. One that restarts a service meets systemd's start limit as a step does: a
+/// change and its rollback within seconds left sshd stopped.
 fn run_after(argv: &[String]) -> crate::util::Output {
-    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    crate::util::run_timeout(&refs, AFTER_TIMEOUT)
+    run_with_start_limit_retry(argv, AFTER_TIMEOUT)
 }
 
 /// Run a command; when it is a `systemctl start`/`restart`/`enable --now` that systemd refused

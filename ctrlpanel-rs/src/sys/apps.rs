@@ -1295,7 +1295,11 @@ fn guard(app: &App, plan: &mut Plan, path: &str, new: &str, existed: bool) {
     let unit = format!("ctrlpanel-keep-{}-{}", slug(path), crate::util::now_epoch());
     // after the file goes back, reload what runs now; an idle socket-activated sshd reads the
     // restored file on its next connection
-    let reload: Vec<String> = app.units.iter().filter(|u| u.running()).map(|u| format!("systemctl {} {}", if u.apply_verb(true) == "reload" { "reload-or-restart" } else { "restart" }, sq(&u.name))).collect();
+    let reload: Vec<String> = app.units.iter().filter(|u| u.running()).map(|u| {
+        let (verb, name) = (if u.apply_verb(true) == "reload" { "reload-or-restart" } else { "restart" }, sq(&u.name));
+        // (refused after five starts in ten seconds, systemd's limit, until that is reset)
+        format!("{{ systemctl {verb} {name} || {{ systemctl reset-failed {name}; systemctl {verb} {name}; }}; }}")
+    }).collect();
     // undo only while the file still holds exactly this change; hashing stdin keeps the file
     // name out of sha256sum's output, so cut gets the bare hash
     let still = format!("[ \"$(sha256sum < {} | cut -d' ' -f1)\" = {} ]", sq(path), crate::engine::sha256(new.as_bytes()));
@@ -1315,7 +1319,7 @@ fn guard(app: &App, plan: &mut Plan, path: &str, new: &str, existed: bool) {
     for r in reload {
         restore.push_str(&format!(" && {r}"));
     }
-    // A transient timer and service (systemd-run(1)): --on-active=180 fires once, 180 seconds
+    // A transient timer and service (systemd-run(1)): --on-active=N fires once, N seconds
     // from now, and AccuracySec=1s stops systemd from letting it slip by up to a minute, the
     // default (systemd.timer(5)). Transient units live under /run like the copy, so a reboot
     // inside the window keeps the change. Unlike sys::keep, no step stops this timer when the
@@ -1325,7 +1329,7 @@ fn guard(app: &App, plan: &mut Plan, path: &str, new: &str, existed: bool) {
         argv: vec![
             "systemd-run".into(),
             format!("--unit={unit}"),
-            "--on-active=180".into(),
+            format!("--on-active={}", crate::sys::keep::TIMER_SECS),
             "--timer-property=AccuracySec=1s".into(),
             format!("--description=ctrlpanel: undo the change to {path} unless it is kept"),
             "/bin/sh".into(),

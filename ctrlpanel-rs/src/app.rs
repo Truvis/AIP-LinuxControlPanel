@@ -1593,6 +1593,9 @@ impl App {
         let engine = self.sh.engine();
         let title = rec.title.clone();
         thread::spawn(move || {
+            if let Some(u) = &stop_unit {
+                crate::sys::keep::wait_out(u);
+            }
             let r = engine.rollback(&rec.id);
             if let Some(u) = stop_unit.filter(|u| !u.is_empty()) {
                 let _ = run(&["systemctl", "stop", &u]);
@@ -1631,6 +1634,11 @@ impl App {
                     // A guarded change that was really applied goes on to the confirmation countdown;
                     // a dry run or a rollback just reports.
                     if let (Some(k), false) = (keep.clone(), rec.id == "dry-run" || *verb == "Rolling back") {
+                        if !crate::sys::keep::rearm(&k.unit) {
+                            self.start_rollback(rec, Some(k.unit));
+                            self.set_status(format!("the change took longer than its {} s: the safety timer has undone it", k.secs), Level::Warn);
+                            return;
+                        }
                         next = Some(Some(Dialog::Keep { rec, unit: k.unit, deadline: Instant::now() + Duration::from_secs(k.secs) }));
                     } else {
                         let msg = if rec.id == "dry-run" {
@@ -2057,10 +2065,16 @@ impl App {
                 // Keep it: stop the revert timer, then note the confirmation in the history. If the timer
                 // won't stop it could still undo the change, so the person is told how to stop it.
                 KeyCode::Char('k') | KeyCode::Char('y') | KeyCode::Char('K') => {
-                    let o = if unit.is_empty() { crate::util::Output::default() } else { run(&["systemctl", "stop", &unit]) };
+                    use crate::sys::keep;
+                    let cancelled = keep::cancel(&unit);
+                    if cancelled == Err(keep::NotKept::Undone) {
+                        // undone, whatever was pressed: the history says so, and what the timer left goes too
+                        self.start_rollback(rec, Some(unit));
+                        return self.set_status(keep::TOO_LATE, Level::Warn);
+                    }
                     let noted = self.sh.engine().confirm(&rec.id);
-                    if !o.ok() {
-                        self.set_status(format!("kept, but stopping {unit} failed: {} (stop it with systemctl stop {unit})", o.reason()), Level::Warn);
+                    if let Err(keep::NotKept::StillArmed(why)) = cancelled {
+                        self.set_status(format!("kept, but stopping {unit} failed: {why} (stop it with systemctl stop {unit})"), Level::Warn);
                     } else if let Err(e) = noted {
                         self.set_status(format!("kept: {} (the automatic revert is cancelled), but the history doesn't say so: {e}", rec.title), Level::Warn);
                     } else {

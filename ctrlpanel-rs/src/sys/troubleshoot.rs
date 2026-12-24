@@ -643,11 +643,20 @@ pub fn limits(ctx: &Ctx) -> Vec<Finding> {
     v
 }
 
+/// Asks systemd for the failed units.
+const FAILED_UNITS: [&str; 6] = ["systemctl", "list-units", "--failed", "--plain", "--no-legend", "--no-pager"];
+
+/// Why the failed units aren't known, where systemd didn't say: none listed isn't none failed.
+fn failed_unread(ctx: &Ctx) -> Option<String> {
+    let o = ctx.cmd(&FAILED_UNITS);
+    (ctx.have("systemctl") && !o.ok()).then(|| format!("failed units couldn't be read: {}", o.reason()))
+}
+
 /// Services: failed units with why, and cgroup v2 events (OOM kills, TasksMax= hits).
 pub fn services(ctx: &Ctx) -> Vec<Finding> {
     let mut v = Vec::new();
     if ctx.have("systemctl") {
-        let failed: Vec<String> = ctx.cmd(&["systemctl", "list-units", "--failed", "--plain", "--no-legend", "--no-pager"]).out.lines().filter_map(|l| l.split_whitespace().next().map(str::to_string)).collect();
+        let failed: Vec<String> = ctx.cmd(&FAILED_UNITS).out.lines().filter_map(|l| l.split_whitespace().next().map(str::to_string)).collect();
         if !failed.is_empty() {
             let mut argv = vec!["systemctl", "show", "-p", "Id,Result", "--"];
             argv.extend(failed.iter().map(String::as_str));
@@ -826,6 +835,7 @@ pub fn run(ctx: &Ctx, secs: f64) -> Report {
     r.findings.extend(filesystems(ctx, &log));
     r.findings.extend(limits(ctx));
     r.findings.extend(services(ctx));
+    r.skipped.extend(failed_unread(ctx));
     // a container's own jobs too (a system container running restic)
     r.findings.extend(backups(ctx));
     // the sensors read through commands and SMART (ipmitool can take seconds): read during the
@@ -1002,6 +1012,17 @@ mod tests {
         assert!(kinds.iter().any(|w| w.starts_with("1 conntrack table full")));
         assert!(kinds.iter().any(|w| w.starts_with("1 OOM killer run(s)")));
         assert!(kernel_log("all quiet\n").is_empty());
+    }
+
+    /// systemd that doesn't answer (a busy machine, 30 seconds) isn't a system without failed units.
+    #[test]
+    fn unread_failed_units_are_said() {
+        let root = crate::fsys::Root(std::env::temp_dir().join(format!("ctrlpanel-ts-unread-{}", std::process::id())));
+        root.write_atomic("/usr/bin/systemctl", b"", 0o755, None).unwrap();
+        let ask = |code: i32, out: &str| failed_unread(&Ctx::fake(root.clone(), crate::distro::Family::Debian, &[(&FAILED_UNITS.join(" "), code, out)]));
+        assert!(ask(124, "").unwrap().contains("failed units couldn't be read"));
+        assert_eq!((ask(0, ""), ask(0, "a.service loaded failed failed A\n")), (None, None));
+        let _ = std::fs::remove_dir_all(&root.0);
     }
 
     /// A fake tree: a service's cgroup with an OOM kill and a TasksMax hit, PSI over the

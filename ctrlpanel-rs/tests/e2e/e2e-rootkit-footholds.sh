@@ -36,7 +36,7 @@ echo "kernel $(uname -r), $(sed -n 's/^PRETTY_NAME=//p' /etc/os-release)"
 
 section "a clean system"
 scan
-check "the quick scan ran its 26 checks" python3 -c "import json; d=json.load(open('$O/scan.json')); assert len(d['ran']) == 26, [r['check'] for r in d['ran']]"
+check "the quick scan ran its 27 checks" python3 -c "import json; d=json.load(open('$O/scan.json')); assert len(d['ran']) == 27, [r['check'] for r in d['ran']]"
 if [ "$(alerts)" = "" ]; then ok "no alert"; else bad "alerts on a clean system:"; alerts; fi
 for c in "Namespace sockets" "io_uring" "Netfilter hooks" "NSS modules" "polkit" "D-Bus services" "Boot chain" "Unpackaged programs"; do
     echo "        $c: $(summary "$c")"
@@ -147,10 +147,10 @@ check "gone when removed" none unpackaged "/usr/bin/cp"
 
 section "the Security checks"
 $CP audit --json > $O/audit.json 2>/dev/null
-check "the 24 rk-* checks ran, none failing" python3 -c "
+check "the 25 rk-* checks ran, none failing" python3 -c "
 import json
 rk = [r for r in json.load(open('$O/audit.json'))['checks'] if r['id'].startswith('rk-')]
-assert len(rk) == 24, [r['id'] for r in rk]
+assert len(rk) == 25, [r['id'] for r in rk]
 bad = [(r['id'], r.get('detail', '')) for r in rk if r['status'] == 'fail']
 assert not bad, bad"
 
