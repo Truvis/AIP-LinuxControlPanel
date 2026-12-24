@@ -368,7 +368,7 @@ impl View for Tuning {
                     area,
                     &format!("Settings of the system's services: now, the default, what each does (Enter: change · i: details){busy}"),
                     &["GROUP", "SETTING", "NOW", "DEFAULT", "WHAT IT DOES"],
-                    &[Constraint::Length(14), Constraint::Length(31), Constraint::Length(18), Constraint::Length(18), Constraint::Min(24)],
+                    &[Constraint::Length(15), Constraint::Length(30), Constraint::Length(18), Constraint::Length(18), Constraint::Min(24)],
                     true,
                 )
             }
@@ -507,7 +507,15 @@ impl View for Tuning {
         match self.sub {
             SETTINGS => vec![("Enter", "change"), ("i", "details"), ("c", "changed only"), ("b", "TCP buffers for a link")],
             SUGGEST => vec![("Enter", "preview"), ("a", "apply all"), ("i", "why")],
-            SYSTEM => vec![("Enter", "change"), ("i", "details"), ("x", "remove the panel's value"), ("c", "changed only"), ("a", "also what isn't here"), ("r", "read again")],
+            SYSTEM => {
+                let mut v = vec![("Enter", "change"), ("i", "details")];
+                // offered where there is something to take back
+                if self.selected_index().and_then(|i| self.system.get(i)).is_some_and(|r| r.ours) {
+                    v.push(("x", "remove the panel's value"));
+                }
+                v.extend([("c", "changed only"), ("a", "also what isn't here"), ("r", "read again")]);
+                v
+            }
             _ => vec![("Enter", "apply"), ("n", "save current"), ("e", "edit"), ("x", "delete"), ("i", "values")],
         }
     }

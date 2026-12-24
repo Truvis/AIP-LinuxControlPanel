@@ -397,7 +397,9 @@ pub fn message(at: i64, program: &str, msg: &str, from: &str) -> Option<Event> {
             if msg.contains("module verification failed") || msg.contains("loading out-of-tree module") {
                 return s(Level::Review, "a module that isn't the kernel's own was loaded (T1547.006)");
             }
-            if msg.contains("entered promiscuous mode") {
+            // what bridges and containers do all day: their own ends of virtual cables
+            let cable = msg.trim_start_matches("device ").split([' ', ':']).next().is_some_and(|i| ["veth", "tap", "vnet", "cali", "lxc", "cni", "fwpr", "fwln"].iter().any(|p| i.starts_with(p)));
+            if msg.contains("entered promiscuous mode") && !cable {
                 return s(Level::Review, "an interface reads everybody's traffic: a capture, a bridge or a container (T1040)");
             }
             if msg.contains(" segfault at ") || msg.contains("general protection fault") {
@@ -649,6 +651,10 @@ pub fn file_events(files: &[Stat], from: i64, to: i64) -> Vec<Event> {
     // (minute, directory, what) -> the files
     let mut by: BTreeMap<(i64, String, &'static str), Vec<(&Stat, i64)>> = BTreeMap::new();
     for f in files {
+        // the private directories systemd makes for a service (PrivateTmp=), not what is in them
+        if f.mode & libc::S_IFMT == libc::S_IFDIR && (f.path.starts_with("/tmp/systemd-private-") || f.path.starts_with("/var/tmp/systemd-private-")) && f.path.trim_start_matches("/var").split('/').count() <= 4 {
+            continue;
+        }
         let dir = f.path.rsplit_once('/').map_or("/", |(d, _)| if d.is_empty() { "/" } else { d }).to_string();
         let mut add = |t: i64, what| by.entry((t - t.rem_euclid(60), dir.clone(), what)).or_default().push((f, t));
         if in_window(f.btime) {
@@ -965,6 +971,7 @@ mod tests {
         assert!(m("usermod", "add 'bob' to group 'sudo'").unwrap().why.contains("T1098.007"));
         assert_eq!(m("CRON", "(root) CMD (/usr/local/bin/backup)").unwrap().what, "ran: /usr/local/bin/backup");
         assert_eq!(m("kernel", "device eth0 entered promiscuous mode").unwrap().source, Source::Kernel);
+        assert!(m("kernel", "veth1624436: entered promiscuous mode").is_none_or(|e| e.level == Level::Info));
         assert!(m("kernel", "usb 1-1: SerialNumber: 1").is_none() && m("nginx", "x").is_none() && m("sshd", "Connection closed").is_none());
         // text a stranger chose: control characters never reach the screen
         assert!(!m("sshd", "Failed password for invalid user a\u{1b}[31m from x port 1").unwrap().who.contains('\u{1b}'));

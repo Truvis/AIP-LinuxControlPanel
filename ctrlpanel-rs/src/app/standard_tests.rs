@@ -81,3 +81,26 @@ fn values_stand_in_one_column() {
     }
     assert_eq!(button_text("e", "edit its file"), "e  Edit its file");
 }
+
+/// A page's name fits the sidebar of a wide screen: cut names look alike and can't be searched for.
+#[test]
+fn page_names_fit_the_sidebar() {
+    let sh = Shared { distro: crate::distro::detect(), is_root: false, dry_run: true, summary: Default::default(), notice: None };
+    let room = usize::from(super::side_width(120)) - 2;
+    for v in crate::views::all(&sh) {
+        for (t, name) in v.tabs().iter().enumerate() {
+            let used = super::tree_branch(v.as_ref(), t).chars().count() + 2 + name.chars().count();
+            assert!(used <= room, "{} › {name}: {used} columns, and there are {room}", v.name());
+        }
+    }
+}
+
+/// The values a form lists stand in columns, and what each means is continued under itself.
+#[test]
+fn a_form_s_values_keep_their_columns() {
+    let t = "Whether root may log in.\n   no                 never: log in as yourself, then sudo\n ▸ prohibit-password  only with a key";
+    assert_eq!(super::wrap_hint(t, 48), ["Whether root may log in.", "   no                 never: log in as yourself,", "                      then sudo", " ▸ prohibit-password  only with a key"]);
+    // no columns, or a first column too wide for the box: words, as before
+    assert_eq!(super::wrap_hint("  a b c", 10), ["  a b c"]);
+    assert_eq!(super::wrap_hint("   a-very-long-value  its meaning", 24), ["   a-very-long-value its", "     meaning"]);
+}

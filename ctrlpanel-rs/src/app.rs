@@ -235,18 +235,25 @@ fn header_facts() -> (String, String, u64) {
 }
 
 /// A form hint as lines of at most `w` columns: its own line breaks kept, words wrapped, a
-/// line that starts with spaces continued under its text.
+/// line that starts with spaces continued under its text. Such a line can have columns (a value, two
+/// spaces or more, what it means): the first keeps its place, and the last is continued under itself.
 fn wrap_hint(hint: &str, w: usize) -> Vec<String> {
     let w = w.max(10);
     let mut out = Vec::new();
     for para in hint.split('\n') {
         let indent = para.chars().take_while(|c| *c == ' ').count().min(w / 2);
-        let mut cur = " ".repeat(indent);
+        let (head, text) = match para.trim_end().rfind("  ") {
+            Some(i) if indent > 0 && i >= indent && para[..i + 2].chars().count() <= w / 2 => para.split_at(i + 2),
+            _ => ("", para),
+        };
+        let columns = !head.is_empty();
+        let indent = if columns { head.chars().count() } else { indent };
+        let mut cur = if columns { head.to_string() } else { " ".repeat(indent) };
         let mut empty = true;
-        for word in para.split_whitespace() {
+        for word in text.split_whitespace() {
             let n = word.chars().count();
             if !empty && cur.chars().count() + 1 + n > w {
-                out.push(std::mem::replace(&mut cur, " ".repeat(indent + 2)));
+                out.push(std::mem::replace(&mut cur, " ".repeat(if columns { indent } else { indent + 2 })));
                 empty = true;
             }
             if !empty {
@@ -3198,7 +3205,7 @@ impl App {
             body = top;
             self.draw_terminal(f, panel);
         }
-        let [side, _, mut main] = Layout::horizontal([Constraint::Length(22), Constraint::Length(1), Constraint::Min(30)]).areas(body);
+        let [side, _, mut main] = Layout::horizontal([Constraint::Length(side_width(area.width)), Constraint::Length(1), Constraint::Min(30)]).areas(body);
         f.render_widget(Block::new().style(Style::new().bg(PANEL)), header);
         // the mark at the top left, the header's full height; a click on it opens About
         let mark = Rect { x: header.x + 2, y: header.y, width: (crate::logo::MINI_W as u16).min(header.width.saturating_sub(2)), height: header.height.min(3) };
@@ -3673,7 +3680,7 @@ impl App {
                     let on = t == cur_tab;
                     let sc = section_color(i);
                     let branch = tree_branch(self.views[i].as_ref(), t);
-                    let label: String = name.chars().take(w.saturating_sub(branch.chars().count() + 2)).collect();
+                    let label = crate::util::ellipsize(name, w.saturating_sub(branch.chars().count() + 2));
                     let text = format!("{}{label}", if on { "▸ " } else { "" });
                     let pad = w.saturating_sub(branch.chars().count() + text.chars().count());
                     // the sidebar's cursor on it: filled, as a selected section is
@@ -5078,6 +5085,11 @@ fn chip_span(c: &Chip) -> (Span<'static>, Option<Hit>) {
 thread_local! {
     /// The box being drawn is on top of others: its frame offers Back and Close all.
     static STACKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How wide the sidebar is: on a wide screen, room for the longest page name.
+fn side_width(screen: u16) -> u16 {
+    if screen >= 120 { 25 } else { 22 }
 }
 
 /// The tree branch drawn before a section's tab `t` in the sidebar: "  ├ " or "  └ " (the last

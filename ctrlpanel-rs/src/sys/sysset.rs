@@ -172,7 +172,7 @@ pub const ITEMS: &[Item] = &[
         ("volatile", "in memory: gone after a restart; spares an SD card"),
         ("none", "nowhere; it is only passed on"),
     ]), "auto", "whether the log of the last start is still there after this one", JOURNALD),
-    item!("Journal", "Most disk space for it", JOURNAL, "SystemMaxUse", Takes::Size, "10% of the disk, at most 4G", "the oldest entries go when it is reached: more space is a longer memory", JOURNALD),
+    item!("Journal", "Most disk space for it", JOURNAL, "SystemMaxUse", Takes::Size, "10%, at most 4G", "the oldest entries go when it is reached: more space is a longer memory", JOURNALD),
     item!("Journal", "Delete entries older than", JOURNAL, "MaxRetentionSec", Takes::Time, "0", "for a rule that limits how long logs are kept; 0 leaves it to the space", JOURNALD),
     item!("Journal", "Pass entries to syslog", JOURNAL, "ForwardToSyslog", YES_NO, "no", "hand every entry to a syslog daemon through its socket. rsyslog usually reads the journal by itself and doesn't need it", JOURNALD),
 
@@ -205,14 +205,14 @@ pub const ITEMS: &[Item] = &[
         ("journal", "in the journal"),
         ("none", "only the note that it crashed: a dump holds the program's memory, with its passwords"),
     ]), "external", "what is kept of a program that crashed (Logs › Crashes shows them)", COREDUMP),
-    item!("Crash dumps", "Most disk space for them", Place::Systemd("coredump", "Coredump"), "MaxUse", Takes::Size, "10% of the disk, at most 4G", "older ones go when it is reached", COREDUMP),
+    item!("Crash dumps", "Most disk space for them", Place::Systemd("coredump", "Coredump"), "MaxUse", Takes::Size, "10%, at most 4G", "older ones go when it is reached", COREDUMP),
 
     item!("Services", "Time a service gets to stop", MANAGER, "DefaultTimeoutStopSec", Takes::Time, "90s", "before it is killed, for services that don't say: it is what a slow shutdown waits for. Too short, and a database loses its last writes", SYSTEM),
     item!("Services", "Time a service gets to start", MANAGER, "DefaultTimeoutStartSec", Takes::Time, "90s", "before the start counts as failed, for services that don't say", SYSTEM),
     item!("Services", "Hardware watchdog", MANAGER, "RuntimeWatchdogSec", Takes::Time, "off", "restarts the machine by itself when the system hangs for so long; needs a watchdog device (/dev/watchdog0). off or 0: not used", SYSTEM),
 
-    item!("Updates", "Refresh the package lists every", Place::Apt("APT::Periodic::"), "Update-Package-Lists", Takes::Number(0, 365), "0", "days; 0 never. Without it nothing here knows about new updates", APT),
-    item!("Updates", "Install security updates every", Place::Apt("APT::Periodic::"), "Unattended-Upgrade", Takes::Number(0, 365), "0", "days; 0 never. What is installed is set in 50unattended-upgrades: by default only security updates", APT),
+    item!("Updates", "Refresh package lists (days)", Place::Apt("APT::Periodic::"), "Update-Package-Lists", Takes::Number(0, 365), "0", "every so many days; 0 never. Without it nothing here knows about new updates", APT),
+    item!("Updates", "Install security fixes (days)", Place::Apt("APT::Periodic::"), "Unattended-Upgrade", Takes::Number(0, 365), "0", "every so many days; 0 never. What is installed is set in 50unattended-upgrades: by default only security updates", APT),
     item!("Updates", "Restart when one needs it", Place::Apt("Unattended-Upgrade::"), "Automatic-Reboot", Takes::One(&[
         ("false", "no: a new kernel waits for somebody to restart the machine"),
         ("true", "yes, without asking, at the time below"),
@@ -765,7 +765,7 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), n, "a name twice");
         for i in ITEMS {
-            assert!(i.about.len() > 25 && i.name.chars().count() <= 31 && !i.about.ends_with('.'), "{}: {}", i.key, i.name);
+            assert!(i.about.len() > 25 && i.name.chars().count() <= 30 && !i.about.ends_with('.'), "{}: {}", i.key, i.name);
             assert!(crate::refs::trusted(i.doc), "{}", i.doc);
             if let Takes::One(l) = i.takes {
                 assert!(l.len() > 1 && (l.iter().any(|(v, _)| *v == i.default) || i.default.contains(' ')), "{}: the default {} isn't among its values", i.key, i.default);

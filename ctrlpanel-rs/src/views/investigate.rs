@@ -554,7 +554,7 @@ impl View for Investigate {
                     tag: "collect",
                     fields: vec![
                         Field::new("Case", "", "the number of the case or ticket; it goes into the archive"),
-                        Field::new("Collected by", crate::util::actor(), "who answers for this copy (the chain of custody starts here)"),
+                        Field::new("Collected by", if crate::util::actor() == "uid 0" { "root".into() } else { crate::util::actor() }, "who answers for this copy (the chain of custody starts here)"),
                         Field::new("Why", "", "in a line: what was noticed, and when"),
                         Field::new("Directory", evidence::DIR, "where the archive goes. Better on another disk or a share than on the machine itself: writing here can overwrite deleted files, and an intruder can read it"),
                         Field::check("Logs and files", true, "also logs, /etc, start-up entries, temporary files and shell histories. Without them only what a restart would erase: processes, connections, the kernel's state"),

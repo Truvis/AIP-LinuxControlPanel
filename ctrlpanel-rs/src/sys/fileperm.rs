@@ -83,9 +83,22 @@ impl Privileges {
         const F_SETSIG: libc::c_int = 10;
         const OFF: &str = "its setuid and setgid bits and capabilities stay off";
         let fd = f.as_raw_fd();
-        // SAFETY: an open file and integers.
-        if unsafe { libc::fcntl(fd, F_SETSIG, libc::SIGURG) < 0 || libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) < 0 } {
+        // A command that another thread of the panel starts has a copy of every open file between its fork
+        // and its exec, this one's writer included: such a refusal is gone in a moment, a real one isn't.
+        let mut tries = 0;
+        let refused = loop {
+            // SAFETY: an open file and integers.
+            if unsafe { libc::fcntl(fd, F_SETSIG, libc::SIGURG) >= 0 && libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) >= 0 } {
+                break None;
+            }
             let e = std::io::Error::last_os_error();
+            tries += 1;
+            if e.raw_os_error() != Some(libc::EAGAIN) || tries > 10 {
+                break Some(e);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        if let Some(e) = refused {
             return Err(if e.raw_os_error() == Some(libc::EAGAIN) { format!("somebody has it open for writing: {OFF}") } else { format!("whether somebody has it open for writing can't be told ({e}): {OFF}") });
         }
         if content(&f).ok().as_ref() != Some(&self.sha256) {
