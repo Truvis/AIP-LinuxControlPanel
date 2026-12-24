@@ -141,7 +141,8 @@ PROXY=http://10.0.2.2:PORT EXTRA_CA=/path/to/proxy-ca.crt CTRLPANEL_VM_SEED=seed
   finished distributions, `SUITES="a b"` only those).
 - `sweep_vm.py` runs the suites that need a kernel of their own (disks and LVM, RAID, btrfs,
   AppArmor or SELinux, kernel modules, troubleshooting, the rootkit scan and its views and
-  footholds, temperatures, SMART, NBD and iSCSI, shares, the controls and auditd's rule sets) in a
+  footholds, temperatures, SMART, NBD and iSCSI, shares, network interfaces, the console keyboard and
+  packages from a mirror, the controls and auditd's rule sets) in a
   QEMU guest through `qemu_vm.py`: it prepares a guest from a cloud image once (the packages,
   through the proxy, with apt pointed at https), then boots a fresh overlay per group with the
   blank disks or ACPI tables the group needs. A guest whose kernel has no 9p (the RHEL family)
@@ -152,9 +153,69 @@ PROXY=http://10.0.2.2:PORT EXTRA_CA=/path/to/proxy-ca.crt CTRLPANEL_VM_SEED=seed
 
 Not in the sweep, by design: the suites that test a tool rather than a distribution, which ran
 on each tool's own systems when written (the five network tools' `e2e-net.sh`, `e2e-net6.sh`,
-`e2e-routes.sh`, `e2e-bridges.sh`, `e2e-nat.sh`), and those that need a second machine or real
-servers (`e2e-logfwd.sh` and its collector, `e2e-ldap.sh` and its directory, the apps labs,
-`e2e-repos.sh`'s third-party mirrors).
+`e2e-routes.sh`, `e2e-bridges.sh`, `e2e-nat.sh`; `sweep_vm.py` has them in its group `net`), and those
+that need a second machine or real servers (`e2e-logfwd.sh` and its collector, `e2e-ldap.sh` and its
+directory, the apps labs, `e2e-repos.sh`'s third-party mirrors).
+
+### Results (2026-12-24, third review)
+
+`sweep.py`'s suites on nine distributions, for the first time in containers that reach the package mirrors:
+what failed in every run before (installing, removing, upgrading, holding a package) passes.
+
+| Distribution | systemd | Suites | Checks passed | Failed |
+|---|---|---|---|---|
+| Debian 12 | 252 | 27 | 969 | 0 |
+| Debian 13 | 257 | 27 | 970 | 0 |
+| Ubuntu 24.04 | 255 | 28 | 979 | 0 |
+| Ubuntu 26.04 | 259 | 28 | 980 | 0 |
+| AlmaLinux 8 | 239 | 29 | 914 | 0 |
+| AlmaLinux 9 | 252 | 29 | 913 | 0 |
+| AlmaLinux 10 | 257 | 29 | 914 | 0 |
+| Fedora 44 | 259 | 30 | 959 | 0 |
+| Arch | 262 | 27 | 931 | 0 |
+
+The command-line matrix passed on all nine, 378 cases as root and 377 as an ordinary user, with names that
+aren't there on every command that takes one. Suites that failed because the test itself was behind (a wait
+of 185 s for a timer that now takes 195, a package database's cache file, too short a wait in an emulated
+guest) were corrected and run again.
+
+`sweep_vm.py`, in QEMU guests with kernels of their own (checks passed; none failed):
+
+| Group | Debian 12 (6.1, AppArmor) | Ubuntu 24.04 (6.8, AppArmor) | Fedora 44 (6.19, SELinux enforcing) |
+|---|---|---|---|
+| Disks, LVM (`disks`) | 157 |  | 157 |
+| RAID (`raid`) | 61 |  | 58 |
+| btrfs (`btrfs`) | 55 |  | 61 |
+| SMART (`smart`) | 68 |  | 68 |
+| Temperatures (`temps`) | 36 |  | 36 |
+| iSCSI, NBD (`netdisk`) | 69 |  | 69 |
+| NFS, Samba (`shares`) | 98 |  | 98 |
+| AppArmor or SELinux (`mac`) | 70 | 84 | 87 |
+| Network (`net`) |  | 186 | 91 |
+| Keyboard, packages (`system`) | 56 | 55 | 54 |
+| Kernel, rootkit scan, checks (`kernel`) | 203 |  | 197 |
+
+New there: network interfaces with IPv6, bonds and bridges (`net`), the console keyboard and accounts
+with a real package mirror (`system`), and AppArmor modes rolled back after a rule was learned, with
+Ubuntu 24.04's unconfined profiles. What only the guests found: IPv6 switched back on never came up on
+Ubuntu 24.04 with netplan beside NetworkManager; the safety timer undid a slow change under an open
+question, and "keep" then said kept; dnf's first query of the day was stopped after 30 seconds and the
+search said nothing was found; marked kernel modules couldn't be acted on while the scan still ran.
+
+`e2e-repos.sh` against the vendors' own servers, on all nine: every key and repository the catalog offers,
+but for two. Redis had replaced its key eight days before (both new ones are pinned now), and Plex's can't be
+imported by the rpm of the RHEL 8 releases (no longer offered there).
+
+The disk suite has two new cases: a file system, swap or LVM straight on a disk gets no new table, and what is
+unmounted comes back with its options and its btrfs subvolume.
+
+Screens: `popup_audit.py` on Ubuntu 24.04 (every section) and AlmaLinux 9 (four), `popup_audit_user.py`
+on Debian 12: 2,312 checks. `ui_click_test.py`: 1,271 actions, each with a reaction, the focus now moved into
+the section first (it had taken that move for one). The PAM walk agrees with the machine's own libpam on
+200,000 random stacks, and the script reader took 180,000 random scripts.
+
+Not run: `e2e-controls.sh` (AIDE builds and checks its database, well over an hour under emulation), and a
+real EFI partition.
 
 ### Results (2026-12-24, second review)
 

@@ -21,7 +21,7 @@ ok() { pass=$((pass + 1)); echo "  ok    $1"; }
 bad() { fail=$((fail + 1)); echo "  FAIL  $1"; }
 # check DESCRIPTION COMMAND...: the command decides. keep and nokeep answer the timer prompt;
 # owner asks ctrlpanel which tool configures an interface; timers counts pending keep timers;
-# wait_addr waits up to 30 s for an address (an emulated guest takes 20 for netplan apply), wait_same
+# wait_addr waits up to 2 minutes for an address (an emulated guest takes 40 s for netplan apply), wait_same
 # up to 10 s for two files to match.
 check() { d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
 section() { echo; echo "== $1"; }
@@ -32,7 +32,7 @@ owner() { "$CP" net show "$1" --json | python3 -c 'import json,sys; print(json.l
 timers() { systemctl list-timers --all --no-legend 'ctrlpanel-keep-*' 2>/dev/null | grep -c ctrlpanel-keep; }
 # the peer of tnp0 is xnp0: no interface name is part of another, so filters find just one
 link() { ip link show "$1" >/dev/null 2>&1 || { ip link add "$1" type veth peer name "x${1#t}"; ip link set "x${1#t}" up; }; }
-wait_addr() { i=0; while ! has_addr "$1" "$2" && [ $i -lt 120 ]; do sleep 0.25; i=$((i + 1)); done; has_addr "$1" "$2"; }
+wait_addr() { i=0; while ! has_addr "$1" "$2" && [ $i -lt 480 ]; do sleep 0.25; i=$((i + 1)); done; has_addr "$1" "$2"; }
 wait_same() { i=0; while ! cmp -s "$1" "$2" && [ $i -lt 40 ]; do sleep 0.25; i=$((i + 1)); done; cmp -s "$1" "$2"; }
 
 if command -v netplan >/dev/null; then

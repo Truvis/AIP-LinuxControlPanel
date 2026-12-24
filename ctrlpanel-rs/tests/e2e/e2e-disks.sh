@@ -108,6 +108,15 @@ chk "a wrong name typed cancels, nothing changed" 'grep -q "cancelled" $O/out.tx
 echo $D1 | "$CP" disk table /dev/$D1 gpt > $O/out.txt 2>&1; settle
 chk "the disk's name typed goes ahead" '[ "$(label $D1)" = gpt ]'
 refused "an unknown table kind" "a gpt or dos" disk table /dev/$D2 mbr
+# a file system, swap or LVM straight on the disk has no table: it isn't blank, and stays as it is
+for on in ext4 swap LVM2_member; do
+    case $on in ext4) mkfs.ext4 -q -F /dev/$D3 ;; swap) mkswap /dev/$D3 >/dev/null ;; *) pvcreate -q -y /dev/$D3 >/dev/null 2>&1 ;; esac
+    settle; dd if=/dev/$D3 bs=1M count=2 2>/dev/null | sha256sum > $O/head
+    refused "$on straight on the disk: no new table" "holds $on" disk table /dev/$D3 gpt
+    chk "  $on is untouched" 'dd if=/dev/$D3 bs=1M count=2 2>/dev/null | sha256sum | cmp -s - $O/head'
+    [ $on = LVM2_member ] && pvremove -q -y /dev/$D3 >/dev/null 2>&1
+    wipefs -q -a /dev/$D3; settle
+done
 refused "the system's disk: no new table" "in use" disk table /dev/$ROOT gpt
 refused "the system's disk: no new partition" "the system runs from this disk" disk part /dev/$ROOT 10M
 refused "a partition on a disk with no table" "has no partition table" disk part /dev/$D2 10M
@@ -175,6 +184,21 @@ for fs in ext4 xfs $BT vfat; do
     rb
     rb
     chk "$fs: both rolled back: the line gone, not mounted" '! grep -q " $M " /etc/fstab && ! findmnt $M >/dev/null'
+done
+# mounted by hand with options of its own: a rollback mounts it with them (mount DEVICE DIR alone
+# doesn't read fstab either)
+for fs in ext4 xfs $BT; do
+    do_ "$fs for its options" disk format /dev/$P $fs
+    M=/mnt/cp-opt; mkdir -p $M; sub=
+    if [ "$fs" = btrfs ]; then
+        mount /dev/$P $M && btrfs -q subvolume create $M/@up >/dev/null 2>&1 || btrfs subvolume create $M/@up >/dev/null; umount $M; sub=,subvol=@up
+    fi
+    mount -o nosuid,nodev,noexec$sub /dev/$P $M; was=$(findmnt -no OPTIONS,FSROOT $M)
+    do_ "$fs: unmount one with options" disk umount $M
+    rb
+    now=$(findmnt -no OPTIONS,FSROOT $M)
+    chk "$fs: rolled back with its options: $now" '[ -n "$now" ] && [ "$now" = "$was" ] && case $now in *noexec*) true ;; *) false ;; esac'
+    umount $M; rmdir $M
 done
 refused "unmounting / is refused" "part of the running system" disk umount /
 refused "a partition with no file system can't be mounted" "holds no file system" disk mount /dev/$(pn $D1 2) /mnt/cpx
