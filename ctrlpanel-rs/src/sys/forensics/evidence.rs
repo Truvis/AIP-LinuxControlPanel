@@ -661,10 +661,13 @@ pub fn verify(path: &str) -> Result<Checked, String> {
     }
     let mut seen = std::collections::BTreeSet::new();
     for (n, h) in &found {
+        if !seen.insert(n.as_str()) {
+            c.bad.push((n.clone(), "it is in the archive twice: unpacking keeps the last one".into()));
+            continue;
+        }
         if n == "manifest.sha256" {
             continue;
         }
-        seen.insert(n.as_str());
         match want.get(n.as_str()) {
             Some(w) if w == h => c.good += 1,
             Some(_) => c.bad.push((n.clone(), "its content isn't what was collected".into())),
@@ -711,8 +714,15 @@ fn members(r: &mut dyn Read) -> io::Result<(Vec<(String, String)>, String, Strin
                 }
                 at += n;
             }
+        } else if kind == b'L' {
+            // GNU tar's own way to write a long name: an archive that was unpacked and packed again
+            let mut b = Vec::new();
+            body.by_ref().take(1 << 16).read_to_end(&mut b)?;
+            io::copy(&mut body, &mut io::sink())?;
+            long = Some(String::from_utf8_lossy(&b).trim_end_matches('\0').to_string());
         } else {
-            let full = long.take().unwrap_or_else(|| text(0, 100));
+            let full = long.take().unwrap_or_else(|| if &h[257..263] == b"ustar\0" && h[345] != 0 { format!("{}/{}", text(345, 155), text(0, 100)) } else { text(0, 100) });
+            let full = full.trim_start_matches("./").to_string();
             let name = full.split_once('/').map_or(full.clone(), |(_, n)| n.to_string());
             let mut kept = Vec::new();
             let want = matches!(name.as_str(), "manifest.sha256" | "case.txt");
@@ -725,8 +735,12 @@ fn members(r: &mut dyn Read) -> io::Result<(Vec<(String, String)>, String, Strin
             } else if name == "case.txt" {
                 case = String::from_utf8_lossy(&kept).into_owned();
             }
-            if kind == b'0' {
-                out.push((name, s.sha256));
+            match kind {
+                b'0' | 0 | b'7' => out.push((name, s.sha256)),
+                // a directory, or a header for all that follows
+                b'5' | b'g' => {}
+                // a link or a device: a collection holds none (an empty checksum fits no manifest)
+                _ => out.push((name, String::new())),
             }
         }
         let mut pad = vec![0u8; ((512 - size % 512) % 512) as usize];
@@ -802,6 +816,14 @@ mod tests {
         assert!(Command::new("tar").args(["--format=pax", "-czf"]).arg(&forged).arg("-C").arg(&x).arg(top.file_name().unwrap()).status().unwrap().success());
         let c = verify(&forged.to_string_lossy()).unwrap();
         assert!(!c.whole() && c.bad.len() == 2 && c.missing == ["files/etc/passwd"], "{c:?}");
+        // packed by another tar, which writes the names its own way; with a link, and a file twice
+        std::os::unix::fs::symlink("/etc/shadow", top.join("files/link")).unwrap();
+        assert!(Command::new("tar").args(["--format=gnu", "-cf"]).arg(root.p("/gnu.tar")).arg("-C").arg(&x).arg(".").status().unwrap().success());
+        assert!(Command::new("tar").args(["--format=gnu", "-rf"]).arg(root.p("/gnu.tar")).arg("-C").arg(&x).arg(format!("./{}/case.txt", top.file_name().unwrap().to_string_lossy())).status().unwrap().success());
+        let c = verify(&root.p("/gnu.tar").to_string_lossy()).unwrap();
+        let mut names: Vec<&str> = c.bad.iter().map(|b| b.0.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!((names, c.missing.len()), (vec!["case.txt", "files/link", "files/new", "files/var/log/auth.log"], 1), "{c:?}");
         // cut off, or something else
         let b = std::fs::read(&real).unwrap();
         std::fs::write(&forged, &b[..b.len() / 2]).unwrap();

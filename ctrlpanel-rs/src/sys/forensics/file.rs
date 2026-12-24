@@ -316,17 +316,41 @@ pub fn examine(ctx: &Ctx, path: &str) -> Result<Facts, String> {
     if !path.starts_with('/') {
         return Err("a whole path, please: it starts with /".into());
     }
-    let m = std::fs::symlink_metadata(&real).map_err(|e| crate::util::unreadable(path, &e))?;
+    // a running program is examined as the kernel has it, whatever became of its file
+    let runs = hash::running(&real);
+    let m = if runs.is_some() { std::fs::metadata(&real) } else { std::fs::symlink_metadata(&real) }.map_err(|e| crate::util::unreadable(path, &e))?;
     let now = crate::util::now_epoch() as i64;
     let st = stat_of(path.to_string(), &m);
     let mut f = Facts { path: sanitize(path), size: m.len(), ..Default::default() };
-    let i = crate::sys::fileperm::info(&real.to_string_lossy())?;
-    f.kind = i.kind.clone();
-    let (pkg, packaged, differs) = package(ctx, path);
-    f.package = pkg;
-    f.notes.extend(differs);
-    f.rights = crate::sys::fileperm::describe(&i);
-    f.notes.extend(crate::sys::fileperm::mode_notes(&i, i.mode).into_iter().map(|what| Note { level: if packaged { Level::Info } else { Level::Review }, what, why: String::new() }));
+    let packaged = if let Some(pid) = runs {
+        let was = std::fs::read_link(&real).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let gone = was.ends_with(" (deleted)");
+        let was = was.trim_end_matches(" (deleted)").to_string();
+        let owner = ctx.owner(&was);
+        f.package = match &owner {
+            Some(Some(p)) => format!("{p} installed {}", sanitize(&was)),
+            Some(None) => format!("none: no package installed {}", sanitize(&was)),
+            None => "there is no package database to ask".into(),
+        };
+        f.rights = vec![
+            ("Runs as".into(), format!("process {pid} ({})", sanitize(&crate::util::read_trim(&format!("/proc/{pid}/comm"))))),
+            ("Was at".into(), sanitize(&was)),
+            ("Mode".into(), format!("{:04o}, owner {}", m.mode() & 0o7777, m.uid())),
+        ];
+        if gone {
+            f.notes.push(Note { level: Level::Review, what: "it still runs, but its file was deleted".into(), why: "ordinary after an update of its package; otherwise somebody wanted it gone (T1070.004). Copy it from here before the process ends".into() });
+        }
+        matches!(owner, Some(Some(_)))
+    } else {
+        let i = crate::sys::fileperm::info(&real.to_string_lossy())?;
+        f.kind = i.kind.clone();
+        let (pkg, packaged, differs) = package(ctx, path);
+        f.package = pkg;
+        f.notes.extend(differs);
+        f.rights = crate::sys::fileperm::describe(&i);
+        f.notes.extend(crate::sys::fileperm::mode_notes(&i, i.mode).into_iter().map(|what| Note { level: if packaged { Level::Info } else { Level::Review }, what, why: String::new() }));
+        packaged
+    };
     for (n, t, what) in [("Created", st.btime, "born on this file system"), ("Content", st.mtime, "last written; can be set by hand"), ("Metadata", st.ctime, "mode, owner, name or times changed; can't be set by hand"), ("Read", st.atime, "last read, as far as the mount options let it be noted")] {
         f.times.push((format!("{n}: {what}"), if t > 0 { stamp(t) } else { "not kept here".into() }, t));
     }

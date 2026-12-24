@@ -30,7 +30,7 @@ NROWS = int(ARGS[1]) if len(ARGS) > 1 and ARGS[1] else 2
 REPORT = ARGS[2] if len(ARGS) > 2 and ARGS[2] else os.path.join(os.path.dirname(os.path.abspath(CP)), "popup_audit_user.json" if AS_NOBODY else "popup_audit.json")
 ROWS, COLS = 46, 180
 # AUDIT_SECTIONS="24" walks only those sections (a quick look at one part)
-SECTIONS = os.environ.get("AUDIT_SECTIONS") or "1234567890-=+*!,"
+SECTIONS = os.environ.get("AUDIT_SECTIONS") or "1234567890-=+*!@,"
 # Enter on these sub-tabs acts at once (a preference flipped and saved): only i is pressed there
 NO_ENTER = {"Settings › Settings"}
 

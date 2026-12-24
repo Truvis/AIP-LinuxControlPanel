@@ -21,7 +21,7 @@ ARGS = [a for a in sys.argv[1:] if a != "--as-nobody"]
 CP = ARGS[0] if ARGS else "/work/ctrlpanel"
 LIMIT = float(os.environ.get("TAB_LIMIT", "0.5"))
 # Dashboard last: the panel opens on it, and a key that changes nothing would be timed out
-SECTIONS = "234567890-=+*!,1"
+SECTIONS = "234567890-=+*!@,1"
 ROWS, COLS = 46, 180
 # the theme whose sidebar background where() knows
 os.environ.update(TERM="xterm-256color", LANG="C.UTF-8", CTRLPANEL_THEME="Night")

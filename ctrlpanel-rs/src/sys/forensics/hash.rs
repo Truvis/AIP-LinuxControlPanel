@@ -98,13 +98,19 @@ pub fn hex(b: &[u8]) -> String {
 
 /// Open a regular file to read as evidence: its access time stays as it is (O_NOATIME, which the owner
 /// and root may ask for), a link at the end isn't followed, and a pipe in its place doesn't hang.
+/// /proc/PID/exe is no ordinary link: opened, it is the program itself, also when its file is gone.
 pub fn open_quietly(p: &Path) -> io::Result<File> {
-    let open = |extra| std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | extra).open(p);
+    let open = |extra| std::fs::OpenOptions::new().read(true).custom_flags(if running(p).is_some() { 0 } else { libc::O_NOFOLLOW } | libc::O_NONBLOCK | extra).open(p);
     let f = open(libc::O_NOATIME).or_else(|e| if e.raw_os_error() == Some(libc::EPERM) { open(0) } else { Err(e) })?;
     if !f.metadata()?.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
     Ok(f)
+}
+
+/// The process whose program `p` is, if it is /proc/PID/exe.
+pub fn running(p: &Path) -> Option<i32> {
+    p.to_str()?.strip_prefix("/proc/")?.strip_suffix("/exe")?.parse().ok()
 }
 
 /// The checksums of what `r` gives, up to `max` bytes; `see` gets every piece on its way. With more than
