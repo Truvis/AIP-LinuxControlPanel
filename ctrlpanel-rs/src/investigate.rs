@@ -293,7 +293,7 @@ fn sweep_cmd(ctx: &Ctx, want: indicators::Wanted, o: &Opts) -> ExitCode {
     }
     let s = indicators::sweep(ctx, want);
     if s.indicators.is_empty() {
-        return fail(format!("nothing to look for: {}", s.answer().first().map_or("", String::as_str)));
+        return fail(format!("nothing is left to look for; {}", s.answer().first().map_or("", String::as_str)));
     }
     if o.json {
         json(&s);

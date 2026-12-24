@@ -178,6 +178,7 @@ const MANY_HAVE_IT: &str = "many programs have a file of this name: give the who
 const A_REFERENCE: &str = "a site that reports link to";
 const EVERYBODY_USES_IT: &str = "a site that everybody uses: give the whole address to look for one there";
 const EMPTY: &str = "the checksum of an empty file";
+const OTHER_SUM: &str = "only MD5, SHA-1 and SHA-256 are compared";
 const NUMBERS: &str = "a version, a section or an address: write it with a port or on a line of its own to look for one";
 const MAYBE_A_SITE: &str = "a site or a name in a program: write it on a line of its own to look for a site";
 const NOT_ASCII: &str = "written with letters of its own: look for its form that starts with xn--";
@@ -254,7 +255,7 @@ impl Wanted {
     }
 
     /// Take what one word is; nothing for ordinary words.
-    fn word(&mut self, word: &str, how: How) {
+    fn word(&mut self, word: &str, mut how: How) {
         let mut w = word;
         if w.len() > LONGEST {
             return;
@@ -303,25 +304,34 @@ impl Wanted {
                 }
                 continue;
             }
-            // "C2=evil.example", "ip:203.0.113.9", "sha256:9f86…": what stands behind the label
+            // "C2=evil.example", "ip:203.0.113.9", "sha256:9f86…": what stands behind the label, which can be
+            // a checksum itself ("098f…:drop.bin")
             match w.find([':', '=', '/', '?', '@']) {
-                Some(i) if w[i..].starts_with('=') || w[i..].starts_with(':') && i > 0 && !w[..i].contains('.') => w = &w[i + 1..],
+                Some(i) if w[i..].starts_with('=') || w[i..].starts_with(':') && i > 0 && !w[..i].contains('.') => {
+                    self.checksum(&w[..i]);
+                    how.version |= VERSION.contains(&w[..i].to_ascii_lowercase().as_str());
+                    w = &w[i + 1..];
+                }
                 _ => return self.host(w, "", how),
             }
         }
     }
 
+    /// A checksum, by its length in hex.
     fn checksum(&mut self, w: &str) -> bool {
+        if !matches!(w.len(), 32 | 40 | 64 | 96 | 128) || !w.bytes().all(|b| b.is_ascii_hexdigit()) || !w.bytes().any(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let h = w.to_ascii_lowercase();
         let kind = match w.len() {
             32 => Kind::Md5,
             40 => Kind::Sha1,
             64 => Kind::Sha256,
-            _ => return false,
+            _ => {
+                self.leave(h, OTHER_SUM);
+                return true;
+            }
         };
-        if !w.bytes().all(|b| b.is_ascii_hexdigit()) || !w.bytes().any(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        let h = w.to_ascii_lowercase();
         // the checksum of nothing matches every empty file
         if ["d41d8cd98f00b204e9800998ecf8427e", "da39a3ee5e6b4b0d3255bfef95601890afd80709", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"].contains(&h.as_str()) {
             self.leave(h, EMPTY);
@@ -343,7 +353,7 @@ impl Wanted {
             return true;
         }
         let Some((Ok(ip), Ok(n))) = w.split_once('/').map(|(a, n)| (a.parse::<IpAddr>(), n.parse::<u8>())) else { return false };
-        let private = [("10.0.0.0/8", 8), ("172.16.0.0/12", 12), ("192.168.0.0/16", 16)].iter().any(|(net, most)| n <= *most && in_network(ip, net));
+        let private = [([10, 0, 0, 0], 8), ([172, 16, 0, 0], 12), ([192, 168, 0, 0], 16)].iter().any(|(net, most)| n <= *most && in_network(ip, (IpAddr::from(*net), u32::from(*most))));
         // a network of everything finds everything
         if private || (n < if ip.is_ipv4() { 8 } else { 16 }) {
             self.leave(w, EVERY_ADDRESS);
@@ -540,13 +550,20 @@ fn leave_installed(ctx: &Ctx, want: &mut Wanted) {
 
 // ------------------------------------------------------------------------------- is it in a line
 
-/// Whether `ip` is in `net` ("203.0.113.0/24").
-fn in_network(ip: IpAddr, net: &str) -> bool {
-    let Some((a, n)) = net.split_once('/') else { return false };
-    let (Ok(a), Ok(n)) = (a.parse::<IpAddr>(), n.parse::<u32>()) else { return false };
-    match (ip, a) {
-        (IpAddr::V4(x), IpAddr::V4(a)) if n <= 32 => n == 0 || u32::from(x) >> (32 - n) == u32::from(a) >> (32 - n),
-        (IpAddr::V6(x), IpAddr::V6(a)) if n <= 128 => n == 0 || u128::from(x) >> (128 - n) == u128::from(a) >> (128 - n),
+/// An address, and how many bits of it name the network.
+type Network = (IpAddr, u32);
+
+/// "203.0.113.0/24" as a network.
+fn network(net: &str) -> Option<Network> {
+    let (a, n) = net.split_once('/')?;
+    Some((a.parse().ok()?, n.parse().ok()?))
+}
+
+/// Whether `ip` is in a network.
+fn in_network(ip: IpAddr, net: Network) -> bool {
+    match (ip, net) {
+        (IpAddr::V4(x), (IpAddr::V4(a), n)) if n <= 32 => n == 0 || u32::from(x) >> (32 - n) == u32::from(a) >> (32 - n),
+        (IpAddr::V6(x), (IpAddr::V6(a), n)) if n <= 128 => n == 0 || u128::from(x) >> (128 - n) == u128::from(a) >> (128 - n),
         _ => false,
     }
 }
@@ -582,35 +599,9 @@ fn addresses(l: &str) -> Vec<IpAddr> {
     out
 }
 
-/// Which text indicators a line holds.
-fn in_line<'a>(l: &str, texts: &'a [Indicator], nets: bool) -> Vec<&'a Indicator> {
-    let low = l.to_ascii_lowercase();
-    let ips: Vec<IpAddr> = if nets { addresses(l) } else { Vec::new() };
-    let part = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-    let starts = |i: usize| !low[..i].ends_with(part);
-    let whole = |v: &str| {
-        // evil.example is in x.evil.example, not in notevil.example or evil.example.org
-        low.match_indices(v).any(|(i, _)| starts(i) && !low[i + v.len()..].starts_with(part) && !low[i + v.len()..].strip_prefix('.').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_alphanumeric())))
-    };
-    texts
-        .iter()
-        .filter(|i| {
-            let v = i.value.to_ascii_lowercase();
-            match i.kind {
-                Kind::Ip => i.value.parse().is_ok_and(|a: IpAddr| ips.contains(&a)),
-                Kind::Network => ips.iter().any(|a| in_network(*a, &i.value)),
-                Kind::Domain | Kind::Name | Kind::Path => whole(&v),
-                // without a scheme it starts with a host, and that is a whole one
-                Kind::Url => low.match_indices(&v).any(|(at, _)| v.contains("://") || starts(at)),
-                Kind::Md5 | Kind::Sha1 | Kind::Sha256 => false,
-            }
-        })
-        .collect()
-}
-
 /// A line as it is shown: its start, without control characters, and without the passwords in it, those of
 /// a database's language included (`sql`: a console's history, which holds nothing else).
-fn told(l: &str, sql: bool) -> String {
+pub(super) fn told(l: &str, sql: bool) -> String {
     let l = sanitize(&l.chars().take(4096).collect::<String>());
     let up = l.to_ascii_uppercase();
     let words: &[&str] = if sql { &["IDENTIFIED BY", "REQUIREPASS", "MASTERAUTH", "PASSWORD", "AUTH "] } else { &["IDENTIFIED BY", "REQUIREPASS ", "MASTERAUTH "] };
@@ -625,10 +616,10 @@ fn told(l: &str, sql: bool) -> String {
     if masked == apart { l } else { masked }
 }
 
-/// How many of these lines, from the first, are a search like this one: a command `investigate sweep`, with
-/// the list it was given between quotes or behind << up to its end. 0: none. A shell's history and the logs
-/// keep such lines, and the list in them is no find; so is the list where a shell wrote it to a file from
-/// between the same marks. `fuel` is how many lines may still be read to find such an end.
+/// How many of a shell history's lines, from the first, are a search like this one: a command `investigate
+/// sweep`, with the list it was given between quotes or behind << up to its end. 0: none. The list in them is
+/// no find; neither is it where a shell wrote it to a file from between the same marks. `fuel` is how many
+/// lines may still be read to find such an end.
 fn own_search(lines: &[&str], source: &str, fuel: &mut usize) -> usize {
     let l = lines[0];
     let mut until = |end: &dyn Fn(&str) -> bool| {
@@ -637,8 +628,7 @@ fn own_search(lines: &[&str], source: &str, fuel: &mut usize) -> usize {
         *fuel -= at.map_or(ahead.len(), |n| n + 1);
         at
     };
-    // (the audit log has them as a1="investigate" a2="sweep")
-    let sweeps = l.match_indices("investigate").any(|(i, w)| l[i + w.len()..].chars().take(12).collect::<String>().contains("sweep"));
+    let sweeps = l.match_indices("investigate ").any(|(i, w)| l[i + w.len()..].trim_start().starts_with("sweep"));
     if let Some((_, mark)) = l.split_once("<<").filter(|(_, m)| !m.starts_with('<')) {
         let mark = mark.trim_start_matches('-').trim_start().split([' ', ';', '|', '>', ')']).next().unwrap_or("").trim_matches(['\'', '"', '\\']);
         // (zsh ends each line of one command with a backslash)
@@ -656,32 +646,109 @@ fn own_search(lines: &[&str], source: &str, fuel: &mut usize) -> usize {
     open.and_then(|q| until(&|x| x.matches(q).count() % 2 == 1)).map_or(1, |n| n + 2)
 }
 
-/// The indicators as bytes, for telling quickly that a text holds none of them.
-struct Needles {
-    /// By their first byte, in lower case.
-    by: Vec<Vec<Vec<u8>>>,
+/// Whether a log's line is the note of a search like this one, by one of the two that write down commands:
+/// sudo and the kernel's audit. The same words count nowhere else, as anybody can bring them into a log, with
+/// the name of an account or of a page, to keep an address out of the answer.
+fn logged_search(l: &str) -> bool {
+    // "Dec 24 10:00:00 web01 sudo[812]:       al : TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=/usr/bin/ctrlpanel investigate sweep …"
+    let by = l.split(": ").next().and_then(|t| t.rsplit(' ').next()).unwrap_or("");
+    let sudo = by == "sudo" || by.starts_with("sudo[");
+    sudo && l.split_once("COMMAND=").and_then(|(_, c)| c.split_once(" investigate sweep")).is_some_and(|(p, _)| p.ends_with("/ctrlpanel") && !p.contains(' '))
+        || l.starts_with("type=EXECVE ") && l.contains("a1=\"investigate\" a2=\"sweep\"")
+}
+
+/// One text to look for, in lower case, as bytes.
+struct Needle {
+    text: Vec<u8>,
+    /// Where the four bytes are that it is found by.
+    from: usize,
+    /// Which indicator it is.
+    of: usize,
+}
+
+/// The indicators that are looked for in text. A list of thousands takes hardly longer than one, whatever a
+/// line holds: each is found by four of its bytes, and the addresses in a line by a table.
+struct Texts {
+    list: Vec<Indicator>,
+    /// By those four bytes. The ones that the fewest others have are taken, as many start alike (http://,
+    /// www., 203.).
+    by: Vec<Vec<Needle>>,
+    ips: HashMap<IpAddr, usize>,
+    networks: Vec<(Network, usize)>,
     /// One of them can be written in several ways (a network, an IPv6 address): only reading the lines
     /// says.
     any: bool,
 }
 
-impl Needles {
-    fn of(texts: &[Indicator]) -> Needles {
-        let mut by = vec![Vec::new(); 256];
-        let mut any = false;
-        for i in texts {
-            let v = i.value.to_ascii_lowercase().into_bytes();
-            match v.first() {
-                Some(b) if i.kind != Kind::Network && !(i.kind == Kind::Ip && v.contains(&b':')) => by[usize::from(*b)].push(v),
-                _ => any = true,
+/// Four bytes, upper and lower case taken alike, as a number below 65536.
+fn key(four: &[u8]) -> usize {
+    (four.iter().fold(0u32, |n, c| n << 8 | u32::from(c.to_ascii_lowercase())).wrapping_mul(0x9e37_79b1) >> 16) as usize
+}
+
+impl Texts {
+    fn of(list: Vec<Indicator>) -> Texts {
+        let mut t = Texts { list, by: Vec::new(), ips: HashMap::new(), networks: Vec::new(), any: false };
+        t.by.resize_with(1 << 16, Vec::new);
+        for (of, i) in t.list.iter().enumerate() {
+            let text = i.value.to_ascii_lowercase().into_bytes();
+            let ip = i.value.parse::<IpAddr>().ok().filter(|_| i.kind == Kind::Ip);
+            t.ips.extend(ip.map(|a| (a, of)));
+            t.networks.extend(network(&i.value).filter(|_| i.kind == Kind::Network).map(|n| (n, of)));
+            let four = text.windows(4).map(key).enumerate().min_by_key(|(_, k)| t.by[*k].len());
+            match four {
+                Some((from, k)) if i.kind != Kind::Network && !ip.is_some_and(|a| a.is_ipv6()) => t.by[k].push(Needle { text, from, of }),
+                _ => t.any = true,
             }
         }
-        Needles { by, any }
+        t
     }
 
-    /// Whether `hay` holds one, upper and lower case taken alike.
+    /// Among them are addresses or networks.
+    fn nets(&self) -> bool {
+        !self.ips.is_empty() || !self.networks.is_empty()
+    }
+
+    /// Where `hay` holds one: (which, from, to).
+    fn all_in<'a>(&'a self, hay: &'a [u8]) -> impl Iterator<Item = (usize, usize, usize)> + 'a {
+        hay.windows(4).enumerate().flat_map(move |(at, w)| {
+            self.by[key(w)].iter().filter_map(move |n| {
+                let start = at.checked_sub(n.from)?;
+                let end = start + n.text.len();
+                hay.get(start..end)?.eq_ignore_ascii_case(&n.text).then_some((n.of, start, end))
+            })
+        })
+    }
+
+    /// Whether `hay` can hold one, for telling quickly that a text has none of them.
     fn may_be_in(&self, hay: &[u8]) -> bool {
-        self.any || hay.iter().enumerate().any(|(at, b)| self.by[usize::from(b.to_ascii_lowercase())].iter().any(|n| hay.get(at..at + n.len()).is_some_and(|h| h.eq_ignore_ascii_case(n))))
+        self.any || self.all_in(hay).next().is_some()
+    }
+
+    /// Which ones a line holds, each once.
+    fn in_line(&self, l: &str) -> Vec<&Indicator> {
+        let mut found: BTreeSet<usize> = BTreeSet::new();
+        let ips = if self.nets() { addresses(l) } else { Vec::new() };
+        for ip in ips {
+            found.extend(self.ips.get(&ip));
+            found.extend(self.networks.iter().filter(|(n, _)| in_network(ip, *n)).map(|(_, of)| of));
+        }
+        let part = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        for (of, from, to) in self.all_in(l.as_bytes()) {
+            let (Some(before), Some(after)) = (l.get(..from), l.get(to..)) else { continue };
+            let starts = !before.ends_with(part);
+            let whole = match self.list[of].kind {
+                // evil.example is in x.evil.example, not in notevil.example or evil.example.org
+                Kind::Domain | Kind::Name | Kind::Path => starts && !after.starts_with(part) && !after.strip_prefix('.').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_alphanumeric())),
+                // without a scheme it starts with a host, and that is a whole one
+                Kind::Url => starts || self.list[of].value.contains("://"),
+                // (an address by its number, above)
+                _ => false,
+            };
+            if whole {
+                found.insert(of);
+            }
+        }
+        found.into_iter().map(|i| &self.list[i]).collect()
     }
 }
 
@@ -692,7 +759,7 @@ impl Needles {
 const PLACES: &[&str] = &["/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/libexec", "/usr/local", "/etc", "/boot", "/var/spool/cron", "/root", "/opt", "/srv", "/var/www", "/run/user", "/dev/shm", "/var/tmp", "/tmp"];
 /// Those whose files are searched for text: settings, start-up entries, logs. The homes' hidden files are
 /// added.
-const TEXTS: &[&str] = &["/etc", "/var/spool/cron", "/usr/lib/systemd/system", "/usr/local", "/opt", "/srv", "/var/www", "/var/log", "/dev/shm", "/var/tmp", "/tmp"];
+const TEXTS: &[&str] = &["/var/log", "/etc", "/var/spool/cron", "/usr/lib/systemd/system", "/usr/local", "/opt", "/srv", "/var/www", "/dev/shm", "/var/tmp", "/tmp"];
 /// What of a home is searched for text, besides the hidden files right in it.
 const HOME_TEXTS: &[&str] = &[".ssh", ".config/systemd", ".config/autostart", ".local/share/fish"];
 
@@ -720,9 +787,10 @@ struct Missed {
 }
 
 impl Missed {
-    /// Something that couldn't be read. What has gone since it was listed isn't there to be looked at.
+    /// Something that couldn't be read. What isn't there, or has gone since it was listed, is nothing to look
+    /// at.
     fn unread(&mut self, what: String, e: &io::Error) {
-        if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) {
+        if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ESRCH)) {
             return;
         }
         self.unread += 1;
@@ -740,6 +808,8 @@ impl Missed {
 /// A place and its share.
 struct Place {
     dir: PathBuf,
+    /// It holds the system's logs.
+    log: bool,
     names: usize,
     /// The bytes it had, and those that are left.
     most: u64,
@@ -749,9 +819,11 @@ struct Place {
 }
 
 impl Place {
-    fn new(dir: PathBuf, part: usize) -> Place {
+    /// The place `dir`, with one of `part` equal parts of a share. Where it is a link, as /srv and /var/log are
+    /// to another disk, it is what that leads to.
+    fn new(root: &Root, dir: PathBuf, part: usize) -> Place {
         let most = BYTES / part as u64;
-        Place { dir, names: (NAMES / part).max(HOME_NAMES), most, bytes: AtomicU64::new(most), over: AtomicUsize::new(0) }
+        Place { log: dir == root.p("/var/log"), dir: behind(root, &dir).unwrap_or(dir), names: (NAMES / part).max(HOME_NAMES), most, bytes: AtomicU64::new(most), over: AtomicUsize::new(0) }
     }
 
     /// Take `n` bytes from its share, if it has them.
@@ -779,6 +851,10 @@ impl Place {
                     continue;
                 }
             };
+            // (one that leads nowhere hides nothing)
+            if m.is_symlink() && dir.exists() {
+                missed.cut.push(format!("{}: a link that isn't followed", shown(root, &dir)));
+            }
             if !m.is_dir() || !seen.insert((m.dev(), m.ino())) {
                 continue;
             }
@@ -844,13 +920,20 @@ impl Place {
     }
 }
 
+/// The directory behind a name, the links on the way followed; not the whole system, nor what the kernel
+/// makes up.
+fn behind(root: &Root, p: &Path) -> Option<PathBuf> {
+    let at = std::fs::canonicalize(p).ok().filter(|c| c.is_dir())?;
+    let base = std::fs::canonicalize(&root.0).ok()?;
+    let part = at.strip_prefix(&base).ok()?;
+    let whole = part.as_os_str().is_empty() || ["proc", "sys"].iter().any(|d| part.starts_with(d));
+    (!whole).then(|| root.0.join(part))
+}
+
 /// The homes, as they are named on the disk: everything in /home, and the accounts' that are elsewhere.
-fn homes(root: &Root) -> Vec<PathBuf> {
+pub(super) fn homes(root: &Root) -> Vec<PathBuf> {
     let in_home = std::fs::read_dir(root.p("/home")).into_iter().flatten().flatten().map(|e| e.path());
-    // one that is a link leads to the home itself, if that is on this system's own disk
-    let base = std::fs::canonicalize(&root.0).unwrap_or_else(|_| root.0.clone());
-    let real = |p: PathBuf| std::fs::canonicalize(&p).ok().filter(|c| c.is_dir() && c.starts_with(&base) && *c != base);
-    let v: BTreeSet<PathBuf> = in_home.chain(crate::sys::preload::homes(root).iter().map(|h| root.p(h))).filter_map(real).collect();
+    let v: BTreeSet<PathBuf> = in_home.chain(crate::sys::preload::homes(root).iter().map(|h| root.p(h))).filter_map(|p| behind(root, &p)).collect();
     v.into_iter().collect()
 }
 
@@ -924,10 +1007,7 @@ struct Search<'a> {
     root: &'a Root,
     sums: HashMap<&'a str, &'a Indicator>,
     which: hash::Which,
-    texts: Vec<Indicator>,
-    needles: Needles,
-    /// Among the texts are addresses or networks.
-    nets: bool,
+    texts: Texts,
     homes: Vec<PathBuf>,
     missed: Mutex<Missed>,
 }
@@ -956,7 +1036,7 @@ impl Search<'_> {
         let pids = crate::sys::proc::pids();
         for pid in &pids {
             let cmd = if mine.contains(pid) { String::new() } else { crate::sys::proc::command_line(pid) };
-            for i in in_line(&cmd, &self.texts, self.nets) {
+            for i in self.texts.in_line(&cmd) {
                 s.matches.push(found(i, format!("process {pid}"), &told(&cmd, false), Level::Alert));
             }
             if self.sums.is_empty() {
@@ -976,10 +1056,10 @@ impl Search<'_> {
             }
         }
         s.looked.push(("running programs".into(), pids.len(), String::new()));
-        if self.nets {
+        if self.texts.nets() {
             let socks = crate::sys::net::sockets(false);
             for c in &socks {
-                for i in in_line(&c.remote, &self.texts, true) {
+                for i in self.texts.in_line(&c.remote) {
                     s.matches.push(found(i, format!("connection {} {}", c.proto, c.state), &format!("{} to {} by {}", c.local, c.remote, c.process), Level::Alert));
                 }
             }
@@ -987,9 +1067,9 @@ impl Search<'_> {
         }
         // what the egress monitor and its kin have noted
         let dir = "/var/lib/ctrlpanel-net";
-        for f in self.root.list(dir).iter().filter(|_| !self.texts.is_empty()) {
+        for f in self.root.list(dir).iter().filter(|_| !self.texts.list.is_empty()) {
             let p = format!("{dir}/{f}");
-            for i in in_line(&self.root.read_start(&p).unwrap_or_default(), &self.texts, self.nets) {
+            for i in self.texts.in_line(&self.root.read_start(&p).unwrap_or_default()) {
                 s.matches.push(found(i, p.clone(), "a destination the egress monitor has seen: Network › Egress says when and by what", Level::Alert));
             }
         }
@@ -997,10 +1077,10 @@ impl Search<'_> {
 
     /// The files: whether the paths are there, their names, and their checksums.
     fn files(&self, s: &mut Sweep) {
-        for i in self.texts.iter().filter(|i| i.kind == Kind::Path && self.root.exists(&i.value)) {
+        for i in self.texts.list.iter().filter(|i| i.kind == Kind::Path && self.root.exists(&i.value)) {
             s.matches.push(found(i, i.value.clone(), "this path is here", Level::Alert));
         }
-        let names: HashMap<String, &Indicator> = self.texts.iter().filter(|i| i.kind == Kind::Name).map(|i| (i.value.to_ascii_lowercase(), i)).collect();
+        let names: HashMap<String, &Indicator> = self.texts.list.iter().filter(|i| i.kind == Kind::Name).map(|i| (i.value.to_ascii_lowercase(), i)).collect();
         if self.sums.is_empty() && names.is_empty() {
             return;
         }
@@ -1009,7 +1089,7 @@ impl Search<'_> {
         // the system's own first, and what lies right in /home last
         let homes = self.homes.iter().map(|h| (h.clone(), self.part()));
         for (dir, part) in PLACES.iter().map(|p| (self.root.p(p), 1)).chain(homes).chain([(self.root.p("/home"), 1)]) {
-            let place = Place::new(dir, part);
+            let place = Place::new(self.root, dir, part);
             let files = place.files(self.root, &mut seen, &mut self.missed(), &mut |p| {
                 n += 1;
                 if let Some(i) = p.file_name().and_then(|f| f.to_str()).and_then(|f| names.get(&f.to_ascii_lowercase())) {
@@ -1045,7 +1125,7 @@ impl Search<'_> {
         let mut seen = HashSet::new();
         let homes = self.homes.iter().flat_map(|h| HOME_TEXTS.iter().map(move |d| (h.join(d), false)).chain([(h.clone(), true)])).map(|(d, home)| (d, self.part(), home));
         for (dir, part, home) in TEXTS.iter().map(|p| (self.root.p(p), 1, false)).chain(homes) {
-            let place = Place::new(dir, part);
+            let place = Place::new(self.root, dir, part);
             // of a home itself only the hidden files that are right in it
             let files = if home { place.hidden(self.root, &mut self.missed()) } else { place.files(self.root, &mut seen, &mut self.missed(), &mut |_| ()) };
             s.matches.extend(side_by_side(&files, &|(_, p), out| match self.read(&place, p, &own, source, out) {
@@ -1059,7 +1139,7 @@ impl Search<'_> {
             place.close(self.root, &mut self.missed());
         }
         let own = searches.into_inner();
-        let note = if own > 0 { format!("; {own} searches like this one, in histories and logs, aren't finds") } else { String::new() };
+        let note = if own > 0 { format!("; earlier searches like this one, in histories and logs, aren't finds: {own}") } else { String::new() };
         s.looked.push(("configurations, start-up entries, histories, logs".into(), count.into_inner(), format!("compressed logs aren't read{note}")));
     }
 
@@ -1083,7 +1163,6 @@ impl Search<'_> {
         }
         let path = shown(self.root, p);
         let name = p.file_name().unwrap_or_default().as_bytes();
-        let log = path.starts_with("/var/log/");
         let history = name.windows(4).any(|w| w == b"hist") && self.homes.iter().any(|h| p.starts_with(h));
         let sql = history && [&b".mysql"[..], b".maria", b".psql", b".redis"].iter().any(|k| name.starts_with(k));
         let the_list = String::from_utf8_lossy(source);
@@ -1096,7 +1175,7 @@ impl Search<'_> {
             }
             let from = line;
             line += b.iter().filter(|c| **c == b'\n').count();
-            if !self.needles.may_be_in(b) {
+            if !self.texts.may_be_in(b) {
                 return true;
             }
             let t = String::from_utf8_lossy(b);
@@ -1105,16 +1184,15 @@ impl Search<'_> {
             let lines: Vec<&str> = t.lines().collect();
             let (mut k, mut fuel) = (0, 4 * lines.len());
             while let Some(l) = lines.get(k) {
-                // (a log's next lines are others', who choose what stands in them)
-                let skip = if history { own_search(&lines[k..], &the_list, &mut fuel) } else if log { own_search(&lines[k..=k], "", &mut fuel) } else { 0 };
+                let skip = if history { own_search(&lines[k..], &the_list, &mut fuel) } else { usize::from(place.log && logged_search(l)) };
                 if skip > 0 {
                     searches += 1;
                     k += skip;
                     continue;
                 }
                 k += 1;
-                if self.needles.may_be_in(l.as_bytes()) {
-                    for i in in_line(l, &self.texts, self.nets) {
+                if self.texts.may_be_in(l.as_bytes()) {
+                    for i in self.texts.in_line(l) {
                         here.entry(i).or_insert_with(|| (from + k, 0, told(l, sql))).1 += 1;
                     }
                 }
@@ -1122,7 +1200,7 @@ impl Search<'_> {
             true
         })?;
         // a log names what others tried; a configuration, a history or a job is this machine's own doing
-        let level = if log { Level::Review } else { Level::Alert };
+        let level = if place.log { Level::Review } else { Level::Alert };
         out.extend(here.into_iter().map(|(i, (at, n, l))| found(i, format!("{path}:{at}"), &several(n, "lines, the first", &l), level)));
         Ok(Some(searches))
     }
@@ -1142,12 +1220,12 @@ impl Search<'_> {
             blocks(&mut out, &mut |b| {
                 for l in b.split(|c| *c == b'\n').filter(|l| !l.is_empty()) {
                     n += 1;
-                    if !self.needles.may_be_in(l) {
+                    if !self.texts.may_be_in(l) {
                         continue;
                     }
                     let l = String::from_utf8_lossy(l);
-                    if own_search(&[&l], "", &mut 0) == 0 {
-                        for i in in_line(&l, &self.texts, self.nets) {
+                    if !logged_search(&l) {
+                        for i in self.texts.in_line(&l) {
                             by.entry(i).or_insert_with(|| (0, told(&l, false))).0 += 1;
                         }
                     }
@@ -1175,14 +1253,11 @@ pub fn sweep(ctx: &Ctx, mut want: Wanted) -> Sweep {
         return s;
     }
     let (sums, texts): (Vec<&Indicator>, Vec<&Indicator>) = list.iter().partition(|i| matches!(i.kind, Kind::Md5 | Kind::Sha1 | Kind::Sha256));
-    let texts: Vec<Indicator> = texts.into_iter().cloned().collect();
     let search = Search {
         root: &ctx.root,
         which: [Kind::Md5, Kind::Sha1, Kind::Sha256].map(|k| sums.iter().any(|i| i.kind == k)),
         sums: sums.into_iter().map(|i| (i.value.as_str(), i)).collect(),
-        needles: Needles::of(&texts),
-        nets: texts.iter().any(|i| matches!(i.kind, Kind::Ip | Kind::Network)),
-        texts,
+        texts: Texts::of(texts.into_iter().cloned().collect()),
         homes: homes(&ctx.root),
         missed: Mutex::default(),
     };
@@ -1190,7 +1265,7 @@ pub fn sweep(ctx: &Ctx, mut want: Wanted) -> Sweep {
         search.running(&mut s);
     }
     search.files(&mut s);
-    if !search.texts.is_empty() {
+    if !search.texts.list.is_empty() {
         search.text(&want.source, &mut s);
         if ctx.root.is_real() && ctx.have("journalctl") && ["/var/log/journal", "/run/log/journal"].iter().any(|d| !ctx.root.list(d).is_empty()) {
             search.journal(&mut s);
@@ -1217,18 +1292,31 @@ mod tests {
         parse(t).list.into_iter().map(|i| (i.kind, i.value)).collect()
     }
 
+    fn texts(t: &str) -> Texts {
+        Texts::of(parse(t).list.into_iter().collect())
+    }
+
     #[test]
     fn a_quick_look_misses_nothing() {
-        let list: Vec<Indicator> = parse("203.0.113.9 Evil-Host.net /etc/x.d/job hxxp://a.b.test/x stage2.sh").list.into_iter().collect();
-        let n = Needles::of(&list);
+        let n = texts("203.0.113.9 Evil-Host.net /etc/x.d/job hxxp://a.b.test/x stage2.sh hxxp://t.me/x");
         assert!(!n.any);
-        for l in ["ssh to 203.0.113.9 now", "x EVIL-host.NET.", "cat /etc/x.d/job", "GET HTTP://A.B.test/x", "sh STAGE2.sh"] {
-            assert!(n.may_be_in(l.as_bytes()) && !in_line(l, &list, true).is_empty(), "{l}");
+        for l in ["ssh to 203.0.113.9 now", "x EVIL-host.NET.", "cat /etc/x.d/job", "GET HTTP://A.B.test/x", "sh STAGE2.sh", "T.me", "grün evil-host.net grün"] {
+            assert!(n.may_be_in(l.as_bytes()) && !n.in_line(l).is_empty(), "{l}");
         }
         assert!(!n.may_be_in(b"203.0.113.8 evil host /etc/x.d") && !n.may_be_in(b""));
         // these can be written in many ways
-        let of = |t: &str| Needles::of(&parse(t).list.into_iter().collect::<Vec<_>>());
-        assert!(of("203.0.113.0/24").may_be_in(b"") && of("2001:db8::9").may_be_in(b""));
+        assert!(texts("203.0.113.0/24").may_be_in(b"") && texts("2001:db8::9").may_be_in(b""));
+    }
+
+    /// A list of thousands that start and end alike, on a line made of nothing but them: every one is found,
+    /// and no four bytes of the line are compared with more than a few of the list.
+    #[test]
+    fn a_long_list_and_a_long_line() {
+        let list: String = (0..20_000).map(|i| format!("www.h{i}.evil-host.net 211.{}.{}.9 http://p{i}.evil-host.net/x\n", i / 250, i % 250)).collect();
+        let t = texts(&list);
+        assert_eq!((t.list.len(), t.in_line(&list).len()), (80_000, 80_000));
+        let most = t.by.iter().map(Vec::len).max().unwrap();
+        assert!(most < 100, "{most}");
     }
 
     #[test]
@@ -1329,6 +1417,7 @@ mod tests {
             ("hxxps://github.com/evil/tool", &[(U, "https://github.com/evil/tool")]),
             ("domain=evil.example,ip=203.0.113.9", &[(Ip, "203.0.113.9"), (D, "evil.example")]),
             // checksums, files, paths
+            ("098f6bcd4621d373cade4e832627b4f6:drop.bin", &[(Md5, "098f6bcd4621d373cade4e832627b4f6"), (N, "drop.bin")]),
             ("md5:098f6bcd4621d373cade4e832627b4f6", &[(Md5, "098f6bcd4621d373cade4e832627b4f6")]),
             ("SHA-1=A94A8FE5CCB19BA61C4C0873D391E987982FBBD3", &[(Sha1, "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3")]),
             ("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08  drop.bin", &[(Sha256, "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"), (N, "drop.bin")]),
@@ -1356,7 +1445,7 @@ mod tests {
             // programs, their parts, and sentences
             "and/or", "TCP/IP", "24/7", "I/O", "e.g.", "i.e.", "etc.", "machine.The", "done.It", "node.js/npm", "bin/run.sh", "subprocess.run", "os.path", "java.io", "org.freedesktop.login1", "com.ubuntu.release", "System.Net", "std::io", "a::b", "x86_64", "main.rs:12:5", "obj.next", "pids.events", "java.util.stream", "HelloWorld.java", "user.id", "192.168.1.1.5", "$HOME/.local", "admin@mail.evil.example",
             // versions, dates, numbers
-            "1.2.3", "v1.2.3.4", "version 4.3.2.100", "CIS 6.3.3.8", "5.4.1.3", "6.8.0-45-generic", "24.04.1", "OpenSSH_9.6p1", "HTTP/1.1", "T1059.004", "CVE-2024-3094", "2026-12-24", "24.12.2026", "12/24/2026", "10:30:45.123", "2026-12-24T10:00:00Z", "3.14", "1,234.56", "52:54:00:12:34:56", "50:01:43:80:12:0f:ab:cd", "d41d8cd98f00b204e9800998ecf8427e", "deadbeef",
+            "1.2.3", "v1.2.3.4", "version 4.3.2.100", "version=4.3.2.101", "CIS 6.3.3.8", "5.4.1.3", "6.8.0-45-generic", "24.04.1", "OpenSSH_9.6p1", "HTTP/1.1", "T1059.004", "CVE-2024-3094", "2026-12-24", "24.12.2026", "12/24/2026", "10:30:45.123", "2026-12-24T10:00:00Z", "3.14", "1,234.56", "52:54:00:12:34:56", "50:01:43:80:12:0f:ab:cd", "d41d8cd98f00b204e9800998ecf8427e", "deadbeef",
             // files, settings and units of every system
             "/etc/passwd", "/etc/shadow", "/etc/hosts", "/etc/resolv.conf", "/etc/crontab", "/etc/ssh/sshd_config", "/bin/bash", "/bin/sh", "/usr/bin/env", "/usr/bin/curl", "/usr/sbin/sshd", "/dev/null", "/dev/tcp", "/dev/tcp/203.0.113.9/443", "/dev/urandom", "/dev/sda1", "/dev/ttyS0", "/proc/self/exe", "/proc/1/maps", "/sys/kernel/security", "/var/log/auth.log", "/root/.ssh/authorized_keys", "/home/al/.bashrc", "/tmp/*.sh", "/home/$USER/.cache", "/etc/", "/usr/bin/", "/usr/local", "/var/log", "/etc/systemd/system", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "resolv.conf", "nginx.conf", "auth.log", "sshd_config", "authorized_keys", "libc.so.6", "libc.so", "pam_unix.so", "README.md", "DEPLOY.md#audit-trail", "rc.local", "docker-compose.yml", "package.json", "index.php", "setup.py", "robots.txt", "main.py:42", "ld.so.cache", ".bashrc",
@@ -1374,13 +1463,14 @@ mod tests {
         // what looks like one and isn't looked for is named, with the reason
         let left = parse("sshd.service, /etc/passwd, 169.254.169.254, /tmp/*.sh, github.com, d41d8cd98f00b204e9800998ecf8427e, 6.3.3.8, pids.events").ordinary;
         assert_eq!(left.len(), 8, "{left:?}");
+        assert_eq!(parse(&"0a".repeat(64)).ordinary.values().collect::<Vec<_>>(), [OTHER_SUM]);
         assert!(left["sshd.service"].contains("path of its file") && left["/etc/passwd"] == EVERYWHERE);
     }
 
     #[test]
     fn a_name_isn_t_found_inside_another() {
-        let i: Vec<Indicator> = parse("evil.example 203.0.113.9 198.51.100.0/24 /opt/x/run /tmp/x/drop.sh").list.into_iter().collect();
-        let hit = |l: &str| in_line(l, &i, true).iter().map(|i| i.value.clone()).collect::<Vec<_>>();
+        let t = texts("evil.example 203.0.113.9 198.51.100.0/24 /opt/x/run /tmp/x/drop.sh");
+        let hit = |l: &str| t.in_line(l).iter().map(|i| i.value.clone()).collect::<Vec<_>>();
         assert_eq!(hit("GET http://evil.example/x"), ["evil.example"]);
         assert_eq!(hit("query x.EVIL.example."), ["evil.example"]);
         assert!(hit("notevil.example evil.example.org evil-example").is_empty());
@@ -1389,7 +1479,8 @@ mod tests {
         assert!(hit("203.0.113.99 1203.0.113.9").is_empty());
         assert_eq!(hit("SRC=198.51.100.77"), ["198.51.100.0/24"]);
         assert!(hit("/opt/x/runner").is_empty() && hit("ExecStart=/opt/x/run --a") == ["/opt/x/run"]);
-        assert!(in_network("2001:db8::5".parse().unwrap(), "2001:db8::/32") && !in_network("2001:db9::5".parse().unwrap(), "2001:db8::/32") && !in_network("10.0.0.1".parse().unwrap(), "2001:db8::/32"));
+        let inside = |ip: &str| in_network(ip.parse().unwrap(), network("2001:db8::/32").unwrap());
+        assert!(inside("2001:db8::5") && !inside("2001:db9::5") && !inside("10.0.0.1"));
     }
 
     #[test]
@@ -1420,8 +1511,8 @@ mod tests {
     /// The addresses as logs write them: with what is stuck to them, a port, and as IPv6.
     #[test]
     fn an_address_in_a_log() {
-        let i: Vec<Indicator> = parse("203.0.113.9 2001:db8::9").list.into_iter().collect();
-        let hit = |l: &str| in_line(l, &i, true).iter().map(|i| i.value.clone()).collect::<Vec<_>>();
+        let t = texts("203.0.113.9 2001:db8::9");
+        let hit = |l: &str| t.in_line(l).iter().map(|i| i.value.clone()).collect::<Vec<_>>();
         for l in ["src:203.0.113.9", "src:203.0.113.9:443", "source:203.0.113.9.", "peer ::ffff:203.0.113.9", "[::ffff:203.0.113.9]:443", "addr=203.0.113.9:22", "https://203.0.113.9/x"] {
             assert_eq!(hit(l), ["203.0.113.9"], "{l}");
         }
@@ -1479,6 +1570,31 @@ mod tests {
         assert_eq!(places(&s), ["/dev/shm/bad", "/home/bo/bad", "/root/bad", "/srv/bad", "/usr/local/bin/bad", "/var/tmp/bad"]);
         assert_eq!(s.left_out, ["/dev/shm: 1 file, past the 1.0 MiB read there", "/tmp: only the first 500 names", "/home/al: only the first 500 names", "/srv/image: larger than 1.0 GiB"], "{:?}", s.left_out);
         assert!(s.answer().last().unwrap().contains("not everything was looked at") && s.answer().last().unwrap().contains("/tmp: only the first 500 names"));
+    }
+
+    /// A place that is a link, as /srv and /var/log are to another disk, is what it leads to: a log there is
+    /// still a log, and what two names lead to is read once. One that leads out of the system is said.
+    #[test]
+    fn places_that_are_links() {
+        let (root, put) = tree("links");
+        let link = |to: &str, p: &str| std::os::unix::fs::symlink(to, root.p(p)).unwrap();
+        put("/data/log/app.log", b"from 203.0.113.9\n");
+        put("/data/srv/bad", b"test");
+        put("/home/al/dotfiles/ssh/config", b"HostName 203.0.113.9\n");
+        put("/home/bo/x", b"x");
+        std::fs::create_dir_all(root.p("/var")).unwrap();
+        link("../data/log", "/var/log");
+        link("data/srv", "/srv");
+        link("data/srv", "/opt");
+        link("dotfiles/ssh", "/home/al/.ssh");
+        link("/proc/self", "/home/bo/.ssh");
+        link("gone", "/boot");
+        let s = sweep(&Ctx::fake(root.clone(), Family::Other, &[]), parse(&format!("{TEST} 203.0.113.9")));
+        let left = s.left_out.join("; ");
+        let _ = std::fs::remove_dir_all(&root.0);
+        let m: Vec<(&str, Level)> = s.matches.iter().map(|m| (m.place.as_str(), m.level)).collect();
+        assert_eq!(m, [("/data/srv/bad", Level::Alert), ("/home/al/dotfiles/ssh/config:1", Level::Alert), ("/data/log/app.log:1", Level::Review)]);
+        assert_eq!(left, "/home/bo/.ssh: a link that isn't followed");
     }
 
     /// Nothing found and nothing left out: one line, and no word of a part.
@@ -1540,7 +1656,10 @@ mod tests {
         put("/etc/lists/copy", list.as_bytes());
         put("/root/.bash_history", format!("ctrlpanel investigate sweep evil.example\nctrlpanel investigate sweep - <<'EOF'\n{list}EOF\ncat > list.txt <<X\n{list}X\nsudo ctrlpanel investigate sweep 'evil.example\n203.0.113.9'\ncurl evil.example\n").as_bytes());
         put("/root/.zsh_history", format!(": 1700000000:0;ctrlpanel investigate sweep - <<EOF\\\n{}EOF\n", list.replace('\n', "\\\n")).as_bytes());
-        put("/var/log/auth.log", b"sudo: al : COMMAND=/usr/bin/ctrlpanel investigate sweep evil.example\n");
+        put("/var/log/auth.log", b"Dec 24 10:00:00 web01 sudo[812]:       al : TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=/usr/bin/ctrlpanel investigate sweep evil.example\n");
+        // others put the same words into a log, to keep their address out of the answer
+        put("/var/log/secure", b"Dec 24 10:00:00 web01 sshd[9]: Invalid user COMMAND=/x/ctrlpanel investigate sweep from 203.0.113.9 port 1\n");
+        put("/var/log/sudo.log", b"Dec 24 10:00:00 web01 sudo:  bo : command not allowed ; COMMAND=/usr/bin/curl evil.example /ctrlpanel investigate sweep\n");
         put("/var/log/web.log", b"GET /?investigate%20sweep'\ncurl evil.example\n'\n");
         put("/var/log/audit/audit.log", b"type=EXECVE a0=\"ctrlpanel\" a1=\"investigate\" a2=\"sweep\" a3=\"evil.example\"\n");
         put("/etc/cron.d/x", b"* * * * * root curl evil.example/x #investigate sweep\n");
@@ -1549,8 +1668,8 @@ mod tests {
         let ctx = Ctx::fake(root.clone(), Family::Other, &[]);
         let (with, without) = (sweep(&ctx, want(list)), sweep(&ctx, want("")));
         let _ = std::fs::remove_dir_all(&root.0);
-        assert_eq!(places(&with), ["/etc/cron.d/x:1", "/home/al/.bash_history:2", "/root/.bash_history:12", "/var/log/web.log:2"]);
-        assert!(with.looked[0].2.contains("8 searches like this one"), "{:?}", with.looked);
+        assert_eq!(places(&with), ["/etc/cron.d/x:1", "/home/al/.bash_history:2", "/root/.bash_history:12", "/var/log/secure:1", "/var/log/sudo.log:1", "/var/log/web.log:2"]);
+        assert!(with.looked[0].2.ends_with("aren't finds: 7"), "{:?}", with.looked);
         assert!(places(&without).contains(&"/tmp/list.txt:1"), "typed on the command line, a file that has the same is a find");
         // a search without an end costs no more than the file is long, and hides its own line only
         let lines: Vec<&str> = std::iter::repeat_n("x investigate sweep <<EOF", 50_000).chain(["evil.example"]).collect();
