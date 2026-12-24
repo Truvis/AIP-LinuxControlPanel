@@ -24,6 +24,7 @@ use serde::Serialize;
 
 use super::elf::{self, Elf};
 use super::hash::{self, Sums};
+use super::indicators::{homes, told};
 use super::timeline::{stamp, stat_of, Stat};
 use crate::distro::Family;
 use crate::fsys::Root;
@@ -297,7 +298,7 @@ const HOME_FILES: usize = 2000;
 const HOME_BYTES: usize = 256 << 20;
 
 /// The files that start things, or let somebody in, where one of these names of a file stands: (file,
-/// line); and the homes that have more of them than are read.
+/// line, the passwords in it left out); and the homes that have more of them than are read.
 fn starters(ctx: &Ctx, names: &[String]) -> (Vec<(String, String)>, Vec<String>) {
     let root = &ctx.root;
     let mut files: Vec<PathBuf> = ["/etc/crontab", "/etc/anacrontab", "/etc/rc.local", "/etc/rc.d/rc.local", "/etc/profile", "/etc/bash.bashrc", "/etc/bashrc", "/etc/environment", "/etc/ld.so.preload", "/etc/sudoers", "/etc/inittab"].map(|f| root.p(f)).to_vec();
@@ -323,7 +324,7 @@ fn starters(ctx: &Ctx, names: &[String]) -> (Vec<(String, String)>, Vec<String>)
             // the whole path, not the start of a longer one
             let named = |path: &str| l.match_indices(path).any(|(at, _)| !l[at + path.len()..].starts_with(|c: char| c.is_alphanumeric() || "._-/".contains(c)) && !l[..at].ends_with(|c: char| c.is_alphanumeric() || "._/".contains(c)));
             if out.len() < 40 && !l.starts_with('#') && names.iter().any(|n| named(n)) {
-                out.push((format!("{}:{}", shown(root, f), i + 1), sanitize(&crate::util::ellipsize(l, 200))));
+                out.push((format!("{}:{}", shown(root, f), i + 1), sanitize(&crate::util::ellipsize(&told(l, false), 200))));
             }
         }
         b.len()
@@ -332,15 +333,15 @@ fn starters(ctx: &Ctx, names: &[String]) -> (Vec<(String, String)>, Vec<String>)
         look(f);
     });
     let mut more = Vec::new();
-    for h in crate::sys::preload::homes(root) {
-        let mut files: Vec<PathBuf> = [".bashrc", ".bash_profile", ".profile", ".bash_login", ".zshrc", ".zshenv", ".ssh/rc", ".ssh/authorized_keys", ".bash_logout"].iter().map(|f| root.p(&format!("{h}/{f}"))).collect();
+    for h in homes(root) {
+        let mut files: Vec<PathBuf> = [".bashrc", ".bash_profile", ".profile", ".bash_login", ".zshrc", ".zshenv", ".ssh/rc", ".ssh/authorized_keys", ".bash_logout"].iter().map(|f| h.join(f)).collect();
         for d in [".config/systemd/user", ".config/autostart"] {
-            files.extend(with_drop_ins(&root.p(&format!("{h}/{d}")), HOME_FILES + 1));
+            files.extend(with_drop_ins(&h.join(d), HOME_FILES + 1));
         }
         let mut left = HOME_BYTES;
         for (i, f) in files.iter().enumerate() {
             if left == 0 || i >= 2 * HOME_FILES {
-                more.push(sanitize(&h));
+                more.push(shown(root, &h));
                 break;
             }
             left = left.saturating_sub(look(f));
@@ -358,8 +359,8 @@ struct Record {
     sum: Option<String>,
     /// One of the package's configuration files, which are there to be changed.
     config: bool,
-    /// What differs besides the content, in the package manager's own letters.
-    differs: String,
+    /// What differs besides the content: its mode, its owner, where a link leads.
+    differs: Vec<&'static str>,
 }
 
 /// The package a file belongs to and what is changed about it: (what to show, it is packaged, what to note).
@@ -379,17 +380,20 @@ fn package(ctx: &Ctx, names: &[String], sums: Option<&Sums>) -> (String, bool, V
         Err(e) => return (format!("unknown: {e}"), false, notes),
     };
     let pkg = sanitize(&r.pkg);
-    let state = match r.sum.as_deref().and_then(same) {
+    let content = r.sum.as_deref().and_then(same);
+    let state = match content {
         Some(false) if r.config => "; a configuration file, changed since",
         Some(false) => {
             notes.push(Note { level: Level::Alert, what: format!("its content isn't what the package {pkg} installed"), why: "a program or library that isn't what its package installed was replaced or patched (T1554)".into() });
             "; its content differs from the package's"
         }
         Some(true) => "; its content is as installed",
-        None if sums.is_some() => "; which content it was installed with isn't on record",
+        None if sums.is_some() => "; there is nothing on record to compare its content with",
         None => "",
     };
-    let differs = if r.differs.is_empty() { String::new() } else { format!("; its rights, its times or where it leads differ from the package's ({})", sanitize(&r.differs)) };
+    // another content has another size and time as well
+    let more: Vec<&str> = r.differs.into_iter().filter(|d| content != Some(false) || !matches!(*d, "size" | "modification time")).collect();
+    let differs = if more.is_empty() { String::new() } else { format!("; not as the package has it: {}", more.join(", ")) };
     (format!("{pkg}{state}{differs}"), true, notes)
 }
 
@@ -515,7 +519,7 @@ fn by_rpm(ctx: &Ctx, names: &[String], same: &dyn Fn(&str) -> Option<bool>) -> R
         let [pkg, file, sum, flags, verify] = f[..] else { continue };
         if is_it(file) {
             let set = |v: &str, bit: u32| v.parse::<u32>().is_ok_and(|v| v & bit != 0);
-            v.push(Record { pkg: pkg.into(), sum: Some(sum.to_string()).filter(|s| !s.is_empty() && set(verify, CONTENT)), config: set(flags, CONFIG), differs: String::new() });
+            v.push(Record { pkg: pkg.into(), sum: Some(sum.to_string()).filter(|s| !s.is_empty() && set(verify, CONTENT)), config: set(flags, CONFIG), differs: Vec::new() });
         }
     }
     // two packages can share a file (32 and 64 bits), and both list it
@@ -529,7 +533,7 @@ fn by_rpm(ctx: &Ctx, names: &[String], same: &dyn Fn(&str) -> Option<bool>) -> R
     r.pkg += &more;
     // the rest by rpm itself, without the content, for which it would read every file of the package
     let o = ctx.cmd(&["rpm", "-Vf", "--nofiledigest", "--nodeps", "--noscripts", "--", path]);
-    r.differs = crate::sys::pkgverify::parse_verify(&o.out).into_iter().find(|(f, w)| is_it(f) && w != "missing").map_or(String::new(), |(_, w)| w);
+    r.differs = crate::sys::pkgverify::parse_verify(&o.out).into_iter().find(|(f, _)| is_it(f)).map_or(Vec::new(), |(_, w)| crate::report::process::rpm_flags(&w));
     Ok(Some(r))
 }
 
@@ -554,7 +558,7 @@ fn by_pacman(ctx: &Ctx, names: &[String]) -> Result<Option<Record>, String> {
     let sum = line.and_then(|l| l.split(' ').find_map(|w| w.strip_prefix("sha256digest=").or_else(|| w.strip_prefix("md5digest="))));
     let files = ctx.root.read_string(&format!("{dir}/files")).unwrap_or_default();
     let config = files.lines().skip_while(|l| *l != "%BACKUP%").skip(1).filter_map(|l| l.split('\t').next()).any(|f| is_it(&format!("/{f}")));
-    Ok(Some(Record { pkg: pkg.into(), sum: sum.map(str::to_string), config, differs: String::new() }))
+    Ok(Some(Record { pkg: pkg.into(), sum: sum.map(str::to_string), config, differs: Vec::new() }))
 }
 
 /// Everything about `path`.
@@ -862,8 +866,9 @@ mod tests {
         let sum = |c: char| format!("util-linux\t/usr/bin/mount\t{0}\t0\t4294967295\nutil-linux\t/usr/bin/su\t{1}\t0\t4294967295\n", "0".repeat(64), if c == 't' { "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".to_string() } else { "1".repeat(64) });
         let verify = "rpm -Vf --nofiledigest --nodeps --noscripts -- /bin/su";
         assert_eq!(asked(&root, Family::Rhel, "/bin/su", &[(rpm, 0, &sum('t'))]).0, "util-linux; its content is as installed");
-        let (pkg, worst, _) = asked(&root, Family::Rhel, "/bin/su", &[(rpm, 0, &sum('x')), (verify, 1, "S......T.    /usr/bin/su\n")]);
-        assert!(pkg.contains("its content differs") && pkg.contains("(S......T.)") && worst == Some(Level::Alert), "{pkg}");
+        let (pkg, worst, _) = asked(&root, Family::Rhel, "/bin/su", &[(rpm, 0, &sum('x')), (verify, 1, "SM.....T.    /usr/bin/su\n")]);
+        assert_eq!((pkg.as_str(), worst), ("util-linux; its content differs from the package's; not as the package has it: mode", Some(Level::Alert)));
+        assert_eq!(asked(&root, Family::Rhel, "/bin/su", &[(rpm, 0, &sum('t')), (verify, 1, ".......T.    /usr/bin/su\n")]).0, "util-linux; its content is as installed; not as the package has it: modification time");
         assert!(asked(&root, Family::Rhel, "/bin/su", &[(rpm, 1, "file /bin/su is not owned by any package\n")]).0.starts_with("none"));
         let list = |sum: &str| format!("#mtree\n/set type=file\n./usr/bin/\\133 sha256digest=x\n./usr/bin/su time=1.0 mode=4755 size=4 sha256digest={sum}\n");
         let pacman = |list: &str| asked(&root, Family::Arch, "/bin/su", &[("pacman -Qqo -- /bin/su", 0, "util-linux\n"), ("pacman -Q -- util-linux", 0, "util-linux 2.41-1\n"), ("gzip -dc -- /var/lib/pacman/local/util-linux-2.41-1/mtree", 0, list)]);
@@ -888,7 +893,7 @@ mod tests {
         let (pkg, worst, _) = asked(&root, Family::Debian, "/etc/bash.bashrc", &[("dpkg -S -- /etc/bash.bashrc", 0, "bash: /etc/bash.bashrc\n"), (conf, 0, "\n /etc/bash.bashrc 3aa8b92d1dd6ddf4daaedc019662f1dc\n /etc/skel/.bashrc 1f98b8f3f3c8f8927eca945d59dcc1c6 obsolete\n")]);
         assert!(pkg == "bash; a configuration file, changed since" && worst != Some(Level::Alert), "{pkg}");
         assert_eq!(asked(&root, Family::Debian, "/usr/bin/[", &[("dpkg -S -- /usr/bin/\\[ /bin/\\[", 0, "coreutils: /usr/bin/[\n")]).0, "coreutils; its content is as installed");
-        assert!(asked(&root, Family::Debian, "/usr/bin/x", &[("dpkg -S -- /usr/bin/x /bin/x", 0, "x: /usr/bin/x\n")]).0.contains("isn't on record"));
+        assert!(asked(&root, Family::Debian, "/usr/bin/x", &[("dpkg -S -- /usr/bin/x /bin/x", 0, "x: /usr/bin/x\n")]).0.contains("nothing on record"));
         // a link's mode reads 0777 and says nothing, and it has no content to compare
         std::os::unix::fs::symlink("x", root.p("/usr/bin/l")).unwrap();
         let (pkg, _, why) = asked(&root, Family::Debian, "/usr/bin/l", &[("dpkg -S -- /usr/bin/l /bin/l", 0, "x: /usr/bin/l\n")]);
@@ -935,13 +940,16 @@ mod tests {
         let (root, put) = tree("starters");
         put("/tmp/implant", b"test");
         put("/usr/bin/helper", b"test");
-        put("/etc/cron.d/job", b"* * * * * root /bin/helper\n");
+        put("/etc/cron.d/job", b"* * * * * root /bin/helper --password=FAKEPW\n");
         let auto = root.p("/root/.config/autostart");
         std::fs::create_dir_all(&auto).unwrap();
         let odd = |n: &[u8]| auto.join(std::ffi::OsStr::from_bytes(n));
         for n in [&b"a\x1b]0;OWNED\x07\x1b[2Jb.desktop"[..], b"b\xff.desktop"] {
             std::fs::write(odd(n), b"[Desktop Entry]\nExec=/tmp/implant\n").unwrap();
         }
+        let home = root.p("/home").join(std::ffi::OsStr::from_bytes(b"j\xf6rg"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".bashrc"), b"/tmp/implant &\n").unwrap();
         // read long ago: an ordinary read would note the time now
         let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
         let read = [root.p("/tmp/implant"), root.p("/etc/cron.d/job"), odd(b"b\xff.desktop")];
@@ -951,13 +959,14 @@ mod tests {
         let ctx = Ctx::fake(root.clone(), Family::Other, &[]);
         let f = examine(&ctx, "/tmp/implant").unwrap();
         let at: Vec<&str> = f.started_by.iter().map(|(p, _)| p.as_str()).collect();
-        assert_eq!(at, ["/root/.config/autostart/a\u{fffd}]0;OWNED\u{fffd}\u{fffd}[2Jb.desktop:2", "/root/.config/autostart/b\\xff.desktop:2"]);
+        assert_eq!(at, ["/home/j\\xf6rg/.bashrc:1", "/root/.config/autostart/a\u{fffd}]0;OWNED\u{fffd}\u{fffd}[2Jb.desktop:2", "/root/.config/autostart/b\\xff.desktop:2"]);
         let all = serde_json::to_value(&f).unwrap().to_string();
-        assert!(!all.contains("\\u001b") && !all.contains("\\u0007") && f.notes.iter().any(|n| n.level == Level::Alert && n.what.contains("OWNED")));
+        assert!(!all.contains("\\u001b") && !all.contains("\\u0007") && f.notes.iter().any(|n| n.level == Level::Alert && n.what.contains("j\\xf6rg/.bashrc:1 starts it")));
         for p in &read {
             assert_eq!(std::fs::metadata(p).unwrap().accessed().unwrap(), old, "{} was read", p.display());
         }
-        assert_eq!(examine(&ctx, "/usr/bin/helper").unwrap().started_by, [("/etc/cron.d/job:1".to_string(), "* * * * * root /bin/helper".to_string())]);
+        // (its password isn't shown)
+        assert_eq!(examine(&ctx, "/usr/bin/helper").unwrap().started_by, [("/etc/cron.d/job:1".to_string(), "* * * * * root /bin/helper --password=(left out)".to_string())]);
         let _ = std::fs::remove_dir_all(&root.0);
     }
 
