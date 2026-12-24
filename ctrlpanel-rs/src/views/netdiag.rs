@@ -606,6 +606,7 @@ impl Diag {
                 self.phase = "stopping…".into();
                 Act::info("stopping the speed test")
             }
+            (SPEED, KeyCode::Char('x')) => Act::info("no speed test is running"),
             (SPEED, KeyCode::Char('p')) => {
                 self.private = !self.private;
                 self.rebuild();
@@ -652,6 +653,7 @@ impl Diag {
                 self.lan_cancel.store(true, Ordering::Relaxed);
                 Act::info("stopping the LAN test")
             }
+            (LAN, KeyCode::Char('x')) => Act::info("no LAN test is running"),
             (TCP, KeyCode::Char('r')) => {
                 if !self.tcp_loader.busy() {
                     self.tcp_loader.start(nd::tcp_info);
@@ -832,6 +834,17 @@ impl Diag {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// x with no test running says so.
+    #[test]
+    fn stopping_nothing_says_so() {
+        let sh = Shared { distro: crate::distro::detect(), is_root: false, dry_run: true, summary: Default::default(), notice: None };
+        for page in [SPEED, LAN] {
+            let mut v = Diag::default();
+            v.page = page;
+            assert!(matches!(v.key(KeyEvent::from(KeyCode::Char('x')), &sh), Act::Status(..)));
+        }
+    }
 
     #[test]
     fn sparkline_scales_to_the_largest() {

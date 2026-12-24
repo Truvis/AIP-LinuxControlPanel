@@ -346,7 +346,7 @@ impl Packages {
             KeyCode::Char('x') if self.fp_browse.is_none() => match self.fp_selected() {
                 (Some(r), _) => Act::plan(flatpak::remote_remove_plan(&state, &r.name)),
                 (_, Some(x)) => Act::plan(flatpak::uninstall_plan(&state, &x)),
-                _ => Act::None,
+                _ => Act::info("select a remote, an app or a runtime to remove"),
             },
             KeyCode::Char('u') if have => Act::Confirm(flatpak::update_plan()),
             KeyCode::Char('c') if have => Act::Confirm(flatpak::unused_plan()),

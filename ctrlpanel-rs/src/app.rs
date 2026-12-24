@@ -4496,7 +4496,14 @@ impl BarItem {
                 let h = code.map(Hit::Key);
                 let cap_style = if *quiet { Style::new().fg(BG).bg(MUTED).add_modifier(Modifier::BOLD) } else { Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD) };
                 let mut v = Vec::new();
-                if !cap.is_empty() {
+                // keys that share a cap ("w l") are clicked each on its own, with the space before it
+                let each: Vec<&str> = cap.split(' ').collect();
+                if each.len() > 1 && each.iter().all(|k| k.chars().count() == 1) {
+                    for (i, k) in each.iter().enumerate() {
+                        let end = if i + 1 == each.len() { " " } else { "" };
+                        v.push((Span::styled(format!(" {k}{end}"), cap_style), hint_key(k).map(Hit::Key)));
+                    }
+                } else if !cap.is_empty() {
                     v.push((Span::styled(format!(" {cap} "), cap_style), h.clone()));
                 }
                 v.push((Span::styled(format!(" {text}   "), if *quiet { fg(MUTED) } else { fg(FG) }), h));
@@ -5120,6 +5127,21 @@ mod tests {
         assert_eq!(t.len(), 6);
         assert_eq!(t.last().map(String::as_str), Some("close"));
         assert!(rows.iter().all(|r| r.iter().map(BarItem::width).sum::<usize>() < 56 || r.len() == 1));
+    }
+
+    /// Keys that share a cap ("l L m f s", the auditd lists) are clicked one by one: the whole cap was
+    /// the first key's, so a click on m or s opened the list that was shown already.
+    #[test]
+    fn each_key_of_a_shared_cap_is_clicked() {
+        let hits = |cap: &str| {
+            let it = BarItem::Key { cap: cap.into(), text: "what they do".into(), code: hint_key(cap), quiet: false };
+            it.spans().into_iter().map(|(s, h)| (s.content.to_string(), h)).collect::<Vec<_>>()
+        };
+        let key = |c| Some(Hit::Key(KeyCode::Char(c)));
+        assert_eq!(hits("w l"), [(" w".to_string(), key('w')), (" l ".into(), key('l')), (" what they do   ".into(), key('w'))]);
+        assert_eq!(hits("[ ]")[..2], [(" [".to_string(), key('[')), (" ] ".into(), key(']'))]);
+        assert_eq!(hits("Enter")[0], (" Enter ".to_string(), Some(Hit::Key(KeyCode::Enter))));
+        assert_eq!(hits("Tab ↑↓").len(), 2, "a key and arrows stay one cap");
     }
 
     #[test]

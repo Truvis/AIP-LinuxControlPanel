@@ -627,7 +627,7 @@ impl ControlsView {
         // panel's own refresh, reads any page again)
         if k.code == KeyCode::Char('r') && self.page == Page::Overview {
             self.activate();
-            return Act::None;
+            return Act::info("looking at the controls again");
         }
         match self.page {
             Page::Overview => self.overview_key(k.code),
