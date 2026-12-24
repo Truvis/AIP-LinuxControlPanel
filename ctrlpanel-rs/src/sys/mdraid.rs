@@ -561,7 +561,7 @@ pub fn add_plan(ctx: &Ctx, st: &State, a: &Array, dev: &str) -> Result<Plan, Str
             former = true;
             p.notes.push(format!("{dev} was a member of {} before: it comes back (re-added; if mdadm refuses, its old superblock is cleared and it is added afresh)", a.name));
         } else {
-            return Err(format!("{dev} holds {sig}: adding it would overwrite that (wipe it in Disks first if it is meant to go)"));
+            return Err(format!("{dev} holds {sig}: adding it would overwrite that (if it is meant to go, clear it first: wipefs -a {dev})"));
         }
     }
     if a.component_kib > 0 && size < a.component_kib * 1024 {

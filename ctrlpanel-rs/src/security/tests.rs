@@ -879,6 +879,17 @@ fn cron_su_and_sudo() {
     let _ = std::fs::remove_dir_all(&root.0);
 }
 
+/// In a settings file forwarding comes before accept_redirects, which turning it off switches back on;
+/// and only what the kernel really keeps is called final.
+#[test]
+fn sysctl_files_and_one_way_values() {
+    let map = |v: &[&str]| v.iter().map(|k| (k.to_string(), "0".to_string())).collect::<std::collections::BTreeMap<_, _>>();
+    let t = sysctl_lines(&map(&["kernel.sysrq", "net.ipv4.conf.all.accept_redirects", "net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding"]));
+    assert_eq!(t, "net.ipv4.ip_forward = 0\nnet.ipv6.conf.all.forwarding = 0\nkernel.sysrq = 0\nnet.ipv4.conf.all.accept_redirects = 0\n");
+    assert!(one_way("kernel.unprivileged_bpf_disabled", "1") && !one_way("kernel.unprivileged_bpf_disabled", "2"));
+    assert!(one_way("kernel.modules_disabled", "1") && !one_way("kernel.sysrq", "1"));
+}
+
 /// USBGuard is N/A without a USB bus; AIDE missing fails.
 #[test]
 fn usbguard_and_aide() {

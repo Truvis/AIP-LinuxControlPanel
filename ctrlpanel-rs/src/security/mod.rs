@@ -1036,6 +1036,21 @@ const SYSCTL_DIRS: [&str; 5] = ["/etc/sysctl.d", "/run/sysctl.d", "/usr/local/li
 /// Settings the kernel won't switch back without a reboot.
 const ONE_WAY: [&str; 3] = ["kernel.kexec_load_disabled", "kernel.unprivileged_bpf_disabled", "kernel.modules_disabled"];
 
+/// Whether setting `key` to `value` is one the kernel won't switch back without a reboot
+/// (unprivileged_bpf_disabled can go from 2 back to 0, admin-guide/sysctl/kernel).
+fn one_way(key: &str, value: &str) -> bool {
+    ONE_WAY.contains(&key) && (key, value) != ("kernel.unprivileged_bpf_disabled", "2")
+}
+
+/// Settings as the lines of a sysctl.d file, forwarding first: turning it off switches
+/// accept_redirects back on, so a line for that has to come after (`sysctl --system` applies them in
+/// order, one file after the other).
+fn sysctl_lines(entries: &BTreeMap<String, String>) -> String {
+    let forwarding = |k: &str| k.ends_with(".ip_forward") || k.ends_with(".forwarding");
+    let (first, rest): (Vec<_>, Vec<_>) = entries.iter().partition(|(k, _)| forwarding(k));
+    first.iter().chain(&rest).map(|(k, v)| format!("{k} = {v}\n")).collect()
+}
+
 /// The value in effect now, from /proc/sys, with runs of whitespace (the tabs between several
 /// numbers) as single spaces; None when this kernel doesn't have the parameter.
 pub fn sysctl_runtime(ctx: &Ctx, key: &str) -> Option<String> {
@@ -1329,7 +1344,7 @@ fn fix_sysctl(ctx: &Ctx, keys: &[&str], want: Want, set: &str) -> Result<Plan, S
         }
         if !writable {
             plan.notes.push(format!("{key}: /proc/sys is read-only here, so only the boot-time value changes"));
-        } else if ONE_WAY.contains(key) {
+        } else if one_way(key, set) {
             plan.steps.push(Step::Run { argv: owned(&[&ctx.bin("sysctl"), "-w", &format!("{key}={set}")]), undo: None });
             plan.notes.push(format!("{key} = {set} can't be switched back until the next reboot; a rollback restores only the file"));
         } else {
@@ -1344,9 +1359,7 @@ fn fix_sysctl(ctx: &Ctx, keys: &[&str], want: Want, set: &str) -> Result<Plan, S
          # The name sorts after the distro defaults (99-zz-), so these values win at boot.\n\
          # Delete a line, or roll the change back in ctrlpanel, to return to the default.\n",
     );
-    for (k, v) in &entries {
-        content.push_str(&format!("{k} = {v}\n"));
-    }
+    content.push_str(&sysctl_lines(&entries));
     plan.steps.insert(0, Step::Write { path: SYSCTL_FILE.into(), content: content.clone(), mode: 0o644 });
     // Make sure nothing applied later at boot overrides the new file.
     ctx.overlay.borrow_mut().insert(SYSCTL_FILE.into(), content);
@@ -1378,7 +1391,7 @@ pub fn set_sysctl_plan(ctx: &Ctx, key: &str, value: &str, persist: bool) -> Resu
     if now.split_whitespace().collect::<Vec<_>>().join(" ") != value {
         if !proc_sys_writable(ctx, key) {
             plan.notes.push(format!("{key}: /proc/sys is read-only here, so only the boot-time value changes"));
-        } else if ONE_WAY.contains(&key) {
+        } else if one_way(key, &value) {
             plan.steps.push(Step::Run { argv: owned(&[&ctx.bin("sysctl"), "-w", &format!("{key}={value}")]), undo: None });
             plan.notes.push(format!("{key} = {value} can't be switched back until the next reboot; a rollback restores only the file"));
         } else {
@@ -1393,9 +1406,7 @@ pub fn set_sysctl_plan(ctx: &Ctx, key: &str, value: &str, persist: bool) -> Resu
              # The name sorts last (99-zzz-), so these values win at boot.\n\
              # Delete a line, or roll the change back in ctrlpanel, to return to the default.\n",
         );
-        for (k, v) in &entries {
-            content.push_str(&format!("{k} = {v}\n"));
-        }
+        content.push_str(&sysctl_lines(&entries));
         plan.steps.insert(0, Step::Write { path: SYSCTL_CUSTOM.into(), content, mode: 0o644 });
     } else if let Some((v, f)) = sysctl_persisted(ctx, key) {
         plan.notes.push(format!("{f} sets {key} = {v} at boot, so this lasts until the next reboot"));
