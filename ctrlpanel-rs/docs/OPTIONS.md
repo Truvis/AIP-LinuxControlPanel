@@ -134,7 +134,7 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 | `system hostname NAME` | Set the host name (`hostnamectl`); the rollback sets the old one | `--yes`, `--dry-run` | yes |
 | `system timezone ZONE` | Set the time zone, one `timedatectl list-timezones` lists | `--yes`, `--dry-run` | yes |
 | `system ntp on\|off` | Network time synchronization on or off | `--yes`, `--dry-run` | yes |
-| `system locale LANG`, `system keymap MAP` | The system language (if generated here) and the console keyboard layout (`localectl`) | `--yes`, `--dry-run` | yes |
+| `system locale LANG`, `system keymap MAP` | The system language (if generated here) and the console keyboard layout (`localectl`; on Debian and Ubuntu `/etc/default/keyboard`) | `--yes`, `--dry-run` | yes |
 | `system restart-services` | Restart the services that still run files a package update replaced (`systemctl try-restart`) | `--yes`, `--dry-run` | yes |
 | `proc PID [--json]` | A process's nice value, policy and realtime priority, I/O class and level, CPUs, OOM adjustment and open-files limit | `--json` | no |
 | `proc signal PID SIGNAL` | Send a signal (TERM, KILL, HUP, STOP, CONT, a name or a number); the PID is checked to still name the same process; not PID 1 or ctrlpanel | `--yes`, `--dry-run` | for another user's process |
