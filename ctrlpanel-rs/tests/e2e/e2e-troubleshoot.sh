@@ -110,8 +110,8 @@ check "  the grid shows the run queue over the CPUs" python3 -c "import json; d=
 kill $BUSY 2>/dev/null; wait $BUSY 2>/dev/null
 
 section "after cleaning up: nothing critical again"
-sleep 2
-run
+# (the kernel's 10 second average of the waiting falls over the next half minute)
+i=0; while sleep 2; run; [ "$(cat $O/t.rc)" != 0 ] && [ $i -lt 20 ]; do i=$((i + 1)); done
 check "no critical finding" sh -c "[ \"\$(cat $O/t.rc)\" = 0 ]"
 show
 
