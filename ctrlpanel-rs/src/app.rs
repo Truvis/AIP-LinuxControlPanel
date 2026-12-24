@@ -711,7 +711,7 @@ pub(crate) fn about_page(width: usize, room: usize) -> Vec<Line<'static>> {
     for (k, v) in kept {
         text.push(Line::from(vec![Span::raw(pad.clone()), Span::styled(format!("{k:<10}"), fg(MUTED)), Span::styled(v, fg(FG))]));
     }
-    text.extend([Line::from(""), Line::from(Span::styled("To open a link: Shift-click it, or copy it", fg(DIM))).centered()]);
+    text.extend([Line::from(""), Line::from(Span::styled("A click on a link shows ways to open it", fg(DIM))).centered()]);
     // the mark on top, when there is room for it as well
     let mark = crate::logo::lines();
     if room > text.len() + mark.len() {
@@ -948,6 +948,8 @@ pub struct App {
     mouse_off: bool,
     /// Where the section was last drawn.
     view_area: Rect,
+    /// The documentation addresses the last frame shows, for the terminal's own hyperlinks.
+    addresses: Vec<crate::refs::Shown>,
     /// The settings while the theme follows the time of day (Settings: Auto).
     auto_theme: Option<Config>,
     /// The person asked to restart the panel as root: run_tui says so once it has left.
@@ -1019,7 +1021,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, form_top: 0, form_follow: true, form_page: 0, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), copy_screen: None, mouse_off: false, view_area: Rect::default(), auto_theme: None, restart_sudo: false, asked: KeyCode::Null, about_row: true, nesting: false, meters: Default::default() }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, form_top: 0, form_follow: true, form_page: 0, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), copy_screen: None, mouse_off: false, view_area: Rect::default(), addresses: Vec::new(), auto_theme: None, restart_sudo: false, asked: KeyCode::Null, about_row: true, nesting: false, meters: Default::default() }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -1033,7 +1035,6 @@ impl App {
     fn dialog_links(&self) -> &[Link] {
         match &self.dialog {
             Some(Dialog::Detail { links, .. }) => links,
-            Some(Dialog::Link { .. }) => &[],
             _ => &[],
         }
     }
@@ -1157,7 +1158,7 @@ impl App {
                     self.draw(f);
                     crate::glyphs::apply(f.buffer_mut());
                     if hyperlinks {
-                        over = overlay.frame(f.buffer_mut(), self.dialog_links());
+                        over = overlay.frame(f.buffer_mut(), &self.addresses);
                     }
                 })?;
                 if !over.is_empty() {
@@ -2281,7 +2282,10 @@ impl App {
             },
             Dialog::Link { url, note } => match k.code {
                 KeyCode::Char('o') if crate::refs::has_browser() => match crate::refs::browser(&url) {
-                    Ok(()) => self.set_status(format!("opening {url} in your browser"), Level::Ok),
+                    Ok(()) => {
+                        self.set_status(format!("opening {url} in your browser"), Level::Ok);
+                        self.dialog = self.back.pop();
+                    }
                     Err(e) => {
                         self.set_status(e, Level::Warn);
                         self.dialog = Some(Dialog::Link { url, note });
@@ -2708,7 +2712,10 @@ impl App {
             Hit::Url(url) => {
                 let d = Dialog::Link { url, note: String::new() };
                 match self.dialog.take() {
-                    Some(under @ Dialog::Detail { .. }) => self.back.push(under),
+                    Some(under @ (Dialog::Detail { .. } | Dialog::Confirm { .. } | Dialog::Rollback { .. } | Dialog::Form { .. })) => {
+                        self.dropdown = None;
+                        self.back.push(under);
+                    }
                     Some(other) => {
                         self.dialog = Some(other);
                         return;
@@ -3179,6 +3186,8 @@ impl App {
         // relies on the 17 rows too.)
         // Clicks act only on what this frame draws: none when the panel doesn't fit.
         clear_hits();
+        crate::refs::new_frame();
+        self.addresses.clear();
         self.too_small.set(area.width < 60 || area.height < 17);
         if area.width < 60 || area.height < 17 {
             f.render_widget(Paragraph::new("ctrlpanel needs at least 60x17; enlarge the terminal (q quits)").style(fg(YELLOW)).wrap(Wrap { trim: true }), area);
@@ -3328,7 +3337,9 @@ impl App {
         }
         self.draw_hints(f, hints, bar_name, bar_keys);
         // the documentation addresses on screen: a click opens one (see refs)
-        for (x, y, w, url) in crate::refs::on_screen(f.buffer_mut(), self.dialog_links()) {
+        // (found now: with the symbols of a plain terminal a scrollbar's arrow is a letter)
+        self.addresses = crate::refs::on_screen(f.buffer_mut(), self.dialog_links());
+        for (x, y, w, url) in self.addresses.clone() {
             // one behind a box, or in the terminal panel, stays text
             if matches!(hit_at(x, y), Some(Hit::Close | Hit::Terminal | Hit::EditorText)) || matches!(hit_at(x, y), Some(Hit::Key(KeyCode::Esc))) {
                 continue;
@@ -3734,6 +3745,9 @@ impl App {
 
     /// The status line: help while filtering, else the last message, dimmed after 12 seconds.
     fn draw_status(&self, f: &mut Frame, area: Rect) {
+        if let Some((s, ..)) = &self.status {
+            crate::refs::drawn(s);
+        }
         // The box's colour: the filter's, the message's level, or dim with nothing to say.
         let (edge, fresh) = if self.filtering {
             (ACCENT, false)
@@ -4397,6 +4411,7 @@ fn popup(f: &mut Frame, r: Rect, title: &str, color: Color, want: usize, buttons
 /// within `r`, centred there. What doesn't fit scrolls: `scroll` rows are above the box, never more
 /// than there are, and a scrollbar shows where that is.
 fn text_popup(f: &mut Frame, r: Rect, title: &str, color: Color, text: &[Line], scroll: &mut u16, buttons: &[(&str, KeyCode, Color)]) {
+    let lines = text;
     let text: Vec<Line> = text.iter().flat_map(|l| wrap_line(l, text_width(r))).collect();
     let body = popup(f, fit_rows(r, text.len(), buttons), title, color, text.len(), buttons);
     let over = text.len().saturating_sub(body.height as usize);
@@ -4405,6 +4420,7 @@ fn text_popup(f: &mut Frame, r: Rect, title: &str, color: Color, text: &[Line], 
         text_bar(f, Rect { x: body.x + body.width, width: 1, ..body }, *scroll as usize, over + 1);
     }
     f.render_widget(Paragraph::new(text.into_iter().skip(*scroll as usize).take(body.height as usize).collect::<Vec<_>>()), body);
+    note_addresses(lines, body, *scroll as usize);
 }
 
 /// The columns of text in a popup `r`: its borders and its text's inset taken off.
@@ -4599,7 +4615,8 @@ fn draw_link(f: &mut Frame, area: Rect, url: &str, note: &str) {
     text.push(Line::from(""));
     if browser {
         text.push(Line::from(Span::styled("o opens it in the browser of your desktop session, as you, not as root.", fg(FG))));
-    } else if crate::refs::hyperlinks() {
+    }
+    if crate::refs::hyperlinks() {
         text.push(Line::from(Span::styled("Most terminals open the address above on their own: Ctrl+click it (Cmd+click on a Mac; some want Shift as well).", fg(FG))));
     }
     if here {
