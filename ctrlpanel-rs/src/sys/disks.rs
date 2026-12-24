@@ -567,11 +567,44 @@ pub fn mount_plan(ctx: &crate::security::Ctx, p: &Dev, target: &str, opts: &str,
 /// The plan that unmounts partition `p` (where it is mounted first), undone by mounting it again;
 /// the running system's own mount points are refused.
 pub fn umount_plan(p: &Dev) -> Result<Plan, String> {
+    umount_plan_from(p, &crate::util::read("/proc/self/mountinfo"))
+}
+
+/// [`umount_plan`] with the mounts of /proc/self/mountinfo.
+fn umount_plan_from(p: &Dev, mountinfo: &str) -> Result<Plan, String> {
     let Some(m) = p.mounts.first() else { return Err(format!("{} isn't mounted", p.path)) };
     if SYSTEM_MOUNTS.contains(&m.as_str()) {
         return Err(format!("{m} is part of the running system: unmounting it here is refused"));
     }
-    Ok(Plan::new(format!("Unmount {m}"), "storage").step(Step::run_undo(&["umount", m], &["mount", &p.path, m])).note("programs with files open there make it fail (lsof shows them)"))
+    // mount DEVICE DIR doesn't read /etc/fstab (mount(8)): the options go back as they are now
+    let options = options_now(mountinfo, m);
+    let back: Vec<&str> = match &options {
+        Some(o) => vec!["mount", "-o", o, &p.path, m],
+        None => vec!["mount", &p.path, m],
+    };
+    Ok(Plan::new(format!("Unmount {m}"), "storage").step(Step::run_undo(&["umount", m], &back)).note("programs with files open there make it fail (lsof shows them)"))
+}
+
+/// The options of the file system on top at `target`, to mount it with again: the mount's own (nosuid,
+/// ro...), then the file system's (subvol=, errors=...), from /proc/self/mountinfo
+/// (proc_pid_mountinfo(5)). Left out are what the mount's own say already, the subvolume's number (it
+/// has its path), and what the kernel says of a FUSE mount that its program (ntfs-3g) doesn't take.
+fn options_now(mountinfo: &str, target: &str) -> Option<String> {
+    let (own, fs) = mountinfo.lines().rev().find_map(|l| {
+        let (left, right) = l.split_once(" - ")?;
+        let l: Vec<&str> = left.split_whitespace().collect();
+        (crate::sys::storage::unescape(l.get(4)?) == target).then(|| (l.get(5).copied().unwrap_or(""), right.split_whitespace().nth(2).unwrap_or("")))
+    })?;
+    // read-only as a whole (after an error, say) though the mount itself isn't
+    let ro = fs.split(',').any(|o| o == "ro");
+    let mut v: Vec<&str> = own.split(',').filter(|o| !o.is_empty()).map(|o| if ro && o == "rw" { "ro" } else { o }).collect();
+    for o in fs.split(',').filter(|o| !o.is_empty()) {
+        let name = o.split('=').next().unwrap_or(o);
+        if !matches!(name, "rw" | "ro" | "subvolid" | "fd" | "rootmode" | "user_id" | "group_id" | "blksize") && !v.contains(&o) {
+            v.push(o);
+        }
+    }
+    Some(crate::sys::storage::unescape(&v.join(",")))
 }
 
 /// Err with the reasons when anything in `busy` is in use.
@@ -674,6 +707,25 @@ mod tests {
         assert!(!p.notes.iter().any(|n| n.contains("blank")), "{:?}", p.notes);
         assert!(matches!(&p.steps[0], Step::Check { argv } if argv[2].contains("wipefs -p") && argv.last().unwrap() == "/dev/sdy"), "{:?}", p.steps);
         assert!(!new_table_plan(&disk(""), "gpt", &[], true).unwrap().notes.iter().any(|n| n.contains("blank")));
+    }
+
+    /// Mounted again by a rollback, a disk had lost its options: `mount DEVICE DIR` doesn't read fstab
+    /// (mount(8)), so nosuid and noexec were gone, and a btrfs subvolume came back as the whole disk.
+    #[test]
+    fn unmounted_and_back_with_its_options() {
+        let p = Dev { path: "/dev/sdz1".into(), mounts: vec!["/srv/up load".into()], ..Default::default() };
+        let undo = |line: &str| {
+            let plan = umount_plan_from(&p, &format!("22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n{line}\n")).unwrap();
+            let Step::Run { argv, undo: Some(u) } = &plan.steps[0] else { panic!("{:?}", plan.steps) };
+            assert_eq!(argv.join("|"), "umount|/srv/up load");
+            u.join("|")
+        };
+        assert_eq!(undo("50 22 0:44 /@upload /srv/up\\040load rw,nosuid,nodev,noexec,relatime shared:9 - btrfs /dev/sdz1 rw,seclabel,space_cache=v2,subvolid=256,subvol=/@upload"), "mount|-o|rw,nosuid,nodev,noexec,relatime,seclabel,space_cache=v2,subvol=/@upload|/dev/sdz1|/srv/up load");
+        assert_eq!(undo("50 22 8:17 / /srv/up\\040load ro,relatime - ext4 /dev/sdz1 rw,errors=remount-ro"), "mount|-o|ro,relatime,errors=remount-ro|/dev/sdz1|/srv/up load");
+        // made read-only by the file system itself
+        assert_eq!(undo("50 22 8:17 / /srv/up\\040load rw,relatime - ext4 /dev/sdz1 ro"), "mount|-o|ro,relatime|/dev/sdz1|/srv/up load");
+        // what ntfs-3g's kernel side says isn't what ntfs-3g takes
+        assert_eq!(undo("50 22 8:17 / /srv/up\\040load rw,nosuid,relatime - fuseblk /dev/sdz1 rw,user_id=0,group_id=0,allow_other,blksize=4096"), "mount|-o|rw,nosuid,relatime,allow_other|/dev/sdz1|/srv/up load");
     }
 
     /// The plans: the table saved and written back as the undo; refusals.
