@@ -1752,7 +1752,7 @@ fn autofs_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
         return fail(format!("ctrlpanel autofs {} needs root (try --dry-run to preview)", util::sanitize(verb.unwrap_or(""))));
     }
     if !st.installed && !matches!(verb, None | Some("list")) {
-        return fail("autofs isn't installed (ctrlpanel pkg install autofs)".into());
+        return fail(if d.family == Family::Arch { "autofs isn't installed: on Arch it is only in the AUR, which pacman doesn't use" } else { "autofs isn't installed (ctrlpanel pkg install autofs)" }.into());
     }
     let point = |m: &str| st.points.iter().find(|p| p.mount == m.trim_end_matches('/')).cloned().ok_or_else(|| format!("{} isn't an automount point; `ctrlpanel autofs` lists them", util::sanitize(m)));
     let plan = match verb {

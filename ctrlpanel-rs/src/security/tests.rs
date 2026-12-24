@@ -600,6 +600,13 @@ fn firewall_plan_has_revert_timer_and_ssh_rule() {
     assert_eq!(plan.steps.last(), Some(&Step::run_undo(&["ufw", "--force", "enable"], &["ufw", "--force", "disable"])));
     assert_eq!(plan.keep.as_ref().map(|k| k.secs), Some(180));
     assert!(plan.reversible());
+    // Arch's package leaves ufw.service off, and `ufw enable` doesn't turn it on: without this the
+    // firewall was gone after a restart, with nothing said
+    let unit = |state: &str| {
+        let ctx = Ctx::fake(root.clone(), Family::Arch, &[("ufw status verbose", 0, "Status: inactive\n"), ("ufw show added", 0, "(None)\n"), ("sshd -T", 0, "port 22\n"), ("systemctl is-enabled ufw.service", 0, state)]);
+        plan_fix(&ctx, &[&check("svc-firewall")]).unwrap().steps.contains(&Step::run_undo(&["systemctl", "enable", "ufw.service"], &["systemctl", "disable", "ufw.service"]))
+    };
+    assert!(unit("disabled\n") && !unit("enabled\n") && !unit(""));
     // a deny of the administrator's on the SSH port: `ufw allow` would replace it (and rollback
     // lose it), or a narrower deny would stay ahead of the allow; refused either way
     for rule in ["ufw deny 2222/tcp", "ufw reject 2222", "ufw deny from 10.0.0.0/8 to any port 2222 proto tcp", "ufw deny in on eth0 to any port 2222"] {
@@ -897,6 +904,15 @@ fn usbguard_and_aide() {
     let ctx = Ctx::fake(root.clone(), Family::Rhel, &[]);
     assert_eq!(evaluate(&ctx, &check("dev-usbguard")).status, Status::Na);
     assert_eq!(evaluate(&ctx, &check("int-aide")).status, Status::Fail);
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// Arch has AIDE only in the AUR: said so, rather than an install that ends in "target not found".
+#[test]
+fn aide_on_arch() {
+    let root = tree("aidearch", &[]);
+    let e = plan_fix(&Ctx::fake(root.clone(), Family::Arch, &[]), &[&check("int-aide")]);
+    assert!(format!("{e:?}").contains("AUR"), "{e:?}");
     let _ = std::fs::remove_dir_all(&root.0);
 }
 

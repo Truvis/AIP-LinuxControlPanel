@@ -623,7 +623,7 @@ pub fn upgrade_plan(f: Family, kind: Kind, n: Option<usize>) -> Result<crate::en
     use crate::engine::{Plan, Step};
     let Some(steps) = upgrade_steps(f, kind) else {
         return Err(match kind {
-            Kind::Security if f == Family::Debian => "security-only upgrades need unattended-upgrades (Packages > Recommended, or apt-get install unattended-upgrades)".into(),
+            Kind::Security if f == Family::Debian => "security-only upgrades need unattended-upgrades (ctrlpanel pkg install unattended-upgrades)".into(),
             Kind::Security => "Arch has full upgrades only: partial upgrades aren't supported there".into(),
             _ => "no supported package manager".into(),
         });

@@ -438,6 +438,9 @@ pub fn aide_detect(ctx: &Ctx, _: &Check) -> Finding {
 pub fn aide_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
     let mut plan = Plan::default();
     if !ctx.installed().contains("aide") && !ctx.have("aide") {
+        if ctx.family == Family::Arch {
+            return Err("AIDE is only in the AUR on Arch, which pacman doesn't use: build it from there, then run this again".into());
+        }
         let inst = packages::install_argv(ctx.family, &["aide"]).ok_or("no supported package manager")?;
         let rm = packages::remove_argv(ctx.family, &["aide"]).ok_or("no supported package manager")?;
         plan.steps.push(Step::Run { argv: inst, undo: Some(rm) });
