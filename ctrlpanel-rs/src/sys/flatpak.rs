@@ -212,7 +212,8 @@ const ADD_SECTION: &str = "h=$(printf '%s\\n' \"$2\" | head -n 1); grep -qxF -- 
 
 /// Delete a remote nothing is installed from (flatpak would orphan those apps' updates). Its own
 /// section of the configuration and its key are saved first, and a rollback puts those two back:
-/// the rest of the configuration is what it is by then, remotes added since included.
+/// the rest of the configuration is what it is by then, remotes added since included. With nothing
+/// changed since, the file is as it was, the order of its remotes too.
 pub fn remote_remove_plan(st: &State, name: &str) -> Result<Plan, String> {
     let r = st.remotes.iter().find(|r| r.name == name).ok_or_else(|| format!("there is no remote called {name}"))?;
     let used: Vec<String> = st.refs.iter().filter(|x| x.origin == r.name && x.installation == r.installation).map(|x| x.id.clone()).collect();
@@ -227,6 +228,7 @@ pub fn remote_remove_plan(st: &State, name: &str) -> Result<Plan, String> {
     let note = if undo.is_some() { "a rollback puts the remote's configuration and signing key back" } else { "its configuration can't be read here, so a rollback can't bring it back" };
     Ok(Plan::new(format!("Delete the Flatpak remote {name}"), "packages")
         .step(Step::Snapshot { path: format!("{SYSTEM_REPO}/{name}.trustedkeys.gpg") })
+        .step(Step::SnapshotExact { path: config })
         .step(Step::Run { argv: owned(&["flatpak", "remote-delete", "--system", name]), undo })
         .note(note))
 }
@@ -360,10 +362,11 @@ mod tests {
         assert!(remote_remove_plan(&st, "ctest").unwrap_err().contains("org.ctrlpanel.Test.Hello"));
         let p = remote_remove_plan(&st, "flathub").unwrap();
         assert!(matches!(&p.steps[0], Step::Snapshot { path } if path == "/var/lib/flatpak/repo/flathub.trustedkeys.gpg"));
-        assert!(matches!(&p.steps[1], Step::Run { argv, undo: None } if argv.join(" ") == "flatpak remote-delete --system flathub"), "no configuration to read here");
+        assert!(matches!(&p.steps[1], Step::SnapshotExact { path } if path == "/var/lib/flatpak/repo/config"));
+        assert!(matches!(&p.steps[2], Step::Run { argv, undo: None } if argv.join(" ") == "flatpak remote-delete --system flathub"), "no configuration to read here");
         let st = State { config: "[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/\n".into(), ..st };
         let p = remote_remove_plan(&st, "flathub").unwrap();
-        assert!(matches!(&p.steps[1], Step::Run { undo: Some(u), .. } if u[4] == "/var/lib/flatpak/repo/config" && u[5] == "[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/"));
+        assert!(matches!(&p.steps[2], Step::Run { undo: Some(u), .. } if u[4] == "/var/lib/flatpak/repo/config" && u[5] == "[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/"));
         assert!(remote_remove_plan(&st, "nope").is_err());
     }
 
