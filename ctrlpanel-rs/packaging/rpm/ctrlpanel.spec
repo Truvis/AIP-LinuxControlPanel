@@ -3,7 +3,7 @@
 # of one version (build-rpm.sh passes PKG_RELEASE as pkg_release; 1 without it), followed by the
 # distribution's tag (the dist macro; build-rpm.sh empties it, as the package is for them all).
 Name:           ctrlpanel
-Version:        0.6.2
+Version:        0.6.3
 Release:        %{!?pkg_release:1}%{?pkg_release}%{?dist}
 Summary:        Linux control panel for the terminal
 License:        MIT
@@ -78,6 +78,23 @@ fi
 %dir %attr(0700,root,root) /var/lib/ctrlpanel
 
 %changelog
+* Thu Dec 24 2026 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.6.3-1
+- Release 0.6.3, with security fixes: update from any earlier version. The safety timer of
+  a firewall, SSH or network change starts over once the change is made: a slow one was
+  undone while there was still time to answer, and "keep" then said kept.
+- Data and access: adding an SSH key keeps an authorized_keys that isn't UTF-8; no new
+  partition table over a file system or LUKS straight on a disk; SSH on Ubuntu survives
+  several quick changes; rolling back an account change touches that account alone; turning
+  root logins off counts only admins that sshd and PAM let in.
+- A rollback gives a program its setuid bit back only if nobody can still write to it. The
+  audit finds login stacks opened for a rarer answer, isn't misled by a NUL byte or stalled
+  by huge files and dead shares, and doesn't take ordinary backup scripts for an intruder's.
+- Redis: its new signing keys. Plex: not offered on the 8 releases, whose rpm can't import
+  its key. Keyboard layout on Debian and Ubuntu, IPv6 switched back on, Timers' keys, and
+  forms in an 80x24 terminal work.
+- --dry-run changes nothing anywhere, and options a command doesn't have are refused:
+  scripts that passed --json to a command that ignored it get an error now.
+
 * Thu Dec 24 2026 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.6.2-1
 - Release 0.6.2, with security fixes: update from any earlier version. In 0.6.1 a link in
   a user's home could make root create a directory elsewhere, such as /etc/nologin, which

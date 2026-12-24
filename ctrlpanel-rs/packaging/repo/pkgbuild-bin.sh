@@ -33,7 +33,7 @@ EOF
 fi
 name=$1 tarball=$2 url=${3-} rel=${4:-1}
 file=${tarball##*/}
-# ctrlpanel-0.6.2-x86_64-linux-gnu.tar.gz -> 0.6.2
+# ctrlpanel-0.6.3-x86_64-linux-gnu.tar.gz -> 0.6.3
 ver=${file#ctrlpanel-}
 ver=${ver%-x86_64-linux-gnu.tar.gz}
 case $ver in [0-9]*.*) ;; *) echo "pkgbuild-bin: can't read a version from $file" >&2; exit 1 ;; esac
