@@ -182,7 +182,8 @@ def try_control(where, label, keyname, x, y, restore):
     if snap() != home:
         restore()
     # a key the bar no longer shows (the click moved the focus, say) isn't one to press here
-    if keyname and not any(label.replace("hint ", "").split("/")[0] in text(y) for y in range(ROWS - 4, ROWS)):
+    # (the managed list of Rules has no i or a), whole caps compared: every letter is somewhere in the text
+    if keyname and not any(cap == t for y in range(ROWS - 4, ROWS) for _, t in runs(y, ACCENT) + runs(y, MUTED)):
         keyname = ""
     if keyname:
         before = settle()
