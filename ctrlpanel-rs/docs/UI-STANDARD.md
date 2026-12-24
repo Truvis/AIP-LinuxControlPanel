@@ -44,7 +44,7 @@ Never colour alone: the word says it as well. Every theme is tested for contrast
 | `l` | the log |
 | `r`, F5 | reads the page again (`r` restarts or runs where there is something to run); it is always called "read again". A key that asks a server or runs a command first says so instead ("refresh the package lists") |
 | Space | marks a row, or folds a branch |
-| Esc | closes the box on top, one at a time; Ctrl-W all |
+| Esc | closes the box on top, one at a time; Ctrl-W and ✕ all, but never one with unsaved text or a change that runs |
 | `?` | the guide to the page, and its keys |
 
 A page never offers one key for two things, or one thing on two keys.
@@ -57,7 +57,8 @@ A page never offers one key for two things, or one thing on two keys.
 | A tab of the Show bar names its key: `Logins (l)` | the bar says "the key in brackets" |
 | An empty list says why it is empty and what to do | nothing can mean "good", "not read" and "not installed" |
 | A list that something was just added to shows it, selected | what was made is where one looks |
-| A long job says what it is doing now, and Esc stops it and takes away what it wrote | half a result looks like a whole one |
+| A long job says what it is doing now, and one that writes says so and where. Esc, Ctrl-W and ✕ stop it, and what it wrote goes; one that is past stopping says so, and shows its result | half a result looks like a whole one, and "cancelled" has to be true |
+| Work that fails brings back the box it was asked from, with what was typed in it | nothing is typed twice |
 
 ## Changes
 
@@ -70,8 +71,8 @@ Plain words, whole sentences, no jargon without an explanation beside it. A desc
 ## What holds it
 
 - `src/app/standard_tests.rs`: keys and their names, tabs, page names and columns, on every page.
-- `src/app/box_tests.rs`: every box at 60x17 and 80x24, with its buttons in view.
-- `src/guide.rs`: every page has a guide, and the keys it names exist.
+- `src/app/box_tests.rs`: every box at 60x17 and 80x24, with its buttons in view; what closing one stops and keeps; addresses on every row they take.
+- `src/guide.rs`: every page has a guide, and the keys it names work on that page.
 - `tests/e2e/popup_audit.py`: the title, the buttons and the text of every box on a real system.
 - `src/security/tests.rs`: every check has a reference that opens.
 - `tests/e2e/ref_urls.py`: every reference still answers, and the place in the page it names is there.

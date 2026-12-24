@@ -624,17 +624,15 @@ impl View for Investigate {
             }
             "export" => {
                 let (what, dir, line, fam) = (get(0), get(1), self.line.clone(), sh.distro.family);
-                Ok(Act::Background {
-                    title: "Exporting the time line".into(),
-                    job: Box::new(move || {
-                        let (name, ext, text) = match what.as_str() {
-                            "JSON" => ("timeline", "json", serde_json::to_string_pretty(&line).map_err(|e| e.to_string())?),
-                            "CSV" => ("timeline", "csv", timeline::csv(&line)),
-                            _ => ("bodyfile", "txt", timeline::bodyfile(&timeline::walk(&Ctx::system(fam).root).0)),
-                        };
-                        crate::report::save_as(&dir, name, ext, &text).map(|p| format!("written to {p}"))
-                    }),
-                })
+                let into = dir.clone();
+                Ok(Act::write("Exporting the time line", &into, move || {
+                    let (name, ext, text) = match what.as_str() {
+                        "JSON" => ("timeline", "json", serde_json::to_string_pretty(&line).map_err(|e| e.to_string())?),
+                        "CSV" => ("timeline", "csv", timeline::csv(&line)),
+                        _ => ("bodyfile", "txt", timeline::bodyfile(&timeline::walk(&Ctx::system(fam).root).0)),
+                    };
+                    crate::report::save_as(&dir, name, ext, &text).map(|p| format!("written to {p}"))
+                }))
             }
             "sweep" => {
                 let mut text = v.first().cloned().unwrap_or_default();
@@ -658,7 +656,11 @@ impl View for Investigate {
                     title: "Collecting the evidence".into(),
                     note: "copying what disappears first, then logs and files, into one archive; nothing else is written",
                     job: Box::new(move || {
+                        crate::progress::writing();
                         let d = evidence::collect(&Ctx::system(fam), &o, &crate::progress::say)?;
+                        // cancelled after its last look at that: the archive goes, and its checksum
+                        crate::progress::wrote(d.archive.as_str());
+                        crate::progress::wrote(format!("{}.sha256", d.archive));
                         let mut l = vec![Line::from(Span::styled("Collected. Write this checksum down somewhere else: it is what proves later that the archive wasn't changed.", fg(GREEN))), Line::from(""), kv("Archive", d.archive.clone(), FG), kv("SHA-256", d.sha256.clone(), bold_color()), kv("Size", fmt_bytes(d.bytes), FG), kv("Members", d.members.to_string(), FG), kv("Took", crate::util::fmt_duration(d.seconds), FG)];
                         l.push(Line::from(""));
                         l.push(heading("Not collected"));

@@ -294,16 +294,13 @@ impl ProcTree {
 /// background thread (see report::process). `start` is its start time as last sampled, so a PID
 /// taken over by another process since is refused rather than exported.
 pub fn export(pid: i32, start: Option<u64>) -> Act {
-    Act::Background {
-        title: format!("Exporting process {pid}"),
-        job: Box::new(move || {
-            let d = crate::distro::detect();
-            let md = crate::report::process::build(&d, pid, start)?;
-            let comm = crate::sys::proc::text(format!("/proc/{pid}/comm")).unwrap_or_default();
-            let path = crate::report::save(&crate::report::default_dir(), &crate::report::process::file_part(pid, comm.trim()), &md)?;
-            Ok(format!("process {pid} exported: {path} (Markdown, mode 0600)"))
-        }),
-    }
+    Act::write(format!("Exporting process {pid}"), &crate::report::default_dir(), move || {
+        let d = crate::distro::detect();
+        let md = crate::report::process::build(&d, pid, start)?;
+        let comm = crate::sys::proc::text(format!("/proc/{pid}/comm")).unwrap_or_default();
+        let path = crate::report::save(&crate::report::default_dir(), &crate::report::process::file_part(pid, comm.trim()), &md)?;
+        Ok(format!("process {pid} exported: {path} (Markdown, mode 0600)"))
+    })
 }
 
 #[cfg(test)]

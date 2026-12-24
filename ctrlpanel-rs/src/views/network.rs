@@ -1084,6 +1084,7 @@ impl View for Network {
             }
             return Ok(Act::Background {
                 title: if remove { "Removing the panel's GeoIP databases".into() } else { "Downloading DB-IP Lite from download.db-ip.com".into() },
+                note: if remove { format!("deleting them from {}", crate::sys::geo::GEO_DIR) } else { format!("into {}; until both are here, what is there stays, and Esc leaves it so", crate::sys::geo::GEO_DIR) },
                 job: Box::new(move || if remove { crate::sys::geo::remove() } else { crate::sys::geo::update() }),
             });
         }
