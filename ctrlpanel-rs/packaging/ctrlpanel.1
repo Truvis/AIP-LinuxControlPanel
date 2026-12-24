@@ -142,8 +142,10 @@ One setting: what it does, what each value means, the default, the file that set
 .BI "settings set " "NAME VALUE"
 Change one, for example
 .BR "settings set logind.HandleLidSwitch ignore" ;
-in a drop\-in of the panel's own where the program reads those. How people log in over SSH, and the
-encryption policy, have to be confirmed within 180 seconds, or the change is undone.
+in a drop\-in of the panel's own where the program reads those. Refused, with the place to change it, where
+something else decides. What can shut everybody out of SSH (root and password logins, MaxAuthTries,
+LoginGraceTime, MaxSessions), and the encryption policy, have to be confirmed within 180 seconds, or the
+change is undone.
 .TP
 .BI "settings default " NAME
 Take the panel's value back: another file's, or the default, applies.
@@ -1888,8 +1890,8 @@ With the panel, every change stops at its preview.
 .TP
 .BR \-y ", " \-\-yes
 Don't ask before applying.
-Firewall changes, and stopping the SSH server or networking, still need a confirmation
-within 180 seconds, or a timer rolls them back.
+Firewall changes, SSH and encryption settings that can shut people out, and stopping the SSH server
+or networking, still need a confirmation within 180 seconds, or a timer rolls them back.
 .TP
 .B \-\-now
 With

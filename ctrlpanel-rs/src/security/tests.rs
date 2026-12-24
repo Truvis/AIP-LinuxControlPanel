@@ -262,6 +262,62 @@ fn root_login_fix_needs_another_admin() {
     let _ = std::fs::remove_dir_all(&root.0);
 }
 
+/// Password logins go only when somebody is certain to get in with a key and to be root then. A robot's
+/// account with a key and no password counted, though sudo asks it for one; and root's key counted where a
+/// Match block lets root in from one network only.
+#[test]
+fn password_logins_go_only_with_a_key_that_leads_to_root() {
+    let root = ssh_root("keys-guard", true);
+    let try_it = |sudoers: &str, roots_key: &str, conf: &str| {
+        root.write_atomic("/etc/sudoers", format!("root ALL=(ALL:ALL) ALL\n{sudoers}\n").as_bytes(), 0o440, None).unwrap();
+        root.write_atomic("/root/.ssh/authorized_keys", roots_key.as_bytes(), 0o600, None).unwrap();
+        root.write_atomic("/etc/ssh/sshd_config", format!("Include /etc/ssh/sshd_config.d/*.conf\n{conf}\n").as_bytes(), 0o600, None).unwrap();
+        keys_guard(&Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T)]))
+    };
+    let key = &format!("{KEY} me\n");
+    alices_keys(&root, key);
+    let e = try_it("%sudo ALL=(ALL:ALL) ALL", "", "").unwrap_err();
+    assert!(e.contains("alice: sudo asks for a password, and it has none that works"), "{e}");
+    assert_eq!(try_it("alice ALL=(ALL:ALL) NOPASSWD: ALL", "", ""), Ok(()));
+    assert_eq!(try_it("", key, ""), Ok(()));
+    let only = |v: &str| format!("Match Address *,!10.0.0.0/8\n  PermitRootLogin {v}");
+    let e = try_it("", key, &only("no")).unwrap_err();
+    assert!(e.contains("root: /etc/ssh/sshd_config:3: a Match block sets PermitRootLogin no"), "{e}");
+    assert!(try_it("", key, &only("forced-commands-only")).is_err() && try_it("", key, &only("without-password")).is_ok());
+    // alice's logins aren't root's
+    assert_eq!(try_it("alice ALL=(ALL:ALL) NOPASSWD: ALL", "", &only("no")), Ok(()));
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// RHEL 8 gives sshd its algorithms on the unit's command line, which wins over every file. What was written
+/// into one was checked without those options, and reported as applied.
+#[test]
+fn what_the_unit_s_options_win_over_is_refused() {
+    let unit = "[Service]\nEnvironmentFile=-/etc/crypto.config\nExecStart=/usr/sbin/sshd -D $OPTIONS $CRYPTO_POLICY\n";
+    let root = tree("unit-algos", &[("/etc/ssh/sshd_config", "Port 22\n"), ("/etc/crypto.config", "CRYPTO_POLICY='-oMACs=umac-64-etm@openssh.com,hmac-sha2-512'\n")]);
+    let effective = "sshd -T -o MACs=umac-64-etm@openssh.com,hmac-sha2-512";
+    let ctx = Ctx::fake(root.clone(), Family::Rhel, &[("sshd -T", 0, SSHD_T), (effective, 0, SSHD_T), ("systemctl cat -- sshd.service", 0, unit), ("systemctl show -p LoadState --value sshd.service", 0, "loaded\n")]);
+    let e = fix_sshd(&ctx, &[("MACs", "hmac-sha2-512".into())]).unwrap_err();
+    assert!(e.contains("sets MACs on its command line (systemctl cat sshd.service)"), "{e}");
+    let plan = plan_fix(&ctx, &[&check("ssh-x11")]).unwrap();
+    assert!(plan.steps.iter().any(|s| matches!(s, Step::Verify { argv, .. } if argv.join(" ") == effective)), "{:?}", plan.steps);
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// UMASK 027 in /etc/login.defs is no pass where people get another one when they log in.
+#[test]
+fn a_umask_nobody_gets_is_no_pass() {
+    let root = tree("umask-pass", &[("/etc/login.defs", "UMASK 027\n"), ("/etc/pam.d/postlogin", "session optional pam_umask.so silent\n")]);
+    let run = || evaluate(&Ctx::fake(root.clone(), Family::Rhel, &[]), &check("acct-umask"));
+    assert_eq!(run().status, Status::Pass);
+    root.write_atomic("/etc/profile", b"    umask 002\n    umask 022\n", 0o644, None).unwrap();
+    let f = run();
+    assert!(f.status == Status::Fail && f.detail.contains("people get 002 or 022") && f.items[0].contains("/etc/profile sets a umask of its own"), "{f:?}");
+    let ctx = Ctx::fake(root.clone(), Family::Rhel, &[]);
+    assert!(plan_fix(&ctx, &[&check("acct-umask")]).unwrap().steps.iter().any(|s| matches!(s, Step::Write { path, content, .. } if path == pro::UMASK_SHELLS && content.ends_with("umask 027\n"))));
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
 /// Turning root logins off is refused unless an account is certain to become root after it: one
 /// that sudo lets run any command as root, that has what sudo asks for, and that the SSH server
 /// lets in.
@@ -1174,6 +1230,13 @@ fn dnf5_automatic_updates() {
     let root2 = tree("dnf5auto2", &[("/etc/dnf/automatic.conf.d/50-ctrlpanel.conf", "[commands]\napply_updates = yes\nupgrade_type = security\n")]);
     let ctx2 = Ctx::fake(root2.clone(), Family::Rhel, &[(units, 0, &on), ("dnf5 --version", 0, "")]);
     assert_eq!(evaluate(&ctx2, &check("upd-auto")).status, Status::Pass);
+    // what System settings keeps in the same drop-in stays
+    root2.write_atomic("/etc/dnf/automatic.conf.d/50-ctrlpanel.conf", b"[commands]\nreboot = when-needed\nupgrade_type = default\n", 0o644, None).unwrap();
+    let plan = plan_fix(&Ctx::fake(root2.clone(), Family::Rhel, &[(units, 0, off), ("dnf5 --version", 0, "")]), &[&check("upd-auto")]).unwrap();
+    let written: Vec<&String> = plan.steps.iter().filter_map(|s| if let Step::Write { content, .. } = s { Some(content) } else { None }).collect();
+    assert_eq!(written, ["[commands]\nreboot = when-needed\nupgrade_type = default\napply_updates = yes\n"]);
+    assert!(plan.notes.iter().any(|n| n.contains("reboot = when-needed")) && !plan.notes.iter().any(|n| n.contains("stay manual")), "{:?}", plan.notes);
+    root2.write_atomic("/etc/dnf/automatic.conf.d/50-ctrlpanel.conf", b"[commands]\napply_updates = yes\n", 0o644, None).unwrap();
     // a later drop-in that turns it off wins
     root2.write_atomic("/etc/dnf/automatic.conf.d/90-local.conf", b"[commands]\napply_updates = no\n", 0o644, None).unwrap();
     let ctx3 = Ctx::fake(root2.clone(), Family::Rhel, &[(units, 0, &on), ("dnf5 --version", 0, "")]);
@@ -1674,6 +1737,11 @@ fn unattended_upgrades_that_run() {
     assert_eq!(run(on, None).0.status, Status::Pass, "no systemd: cron.daily");
     let (f, p) = run(&format!("{on}APT::Periodic::Enable \"0\";\n"), Some(good));
     assert!(f.status == Status::Fail && f.detail.contains("Enable is 0") && p.contains("APT::Periodic::Enable"), "{f:?} {p}");
+    // a file that apt reads after the panel's usual one: the fix goes behind that, and checks what apt says
+    root.write_atomic("/etc/apt/apt.conf.d/docker-disable-periodic-update", b"APT::Periodic::Enable \"0\";\n", 0o644, None).unwrap();
+    let (_, p) = run(&format!("{on}APT::Periodic::Enable \"0\";\n"), Some(good));
+    assert!(p.contains("/etc/apt/apt.conf.d/zz-ctrlpanel") && p.contains("52ctrlpanel-auto-upgrades") && p.contains(r#"Verify { argv: ["apt-config", "dump", "APT::Periodic::Enable"]"#), "{p}");
+    std::fs::remove_file(root.p("/etc/apt/apt.conf.d/docker-disable-periodic-update")).unwrap();
     let (f, p) = run(on, Some("LoadState=masked\nActiveState=inactive\nUnitFileState=masked\n"));
     assert!(f.status == Status::Fail && p.contains("\"unmask\"") && p.contains("\"enable\"") && p.contains("\"start\""), "{f:?} {p}");
     let (f, p) = run(on, Some("LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n"));

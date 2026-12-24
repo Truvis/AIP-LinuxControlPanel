@@ -256,6 +256,10 @@ impl Tuning {
         let Some(r) = self.system.get(n).cloned() else { return Act::None };
         let i = r.item();
         let Some(now) = r.value.clone() else { return Act::warn(format!("{}: {}", i.name, r.note)) };
+        // something else decides it: said before a value is typed, not after
+        if !r.held.is_empty() {
+            return Act::warn(format!("{}: {}", i.name, r.held));
+        }
         self.editing = Some(n);
         let mut hint = format!("now {now} · default {}\n{}.", if r.default.is_empty() { "not set" } else { &r.default }, crate::app::sentence(i.about));
         let field = match i.takes {

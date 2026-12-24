@@ -295,7 +295,7 @@ fn dropin(systemd: u32) -> String {
 }
 
 /// systemd's version (the number `systemctl --version` starts with), 0 when unknown.
-fn systemd_version(ctx: &Ctx) -> u32 {
+pub(crate) fn systemd_version(ctx: &Ctx) -> u32 {
     ctx.cmd(&["systemctl", "--version"]).out.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 

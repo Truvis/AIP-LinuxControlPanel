@@ -390,6 +390,8 @@ fn lets_in_with(ctx: &Ctx, a: &Account, passwords: bool) -> Result<(), String> {
         match m.key.as_str() {
             "pubkeyauthentication" => by_key &= !m.value.eq_ignore_ascii_case("no"),
             "passwordauthentication" => by_password &= !m.value.eq_ignore_ascii_case("no"),
+            // (a value that lets root in with a key, whatever else it allows)
+            "permitrootlogin" if a.uid == 0 && !matches!(m.value.to_ascii_lowercase().as_str(), "yes" | "prohibit-password" | "without-password") => return Err(format!("{}: a Match block sets PermitRootLogin {} for some connections", m.place, m.value)),
             "allowusers" | "allowgroups" | "denyusers" | "denygroups" | "authenticationmethods" | "authorizedkeysfile" | "forcecommand" | "chrootdirectory" | "permittty" => return Err(format!("{}: a Match block sets {} for it", m.place, m.key)),
             _ => {}
         }
@@ -507,12 +509,15 @@ pub(super) fn keys_guard(ctx: &Ctx) -> Result<(), String> {
     let root_may = ctx.sshd().as_ref().is_ok_and(|s| s.values.get("permitrootlogin").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "yes" | "prohibit-password" | "without-password")));
     let mut why = Vec::new();
     for a in logins(ctx) {
-        let may = if a.uid == 0 { root_may } else { !matches!(rules.root(&a), Root::No) };
-        if may {
-            match lets_in_with(ctx, &a, false) {
+        let root = if a.uid != 0 { rules.root(&a) } else if root_may { Root::Yes } else { Root::No };
+        match root {
+            Root::No => {}
+            // a key lets it in, and then it can't become root: a robot's account in the group sudo
+            Root::NoPassword(w) => why.push(format!("{}: {w}", a.name)),
+            Root::Yes => match lets_in_with(ctx, &a, false) {
                 Ok(()) => return Ok(()),
                 Err(w) => why.push(format!("{}: {w}", a.name)),
-            }
+            },
         }
     }
     Err(format!(
