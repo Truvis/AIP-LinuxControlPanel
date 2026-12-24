@@ -217,23 +217,34 @@ const PLACES: &[(&str, usize)] = &[
 /// The largest file hashed, and how many.
 const FILE_MAX: u64 = 64 << 20;
 const FILES_MAX: usize = 60_000;
+/// At most so many bytes are hashed altogether.
+const BYTES_MAX: u64 = 24 << 30;
+/// At most so many files of one directory tree are searched for text.
+const TREE_MAX: usize = 20_000;
 /// How much of one text file is searched: its end, where a log is newest.
 const TEXT_MAX: u64 = 32 << 20;
 
 /// Look for `list` everywhere.
 pub fn sweep(ctx: &Ctx, list: Vec<Indicator>) -> Sweep {
     let mut s = Sweep::default();
+    let root = &ctx.root;
     let hashes: HashMap<&str, &Indicator> = list.iter().filter(|i| matches!(i.kind, Kind::Md5 | Kind::Sha1 | Kind::Sha256)).map(|i| (i.value.as_str(), i)).collect();
     let texts: Vec<Indicator> = list.iter().filter(|i| !matches!(i.kind, Kind::Md5 | Kind::Sha1 | Kind::Sha256)).cloned().collect();
     let nets = texts.iter().any(|i| matches!(i.kind, Kind::Ip | Kind::Network));
     let found = |i: &Indicator, place: String, what: &str, level| Match { indicator: i.clone(), place: sanitize(&place), what: sanitize(&crate::util::ellipsize(what.trim(), 240)), level };
-    let me = std::process::id() as i32;
+    let which: hash::Which = [Kind::Md5, Kind::Sha1, Kind::Sha256].map(|k| hashes.values().any(|i| i.kind == k));
+    // this search itself, and the shell, sudo or script that started it, have the indicators on their
+    // command lines
+    let mut mine = vec![std::process::id() as i32];
+    while let Some(p) = mine.last().and_then(|p| crate::sys::proc::stat(*p as u64)).map(|s| s.1 as i32).filter(|p| *p > 1 && !mine.contains(p) && mine.len() < 32) {
+        mine.push(p);
+    }
 
     // the programs that run: through /proc/PID/exe, so a deleted file is read as well
     if ctx.root.is_real() {
         let mut done: BTreeMap<(u64, u64), Option<hash::Sums>> = BTreeMap::new();
         let mut n = 0;
-        for pid in crate::sys::proc::pids().into_iter().filter(|p| *p != me) {
+        for pid in crate::sys::proc::pids().into_iter().filter(|p| !mine.contains(p)) {
             let cmd = crate::report::process::line_without_secrets(&crate::sys::proc::command_line(pid));
             n += 1;
             for i in in_line(&cmd, &texts, nets) {
@@ -244,7 +255,7 @@ pub fn sweep(ctx: &Ctx, list: Vec<Indicator>) -> Sweep {
             }
             let p = format!("/proc/{pid}/exe");
             let Ok(m) = std::fs::metadata(&p) else { continue };
-            let sums = done.entry((m.dev(), m.ino())).or_insert_with(|| std::fs::File::open(&p).ok().and_then(|mut f| hash::sums(&mut f, 1 << 30, |_| Ok(())).ok()));
+            let sums = done.entry((m.dev(), m.ino())).or_insert_with(|| std::fs::File::open(&p).ok().and_then(|mut f| hash::sums_of(&mut f, 1 << 30, which, |_| Ok(())).ok()));
             if let Some(h) = sums {
                 for v in [&h.md5, &h.sha1, &h.sha256] {
                     if let Some(i) = hashes.get(v.as_str()) {
@@ -281,12 +292,14 @@ pub fn sweep(ctx: &Ctx, list: Vec<Indicator>) -> Sweep {
     for i in texts.iter().filter(|i| i.kind == Kind::Path && ctx.root.exists(&i.value)) {
         s.matches.push(found(i, i.value.clone(), "this path is here", Level::Alert));
     }
-    let (mut n, mut large, mut hashed) = (0usize, 0usize, 0usize);
+    let (mut n, mut large, mut bytes) = (0usize, 0usize, 0u64);
+    let mut to_hash: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut todo: Vec<(String, usize)> = PLACES.iter().map(|(p, d)| (p.to_string(), *d)).collect();
+    // breadth first, so that a limit leaves out what lies deepest, and not one of the places
+    let mut todo: std::collections::VecDeque<(String, usize)> = PLACES.iter().map(|(p, d)| (p.to_string(), *d)).collect();
     let names: HashMap<String, &Indicator> = texts.iter().filter(|i| i.kind == Kind::Name).map(|i| (i.value.to_ascii_lowercase(), i)).collect();
     let mut cut = "";
-    'walk: while let Some((dir, depth)) = todo.pop() {
+    'walk: while let Some((dir, depth)) = todo.pop_front() {
         let Ok(m) = std::fs::symlink_metadata(ctx.root.p(&dir)) else { continue };
         if !m.is_dir() || !seen.insert((m.dev(), m.ino())) || hashes.is_empty() && names.is_empty() {
             continue;
@@ -297,7 +310,7 @@ pub fn sweep(ctx: &Ctx, list: Vec<Indicator>) -> Sweep {
             let path = format!("{}/{name}", dir.trim_end_matches('/'));
             if m.is_dir() {
                 if depth > 1 {
-                    todo.push((path, depth - 1));
+                    todo.push_back((path, depth - 1));
                 }
                 continue;
             }
@@ -315,20 +328,23 @@ pub fn sweep(ctx: &Ctx, list: Vec<Indicator>) -> Sweep {
                 large += 1;
                 continue;
             }
-            if hashed >= FILES_MAX {
-                cut = "stopped at 60,000 files";
+            if to_hash.len() >= FILES_MAX || bytes + m.len() > BYTES_MAX {
+                cut = "stopped at 60,000 files or 24 GiB";
                 break 'walk;
             }
-            hashed += 1;
-            if let Ok(h) = hash::file_sums(&ctx.root.p(&path), FILE_MAX) {
-                for v in [&h.md5, &h.sha1, &h.sha256] {
-                    if let Some(i) = hashes.get(v.as_str()) {
-                        s.matches.push(found(i, path.clone(), "a file with this checksum", Level::Alert));
-                    }
+            bytes += m.len();
+            to_hash.push(path);
+        }
+    }
+    s.matches.extend(side_by_side(&to_hash, &|path, out| {
+        if let Ok(h) = hash::open_quietly(&root.p(path)).and_then(|mut f| hash::sums_of(&mut f, FILE_MAX, which, |_| Ok(()))) {
+            for v in [&h.md5, &h.sha1, &h.sha256] {
+                if let Some(i) = hashes.get(v.as_str()) {
+                    out.push(found(i, path.to_string(), "a file with this checksum", Level::Alert));
                 }
             }
         }
-    }
+    }));
     if !hashes.is_empty() || !names.is_empty() {
         let note = [if large > 0 { format!("{large} larger than {} weren't hashed", crate::util::fmt_bytes(FILE_MAX)) } else { String::new() }, cut.to_string()].into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join("; ");
         s.looked.push(("files".into(), n, note));
@@ -337,32 +353,45 @@ pub fn sweep(ctx: &Ctx, list: Vec<Indicator>) -> Sweep {
     // text: configurations, start-up entries, histories, logs
     if !texts.is_empty() {
         let mut files: Vec<String> = Vec::new();
-        for (d, depth) in [("/etc", 6), ("/var/log", 4), ("/var/spool/cron", 3), ("/usr/lib/systemd/system", 2), ("/usr/local", 5), ("/opt", 3), ("/tmp", 5), ("/var/tmp", 5), ("/dev/shm", 5), ("/var/www", 6)] {
-            let mut todo = vec![(d.to_string(), depth)];
-            while let Some((dir, depth)) = todo.pop() {
-                for name in ctx.root.list(&dir) {
-                    let p = format!("{dir}/{name}");
-                    let Ok(m) = std::fs::symlink_metadata(ctx.root.p(&p)) else { continue };
-                    if m.is_dir() && depth > 1 {
-                        todo.push((p, depth - 1));
-                    } else if m.is_file() && m.len() > 0 {
-                        files.push(p);
-                    }
-                }
-            }
-        }
         for h in crate::sys::preload::homes(&ctx.root) {
             for name in ctx.root.list(&h).into_iter().filter(|n| n.starts_with('.')) {
                 files.push(format!("{h}/{name}"));
             }
             files.extend([".ssh/config", ".ssh/known_hosts", ".local/share/fish/fish_history"].iter().map(|f| format!("{h}/{f}")));
         }
+        // what matters most comes first; the last three can hold a whole software collection each
+        let mut left_out = Vec::new();
+        for (d, depth, most) in [("/etc", 6, usize::MAX), ("/var/spool/cron", 3, usize::MAX), ("/usr/lib/systemd/system", 2, usize::MAX), ("/tmp", 5, TREE_MAX), ("/var/tmp", 5, TREE_MAX), ("/dev/shm", 5, TREE_MAX), ("/var/log", 4, TREE_MAX), ("/var/www", 6, TREE_MAX), ("/usr/local", 5, TREE_MAX), ("/opt", 3, TREE_MAX)] {
+            let mut todo = std::collections::VecDeque::from([(d.to_string(), depth)]);
+            let before = files.len();
+            // breadth first: what lies near the top is somebody's own, what lies deep came with something
+            while let Some((dir, depth)) = todo.pop_front() {
+                if files.len() - before >= most {
+                    left_out.push(d);
+                    break;
+                }
+                for name in ctx.root.list(&dir) {
+                    let p = format!("{dir}/{name}");
+                    let Ok(m) = std::fs::symlink_metadata(ctx.root.p(&p)) else { continue };
+                    if m.is_dir() && depth > 1 {
+                        todo.push_back((p, depth - 1));
+                    } else if m.is_file() && m.len() > 0 {
+                        files.push(p);
+                    }
+                }
+            }
+        }
         files.sort();
         files.dedup();
-        let mut count = 0;
-        for p in files {
-            let Some(t) = text_end(ctx, &p) else { continue };
-            count += 1;
+        let needles = Needles::of(&texts);
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let hits = side_by_side(&files, &|p, out| {
+            let Some(b) = text_end(root, p) else { return };
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !needles.may_be_in(&b) {
+                return;
+            }
+            let t = String::from_utf8_lossy(&b);
             let mut in_file: BTreeMap<&Indicator, (usize, usize, String)> = BTreeMap::new();
             for (k, l) in t.lines().enumerate() {
                 for i in in_line(l, &texts, nets) {
@@ -373,14 +402,16 @@ pub fn sweep(ctx: &Ctx, list: Vec<Indicator>) -> Sweep {
             for (i, (line, times, l)) in in_file {
                 // a log names what others tried; a configuration, a history or a job is this machine's own doing
                 let level = if p.starts_with("/var/log/") { Level::Review } else { Level::Alert };
-                s.matches.push(found(i, format!("{p}:{line}"), &format!("{}{l}", if times > 1 { format!("{times} lines, the first: ") } else { String::new() }), level));
+                out.push(found(i, format!("{p}:{line}"), &format!("{}{l}", if times > 1 { format!("{times} lines, the first: ") } else { String::new() }), level));
             }
-        }
-        s.looked.push(("configurations, start-up entries, histories, logs".into(), count, "compressed logs aren't read".into()));
+        });
+        s.matches.extend(hits);
+        let note = if left_out.is_empty() { String::new() } else { format!("; only the first {TREE_MAX} files of {}", left_out.join(" and ")) };
+        s.looked.push(("configurations, start-up entries, histories, logs".into(), count.into_inner(), format!("compressed logs aren't read{note}")));
         if ctx.have("journalctl") && ctx.root.is_real() {
             let o = ctx.cmd_metadata(&["journalctl", "-q", "--no-pager", "-o", "short-iso", "-n", "500000"]);
             let mut by: BTreeMap<&Indicator, (usize, String)> = BTreeMap::new();
-            for l in o.out.lines() {
+            for l in o.out.lines().filter(|l| needles.may_be_in(l.as_bytes())) {
                 for i in in_line(l, &texts, nets) {
                     let e = by.entry(i).or_insert((0, l.to_string()));
                     e.0 += 1;
@@ -399,17 +430,73 @@ pub fn sweep(ctx: &Ctx, list: Vec<Indicator>) -> Sweep {
     s
 }
 
-/// The end of a text file, [`TEXT_MAX`] of it; None for one that isn't text.
-fn text_end(ctx: &Ctx, p: &str) -> Option<String> {
+/// The last [`TEXT_MAX`] bytes of a text file; None for one that can't be read and for a program, which
+/// its start tells without reading the rest.
+fn text_end(root: &crate::fsys::Root, p: &str) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = hash::open_quietly(&ctx.root.p(p)).ok()?;
+    let mut f = hash::open_quietly(&root.p(p)).ok()?;
     let len = f.metadata().ok()?.len();
-    let mut b = Vec::new();
+    let mut b = Vec::with_capacity(len.min(TEXT_MAX) as usize + 1);
+    f.by_ref().take(4096).read_to_end(&mut b).ok()?;
+    if b.contains(&0) {
+        return None;
+    }
     if len > TEXT_MAX {
+        b.clear();
         f.seek(SeekFrom::Start(len - TEXT_MAX)).ok()?;
     }
     f.take(TEXT_MAX).read_to_end(&mut b).ok()?;
-    (!b[..b.len().min(4096)].contains(&0)).then(|| String::from_utf8_lossy(&b).into_owned())
+    Some(b)
+}
+
+/// `work` on every item, on as many threads as the machine has processors, four at most: reading many
+/// small files is waiting for the disk most of the time.
+fn side_by_side(items: &[String], work: &(dyn Fn(&str, &mut Vec<Match>) + Sync)) -> Vec<Match> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let run = || {
+        let mut out = Vec::new();
+        while let Some(i) = items.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            work(i, &mut out);
+        }
+        out
+    };
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(4).min(items.len());
+    if threads < 2 {
+        return run();
+    }
+    std::thread::scope(|s| {
+        let v: Vec<_> = (0..threads).map(|_| s.spawn(run)).collect();
+        v.into_iter().flat_map(|t| t.join().unwrap_or_default()).collect()
+    })
+}
+
+/// The indicators as bytes, for telling quickly that a file holds none of them.
+struct Needles {
+    /// By their first byte, in lower case.
+    by: Vec<Vec<Vec<u8>>>,
+    /// One of them can be written in several ways (a network, an IPv6 address): only reading the lines
+    /// says.
+    any: bool,
+}
+
+impl Needles {
+    fn of(texts: &[Indicator]) -> Needles {
+        let mut by = vec![Vec::new(); 256];
+        let mut any = false;
+        for i in texts {
+            let v = i.value.to_ascii_lowercase().into_bytes();
+            match v.first() {
+                Some(b) if i.kind != Kind::Network && !(i.kind == Kind::Ip && v.contains(&b':')) => by[usize::from(*b)].push(v),
+                _ => any = true,
+            }
+        }
+        Needles { by, any }
+    }
+
+    /// Whether `hay` holds one, upper and lower case taken alike.
+    fn may_be_in(&self, hay: &[u8]) -> bool {
+        self.any || hay.iter().enumerate().any(|(at, b)| self.by[usize::from(b.to_ascii_lowercase())].iter().any(|n| hay.get(at..at + n.len()).is_some_and(|h| h.eq_ignore_ascii_case(n))))
+    }
 }
 
 #[cfg(test)]
@@ -420,6 +507,19 @@ mod tests {
 
     fn ind(t: &str) -> Vec<(Kind, String)> {
         parse(t).into_iter().map(|i| (i.kind, i.value)).collect()
+    }
+
+    #[test]
+    fn a_quick_look_misses_nothing() {
+        let list = parse("203.0.113.9 Evil-Host.net /etc/x.d/job hxxp://a.b.test/x stage2.sh");
+        let n = Needles::of(&list);
+        assert!(!n.any);
+        for l in ["ssh to 203.0.113.9 now", "x EVIL-host.NET.", "cat /etc/x.d/job", "GET HTTP://A.B.test/x", "sh STAGE2.sh"] {
+            assert!(n.may_be_in(l.as_bytes()) && !in_line(l, &list, true).is_empty(), "{l}");
+        }
+        assert!(!n.may_be_in(b"203.0.113.8 evil host /etc/x.d") && !n.may_be_in(b""));
+        // these can be written in many ways
+        assert!(Needles::of(&parse("203.0.113.0/24")).may_be_in(b"") && Needles::of(&parse("2001:db8::9")).may_be_in(b""));
     }
 
     #[test]

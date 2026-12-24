@@ -1254,7 +1254,7 @@ A search for known things: checksums, addresses, domains, paths and file names f
 
 **Do.** `n` takes pasted text or a file and picks the indicators out of it, also written as `hxxp://evil[.]example`. Enter shows where one was found.
 
-**Careful.** Nothing found doesn't mean clean: addresses and files change from victim to victim. What stays the same is behaviour, which the other pages look for.
+**Careful.** Nothing found doesn't mean clean: addresses and files change from victim to victim. What stays the same is behaviour, which the other pages look for. On a machine with very many files it stops at a limit, and the line above the list says what was left out.
 
 **More.** SP 800-150, T1071, T1105, https://www.cisa.gov/stopransomware
 

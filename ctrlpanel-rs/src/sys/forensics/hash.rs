@@ -113,9 +113,17 @@ pub fn running(p: &Path) -> Option<i32> {
     p.to_str()?.strip_prefix("/proc/")?.strip_suffix("/exe")?.parse().ok()
 }
 
+/// Which checksums to work out: MD5, SHA-1, SHA-256. One is three times as fast as all.
+pub type Which = [bool; 3];
+
 /// The checksums of what `r` gives, up to `max` bytes; `see` gets every piece on its way. With more than
 /// `max`, an error: a checksum of a part is the checksum of nothing.
-pub fn sums(r: &mut dyn Read, max: u64, mut see: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<Sums> {
+pub fn sums(r: &mut dyn Read, max: u64, see: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<Sums> {
+    sums_of(r, max, [true; 3], see)
+}
+
+/// [`sums`], only those asked for; the others stay empty.
+pub fn sums_of(r: &mut dyn Read, max: u64, which: Which, mut see: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<Sums> {
     let (mut md5, mut s1, mut s2) = (Md5::default(), sha1::Sha1::new(), sha2::Sha256::new());
     let mut buf = vec![0u8; 1 << 16];
     let mut n = 0u64;
@@ -130,12 +138,19 @@ pub fn sums(r: &mut dyn Read, max: u64, mut see: impl FnMut(&[u8]) -> io::Result
         if n > max {
             return Err(io::Error::other(format!("larger than {}", crate::util::fmt_bytes(max))));
         }
-        md5.update(&buf[..k]);
-        s1.update(&buf[..k]);
-        s2.update(&buf[..k]);
+        if which[0] {
+            md5.update(&buf[..k]);
+        }
+        if which[1] {
+            s1.update(&buf[..k]);
+        }
+        if which[2] {
+            s2.update(&buf[..k]);
+        }
         see(&buf[..k])?;
     }
-    Ok(Sums { md5: md5.finish(), sha1: hex(&s1.finalize()), sha256: hex(&s2.finalize()), bytes: n })
+    let done = |on: bool, sum: String| if on { sum } else { String::new() };
+    Ok(Sums { md5: done(which[0], md5.finish()), sha1: done(which[1], hex(&s1.finalize())), sha256: done(which[2], hex(&s2.finalize())), bytes: n })
 }
 
 /// The checksums of the file at `p`.
