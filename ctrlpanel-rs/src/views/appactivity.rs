@@ -292,7 +292,7 @@ impl Activity {
 
     /// The keys for the bar.
     pub fn hints(&self, app_id: &str) -> Vec<(&'static str, &'static str)> {
-        let mut v: Vec<(&'static str, &'static str)> = vec![("l", "next list"), ("Enter", "row")];
+        let mut v: Vec<(&'static str, &'static str)> = vec![("l", "next list"), ("Enter", "details")];
         for (k, a) in keys(app_id) {
             let what = appstats::actions(app_id).iter().find(|(n, _, _)| n == a).map_or(*a, |(_, _, w)| *w);
             v.push((k, what));

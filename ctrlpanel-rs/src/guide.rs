@@ -58,49 +58,89 @@ pub fn contents() -> Vec<(String, Vec<String>)> {
 mod tests {
     use super::*;
 
-    /// The pages whose keys depend on what is on the machine (a profile, a disk, a running monitor), and
-    /// the source that has them.
-    const LATER: [(&str, &str); 8] = [
-        ("Network › Firewall", include_str!("views/network.rs")),
-        ("Network › Processes", include_str!("views/network.rs")),
-        ("Network › History", include_str!("views/netmon.rs")),
-        ("Storage › Disks", include_str!("views/disks.rs")),
-        ("Storage › Disk health", include_str!("views/diskhealth.rs")),
-        ("Security › AppArmor", include_str!("views/mac.rs")),
-        ("Security › SELinux", include_str!("views/mac.rs")),
-        ("Troubleshoot › History", include_str!("views/troubleshoot.rs")),
+    /// Keys that a page offers only with something on the machine (a profile, a disk, sysstat), or on
+    /// another view of it that a key opens: the page, that key as the guide names it (empty: the page as
+    /// it opens), and the part of a source that lists the keys, from one text to the next.
+    const LATER: [(&str, &str, &str, &str, &str); 13] = [
+        ("Network › Firewall", "", include_str!("views/network.rs"), "4 => {\n                let mut h", "5 if self.fw_managed"),
+        ("Network › Processes", "", include_str!("views/ptree.rs"), "pub fn hints", "\n    }"),
+        ("Network › Processes", "", include_str!("views/procpop.rs"), "pub fn hints", "\n}"),
+        ("Storage › Disks", "", include_str!("views/disks.rs"), "pub fn hints", "\n    }"),
+        ("Storage › Disk health", "", include_str!("views/diskhealth.rs"), "pub fn hints", "\n    }"),
+        ("Security › AppArmor", "", include_str!("views/mac.rs"), "(\"apparmor\", Page::Overview) => vec", "\n"),
+        ("Security › AppArmor", "P", include_str!("views/mac.rs"), "(\"apparmor\", _) => vec", "\n"),
+        ("Security › SELinux", "", include_str!("views/mac.rs"), "(\"selinux\", Page::Overview) => vec", "\n"),
+        ("Security › SELinux", "", include_str!("views/mac.rs"), "\"selinux\" => &[(Page::Overview", "\n"),
+        ("Security › SELinux", "B", include_str!("views/mac.rs"), "(\"selinux\", _) => vec", "\n"),
+        ("Security › SELinux", "B", include_str!("views/mac.rs"), "\"selinux\" => &[(Page::Overview", "\n"),
+        ("Security › SELinux", "P", include_str!("views/mac.rs"), "(\"selinux\", Page::Ports) => vec", "\n"),
+        ("Troubleshoot › History", "", include_str!("views/troubleshoot.rs"), "HISTORY => match &self.hist", "None => vec!"),
     ];
 
-    /// A key the guide tells to press on a page works on that page: it is among the page's own keys or the
-    /// panel's.
+    /// The keys in a list of a source's: `("e/d", "what they do")`, or a page's `'B')`.
+    fn listed(src: &str, from: &str, to: &str) -> Vec<String> {
+        let part = src.split_once(from).unwrap_or_else(|| panic!("{from:?} isn't in the source any more")).1;
+        let part = part.split_once(to).unwrap_or_else(|| panic!("{to:?} doesn't follow {from:?}")).0;
+        let hints = part.split("(\"").skip(1).filter_map(|s| s.split_once("\", ")).flat_map(|(k, _)| k.split(['/', ' ']));
+        let pages = part.split(", '").skip(1).filter_map(|s| s.split_once("')")).map(|(k, _)| k);
+        hints.chain(pages).filter(|k| !k.is_empty()).map(String::from).collect()
+    }
+
+    /// A key the guide tells to press on a page works on that page, as it opens or after the key named
+    /// before it: it is among the page's own keys or the panel's. Enter is only promised where there is a
+    /// row to open or a hint that says what it does, and a search with / where there is a list.
     #[test]
     fn the_guide_names_keys_that_exist() {
         let sh = crate::app::Shared { distro: crate::distro::detect(), is_root: true, dry_run: true, summary: Default::default(), notice: None };
+        let app = crate::sys::apps::App { id: "x".into(), title: "x".into(), package: String::new(), version: String::new(), units: vec![], profile: None, confs: vec![], dirs: vec![] };
+        let mut views = crate::views::all(&sh);
+        views.push(Box::new(crate::views::AppView::new(app)));
         let mut wrong = Vec::new();
-        for v in &mut crate::views::all(&sh) {
+        for v in &mut views {
+            let section = if v.name() == "App" { "Apps" } else { v.name() };
             let tabs: Vec<&str> = v.tabs().to_vec();
             for i in 0..tabs.len().max(1) {
                 if !tabs.is_empty() {
                     v.set_tab(i, &sh);
                 }
-                let mut keys: Vec<String> = v.hints().iter().flat_map(|(k, _)| k.split(['/', ' ']).map(String::from).collect::<Vec<_>>()).collect();
-                keys.extend(v.chips().iter().filter_map(|c| match c.key { ratatui::crossterm::event::KeyCode::Char(k) => Some(k.to_string()), _ => None }));
+                let mut own: Vec<String> = v.hints().iter().flat_map(|(k, _)| k.split(['/', ' ']).map(String::from).collect::<Vec<_>>()).collect();
+                own.extend(v.chips().iter().filter_map(|c| match c.key { ratatui::crossterm::event::KeyCode::Char(k) => Some(k.to_string()), _ => None }));
+                // copy works on every page, and sorting on every list
+                own.extend(["y", "<", ">"].map(String::from));
                 let page = tabs.get(i).copied().unwrap_or("");
-                // pages whose keys come with what they find on the machine: any key their source offers there
-                let name = format!("{} › {page}", v.name());
-                if let Some((_, src)) = LATER.iter().find(|(p, _)| *p == name) {
-                    keys.extend(src.split("(\"").skip(1).filter_map(|s| s.split_once("\", \"")).flat_map(|(k, _)| k.split(['/', ' ']).map(String::from).collect::<Vec<_>>()));
-                }
-                let t = text(v.name(), page);
+                let name = format!("{section} › {page}");
+                let later = |key: &str| -> Vec<String> { LATER.iter().filter(|l| l.0 == name && l.1 == key).flat_map(|l| listed(l.2, l.3, l.4)).collect() };
+                own.extend(later(""));
+                let t = text(section, page);
                 let Some(d) = t.split("**Do.**").nth(1).map(|d| d.split("\n\n").next().unwrap_or("")) else { continue };
-                for k in d.split('`').skip(1).step_by(2).filter(|k| k.chars().count() == 1 && *k != "/") {
-                    if !keys.iter().any(|h| h == k) {
-                        wrong.push(format!("{} › {page}: `{k}`, but the page's keys are {}", v.name(), keys.join(" ")));
+                let mut keys = own.clone();
+                for k in d.split('`').skip(1).step_by(2).filter(|k| k.chars().count() == 1) {
+                    if k == "/" {
+                        if v.table().is_none() {
+                            wrong.push(format!("{name}: `/`, but there is no list to search"));
+                        }
+                        continue;
                     }
+                    if !keys.iter().any(|h| h == k) {
+                        wrong.push(format!("{name}: `{k}`, but the page's keys are {}", keys.join(" ")));
+                    }
+                    // a key that opens another view of the page: from here on that view's keys
+                    let there = later(k);
+                    if !there.is_empty() {
+                        keys = [there, vec!["Enter".into()]].concat();
+                    }
+                }
+                let opens = own.iter().any(|k| k == "Enter") || v.table().is_some();
+                if d.contains("Enter ") && !d.contains("Enter there") && !opens {
+                    wrong.push(format!("{name}: Enter, but the page has nothing it opens"));
                 }
             }
         }
         assert!(wrong.is_empty(), "docs/GUIDE.md:\n  {}", wrong.join("\n  "));
+        // and the check itself knows one page of a file from another
+        let mac = include_str!("views/mac.rs");
+        assert!(!listed(mac, "(\"apparmor\", Page::Overview) => vec", "\n").contains(&"d".to_string()));
+        assert!(listed(mac, "(\"apparmor\", _) => vec", "\n").contains(&"d".to_string()));
     }
 
     /// Every page of every section has a guide that says something and names at least one reference,

@@ -2498,17 +2498,16 @@ impl App {
                             return;
                         }
                         if is_setting(tag) {
-                            if let Some(a) = self.save_setting(tag, &values) {
-                                self.handle(a);
+                            match self.save_setting(tag, &values) {
+                                Some(Act::Status(e, Level::Warn | Level::Err)) if self.sh.is_root || !says_root_needed(&e) => error = e,
+                                Some(a) => return self.handle(a),
+                                None => return,
                             }
-                            return;
-                        }
-                        if tag == COPY_TAG {
+                        } else if tag == COPY_TAG {
                             self.do_copy(values.first().map_or("", String::as_str), values.get(1).map_or(COPY_TO[0], String::as_str));
                             return;
-                        }
-                        // the process form's own error stays; any other form goes to its view
-                        if tag != crate::views::procpop::CONTROL_TAG {
+                        } else if tag != crate::views::procpop::CONTROL_TAG {
+                            // the process form's own error stays; any other form goes to its view
                             self.about_row = false;
                             match self.views[self.origin].form(tag, values, &self.sh) {
                                 // a refusal, whichever way the view says it: the form stays, and says why
@@ -2863,7 +2862,8 @@ impl App {
         // the key bar, and the key that opened the box isn't offered in it
         let toggles: Vec<KeyCode> = self.views[self.cur].chips().iter().filter(|c| !c.button).map(|c| c.key).collect();
         let asked = self.asked;
-        hint_actions(&hints).into_iter().filter(|(l, c)| *c != KeyCode::Esc && *c != asked && !toggles.contains(c) && !page_action(l.split_once("  ").map_or("", |(_, t)| t)) && !(*c == KeyCode::Enter && asked == KeyCode::Enter)).collect()
+        // (several keys on one cap show the page's lists: "l L m f s")
+        hint_actions(&hints).into_iter().filter(|(l, _)| !l.split("  ").next().is_some_and(|k| k.contains(' '))).filter(|(l, c)| *c != KeyCode::Esc && *c != asked && !toggles.contains(c) && !page_action(l.split_once("  ").map_or("", |(_, t)| t)) && !(*c == KeyCode::Enter && asked == KeyCode::Enter)).collect()
     }
 
     /// The popup for a row its view opens nothing for: each column's header and value, and the
@@ -4896,7 +4896,12 @@ fn form_verb(tag: &str) -> &'static str {
         "cap-start" => "capture",
         "cap-open" => "open",
         "ldap-lookup" => "look up",
-        "geo-db" => "download",
+        // it downloads the databases or deletes them, as chosen
+        "geo-db" => "go ahead",
+        "login" => "log in",
+        "loginfile" => "open in the editor",
+        // a second form comes first
+        "fw-set" | "nd-iscsi" => "next",
         "sweep" => "search",
         "collect" => "collect",
         _ => "preview",
@@ -4924,9 +4929,16 @@ pub(crate) fn button_text(key: &str, what: &str) -> String {
 /// Whether what a key does is about the page rather than the selected row: make a new one, find, read
 /// again. A row's box leaves those out.
 fn page_action(what: &str) -> bool {
-    const STARTS: &[&str] = &["new ", "add a ", "add rule", "add module", "add the ", "read again", "find", "install a ", "install all", "import", "details", "everything about", "export over", "share with", "mount a ", "connect an ", "log in to an ", "tcp buffers", "join ", "look a ", "send to a ", "upload the ", "all", "run a tool", "undo last"];
+    const STARTS: &[&str] = &[
+        "new ", "add a ", "add rule", "add module", "add the ", "read again", "find", "install a ", "install all", "import", "details", "everything about", "export over", "share with", "mount a ", "connect an ", "log in to an ", "tcp buffers", "join ", "look a ", "send to a ", "upload the ", "all", "run a tool", "undo last",
+        // every package, not the one the box is about
+        "upgrade all", "full upgrade", "update all", "remove unused", "refresh the package lists", "finish an interrupted",
+        // the page's own settings, and what it measures or watches as a whole
+        "filters", "test message", "geoip", "rule set", "by interface", "masquerade", "ip forwarding", "what is left", "run the checks", "compare all", "target", "monitoring", "prometheus", "alert log", "open a file", "deep scan", "what was checked", "next group", "start recording", "stop recording", "every n", "keep ", "apply all", "save current", "fail2ban bans",
+    ];
+    const WHOLE: &[&str] = &["new", "add", "interface", "window", "export", "capture / stop", "clear"];
     let w = what.to_lowercase();
-    w == "new" || w == "add" || STARTS.iter().any(|s| w.starts_with(s))
+    WHOLE.contains(&w.as_str()) || STARTS.iter().any(|s| w.starts_with(s))
 }
 
 /// Where a form field was drawn: its index, the row of its label, and each option's row (from

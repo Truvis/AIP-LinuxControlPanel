@@ -953,11 +953,11 @@ impl ControlsView {
                     if self.audit.as_ref().is_some_and(|a| !a.never_in.is_empty()) {
                         v.push(("e", "turn recording back on"));
                     }
-                    v.extend([("p", "privileged programs"), ("S", "STIG set")]);
+                    v.extend([("p", "add rules for privileged programs"), ("S", "add the STIG set")]);
                     v
                 }
-                AuditList::Files => vec![("l L m f s", "the lists"), ("Enter", "read"), ("x", "remove file"), ("n", "new rule"), ("p", "privileged programs")],
-                AuditList::Samples => vec![("l L m f s", "the lists"), ("Enter", "read"), ("a", "add the file"), ("r", "pick rules"), ("n", "new rule"), ("S", "STIG set"), ("g", "get samples back")],
+                AuditList::Files => vec![("l L m f s", "the lists"), ("Enter", "read"), ("x", "remove file"), ("n", "new rule"), ("p", "add rules for privileged programs")],
+                AuditList::Samples => vec![("l L m f s", "the lists"), ("Enter", "read"), ("a", "add the file"), ("r", "pick rules"), ("n", "new rule"), ("S", "add the STIG set"), ("g", "get samples back")],
                 AuditList::Mine => vec![("l L m f s", "the lists"), ("n", "new rule"), ("Enter", "the rule"), ("x", "remove"), ("E", "edit the file")],
                 AuditList::Pick => vec![("Space", "pick"), ("a", "add to my rules"), ("Enter", "the rule"), ("s", "back to samples")],
             },

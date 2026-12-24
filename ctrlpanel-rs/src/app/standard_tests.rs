@@ -134,3 +134,39 @@ fn an_event_about_a_file_has_its_references() {
     assert_eq!(links("/tmp/x created or replaced", "a program in a temporary directory (T1059, T1105)"), ["https://attack.mitre.org/techniques/T1059/", "https://attack.mitre.org/techniques/T1105/"]);
     assert!(links("/etc/x.conf", "# see x(5), T1059").is_empty());
 }
+
+/// Two keys in one hint each keep a label that says what the key does: "turn on/off" on e/d left d with
+/// "off", and "boolean on/off" on Enter/Space called Enter "boolean on", which also switches it off. Read
+/// from the sources, as many hints are there only with something on the machine.
+#[test]
+fn a_shared_hint_keeps_its_verbs() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/views");
+    let (mut wrong, mut pairs) = (Vec::new(), 0);
+    for f in std::fs::read_dir(dir).unwrap().flatten() {
+        let src = std::fs::read_to_string(f.path()).unwrap();
+        for hints in src.split("fn hints(").skip(1).filter_map(|h| h.split("\n    }\n").next()) {
+            for (k, d) in hints.split("(\"").skip(1).filter_map(|p| p.split_once("\", \"")).filter_map(|(k, d)| Some((k, d.split_once('"')?.0))) {
+                let split = pair_up(k, d);
+                pairs += usize::from(split.len() > 1);
+                for (key, label) in &split {
+                    let state = ["on", "off", "not", "no", "yes"].contains(&label.trim());
+                    // Enter and Space do the same thing: two labels would tell them apart
+                    if state || (split.len() > 1 && k.starts_with("Enter/")) {
+                        wrong.push(format!("{}: {key} = {label:?} (from {k:?}, {d:?})", f.file_name().to_string_lossy()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(pairs > 5, "only {pairs} shared hints were found in the sources");
+    assert!(wrong.is_empty(), "say what each key does:\n  {}", wrong.join("\n  "));
+}
+
+/// The button of a form says what Enter does: the form that also deletes the GeoIP databases said
+/// "Download", and the one that logs in to a database said "Preview", which never came.
+#[test]
+fn a_form_s_button_says_what_it_does() {
+    for (tag, verb) in [("geo-db", "go ahead"), ("login", "log in"), ("loginfile", "open in the editor"), ("fw-set", "next"), ("collect", "collect"), ("user", "preview")] {
+        assert_eq!(form_verb(tag), verb, "{tag}");
+    }
+}

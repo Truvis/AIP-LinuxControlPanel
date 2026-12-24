@@ -260,7 +260,7 @@ impl View for Settings {
     /// The keys.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.tab {
-            0 => vec![("Enter", "change it"), ("T", "next theme"), ("W", "wide columns")],
+            0 => vec![("Enter", "change or open it"), ("T", "next theme"), ("W", "wide columns")],
             REPORT => vec![("Enter", "write, or open")],
             _ => vec![("↑↓", "scroll")],
         }

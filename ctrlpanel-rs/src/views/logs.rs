@@ -667,7 +667,7 @@ impl View for Logs {
     /// The keys of this section.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            OVERVIEW => vec![("j/s/a/r", "edit journald/syslog/auditd/logrotate"), ("R", "read again")],
+            OVERVIEW => vec![("j/s/a/r", "edit journald/edit syslog/edit auditd/edit logrotate"), ("R", "read again")],
             SOURCES => vec![("Enter", "details"), ("R", "read again")],
             JOURNAL => self.journal.hints(),
             CRASHES => vec![("Enter", "coredumpctl info")],

@@ -653,11 +653,11 @@ impl View for Startup {
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            0 => vec![("e/d", "boot on/off"), ("E/D", "…and start/stop now"), ("m/M", "mask/unmask"), ("a", "all units"), ("l", "logs"), ("Enter", "details")],
-            1 => vec![("e/d", "turn on/off"), ("Space", "toggle"), ("Enter", "details")],
-            2 => vec![("n", "new job"), ("e/d", "turn on/off"), ("Space", "toggle"), ("l", "logs"), ("Enter", "details")],
-            GUESTS => vec![("e/d", "start at boot on/off"), ("Space", "toggle"), ("o", "startup order"), ("Enter", "details")],
-            _ => vec![("t", "default target"), ("w", "menu timeout"), ("p/x", "add/remove kernel parameter"), ("b", "default entry")],
+            0 => vec![("e/d", "start at boot/not at boot"), ("E/D", "also start now/also stop now"), ("m/M", "mask/unmask"), ("a", "all units"), ("l", "logs"), ("Enter", "details")],
+            1 => vec![("e/d", "turn on/turn off"), ("Space", "switch it"), ("Enter", "details")],
+            2 => vec![("n", "new job"), ("e/d", "turn on/turn off"), ("Space", "switch it"), ("l", "logs"), ("Enter", "details")],
+            GUESTS => vec![("e/d", "start at boot/not at boot"), ("Space", "switch it"), ("o", "startup order"), ("Enter", "details")],
+            _ => vec![("t", "default target"), ("w", "menu timeout"), ("p/x", "add a kernel parameter/remove one"), ("b", "default entry")],
         }
     }
 

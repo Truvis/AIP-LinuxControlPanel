@@ -12,10 +12,10 @@ One way to do each thing, on every page and in every box. New pages follow this;
 | A long value or sentence continues under itself, not at the edge | the columns stay columns |
 | Files and references the text names are listed under it; Tab picks one, Enter or a click opens it on top, Esc comes back | nothing has to be copied out to be looked up |
 | Buttons read `key  What it does`, with a capital; the main one first, Esc last | the button teaches the key |
-| The main button of a form says what Enter does with it: Preview, or where nothing is changed the thing itself (Search, Collect, Show, Write) | "Preview" that doesn't lead to one is a broken promise |
+| The main button of a form says what Enter does with it: Preview, or where nothing is previewed the thing itself (Search, Collect, Show, Write, Log in), or Next where another form follows | "Preview" that doesn't lead to one is a broken promise |
 | What isn't possible for this row isn't offered: nothing to take back, no button that takes back | a button that only refuses teaches nothing |
 | In a form, the values stand in a column with what each means beside it | they are compared, not read |
-| A row's box offers what acts on that row. What acts on the page (a new one, find, read again) stays in the key bar | the box isn't a second menu |
+| A row's box offers what acts on that row. What acts on the page or on everything (a new one, find, read again, upgrade all) stays in the key bar | the box isn't a second menu, and "Upgrade" on one package's box would mean that package |
 | Everything fits 80x24; what doesn't, scrolls, and the buttons stay in view | the smallest terminal is a real one |
 
 ## Colours
@@ -47,7 +47,7 @@ Never colour alone: the word says it as well. Every theme is tested for contrast
 | Esc | closes the box on top, one at a time; Ctrl-W and ✕ all, but never one with unsaved text or a change that runs |
 | `?` | the guide to the page, and its keys |
 
-A page never offers one key for two things, or one thing on two keys.
+A page never offers one key for two things, or one thing on two keys. A label says what the key does, and to how much: "upgrade all", "switch the boolean" for a key that switches both ways.
 
 ## Pages
 

@@ -602,6 +602,28 @@ fn what_was_typed_survives_a_failure() {
     }
 }
 
+/// A refusal keeps the form, or the editor, open with what was typed in it, whichever way it is said.
+#[test]
+fn a_refusal_keeps_what_was_typed() {
+    let mut app = app();
+    app.handle(Act::Panel(Panel::Setting("ssh")));
+    if let Some(Dialog::Form { fields, .. }) = &mut app.dialog {
+        fields[0].value = AUTOSTART_MODES[2].into();
+        fields[1].value = "root,x;y".into();
+    }
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(&app.dialog, Some(Dialog::Form { fields, error, .. }) if fields[1].value == "root,x;y" && error.contains("Open on SSH login")), "{}", status(&app));
+    // an interface's file whose interface isn't there any more
+    app.dialog = None;
+    app.origin = crate::views::NETWORK;
+    let mut text = crate::textedit::TextEdit::new("");
+    text.paste("a long edit");
+    app.dialog = Some(Dialog::Editor { path: "/etc/netplan/x.yaml".into(), text, existed: false, warned: false });
+    app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    assert!(status(&app).contains("is gone"), "{}", status(&app));
+    assert!(matches!(&app.dialog, Some(Dialog::Editor { text, .. }) if text.text().contains("a long edit")));
+}
+
 /// F5 reads the page again on every page, also where the page's own key for it is the panel's R.
 #[test]
 fn f5_reads_every_page_again() {
@@ -669,4 +691,30 @@ fn a_click_on_an_address_opens_all_of_it() {
     assert!(matches!(app.dialog, Some(Dialog::Link { .. })));
     press(&mut app, KeyCode::Esc);
     assert!(matches!(&app.dialog, Some(Dialog::Form { fields, .. }) if fields[0].value == "typed"));
+}
+
+// --------------------------------------------------------------------------- what a box offers
+
+/// The box of one package offers nothing that is done to all of them: it had "U Upgrade", which worked
+/// out the upgrade of every package. Keys that show the page's lists aren't about a row either.
+#[test]
+fn a_row_s_box_is_about_the_row() {
+    let mut app = app();
+    let mut boxed = |section: usize, tab: usize| {
+        app.cur = section;
+        app.views[section].set_tab(tab, &app.sh);
+        let t = app.views[section].table().expect("a page with a list");
+        t.set_rows(vec![TRow::new("binutils", (0..7).map(|i| format!("cell {i}")).collect())]);
+        t.select_pos(0);
+        app.about_row = true;
+        app.asked = KeyCode::Enter;
+        app.open_row_popup();
+        let Some(Dialog::Detail { actions, .. }) = app.dialog.take() else { panic!("no box") };
+        actions.into_iter().map(|(l, _)| l).collect::<Vec<_>>()
+    };
+    let none: [String; 0] = [];
+    assert_eq!(boxed(crate::views::PACKAGES, 0), none);
+    let installed = boxed(crate::views::PACKAGES, 1);
+    assert!(installed.iter().any(|l| l.contains("Remove")) && !installed.iter().any(|l| l.contains("Install")), "{installed:?}");
+    assert_eq!(boxed(crate::views::SECURITY, 4), none, "auditd's lists, a new rule, its rule sets");
 }
