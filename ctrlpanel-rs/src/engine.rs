@@ -443,6 +443,13 @@ pub enum Undo {
         key: String,
         /// Its old value (tabs between numbers made spaces).
         value: String,
+        /// What the step wrote (empty in records of 0.6.2 and earlier).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        set: String,
+        /// The parameters it took with it, one for each interface, and what each was: the file under
+        /// /proc/sys and the value.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        with: Vec<(String, String)>,
     },
     /// Run a step's inverse command.
     Run {
@@ -683,6 +690,15 @@ const INODE: &str = "inode ";
 /// Lower-case hex SHA-256, used to notice files that changed under a plan or after a change.
 pub fn sha256(data: &[u8]) -> String {
     Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Pairs of kernel parameters of which one counts at a time: writing one makes the other read 0
+/// (admin-guide/sysctl/vm: "the other appears as 0 when read").
+const PAIRS: [(&str, &str); 3] = [("vm.dirty_ratio", "vm.dirty_bytes"), ("vm.dirty_background_ratio", "vm.dirty_background_bytes"), ("vm.overcommit_ratio", "vm.overcommit_kbytes")];
+
+/// The other one of a pair.
+fn twin(key: &str) -> Option<&'static str> {
+    PAIRS.iter().find_map(|(a, b)| if *a == key { Some(*b) } else if *b == key { Some(*a) } else { None })
 }
 
 /// The /proc/sys file of a sysctl key (kernel.kptr_restrict is /proc/sys/kernel/kptr_restrict).
@@ -1113,14 +1129,7 @@ impl Engine {
                 }
                 undo.push(Undo::Owner { path: path.clone(), uid: meta.uid, gid: meta.gid });
             }
-            Step::Sysctl { key, value } => {
-                let p = sysctl_path(key);
-                let old = self.root.read_string(&p).ok_or("parameter not present in this kernel")?;
-                fs::write(self.root.p(&p), format!("{value}\n")).map_err(|e| format!("{e} (read-only /proc/sys in a container?)"))?;
-                // Some parameters print several tab-separated numbers (kernel.printk); written back,
-                // spaces between them work as well.
-                undo.push(Undo::Sysctl { key: key.clone(), value: old.trim().replace('\t', " ") });
-            }
+            Step::Sysctl { key, value } => self.set_sysctl(key, value, &|p, v| self.put_sysctl(p, v), undo)?,
             Step::Run { argv, undo: inverse } => {
                 // Up to 30 minutes, or 4 hours for a package manager; once more after a metadata
                 // refresh when the package manager's metadata was out of date.
@@ -1263,6 +1272,71 @@ impl Engine {
         Err(format!("{path} is a symbolic link that leads in a circle"))
     }
 
+    /// Write a kernel parameter's file.
+    fn put_sysctl(&self, path: &str, value: &str) -> Result<(), String> {
+        fs::write(self.root.p(path), format!("{value}\n")).map_err(|e| e.to_string())
+    }
+
+    /// A kernel parameter's file, its numbers separated by spaces.
+    fn param(&self, path: &str) -> Option<String> {
+        // Some parameters print several tab-separated numbers (kernel.printk); written back,
+        // spaces between them work as well.
+        self.root.read_string(path).map(|v| v.trim().replace('\t', " "))
+    }
+
+    /// What the kernel changes along with a parameter, as files under /proc/sys with their values now:
+    /// the same parameter of each interface, which writing `all` can set (forwarding, disable_ipv6; in
+    /// net/ipv4/devinet.c and net/ipv6/addrconf.c), and what has nothing to do with it: turning IPv4
+    /// forwarding on or off turns accepting ICMP redirects off or on (inet_forward_change).
+    fn along(&self, key: &str) -> (Vec<(String, String)>, Vec<(String, String)>) {
+        let path = sysctl_path(key);
+        let (dir, scope, name) = match path.strip_prefix("/proc/sys/net/").map(|p| p.split('/').collect::<Vec<_>>()).as_deref() {
+            Some(["ipv4", "ip_forward"]) => ("/proc/sys/net/ipv4/conf", "all", "forwarding"),
+            Some(["ipv4", "conf", s @ ("all" | "default"), n]) => ("/proc/sys/net/ipv4/conf", *s, *n),
+            Some(["ipv6", "conf", s @ ("all" | "default"), n]) => ("/proc/sys/net/ipv6/conf", *s, *n),
+            _ => return Default::default(),
+        };
+        let read = |p: String| self.param(&p).map(|v| (p, v));
+        let each = self.root.list(dir).into_iter().filter(|i| i != scope && i != "all").filter_map(|i| read(format!("{dir}/{i}/{name}"))).collect();
+        let other = if (dir, scope, name) == ("/proc/sys/net/ipv4/conf", "all", "forwarding") { read(format!("{dir}/all/accept_redirects")).into_iter().collect() } else { Vec::new() };
+        (each, other)
+    }
+
+    /// Write the ones of these that aren't at their value any more.
+    fn hold_params(&self, want: &[(String, String)], put: &dyn Fn(&str, &str) -> Result<(), String>) -> Result<(), String> {
+        want.iter().filter(|(p, v)| self.param(p).is_some_and(|now| now != *v)).try_for_each(|(p, v)| put(p, v).map_err(|e| format!("{p}: {e}")))
+    }
+
+    /// `Step::Sysctl`, writing through `put`: the parameter alone changes, with the interfaces it is
+    /// meant for, and the undo knows what it was, and theirs.
+    fn set_sysctl(&self, key: &str, value: &str, put: &dyn Fn(&str, &str) -> Result<(), String>, undo: &mut Vec<Undo>) -> Result<(), String> {
+        let p = sysctl_path(key);
+        let old = self.param(&p).ok_or("parameter not present in this kernel")?;
+        // 0 because its twin counts: the twin is what goes back, and makes this one 0 again
+        let other = twin(key).filter(|_| old == "0").and_then(|t| self.param(&sysctl_path(t)).filter(|v| v != "0").map(|v| (t, v)));
+        let (each, kept) = self.along(key);
+        put(&p, value).map_err(|e| format!("{e} (read-only /proc/sys in a container?)"))?;
+        let moved = each.iter().any(|(p, v)| self.param(p).is_some_and(|now| now != *v));
+        undo.push(match other {
+            Some((t, v)) => Undo::Sysctl { key: t.to_string(), value: v, set: String::new(), with: Vec::new() },
+            None => Undo::Sysctl { key: key.to_string(), value: old, set: value.to_string(), with: if moved { each } else { Vec::new() } },
+        });
+        self.hold_params(&kept, put)
+    }
+
+    /// `Undo::Sysctl`, writing through `put`. An interface goes back to what it was before the change;
+    /// one set to something else since keeps that, and one that came since goes with `all`.
+    fn sysctl_back(&self, u: &Undo, put: &dyn Fn(&str, &str) -> Result<(), String>) -> Result<(), String> {
+        let Undo::Sysctl { key, value, set, with } = u else { return Err("not a kernel parameter".into()) };
+        let (each, kept) = self.along(key);
+        put(&sysctl_path(key), value)?;
+        let mut want = kept;
+        if !with.is_empty() {
+            want.extend(each.into_iter().filter_map(|(p, now)| if now == *set { with.iter().find(|(w, _)| *w == p).cloned() } else { Some((p, now)) }));
+        }
+        self.hold_params(&want, put)
+    }
+
     /// Undo in reverse order; returns what was and wasn't rolled back, for the error message.
     fn undo_all(&self, undo: &[Undo], dir: &Path) -> String {
         let mut problems = Vec::new();
@@ -1310,9 +1384,7 @@ impl Engine {
             Undo::Mode { path, mode } => self.root.chmod(path, *mode).map_err(|e| format!("{path}: {e}")),
             Undo::Privileges { path, of } => self.root.open_to_change(path).map_err(|e| e.to_string()).and_then(|f| of.give_back(f)).map_err(|e| format!("{path}: {e}")),
             Undo::Owner { path, uid, gid } => self.root.chown(path, *uid, *gid).map_err(|e| format!("{path}: {e}")),
-            Undo::Sysctl { key, value } => {
-                fs::write(self.root.p(&sysctl_path(key)), format!("{value}\n")).map_err(|e| format!("{key}: {e}"))
-            }
+            Undo::Sysctl { key, .. } => self.sysctl_back(u, &|p, v| self.put_sysctl(p, v)).map_err(|e| format!("{key}: {e}")),
             Undo::Run { argv } => {
                 // A rollback restores the earlier state now: clear the start rate limit of what it
                 // is about to start first. A service that hits it also fails the socket that
@@ -2141,6 +2213,163 @@ mod tests {
         assert_eq!(root.read_string("/proc/sys/kernel/kptr_restrict").unwrap().trim(), "0");
         assert!(e.rollback(&rec.id).is_err(), "second rollback must be refused");
         let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// Runs the kernel parameter step and its undo with `put` as the kernel's side of /proc/sys, and
+    /// gives what every file under /proc/sys holds after each.
+    fn set_and_back(root: &Root, key: &str, value: &str, put: &dyn Fn(&str, &str) -> Result<(), String>, between: &dyn Fn()) -> (std::collections::BTreeMap<String, String>, std::collections::BTreeMap<String, String>) {
+        let e = Engine::new(root.clone(), false);
+        let all = || {
+            let mut v = std::collections::BTreeMap::new();
+            let mut dirs = vec![root.p("/proc/sys")];
+            while let Some(d) = dirs.pop() {
+                for f in fs::read_dir(d).unwrap().flatten() {
+                    if f.path().is_dir() { dirs.push(f.path()) } else { v.insert(f.path().strip_prefix(root.p("/proc/sys")).unwrap().to_string_lossy().into_owned(), fs::read_to_string(f.path()).unwrap().trim().to_string()); }
+                }
+            }
+            v
+        };
+        let mut undo = Vec::new();
+        e.set_sysctl(key, value, put, &mut undo).unwrap();
+        let after = all();
+        between();
+        for u in undo.iter().rev() {
+            // as the manifest keeps it
+            let u: Undo = serde_json::from_str(&serde_json::to_string(u).unwrap()).unwrap();
+            let Undo::Sysctl { .. } = &u else { panic!("{u:?}") };
+            e.sysctl_back(&u, put).unwrap();
+        }
+        (after, all())
+    }
+
+    /// The kernel's side of the parameters that take others with them: devinet.c (inet_forward_change),
+    /// addrconf.c (addrconf_forward_change, addrconf_disable_change), page-writeback.c and util.c.
+    fn kernel(root: &Root) -> impl Fn(&str, &str) -> Result<(), String> {
+        let root = root.clone();
+        move |path: &str, value: &str| {
+            let name = path.trim_start_matches("/proc/sys/");
+            let was = root.read_string(path).ok_or("no such parameter")?;
+            let set = |k: &str, v: &str| root.write_atomic(&format!("/proc/sys/{k}"), format!("{v}\n").as_bytes(), 0o644, None).map_err(|e| e.to_string());
+            set(name, value)?;
+            let each = |dir: &str, what: &str| -> Result<(), String> { root.list(&format!("/proc/sys/{dir}")).iter().try_for_each(|i| set(&format!("{dir}/{i}/{what}"), value)) };
+            if was.trim() == value {
+                return Ok(());
+            }
+            match name {
+                "net/ipv4/ip_forward" | "net/ipv4/conf/all/forwarding" => {
+                    set("net/ipv4/ip_forward", value)?;
+                    each("net/ipv4/conf", "forwarding")?;
+                    set("net/ipv4/conf/all/accept_redirects", if value == "0" { "1" } else { "0" })
+                }
+                "net/ipv6/conf/all/forwarding" => each("net/ipv6/conf", "forwarding"),
+                "net/ipv6/conf/all/disable_ipv6" => each("net/ipv6/conf", "disable_ipv6"),
+                "vm/dirty_ratio" => set("vm/dirty_bytes", "0"),
+                "vm/dirty_bytes" if value.parse::<u64>().unwrap() < 8192 => Err("Invalid argument".into()),
+                "vm/dirty_bytes" => set("vm/dirty_ratio", "0"),
+                "vm/overcommit_ratio" => set("vm/overcommit_kbytes", "0"),
+                "vm/overcommit_kbytes" => set("vm/overcommit_ratio", "0"),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    /// A tree with these kernel parameters.
+    fn params(tag: &str, v: &[(&str, &str)]) -> Root {
+        let root = temp_root(tag);
+        for (k, v) in v {
+            root.write_atomic(&format!("/proc/sys/{k}"), format!("{v}\n").as_bytes(), 0o644, None).unwrap();
+        }
+        root
+    }
+
+    /// Turning forwarding on or off turned ICMP redirects off or on with it (the kernel does that),
+    /// and a rollback took the forwarding of single interfaces along: IPv4 and IPv6, every value the
+    /// change isn't about stays, both ways.
+    #[test]
+    fn a_kernel_parameter_step_leaves_the_others_as_they_were() {
+        let of = |root: &Root| {
+            let mut v: Vec<(String, String)> = Vec::new();
+            for f in ["ip_forward", "conf/all/accept_redirects", "conf/all/forwarding", "conf/default/forwarding", "conf/eth0/forwarding", "conf/eth0.100/forwarding"] {
+                v.push((f.into(), root.read_string(&format!("/proc/sys/net/ipv4/{f}")).unwrap().trim().into()));
+            }
+            v
+        };
+        let v4 = |fwd: &'static str, redirects: &'static str, vlan: &'static str| [("net/ipv4/ip_forward", fwd), ("net/ipv4/conf/all/forwarding", fwd), ("net/ipv4/conf/all/accept_redirects", redirects), ("net/ipv4/conf/default/forwarding", fwd), ("net/ipv4/conf/eth0/forwarding", fwd), ("net/ipv4/conf/eth0.100/forwarding", vlan)];
+        for (tag, start, to, redirects) in [("fwd-on", v4("0", "0", "1"), "1", "0"), ("fwd-off", v4("1", "0", "1"), "0", "0"), ("fwd-open", v4("0", "1", "0"), "1", "1")] {
+            let root = params(tag, &start);
+            let before = of(&root);
+            let (after, back) = set_and_back(&root, "net.ipv4.ip_forward", to, &kernel(&root), &|| ());
+            assert_eq!((after["net/ipv4/ip_forward"].as_str(), after["net/ipv4/conf/eth0/forwarding"].as_str(), after["net/ipv4/conf/all/accept_redirects"].as_str()), (to, to, redirects), "{tag}");
+            assert_eq!(of(&root), before, "{tag}: {back:?}");
+            let _ = fs::remove_dir_all(&root.0);
+        }
+        // changed by someone else in between: theirs stays
+        let root = params("fwd-since", &v4("0", "1", "0"));
+        let r = root.clone();
+        let (_, back) = set_and_back(&root, "net.ipv4.ip_forward", "1", &kernel(&root), &|| {
+            for (k, v) in [("conf/all/accept_redirects", "0"), ("conf/eth0/forwarding", "2")] {
+                r.write_atomic(&format!("/proc/sys/net/ipv4/{k}"), v.as_bytes(), 0o644, None).unwrap();
+            }
+            // an interface made since goes with the setting
+            r.write_atomic("/proc/sys/net/ipv4/conf/wg0/forwarding", b"1", 0o644, None).unwrap();
+        });
+        assert_eq!((back["net/ipv4/conf/all/accept_redirects"].as_str(), back["net/ipv4/conf/eth0/forwarding"].as_str(), back["net/ipv4/conf/wg0/forwarding"].as_str()), ("0", "2", "0"));
+        let _ = fs::remove_dir_all(&root.0);
+        // IPv6: off everywhere, and back to off on eth1 alone; forwarding the same way
+        for what in ["disable_ipv6", "forwarding"] {
+            let start: Vec<(String, &str)> = [("all", "0"), ("default", "0"), ("eth0", "0"), ("eth1", "1")].iter().map(|(i, v)| (format!("net/ipv6/conf/{i}/{what}"), *v)).collect();
+            let root = params(&format!("v6-{what}"), &start.iter().map(|(k, v)| (k.as_str(), *v)).collect::<Vec<_>>());
+            let (after, back) = set_and_back(&root, &format!("net.ipv6.conf.all.{what}"), "1", &kernel(&root), &|| ());
+            assert!(after.values().all(|v| v == "1"), "{after:?}");
+            assert_eq!(back, start.iter().map(|(k, v)| (k.clone(), v.to_string())).collect(), "{what}");
+            let _ = fs::remove_dir_all(&root.0);
+        }
+    }
+
+    /// The same on the running kernel, in a network namespace of the test's own (root only: elsewhere
+    /// there is nothing to test).
+    #[test]
+    fn forwarding_on_the_running_kernel() {
+        let root = temp_root("netns");
+        std::os::unix::fs::symlink("/proc", root.0.join("proc")).unwrap();
+        let r = root.clone();
+        std::thread::spawn(move || {
+            // SAFETY: unshare(2) for this thread alone, which ends with the test.
+            if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+                return;
+            }
+            let get = |k: &str| fs::read_to_string(format!("/proc/sys/net/ipv4/{k}")).unwrap().trim().to_string();
+            let put = |k: &str, v: &str| fs::write(format!("/proc/sys/net/ipv4/{k}"), v).unwrap();
+            let e = Engine::new(r, false);
+            for (fwd, to) in [("0", "1"), ("1", "0")] {
+                put("ip_forward", fwd);
+                put("conf/all/accept_redirects", "0");
+                put("conf/lo/forwarding", "1");
+                let mut undo = Vec::new();
+                e.set_sysctl("net.ipv4.ip_forward", to, &|p, v| fs::write(p, v).map_err(|e| e.to_string()), &mut undo).unwrap();
+                assert_eq!((get("ip_forward"), get("conf/all/accept_redirects")), (to.to_string(), "0".to_string()), "{fwd} to {to}");
+                for u in undo.iter().rev() {
+                    e.sysctl_back(u, &|p, v| fs::write(p, v).map_err(|e| e.to_string())).unwrap();
+                }
+                assert_eq!((get("ip_forward"), get("conf/all/accept_redirects"), get("conf/lo/forwarding")), (fwd.to_string(), "0".to_string(), "1".to_string()), "{fwd} to {to} and back");
+            }
+        })
+        .join()
+        .unwrap();
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// vm.dirty_ratio reads 0 while vm.dirty_bytes counts, and setting either clears the other: the undo
+    /// wrote the 0 back, which left no dirty limit at all, every writer waiting for the disk.
+    #[test]
+    fn undoing_one_of_a_pair_brings_the_other_back() {
+        for (key, value, twin, had) in [("vm/dirty_ratio", "40", "vm/dirty_bytes", "536870912"), ("vm/dirty_bytes", "536870912", "vm/dirty_ratio", "20"), ("vm/overcommit_ratio", "80", "vm/overcommit_kbytes", "4194304")] {
+            let root = params("twin", &[(key, "0"), (twin, had)]);
+            let (after, back) = set_and_back(&root, &key.replace('/', "."), value, &kernel(&root), &|| ());
+            assert_eq!((after[key].as_str(), after[twin].as_str()), (value, "0"));
+            assert_eq!((back[key].as_str(), back[twin].as_str()), ("0", had), "{key}");
+            let _ = fs::remove_dir_all(&root.0);
+        }
     }
 
     /// A guarded change reads "waiting" until confirmed and "undone by its timer" once overdue,
