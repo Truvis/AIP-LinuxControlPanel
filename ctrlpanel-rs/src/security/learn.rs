@@ -134,6 +134,18 @@ pub const MORE: &[(&str, &str)] = &[
     ("int-aide", "aide(1), aide.conf(5), T1565.001"),
 ];
 
+/// Whether an address is one of another family's: dnf's manual says nothing to somebody with apt.
+pub fn foreign(url: &str, family: crate::distro::Family) -> bool {
+    use crate::distro::Family;
+    let of = |hosts: &[&str]| hosts.iter().any(|h| url.starts_with(&format!("https://{h}/")));
+    match family {
+        Family::Debian => of(&["dnf.readthedocs.io", "dnf5.readthedocs.io", "docs.redhat.com", "access.redhat.com", "docs.fedoraproject.org"]),
+        Family::Rhel => of(&["wiki.debian.org", "www.debian.org", "wiki.archlinux.org", "documentation.ubuntu.com"]),
+        Family::Arch => of(&["dnf.readthedocs.io", "dnf5.readthedocs.io", "docs.redhat.com", "access.redhat.com", "wiki.debian.org", "www.debian.org"]),
+        Family::Other => false,
+    }
+}
+
 /// The references of check `id`; empty where its own text has some.
 pub fn more(id: &str) -> &'static str {
     MORE.iter().find(|(i, _)| *i == id).map_or("", |(_, t)| t)

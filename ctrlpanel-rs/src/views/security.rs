@@ -203,7 +203,7 @@ impl Security {
             }
         }
         // what opens: written out as addresses, which a click and the terminal's own links take
-        let links = crate::refs::find(&[c.why, c.risk, c.refs.other, security::learn::more(c.id)].join("\n"), true);
+        let links = crate::refs::find(&[c.why, c.risk, c.refs.other, security::learn::more(c.id)].join("\n"), true).into_iter().filter(|l| !security::learn::foreign(&l.path, self.family)).collect::<Vec<_>>();
         if !links.is_empty() {
             v.push(Line::from(""));
             v.push(heading("Read more (click an address)"));

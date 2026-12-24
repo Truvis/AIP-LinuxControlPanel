@@ -750,15 +750,15 @@ impl View for Packages {
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
             0 => {
-                let mut v = vec![("r", "read again"), ("U", "upgrade"), ("S", "security only"), ("D", "full upgrade"), ("f", "find"), ("l", "install a file")];
+                let mut v = vec![("r", "refresh the package lists"), ("U", "upgrade"), ("S", "security only"), ("D", "full upgrade"), ("f", "find"), ("l", "install a file")];
                 if self.dpkg {
                     v.push(("F", "finish an interrupted install"));
                 }
                 v
             }
             1 => vec![("h", "hold / release"), ("x", "remove"), ("f", "find"), ("l", "install a file")],
-            SOURCES => vec![("t", "on / off"), ("e", "edit its file"), ("r", "read again")],
-            CATALOG => vec![("t", "on / off (add / remove)"), ("V", "release series"), ("i", "about it"), ("K", "refresh its key"), ("r", "read again")],
+            SOURCES => vec![("t", "on / off"), ("e", "edit its file"), ("r", "refresh the package lists")],
+            CATALOG => vec![("t", "on / off (add / remove)"), ("V", "release series"), ("i", "about it"), ("K", "refresh its key"), ("r", "refresh the package lists")],
             RECOMMENDED => vec![("Enter", "install"), ("a", "install all missing")],
             FLATPAK if matches!(self.fp_browse, Some((_, Some(Err(_))))) => vec![("b", "back to the remotes")],
             FLATPAK if self.fp_browse.is_some() => vec![("i/Enter", "install"), ("b", "back to the remotes")],

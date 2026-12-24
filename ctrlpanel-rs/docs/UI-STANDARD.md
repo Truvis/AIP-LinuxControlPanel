@@ -42,7 +42,7 @@ Never colour alone: the word says it as well. Every theme is tested for contrast
 | `d` | disables or deletes |
 | `f` | finds or fixes |
 | `l` | the log |
-| `r`, F5 | reads the page again (`r` restarts or runs where there is something to run); it is always called "read again" |
+| `r`, F5 | reads the page again (`r` restarts or runs where there is something to run); it is always called "read again". A key that asks a server or runs a command first says so instead ("refresh the package lists") |
 | Space | marks a row, or folds a branch |
 | Esc | closes the box on top, one at a time; Ctrl-W all |
 | `?` | the guide to the page, and its keys |
