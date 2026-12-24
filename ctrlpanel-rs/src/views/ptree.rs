@@ -49,7 +49,7 @@ pub struct ProcTree {
     loader: Loader<Snap>,
     /// Folded processes: their subtrees are hidden.
     folded: HashSet<i32>,
-    /// Kernel threads (children of kthreadd, PID 2) are shown.
+    /// Kernel threads are shown.
     pub kernel: bool,
     /// The table.
     pub table: TableView,
@@ -150,7 +150,11 @@ impl ProcTree {
         let rows = &self.tracker.rows;
         let has_kids: HashSet<i32> = rows.iter().map(|r| r.s.ppid).collect();
         let mut out = Vec::new();
-        // a folded (or hidden) process hides everything deeper than it until the depth comes back
+        // Kernel threads are hidden one by one, by what each is: in a container PID 2 is a program
+        // like any other, and on a host a program may have the kernel's thread for its parent (a helper
+        // the kernel started, which a rootkit does too: usermodehelper). That one stays, below its parent.
+        let started: HashSet<i32> = rows.iter().filter(|r| !r.s.kernel).map(|r| r.s.ppid).collect();
+        // a folded process hides everything deeper than it until the depth comes back
         let mut hide_below: Option<usize> = None;
         for r in rows {
             if let Some(d) = hide_below {
@@ -159,9 +163,7 @@ impl ProcTree {
                 }
                 hide_below = None;
             }
-            let kthread = r.s.pid == 2 || r.s.ppid == 2;
-            if kthread && !self.kernel {
-                hide_below = Some(r.depth);
+            if r.s.kernel && !self.kernel && !started.contains(&r.s.pid) {
                 continue;
             }
             let folded = self.folded.contains(&r.s.pid);
@@ -294,9 +296,35 @@ pub fn export(pid: i32, start: Option<u64>) -> Act {
         job: Box::new(move || {
             let d = crate::distro::detect();
             let md = crate::report::process::build(&d, pid, start)?;
-            let comm = crate::util::read(&format!("/proc/{pid}/comm"));
+            let comm = crate::sys::proc::text(format!("/proc/{pid}/comm")).unwrap_or_default();
             let path = crate::report::save(&crate::report::default_dir(), &crate::report::process::file_part(pid, comm.trim()), &md)?;
             Ok(format!("process {pid} exported: {path} (Markdown, mode 0600)"))
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Kernel threads are hidden until asked for; in a container, where PID 2 is an ordinary
+    /// program, it and what it started are shown, and on a host so is a program the kernel started.
+    #[test]
+    fn pid_2_is_kthreadd_only_where_the_kernel_says_so() {
+        let s = |pid: i32, ppid: i32| Sample { pid, ppid, comm: format!("p{pid}"), state: 'S', ..Default::default() };
+        let k = |pid: i32, ppid: i32| Sample { kernel: true, ..s(pid, ppid) };
+        let shown = |t: &mut ProcTree, v: Vec<Sample>| {
+            t.tracker.update(v, Instant::now());
+            t.rebuild();
+            t.table.rows.iter().map(|r| r.key.clone()).collect::<Vec<_>>()
+        };
+        let mut t = ProcTree::new(Scope::All);
+        assert_eq!(shown(&mut t, vec![s(1, 0), s(2, 1), s(3, 2)]), ["1", "2", "3"], "a container");
+        let host = || vec![s(1, 0), k(2, 0), k(3, 2), s(9, 1)];
+        assert_eq!(shown(&mut t, host()), ["1", "9"]);
+        t.kernel = true;
+        assert_eq!(shown(&mut t, host()), ["1", "9", "2", "3"]);
+        t.kernel = false;
+        assert_eq!(shown(&mut t, vec![s(1, 0), k(2, 0), k(3, 2), s(7, 2), s(8, 7), s(9, 1)]), ["1", "9", "2", "7", "8"], "started by the kernel");
     }
 }

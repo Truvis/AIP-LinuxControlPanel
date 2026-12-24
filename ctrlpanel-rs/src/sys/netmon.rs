@@ -207,13 +207,18 @@ pub fn recordable(name: &str) -> bool {
     !name.is_empty() && name.len() <= 15 && name.bytes().all(|b| b.is_ascii_graphic() && b != b',')
 }
 
-/// Every interface under `sys` (/sys/class/net) not matched by `ignore`, by name.
+/// The interfaces under `sys` (/sys/class/net) not matched by `ignore`, by name.
+fn iface_names(sys: &Path, ignore: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(sys).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !ignore.iter().any(|p| glob_match(p, n))).collect();
+    v.sort();
+    v
+}
+
+/// What each interface under `sys` not matched by `ignore` says now, by name.
 pub fn read_ifaces(sys: &Path, ignore: &[String]) -> Vec<IfRead> {
-    let Ok(rd) = std::fs::read_dir(sys) else { return vec![] };
-    let mut names: Vec<String> = rd.filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned())).filter(|n| recordable(n) && !ignore.iter().any(|p| glob_match(p, n))).collect();
-    names.sort();
-    names
+    iface_names(sys, ignore)
         .into_iter()
+        .filter(|n| recordable(n))
         .map(|name| {
             let d = sys.join(&name);
             let num = |f: &str| std::fs::read_to_string(d.join(f)).ok().and_then(|s| s.trim().parse::<u64>().ok());
@@ -1243,13 +1248,18 @@ pub fn sample_at(p: &Paths, now: i64, write: bool, probe: &mut dyn FnMut(&Kind) 
     if write {
         ensure_dir(&p.data)?;
     }
-    // one sample at a time: a timer run and a manual one at the same moment
+    // one sample at a time: a timer run and a manual one at the same moment. The other takes
+    // milliseconds as a rule, so it is waited for a little.
     let _lock = if write {
         let f = std::fs::OpenOptions::new().write(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(p.data.join(".lock")).map_err(|e| format!("lock: {e}"))?;
         use std::os::fd::AsRawFd;
         // SAFETY: f is an open file.
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err("another sample is running".into());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if std::time::Instant::now() >= until {
+                return Err("another sample is running".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         Some(f)
     } else {
@@ -1268,6 +1278,11 @@ pub fn sample_at(p: &Paths, now: i64, write: bool, probe: &mut dyn FnMut(&Kind) 
     rep.rules = cfg.rules.len();
     let mut st = load_state(&p.data);
     let reads = read_ifaces(&p.sys, &cfg.settings.ignore);
+    // one that isn't watched, traffic, carrier or alerts, is worth a line
+    let odd: Vec<String> = iface_names(&p.sys, &cfg.settings.ignore).iter().filter(|n| !recordable(n)).map(|n| sanitize(n)).collect();
+    if !odd.is_empty() {
+        rep.notes.push(format!("not recorded, their names can't be kept in the files: {}", odd.join(" ")));
+    }
     rep.read = reads.iter().map(|r| (r.name.clone(), r.state, r.speed)).collect();
     let secs = now - st.t;
     if st.t > 0 && secs == 0 {
@@ -1897,6 +1912,39 @@ mod tests {
         assert!(ev.iter().any(|e| e.kind == "alert" && e.msg.contains("3 changes in 10 min")), "{ev:?}");
     }
 
+    /// Two samples at the same moment, the timer's and one by hand: the second waits for the first, and
+    /// gives up on one that takes long.
+    #[test]
+    fn a_sample_waits_for_another() {
+        use std::os::fd::AsRawFd;
+        if !crate::util::is_root() {
+            return; // a data directory that isn't root's is refused
+        }
+        let root = tmp("lock");
+        let (sys, data) = (root.join("sys"), root.join("data"));
+        iface(&sys, "eth0", 1, 1, "0x1003", Some("1"), 1, "1000");
+        std::fs::create_dir_all(&data).unwrap();
+        let p = Paths { sys, data: data.clone(), rules: root.join("rules.conf"), proc: root.join("proc"), ss: Some(String::new()) };
+        let hold = |ms: u64| {
+            let f = std::fs::File::create(data.join(".lock")).unwrap();
+            // SAFETY: f is an open file.
+            assert_eq!(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) }, 0);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                drop(f);
+            })
+        };
+        let mut probe = |_: &Kind| Cond::Unknown(String::new());
+        let t = hold(300);
+        let r = sample_at(&p, 1_798_000_000, true, &mut probe);
+        assert!(r.is_ok(), "{:?}", r.err());
+        t.join().unwrap();
+        let t = hold(3500);
+        assert_eq!(sample_at(&p, 1_798_000_060, true, &mut probe).unwrap_err(), "another sample is running");
+        t.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn sample_writes_rows_state_and_prunes() {
         let root = tmp("sample");
@@ -1924,7 +1972,13 @@ mod tests {
         }
         let r1 = r1.unwrap();
         assert!(r1.rows.is_empty() && r1.notes.iter().any(|n| n.contains("first sample")));
+        assert!(!r1.notes.iter().any(|n| n.contains("not recorded")), "{:?}", r1.notes);
         assert_eq!(r1.pruned, vec!["2020-01-01".to_string()]);
+        // an interface the files can't name isn't watched, and the sample says so
+        iface(&sys, "a,b", 5, 5, "0x1003", Some("1"), 0, "-1");
+        iface(&sys, "c\x1b[2J", 5, 5, "0x1003", Some("1"), 0, "-1");
+        let odd = sample_at(&p, t0 + 30, false, &mut probe).unwrap();
+        assert!(odd.notes.iter().any(|n| n == "not recorded, their names can't be kept in the files: a,b c\u{FFFD}[2J"), "{:?}", odd.notes);
         // a minute later eth0 received 7.5 MB (1 Mb/s): rows for eth0 and eth1, not lo or veth9
         iface(&sys, "eth0", 8_500_000, 500, "0x1003", Some("0"), 2, "1000");
         let r2 = sample_at(&p, t0 + 60, true, &mut probe).unwrap();

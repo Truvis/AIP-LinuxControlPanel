@@ -82,6 +82,9 @@ pub struct Diag {
     // Path
     path: Option<Result<(String, Vec<Hop>), String>>,
     path_for: String,
+    /// The interface it is traced out of, as the page names it, and its name: another one can be
+    /// picked before the answer comes.
+    path_from: (String, String),
     path_loader: Loader<Result<(String, Vec<Hop>), String>>,
     // Compare
     compare: Option<Vec<Quick>>,
@@ -129,6 +132,24 @@ fn push(q: &mut VecDeque<f64>, x: f64, n: usize) {
     }
 }
 
+impl Drop for Diag {
+    /// The panel is closing: what the tests run is stopped, and waited for, a second at most. The
+    /// threads that would do it end with the panel, and iperf3 waiting for a test would go on
+    /// listening on the network without it.
+    fn drop(&mut self) {
+        self.lan_cancel.store(true, Ordering::Relaxed);
+        self.speed_cancel.store(true, Ordering::Relaxed);
+        let until = Instant::now() + std::time::Duration::from_secs(1);
+        while (self.lan_loader.busy() || self.speed_rx.is_some()) && Instant::now() < until {
+            let _ = self.lan_loader.poll();
+            if self.speed_rx.as_ref().is_some_and(|rx| matches!(rx.try_recv(), Ok(SpeedMsg::Done(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected))) {
+                self.speed_rx = None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
 impl Diag {
     /// The interface tests go out of: the one picked, else the default route's.
     fn iface(&self) -> String {
@@ -153,6 +174,33 @@ impl Diag {
             Some(l) => format!("{i} ({}{}{auto})", l.kind, l.global4().or(l.global6()).map(|a| format!(", {}", a.ip)).unwrap_or_default()),
             None => format!("{i}{auto}"),
         }
+    }
+
+    /// Trace the path to the target out of the interface with `run`, in the background.
+    fn trace(&mut self, run: impl FnOnce(&str, Option<&str>) -> Result<(String, Vec<Hop>), String> + Send + 'static) {
+        let (t, i) = (self.target(), self.iface());
+        self.path_for = t.clone();
+        self.path_from = (self.iface_label(), i.clone());
+        self.path = None;
+        self.path_loader.start(move || run(&t, Some(i.as_str()).filter(|i| !i.is_empty())));
+    }
+
+    /// The path's title: where to, out of what, and what found it.
+    fn path_title(&self) -> String {
+        match &self.path {
+            // tracepath takes no interface: its path is the routing table's
+            Some(Ok((tool, _))) if tool == nd::TRACEPATH => format!("Path to {} as routed ({tool})", self.path_for),
+            Some(Ok((tool, _))) => format!("Path to {} out of {} ({tool}): loss at one hop only is usually that router ignoring probes; loss that carries on to the end is real", self.path_for, self.path_from.0),
+            _ => format!("Path to {} out of {} {}", self.path_for, self.path_from.0, spinner()),
+        }
+    }
+
+    /// The finished path as a line of the history.
+    fn path_entry(&self) -> Option<Entry> {
+        let Some(Ok((tool, hops))) = &self.path else { return None };
+        let worst = hops.iter().filter_map(|h| h.loss).fold(0.0, f64::max);
+        let iface = if tool == nd::TRACEPATH { String::new() } else { self.path_from.1.clone() };
+        Some(Entry { when: crate::util::now_epoch(), kind: "path".into(), iface, summary: format!("{} hops to {} ({tool}), worst loss {worst:.0}%", hops.len(), self.path_for), ..Default::default() })
     }
 
     /// Show page `p`: load what it needs.
@@ -217,11 +265,10 @@ impl Diag {
             changed = true;
         }
         if let Some(p) = self.path_loader.poll() {
-            if let Ok((tool, hops)) = &p {
-                let worst = hops.iter().filter_map(|h| h.loss).fold(0.0, f64::max);
-                let _ = nd::record(&Entry { when: crate::util::now_epoch(), kind: "path".into(), iface: self.iface(), summary: format!("{} hops to {} ({tool}), worst loss {worst:.0}%", hops.len(), self.path_for), ..Default::default() });
-            }
             self.path = Some(p);
+            if let Some(e) = self.path_entry() {
+                let _ = nd::record(&e);
+            }
             changed = true;
         }
         if let Some(c) = self.compare_loader.poll() {
@@ -471,11 +518,7 @@ impl Diag {
                 None if !self.path_loader.busy() => placeholder(f, area, "Path", &format!("r traces the path to a host out of {iface}: loss and latency per hop (mtr), or the hops and path MTU (tracepath)"), MUTED),
                 Some(Err(e)) if !self.path_loader.busy() => placeholder(f, area, "Path", e, RED),
                 _ => {
-                    let tool = match &self.path {
-                        Some(Ok((t, _))) => t.clone(),
-                        _ => String::new(),
-                    };
-                    let title = if self.path_loader.busy() { format!("Path to {} out of {iface} {}", self.path_for, spinner()) } else { format!("Path to {} out of {iface} ({tool}): loss at one hop only is usually that router ignoring probes; loss that carries on to the end is real", self.path_for) };
+                    let title = self.path_title();
                     self.table.render(f, area, &title, &["HOP", "HOST", "LOSS", "SENT", "AVG MS", "BEST", "WORST", "PMTU"], &[Constraint::Length(4), Constraint::Min(20), Constraint::Length(6), Constraint::Length(5), Constraint::Length(8), Constraint::Length(7), Constraint::Length(7), Constraint::Length(6)], true);
                 }
             },
@@ -487,7 +530,7 @@ impl Diag {
                 let title = if self.compare_loader.busy() { format!("Compare {}", spinner()) } else { "Compare: the quick checks on every interface (Enter: pick it for the other pages)".into() };
                 self.table.render(f, area, &title, &["IFACE", "KIND", "ADDRESS", "LINK", "GATEWAY", "DNS", "IPV4", "IPV6", "WEB", "VERDICT"], &[Constraint::Length(12), Constraint::Length(10), Constraint::Length(16), Constraint::Length(20), Constraint::Length(20), Constraint::Length(16), Constraint::Length(12), Constraint::Length(12), Constraint::Length(14), Constraint::Min(14)], true);
             }
-            LIVE => self.table.render(f, area, "Live rates: every interface, each second (errors and drops since the last second)", &["IFACE", "↓ MB/S", "↑ MB/S", "PKT/S", "ERRORS", "DROPS", "LAST 60 S"], &[Constraint::Length(14), Constraint::Length(9), Constraint::Length(9), Constraint::Length(8), Constraint::Length(7), Constraint::Length(6), Constraint::Min(20)], true),
+            LIVE => self.table.render(f, area, "Live rates: every interface, each second (errors and drops since the last second)", &["IFACE", "↓ Mb/s", "↑ Mb/s", "PKT/S", "ERRORS", "DROPS", "LAST 60 S"], &[Constraint::Length(14), Constraint::Length(9), Constraint::Length(9), Constraint::Length(8), Constraint::Length(7), Constraint::Length(6), Constraint::Min(20)], true),
             TCP => {
                 let title = format!("TCP health: established connections, kernel's view (ss -ti){}", if self.tcp_loader.busy() && self.tcp.is_empty() { format!(" {}", spinner()) } else { String::new() });
                 self.table.render(f, area, &title, &["PEER", "LOCAL", "RTT MS", "RTTVAR", "RETRANS", "CWND", "CC", "DELIVERY"], &[Constraint::Min(22), Constraint::Length(22), Constraint::Length(8), Constraint::Length(7), Constraint::Length(8), Constraint::Length(6), Constraint::Length(6), Constraint::Length(12)], true);
@@ -569,10 +612,7 @@ impl Diag {
                 Act::None
             }
             (PATH, KeyCode::Char('r') | KeyCode::Enter) if !self.path_loader.busy() => {
-                let (t, i) = (self.target(), self.iface());
-                self.path_for = t.clone();
-                self.path = None;
-                self.path_loader.start(move || nd::path(&t, if i.is_empty() { None } else { Some(i.as_str()) }, 10));
+                self.trace(|t, i| nd::path(t, i, 10));
                 self.rebuild();
                 Act::info("tracing the path (about 20 seconds with mtr)")
             }
@@ -801,6 +841,75 @@ mod tests {
         assert_eq!(spark(&z, 10), "▁▁");
         let long: VecDeque<f64> = (0..100).map(f64::from).collect();
         assert_eq!(spark(&long, 40).chars().count(), 40);
+    }
+
+    /// Quitting stops what is running and waits for it: an iperf3 server outlived the panel,
+    /// listening until somebody ran a test.
+    #[test]
+    fn leaving_stops_the_tests_first() {
+        let mut d = Diag::default();
+        let stopped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let job = |cancel: &Arc<AtomicBool>| {
+            let (cancel, stopped) = (cancel.clone(), stopped.clone());
+            move || {
+                while !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                // killing and reaping it takes a moment
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                stopped.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let (lan, speed) = (job(&d.lan_cancel), job(&d.speed_cancel));
+        d.lan_loader.start(move || {
+            lan();
+            Err("cancelled".into())
+        });
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            speed();
+            let _ = tx.send(SpeedMsg::Done(Box::default()));
+        });
+        d.speed_rx = Some(rx);
+        drop(d);
+        assert_eq!(stopped.load(Ordering::Relaxed), 2);
+    }
+
+    /// The path keeps the interface it was traced out of, whichever is picked meanwhile; tracepath
+    /// can't be given one, so its path isn't said to leave by any.
+    #[test]
+    fn a_path_names_the_interface_it_was_traced_out_of() {
+        let hop = Hop { n: 1, host: "192.0.2.1".into(), ..Default::default() };
+        let mut d = Diag::default();
+        for (tool, title, iface) in [("mtr", "Path to cloudflare.com out of eth0 (mtr)", "eth0"), (nd::TRACEPATH, "Path to cloudflare.com as routed (tracepath", "")] {
+            d.iface = "eth0".into();
+            let h = hop.clone();
+            d.trace(move |target, i| {
+                assert_eq!((target, i), ("cloudflare.com", Some("eth0")));
+                Ok((tool.to_string(), vec![h]))
+            });
+            d.iface = "br7".into();
+            assert!(d.path_title().starts_with("Path to cloudflare.com out of eth0 "), "{}", d.path_title());
+            while d.path.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                d.path = d.path_loader.poll();
+            }
+            assert!(d.path_title().starts_with(title), "{}", d.path_title());
+            assert_eq!(d.path_entry().map(|e| (e.kind, e.iface)), Some(("path".to_string(), iface.to_string())));
+        }
+    }
+
+    /// The rates are megabits, and the headers say so: "MB/S" read as megabytes.
+    #[test]
+    fn live_rates_are_labelled_in_megabits() {
+        let mut d = Diag::default();
+        d.page = LIVE;
+        d.live_rows = vec![("eth0".into(), 84.0, 1.0, 10.0, 0, 0)];
+        d.rebuild();
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 8)).unwrap();
+        t.draw(|f| d.draw(f, f.area())).unwrap();
+        let text: String = t.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("↓ Mb/s") && text.contains("↑ Mb/s") && !text.contains("MB/S"), "{text}");
     }
 
     #[test]

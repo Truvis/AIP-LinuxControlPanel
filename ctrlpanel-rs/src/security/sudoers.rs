@@ -19,6 +19,23 @@
 use super::Ctx;
 use crate::fsys::Root;
 
+/// The file sudo starts from.
+pub const MAIN: &str = "/etc/sudoers";
+/// The one sudo-rs (Ubuntu's sudo from 25.10 on) starts from instead when it exists
+/// (<https://github.com/trifectatechfoundation/sudo-rs/blob/main/README.md>): what
+/// /etc/sudoers says doesn't count then.
+pub const RS: &str = "/etc/sudoers-rs";
+
+/// The file the sudo installed here starts from ([`MAIN`] or [`RS`]).
+pub fn main_file(ctx: &Ctx) -> &'static str {
+    if ctx.exists(RS) && ctx.cmd(&["sudo", "-V"]).out.starts_with("sudo-rs") { RS } else { MAIN }
+}
+
+/// Whether there is a sudoers file of either sudo.
+pub fn installed(ctx: &Ctx) -> bool {
+    ctx.exists(MAIN) || ctx.exists(RS)
+}
+
 /// Files read at most, and levels of includes followed: sudo stops at 128 levels, and a file
 /// that includes itself must not keep the audit busy.
 const MAX_FILES: usize = 512;
@@ -42,20 +59,16 @@ impl Line {
         format!("{}:{}", self.file, self.no)
     }
 
-    /// A Defaults line's options, and whether it is for everyone (not for one user, host,
-    /// command or target: `Defaults:bob`). None for any other line. Options are split at the
-    /// commas outside quotes, and spaces around their operator are dropped (`env_keep += "A B"`
-    /// reads `env_keep+="A B"`).
+    /// A Defaults line's options, and whether it is for everyone (not for some users, hosts,
+    /// commands or targets: `Defaults:bob, ann`). None for any other line. Options are split at the
+    /// commas outside quotes, spaces around their operator are dropped (`env_keep += "A B"` reads
+    /// `env_keep+="A B"`), and several ! are one when odd in number and none when even, as sudo
+    /// reads them.
     pub fn defaults(&self) -> Option<(bool, Vec<String>)> {
         let rest = self.text.strip_prefix("Defaults")?;
         let (global, rest) = match rest.chars().next()? {
             c if c.is_whitespace() => (true, rest),
-            // the binding may have spaces and a quoted name before the options
-            ':' | '@' | '>' | '!' => {
-                let r = rest[1..].trim_start();
-                let end = if let Some(q) = r.strip_prefix('"') { q.find('"').map_or(r.len(), |i| i + 2) } else { r.find(char::is_whitespace).unwrap_or(r.len()) };
-                (false, &r[end..])
-            }
+            ':' | '@' | '>' | '!' => (false, names(&rest[1..]).1),
             _ => return None,
         };
         let mut out = vec![String::new()];
@@ -75,8 +88,67 @@ impl Line {
             }
             escaped = c == '\\' && !escaped;
         }
-        out.retain(|o| !o.is_empty());
-        Some((global, out))
+        let out = out.iter().map(|o| (o.len(), o.trim_start_matches('!'))).filter(|(_, o)| !o.is_empty());
+        Some((global, out.map(|(n, o)| if (n - o.len()) % 2 == 1 { format!("!{o}") } else { o.to_string() }).collect()))
+    }
+
+    /// What a rule says about running any command as root on every host, `to_root` when a command
+    /// without a (user) runs as root; None when it says nothing about that (one command, another
+    /// user's, another host's) and for a line that isn't a rule. Commands taken away by their
+    /// path leave the rest; taken away by a pattern or an alias, it isn't known what is left.
+    pub fn root_rule(&self, to_root: bool) -> Option<RootRule> {
+        let (who, mut rest) = names(&self.text);
+        if self.defaults().is_some() || who.iter().any(|w| w.ends_with("_Alias")) {
+            return None;
+        }
+        let mut is: Option<(bool, bool)> = None;
+        // HOSTS = COMMANDS, and again after each colon
+        loop {
+            let (hosts, r) = names(rest);
+            let mut r = r.trim_start().strip_prefix('=')?.trim_start();
+            let every = hosts == ["ALL"];
+            let (mut as_root, mut password, mut sure) = (to_root, true, true);
+            loop {
+                // (runas), then options (ROLE=x) and tags (NOPASSWD:), each until it is changed
+                if let Some(q) = r.strip_prefix('(') {
+                    let end = q.find(')')?;
+                    as_root = runs_as_root(&q[..end]);
+                    r = q[end + 1..].trim_start();
+                }
+                while let Some(end) = r.find(|c: char| !c.is_ascii_uppercase() && c != '_').filter(|n| *n > 0) {
+                    let (word, after) = (&r[..end], r[end..].trim_start());
+                    if let Some(v) = after.strip_prefix('=') {
+                        sure &= matches!(word, "ROLE" | "TYPE" | "CWD" | "TIMEOUT");
+                        r = v.trim_start();
+                        r = r[unescaped(r, char::is_whitespace).unwrap_or(r.len())..].trim_start();
+                    } else if let Some(v) = after.strip_prefix(':').filter(|_| word == "NOPASSWD" || word == "NOEXEC" || TAGS.contains(&word)) {
+                        password = if word == "NOPASSWD" { false } else { password || word == "PASSWD" };
+                        sure &= word != "NOEXEC";
+                        r = v.trim_start();
+                    } else {
+                        break;
+                    }
+                }
+                let end = unescaped(r, |c| c == ',' || c == ':').unwrap_or(r.len());
+                let command = r[..end].trim();
+                let name = command.trim_start_matches(|c: char| c == '!' || c.is_whitespace());
+                if command[..command.len() - name.len()].matches('!').count() % 2 == 1 {
+                    if !name.starts_with('/') || name.ends_with('/') || name.contains(['*', '?', '[']) {
+                        is = Some((false, true));
+                    }
+                } else if name == "ALL" && every && as_root && sure {
+                    is = Some((true, password));
+                }
+                match r[end..].chars().next() {
+                    Some(',') => r = r[end + 1..].trim_start(),
+                    Some(_) => {
+                        rest = &r[end + 1..];
+                        break;
+                    }
+                    None => return is.map(|(gives, password)| RootRule { who, gives, password }),
+                }
+            }
+        }
     }
 
     /// Whether a rule carries this tag (`NOPASSWD:`, a space before the colon allowed), rather
@@ -94,30 +166,40 @@ impl Line {
 pub struct Sudoers {
     /// Every line that isn't blank, a comment or an include, in the order sudo reads them.
     pub lines: Vec<Line>,
-    /// The files read, /etc/sudoers first.
+    /// The files read, the one sudo starts from first.
     pub files: Vec<String>,
     /// Files an include names that couldn't be read: what they grant isn't known.
     pub unread: Vec<String>,
 }
 
 impl Sudoers {
-    /// Read /etc/sudoers and all it includes; None when it can't be read (no sudo, or not root).
-    /// `file` reads a file, `list` names a directory's entries.
-    pub fn read(file: &dyn Fn(&str) -> Option<String>, list: &dyn Fn(&str) -> Vec<String>) -> Option<Sudoers> {
+    /// Read the files `mains` that are there and all they include; None when none of them can be
+    /// read (no sudo, or not root). `file` reads a file, `list` names a directory's entries.
+    pub fn read(mains: &[&str], file: &dyn Fn(&str) -> Option<String>, list: &dyn Fn(&str) -> Vec<String>) -> Option<Sudoers> {
         let mut s = Sudoers::default();
-        let text = file("/etc/sudoers")?;
-        s.walk("/etc/sudoers", &text, 0, file, list);
-        Some(s)
+        for m in mains {
+            if let Some(text) = file(m) {
+                s.walk(m, &text, 0, file, list);
+            }
+        }
+        (!s.files.is_empty()).then_some(s)
     }
 
-    /// As the fixes planned so far would leave it.
+    /// What the sudo here goes by, as the fixes planned so far would leave it.
     pub fn of(ctx: &Ctx) -> Option<Sudoers> {
-        Sudoers::read(&|p| ctx.file(p), &|d| ctx.list(d))
+        Sudoers::read(&[main_file(ctx)], &|p| ctx.file(p), &|d| ctx.list(d))
     }
 
-    /// From the files under `root`.
+    /// What sudo and sudo-rs read, whichever is in use: both may be installed (`sudo-rs` is a
+    /// command of its own on Debian), and a rule in the file of the one that isn't yet is as
+    /// much a way in.
+    pub fn of_both(ctx: &Ctx) -> Option<Sudoers> {
+        Sudoers::read(&[MAIN, RS], &|p| ctx.file(p), &|d| ctx.list(d))
+    }
+
+    /// The same from the files under `root`.
     pub fn of_root(root: &Root) -> Option<Sudoers> {
-        Sudoers::read(&|p| root.read_string(p), &|d| root.list(d))
+        Sudoers::read(&[MAIN, RS], &|p| root.read_string(p), &|d| root.list(d))
     }
 
     /// One file's lines, and those of the files it includes where it includes them.
@@ -155,6 +237,73 @@ impl Sudoers {
     pub fn options(&self) -> Vec<String> {
         self.lines.iter().filter_map(Line::defaults).filter(|(global, _)| *global).flat_map(|(_, o)| o).collect()
     }
+}
+
+/// The list `s` starts with, and what follows it: names, quoted names and commands, or regular
+/// expressions of commands (`^...$`, to the last $ of the line), with blanks allowed around the
+/// commas (toke.l). A backslash escapes a blank, a comma or an = in a name. Each entry has its
+/// quotes and escapes off, and one ! in front when an odd number of them was.
+fn names(s: &str) -> (Vec<String>, &str) {
+    let mut out = Vec::new();
+    let mut rest = s;
+    loop {
+        let start = rest.trim_start();
+        rest = start.trim_start_matches(|c: char| c.is_whitespace() || c == '!');
+        let not = start[..start.len() - rest.len()].matches('!').count() % 2 == 1;
+        let (end, name) = if let Some(q) = rest.strip_prefix('"') {
+            let i = q.find('"').unwrap_or(q.len());
+            ((i + 2).min(rest.len()), q[..i].to_string())
+        } else {
+            let end = if rest.starts_with('^') { rest.rfind('$').map(|i| i + 1) } else { unescaped(rest, |c| c.is_whitespace() || c == ',' || c == '=') };
+            let end = end.unwrap_or(rest.len());
+            (end, rest[..end].replace('\\', ""))
+        };
+        if !name.is_empty() {
+            out.push(if not { format!("!{name}") } else { name });
+        }
+        rest = &rest[end..];
+        match rest.trim_start().strip_prefix(',') {
+            Some(r) => rest = r,
+            None => return (out, rest),
+        }
+    }
+}
+
+/// Where the first character `ends` names is that no backslash escapes.
+fn unescaped(s: &str, ends: impl Fn(char) -> bool) -> Option<usize> {
+    let mut escaped = false;
+    s.find(|c: char| {
+        let end = !escaped && ends(c);
+        escaped = c == '\\' && !escaped;
+        end
+    })
+}
+
+/// What a rule says about running any command as root (see [`Line::root_rule`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootRule {
+    /// The rule's users as written, a ! in front of a negated one: names, %groups, #IDs, ALL,
+    /// aliases.
+    pub who: Vec<String>,
+    /// It gives them that; false when it takes it away again.
+    pub gives: bool,
+    /// sudo asks for a password first.
+    pub password: bool,
+}
+
+/// Tags that change nothing about which commands a rule allows (sudoers(5), Tag_Spec). NOEXEC
+/// isn't one: a shell under it can't start anything.
+const TAGS: [&str; 14] = ["EXEC", "FOLLOW", "NOFOLLOW", "INTERCEPT", "NOINTERCEPT", "LOG_INPUT", "NOLOG_INPUT", "LOG_OUTPUT", "NOLOG_OUTPUT", "MAIL", "NOMAIL", "SETENV", "NOSETENV", "PASSWD"];
+
+/// Whether a runas list `(users:groups)` lets a command run as root, the last entry that says so
+/// deciding; an alias taken away may be root.
+fn runs_as_root(list: &str) -> bool {
+    let users = unescaped(list, |c| c == ':').map_or(list, |i| &list[..i]);
+    names(users).0.iter().fold(false, |root, u| match u.as_str() {
+        "ALL" | "root" | "#0" => true,
+        u if u.starts_with('!') => root && u[1..].starts_with(|c: char| !c.is_ascii_uppercase()) && !matches!(u, "!root" | "!#0"),
+        _ => root,
+    })
 }
 
 /// `l` without its comment, and whether it had one. A # starts a comment unless a number follows
@@ -210,15 +359,20 @@ fn logical_lines(text: &str) -> Vec<(usize, String)> {
     out
 }
 
-/// An include line: whether it names a directory, and the path (quotes and escapes off).
+/// An include line: whether it names a directory, and the path (quotes and escapes off), which
+/// ends at the first blank that isn't quoted or escaped. sudo reads the file whatever comes after
+/// that (gram.y: "INCLUDE WORD error").
 fn include(l: &str) -> Option<(bool, String)> {
     let r = l.strip_prefix(['@', '#'])?.strip_prefix("include")?;
     let (dir, r) = match r.strip_prefix("dir") {
         Some(r) => (true, r),
         None => (false, r),
     };
-    let r = r.strip_prefix(|c: char| c.is_whitespace() || c == '"' || c == '/').map(|_| r.trim())?;
-    let p = r.strip_prefix('"').and_then(|q| q.strip_suffix('"')).map_or_else(|| r.replace("\\ ", " "), str::to_string);
+    let r = r.strip_prefix(|c: char| c.is_whitespace() || c == '"' || c == '/').map(|_| r.trim_start())?;
+    let p = match r.strip_prefix('"') {
+        Some(q) => q.split('"').next().unwrap_or(q).to_string(),
+        None => r[..unescaped(r, char::is_whitespace).unwrap_or(r.len())].replace("\\ ", " "),
+    };
     (!p.is_empty()).then_some((dir, p))
 }
 
@@ -251,7 +405,7 @@ mod tests {
             v.sort();
             v
         };
-        Sudoers::read(&|p| m.get(p).cloned(), &list)
+        Sudoers::read(&[MAIN], &|p| m.get(p).cloned(), &list)
     }
 
     /// The lines' texts.
@@ -297,6 +451,10 @@ mod tests {
             ("/etc/more/m", "Defaults m"),
         ]);
         assert_eq!(got, ["Defaults a", "Defaults local", "Defaults rel", "Defaults space", "Defaults space", "Defaults host", "Defaults a1", "Defaults b", "Defaults m", "Defaults z"]);
+        // what follows the path isn't part of it: a comment, or anything else (gram.y's include)
+        for t in ["#include /etc/a # site rules\n", "@include /etc/a # site rules\n", "@include /etc/a junk\n", "#include \"/etc/a\" # x\n", "#includedir /etc/d # x\n"] {
+            assert_eq!(texts(&[("/etc/sudoers", t), ("/etc/a", "Defaults a"), ("/etc/d/a", "Defaults a")]), ["Defaults a"], "{t}");
+        }
         let s = read(&[("/etc/sudoers", "@include /etc/gone\nDefaults x\n")]).unwrap();
         assert_eq!((s.unread, s.lines.len()), (vec!["/etc/gone".to_string()], 1));
         let s = read(&[("/etc/sudoers", "Defaults x\n@include /etc/sudoers\n@include /etc/sudoers\n")]).unwrap();
@@ -312,12 +470,68 @@ mod tests {
         for t in ["Defaults:bob !authenticate", "Defaults: bob !authenticate", "Defaults@host !authenticate", "Defaults>root !authenticate", "Defaults!/bin/x !authenticate", "Defaults:\"a b\" !authenticate"] {
             assert_eq!(l(t).defaults(), Some((false, vec!["!authenticate".into()])), "{t}");
         }
+        // a list after the binding, with blanks around its commas; a regular expression; several
+        // ! are one when odd in number, none when even
+        for t in [
+            "Defaults:daemon, bob !authenticate",
+            "Defaults:daemon , bob\t!authenticate",
+            "Defaults:!daemon,!!bob !authenticate",
+            "Defaults:\"a, b\" , bob !authenticate",
+            "Defaults:a\\ b, bob !authenticate",
+            "Defaults!/usr/bin/id, /usr/bin/ls !authenticate",
+            "Defaults!^/usr/bin/(id|ls) .*$ !authenticate",
+            "Defaults:bob !!!authenticate",
+            "Defaults:bob ! authenticate",
+        ] {
+            assert_eq!(l(t).defaults(), Some((false, vec!["!authenticate".into()])), "{t}");
+        }
+        assert_eq!(l("Defaults !!!authenticate, !!use_pty, !!!!x").defaults(), Some((true, vec!["!authenticate".into(), "use_pty".into(), "x".into()])));
+        for t in ["Defaults:", "Defaults:bob", "Defaults:bob,", "Defaults:\"bob", "Defaults!^x", "Defaults:,"] {
+            assert_eq!(l(t).defaults(), Some((false, vec![])), "{t}");
+        }
         assert_eq!(l("root ALL=ALL").defaults(), None);
         for t in ["a ALL=NOPASSWD:ALL", "a ALL=(ALL) NOPASSWD : ALL", "a ALL=(ALL)NOPASSWD: ALL", "a ALL=SETENV:NOPASSWD:ALL"] {
             assert!(l(t).tag("NOPASSWD"), "{t}");
         }
         for t in ["User_Alias NOPASSWD_USERS = a", "a ALL = PASSWD: ALL", "a ALL=(ALL) ALL"] {
             assert!(!l(t).tag("NOPASSWD"), "{t}");
+        }
+    }
+
+    /// What each shape of a rule says about running any command as root, as sudo 1.9.15 reads it
+    /// (checked with `cvtsudoers -f json`).
+    #[test]
+    fn rules_about_root() {
+        let r = |t: &str| Line { file: "f".into(), no: 1, text: t.into() }.root_rule(true).map(|r| (r.who.join(" "), r.gives, r.password));
+        let rule = |who: &str, gives: bool, password: bool| Some((who.to_string(), gives, password));
+        for (t, want) in [
+            ("root\tALL=(ALL:ALL) ALL", rule("root", true, true)),
+            ("%sudo , !!bob, !ann ALL = ALL", rule("%sudo bob !ann", true, true)),
+            ("\"a b\",c\\ d ALL=(ALL)NOPASSWD:SETENV : ALL", rule("a b c d", true, false)),
+            ("a ALL=NOPASSWD: /bin/x, ALL", rule("a", true, false)),
+            ("a ALL=NOPASSWD: ALL, PASSWD: /bin/x", rule("a", true, false)),
+            ("a ALL=(bob) /bin/x, ALL", None),
+            ("a ALL=(bob) /bin/x\\, y, (root:adm) ALL", rule("a", true, true)),
+            ("a web=(ALL) ALL : db = /bin/x : ALL=ALL", rule("a", true, true)),
+            ("a ALL=ALL, ! ALL", rule("a", false, true)),
+            ("a ALL=ALL, !!/bin/su, !!!/bin/su", rule("a", true, true)),
+            ("a ALL=/bin/x ALL", None),
+            ("a ALL=() ALL", None),
+            ("a ALL=sha256:abc ALL", None),
+            ("a ALL, !web = ALL", None),
+            ("User_Alias A = ALL", None),
+            ("Defaults:a !authenticate", None),
+            // not rules at all, and cut short
+            ("a", None),
+            ("a ALL", None),
+            ("a ALL=", None),
+            ("a ALL=(ALL", None),
+            ("a ALL=NOPASSWD:", None),
+            ("a ALL=ROLE=", None),
+            ("\"", None),
+            ("=", None),
+        ] {
+            assert_eq!(r(t), want, "{t}");
         }
     }
 

@@ -172,10 +172,14 @@ Lockout protection:
   restarted, because a reloaded sshd re-executes, tries to bind the port the socket holds and
   exits (seen on Debian 12 with ssh.socket enabled). The socket keeps the port and open
   sessions stay. The same goes for SSH edits in the Apps section.
-- `PermitRootLogin no` is refused unless another account that sudo or doas lets become root can
-  log in, with an SSH key, or with a password while password logins are on. Membership in wheel
-  or sudo counts only where sudoers (or doas.conf) grants that group: Arch ships its `%wheel`
-  line commented out. Adding an admin account says the same in its preview.
+- `PermitRootLogin no` is refused unless another account is certain to log in and become root: a
+  rule in sudoers (or doas.conf) lets it run any command as root, not one monitoring command; it
+  has the password sudo asks for, or the rule asks for none; and the SSH server lets it in, by
+  AllowUsers and the like and the Match blocks about it, with a key that gives it a shell, or
+  with a password while password logins are on. What isn't resolved (aliases, netgroups, rules for
+  one host) doesn't count, and the refusal says what stands in the way. Membership in wheel or
+  sudo counts only where the rules grant that group: Arch ships its `%wheel` line commented out.
+  Adding an admin account says the same in its preview.
 - The **firewall** fix starts a transient systemd timer before enabling ufw or firewalld. You get
   180 seconds to confirm. If you don't, or your session drops, the timer turns the firewall off
   by itself. SSH's ports are allowed first, and the preview lists the listening ports that will
@@ -713,9 +717,10 @@ sets a default (idle transactions, Apache's busy workers), the finding says so.
 Logging in needs no password where the distribution allows it: MariaDB's root account uses its
 unix socket (MariaDB 10.4 and later, Debian, Ubuntu and RHEL packages), PostgreSQL lets the
 postgres user in by peer login (Debian's pg_createcluster and RHEL's postgresql-setup), and
-root's own `~/.my.cnf`, `/etc/mysql/debian.cnf` and `~/.pgpass` are used where they exist. Redis's
-password is read from its own configuration (`requirepass`, or a default user's password) and
-sent over its socket. Where none of that works, `p` asks for a login, kept in memory for the
+root's own `~/.my.cnf`, `/etc/mysql/debian.cnf` and `~/.pgpass` are used where they exist
+(`~/.pgpass` only when a process of PostgreSQL's own listens on the port: any user can while it is
+down). Redis's password is read from its own configuration (`requirepass`, or a default user's
+password) and sent over its socket. Where none of that works, `p` asks for a login, kept in memory for the
 session: it is handed to mysql or psql in a 0600 file under /run/ctrlpanel that is removed when
 the client exits, and never put on a command line, in an environment variable, in the change
 history or in JSON output.
@@ -798,8 +803,9 @@ The pages under Diagnose:
   a second than a full one, each stands for the time until the next, up to 250 ms, in the median) and loss. Data: small up to 25 MB down and 10 up, normal 50 and 20, large 100 and 25. Live
   sparklines of the interface's rate and the latency while it runs; `x` stops it, `p` hides the
   address and location for screenshots.
-- **Path**: `mtr` report (loss and latency per hop), else `tracepath` (hops and path MTU). Loss
-  at one hop only is usually that router ignoring probes; loss that carries on to the end is real.
+- **Path**: `mtr` report (loss and latency per hop), else `tracepath` (hops and path MTU, as
+  routed: it takes no interface). Loss at one hop only is usually that router ignoring probes;
+  loss that carries on to the end is real.
 - **Compare**: the quick checks on every interface that is up, side by side (Wi-Fi against
   Ethernet against a VPN); Enter picks one for the other pages.
 - **LAN test**: iperf3 to another machine (`iperf3 -s` there), or wait for one test from
@@ -1040,8 +1046,12 @@ deletes them (`userdel`, the home directory stays), and sets their groups (`gpas
 shell (`usermod`); Groups adds and deletes groups. Before a tool rewrites the account files,
 ctrlpanel saves `/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc/subuid` and
 `/etc/subgid`, so a rollback puts them back byte for byte (a deleted account comes back with its
-UID and password hash). Root, system accounts and the user running sudo can't be deleted; a new
-account has no password until `passwd` sets one.
+UID and password hash). Rolled back after something else changed in them (another account added,
+another password set), it puts back that account's own lines and leaves the rest, or refuses,
+saying why, when they no longer fit: its name or its UID is somebody else's by then. Rolling
+back a new account removes its home directory only while nothing was added to it. Root, system
+accounts and the user running sudo can't be deleted; a new account has no password until
+`passwd` sets one.
 
 Storage › fstab lists `/etc/fstab` with what is mounted. A new entry makes its mount point,
 and `findmnt --verify` checks the file: it may not report more errors than before, so a UUID
@@ -1052,7 +1062,8 @@ be removed (unmounted first), mounted and unmounted (swap turned on and off), an
 Packages › Search finds packages by name (`apt-cache search --names-only`, `dnf search`,
 `pacman -Ss`); `i` installs and `x` removes, and the preview lists what the package manager's
 dry run (`apt-get -s`, `dnf --assumeno`, `pacman --print`) would pull in or take away with it,
-or says that the dry run fails. A rollback removes or reinstalls the package itself.
+or says that the dry run fails. A rollback removes or reinstalls the package itself; installing
+one that is there already upgrades it, which has no undo, or is refused when nothing is newer.
 
 Packages › Installed: `h` holds a package at its version or releases it (`apt-mark hold`, `dnf
 versionlock`, and on Arch `IgnorePkg` in pacman.conf's [options], which `pacman -Syu` then skips;
@@ -1718,8 +1729,8 @@ Details that matter:
 | `acct-umask` | Default umask 027 | medium | auto | 5.4.3.3 | UBTU-24-300030 | 5.4.3.3 | 5.4.3.3 | RHEL-09-412065 |  |
 | `acct-faillock` | Failed logins lock the account (pam_faillock) | high | auto, single | 5.3.2.2, 5.3.3.1.1-5.3.3.1.3 | UBTU-24-200610 |  |  | RHEL-09-411075, RHEL-09-411080, RHEL-09-411085, RHEL-09-411090 |  |
 | `acct-pwquality` | Password quality, history, no empty passwords | high | auto | 5.3.3.2.x, 5.3.3.3.x, 5.3.3.4.1 |  |  |  | RHEL-09-611010-RHEL-09-611130 |  |
-| `sudo-auth-required` | sudo always asks for a password | high | guidance | 5.2.4, 5.2.5 | UBTU-24-300020, UBTU-24-300021 | 5.2.4, 5.2.5 | 5.2.4, 5.2.5 | RHEL-09-611085 |  |
-| `sudo-timeout` | sudo asks again after 15 minutes | low | auto | 5.2.6 |  | 5.2.6 | 5.2.6 |  |  |
+| `sudo-auth-required` | sudo always asks for a password | high | guidance | 5.2.4, 5.2.5 | UBTU-24-300020, UBTU-24-300021 | 5.2.4, 5.2.5 | 5.2.4, 5.2.5 | RHEL-09-611085 | ATT&CK T1548.003; sudoers(5); sudo-rs reads /etc/sudoers-rs instead when it exists |
+| `sudo-timeout` | sudo asks again after 15 minutes | low | auto | 5.2.6 |  | 5.2.6 | 5.2.6 |  | ATT&CK T1548.003 |
 | `su-restricted` | su only for root (pam_wheel and an empty group) | medium | auto, single | 5.2.7 |  |  |  |  |  |
 | `acct-tmout` | Idle shells time out after 15 minutes | medium | auto, single | 5.4.3.2 | UBTU-24-200060 | 5.4.3.2 | 5.4.3.2 | RHEL-09-412035 |  |
 | `acct-system-shells` | System accounts can't log in | medium | auto, single | 5.4.2.7 |  | 5.4.2.7 | 5.4.2.7 | RHEL-09-411035 |  |
@@ -1766,7 +1777,7 @@ Details that matter:
 
 | ID | Check | Sev | Fix | CIS U24 | STIG U24 | CIS D12 | CIS R9 | STIG R9 | Also |
 |---|---|---|---|---|---|---|---|---|---|
-| `ssh-keys-audit` | No SSH keys on system or no-login accounts | high | guidance |  |  |  |  |  | ATT&CK T1098.004 (Kaspersky, Elastic: Outlaw); sshd_config(5) AuthorizedKeysFile, AuthorizedKeysCommand; sshd(8) AUTHORIZED_KEYS FILE FORMAT |
+| `ssh-keys-audit` | No SSH keys on system or no-login accounts | high | guidance |  |  |  |  |  | ATT&CK T1098.004 (Kaspersky, Elastic: Outlaw); sshd_config(5) AuthorizedKeysFile, AuthorizedKeysCommand, TrustedUserCAKeys; sshd(8) AUTHORIZED_KEYS FILE FORMAT |
 
 #### Accounts and login
 
@@ -1844,7 +1855,7 @@ Details that matter:
 | `auth-pam-stack` | PAM loads only packaged modules and never lets anyone in | high | guidance |  |  |  |  |  | ATT&CK T1556.003; Nextron (Plague, 2025); Mandiant (UNC3886); ESET (Ebury) |
 | `persist-udev-run` | udev rules run only packaged programs | high | guidance |  |  |  |  |  | ATT&CK T1546.017; Aon (sedexp, 2024); CISA countermeasure CM0138 |
 | `persist-systemd-units` | Units and generators run only packaged or admin programs | high | guidance |  |  |  |  |  | ATT&CK T1543.002; 360 Netlab (RotaJakiro); Mandiant (UNC3886) |
-| `persist-suspicious` | Nothing that starts by itself looks like an intruder's | high | guidance |  |  |  |  |  | ATT&CK T1053.003, T1546.004, T1547.013 |
+| `persist-suspicious` | Nothing that starts by itself looks like an intruder's | high | guidance |  |  |  |  |  | ATT&CK T1053.002, T1053.003, T1546, T1546.004, T1547.013, T1037, T1105, T1059.004 |
 
 191 checks.
 
@@ -1852,7 +1863,8 @@ Details that matter:
 
 Each task measures first and lists its candidates. The plan runs the distribution's own
 tool; the only direct deletions are crash dumps and old rotated logs, and those are listed
-file by file in the preview. All clean-ups are one-way.
+file by file in the preview. Clean-ups are one-way, except that `dpkg-configs` saves the settings
+it removes, so a rollback puts them back.
 
 | Task | Debian / Ubuntu | RHEL family | Arch family |
 |---|---|---|---|
@@ -1862,9 +1874,10 @@ file by file in the preview. All clean-ups are one-way.
 | `journal` | `journalctl --vacuum-time=4weeks` | same | same |
 | `tmp` | `systemd-tmpfiles --clean` (the estimate reads the tmpfiles.d ages for /tmp and /var/tmp) | same | same |
 | `crash-dumps` | files in /var/lib/systemd/coredump and /var/crash (*.crash) | same | same |
-| `rotated-logs` | compressed, numbered or dated logrotate files under /var/log older than 30 days | same | same |
+| `rotated-logs` | compressed, numbered or dated logrotate files under /var/log older than 30 days (named after a log that is there, or a `.log`) | same | same |
 | `containers` | `docker system prune -f` or `podman system prune -f` (volumes and tagged images kept) | same | same |
-| `snap-revisions` | `snap remove NAME --revision=N` for disabled revisions | if snap is installed | if snap is installed |
+| `snap-revisions` | `snap remove NAME --revision=N` for the disabled revisions of snaps in use (a snap that is turned off keeps its own) | if snap is installed | if snap is installed |
+| `dpkg-configs` | `dpkg --purge` of packages removed without it, their configuration files saved first. A package whose own purge script does more than remove settings in /etc, or asks debconf (PostgreSQL's deletes its databases), is left alone and named | n/a | n/a |
 
 ## Distribution support
 
@@ -2264,6 +2277,8 @@ interfaces come from sysfs and getifaddrs.
     rolled back from Security, then help, the 60x17 minimum and quitting. Each step is checked on
     screen and on the system.
   - `tests/e2e/e2e-startup.sh` again: 113 checks (the systemd 255 rc.local part doesn't apply).
+- `tests/e2e/term_gone.py`, 4 checks: a panel started with SIGHUP ignored ends when its terminal
+  goes away, and so does a loop left in the shell of its terminal panel.
 - `tests/e2e/e2e-interrupt.py`, 28 checks on Ubuntu 24.04 and 26.10 and AlmaLinux 9 and 10: a
   change killed with SIGKILL during a slow `systemctl stop` is listed as interrupted, the panel
   warns at start, and the rollback undoes the finished step and names the cut-off one. Ctrl-C to
@@ -2334,9 +2349,11 @@ interfaces come from sysfs and getifaddrs.
   versions were checked instead). Signing used a throwaway key; publishing needs your own keys.
 - SELinux labels are kept across rewrites (tested with the `security.selinux` attribute on ext4),
   but no test ran under an enforcing SELinux policy.
-- crossterm 0.29.0 is vendored with a small parser fix (`vendor/crossterm-0.29.0`, every change
-  marked "ctrlpanel patch"; the diff is `vendor/crossterm-0.29.0.ctrlpanel.patch`). Upstream's
-  current code parses mouse reports the same way. Drop the patch when a release fixes it.
+- crossterm 0.29.0 is vendored with two small fixes (`vendor/crossterm-0.29.0`, every change
+  marked "ctrlpanel patch"; the diff is `vendor/crossterm-0.29.0.ctrlpanel.patch`): one to its
+  parser, and one that ends the panel when its terminal is gone (it read the end of the file for
+  ever). Upstream's current code parses mouse reports the same way. Drop the patch when a release
+  fixes both.
 - A dropped SSH session can't turn the terminal's mouse reporting off: the panel is gone
   before it could. The terminal window then keeps reporting, and the shell of the next session
   in that window prints sequences like `0;34;12M`. The panel asks only for clicks and the wheel

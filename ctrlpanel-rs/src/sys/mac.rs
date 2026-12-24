@@ -16,7 +16,7 @@
 //! | SELinux file contexts | `semanage fcontext -l -C` (the local rules) | `semanage fcontext -a`/`-m`/`-d`, then `restorecon -RF` on the path (the opposite, relabelled after) | semanage-fcontext(8), restorecon(8) |
 //! | SELinux permissive domains | `semanage permissive -l` | `semanage permissive -a`/`-d` (the other) | semanage-permissive(8) |
 //! | SELinux policy modules | `semodule --list-modules=full` | `semodule -e`/`-d` (the other); a local one (priority 400) `-X 400 -i FILE` / `-X 400 -r` (saved first with `-X 400 --cil -E`, which rollback installs again) | semodule(8) |
-//! | AppArmor profiles | /sys/kernel/security/apparmor/profiles, /etc/apparmor.d/disable | `aa-complain`/`aa-enforce`/`aa-disable FILE` (the mode it had) | aa-complain(8), aa-enforce(8), aa-disable(8) |
+//! | AppArmor profiles | /sys/kernel/security/apparmor/profiles, /etc/apparmor.d/disable | `aa-complain`/`aa-enforce`/`aa-disable FILE` (the file and its links as they were, loaded again) | aa-complain(8), aa-enforce(8), aa-disable(8) |
 //! | AppArmor profiles of ctrlpanel's | /etc/apparmor.d/ctrlpanel.NAME | written, checked with `apparmor_parser -Q -K`, loaded with `apparmor_parser -r` (unloaded with `-R`, removed) | apparmor_parser(8) |
 //! | LSMs | /sys/kernel/security/lsm (active), CONFIG_LSM in /boot/config-RELEASE (built-in order) | the `lsm=` kernel parameter (Startup > Boot's plan) | admin-guide/LSM/index.rst |
 //!
@@ -80,7 +80,7 @@ fn has_port(list: &str, port: &str) -> bool {
 
 /// The plan that labels `port` (N or N-M) for `proto` with port type `ty`: `-a` for a port the
 /// policy doesn't label, `-m` for one it labels otherwise; either is undone by `-d`, which puts
-/// the policy's label back. Removing (`add` false) a local label is undone by adding it again.
+/// the policy's label back, but a port with a local label already gets that one back. Removing (`add` false) a local label is undone by adding it again.
 pub fn port_plan(labels: &[PortLabel], ty: &str, proto: &str, port: &str, add: bool) -> Result<Plan, String> {
     let ty = ty.trim();
     let port = port.trim();
@@ -103,11 +103,15 @@ pub fn port_plan(labels: &[PortLabel], ty: &str, proto: &str, port: &str, add: b
     if labels.iter().any(|l| l.ty == ty && l.proto == proto && has_port(&l.ports, port)) {
         return Err(format!("{proto} {port} is {ty} already"));
     }
-    let other = labels.iter().find(|l| l.proto == proto && has_port(&l.ports, port)).map(|l| l.ty.clone());
+    let other = labels.iter().find(|l| l.proto == proto && has_port(&l.ports, port));
+    let local = labels.iter().find(|l| l.proto == proto && has_port(&l.local, port));
     let flag = if other.is_some() { "-m" } else { "-a" };
-    let mut p = Plan::new(format!("Label {proto} port {port} as {ty}"), "security").step(Step::run_undo(&["semanage", "port", flag, "-t", ty, "-p", proto, port], &["semanage", "port", "-d", "-t", ty, "-p", proto, port]));
-    if let Some(o) = other {
-        p.notes.push(format!("the policy labels it {o} now: services confined to {o} lose it"));
+    let (back, was) = local.map_or(("-d", ty), |l| ("-m", l.ty.as_str()));
+    let mut p = Plan::new(format!("Label {proto} port {port} as {ty}"), "security").step(Step::run_undo(&["semanage", "port", flag, "-t", ty, "-p", proto, port], &["semanage", "port", back, "-t", was, "-p", proto, port]));
+    if let Some(l) = local {
+        p.notes.push(format!("it has the local label {0} now: services confined to {0} lose it, and a rollback gives it back", l.ty));
+    } else if let Some(o) = other {
+        p.notes.push(format!("the policy labels it {0} now: services confined to {0} lose it", o.ty));
     }
     p.notes.push("services confined to the type can bind the port once it is labelled (a service on a non-standard port needs this, e.g. sshd on 2222 needs ssh_port_t)".into());
     Ok(p)
@@ -268,12 +272,56 @@ pub fn profile_plan(r: &Rule, enforce: bool) -> Result<Plan, String> {
     with_aa_utils(profile_plan_for(r, enforce)?, have, fam)
 }
 
+/// Whether a profile in this file allows its program everything (flags=(unconfined), or AppArmor 4's
+/// default_allow): it is there to give the program a name, or user namespaces, and has no rules for
+/// what it does. aa-enforce takes these flags out, which leaves a profile that allows next to
+/// nothing.
+fn allows_everything(text: &str) -> bool {
+    text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).filter(|l| l.ends_with('{')).filter_map(|l| l.rsplit_once('(')?.1.split_once(')')).any(|(flags, _)| flags.split([',', ' ']).any(|f| matches!(f, "unconfined" | "default_allow")))
+}
+
+/// `name` in the folder `sub` (disable, force-complain) beside profile file `file`: a link there
+/// keeps the profile from loading, or has it loaded in complain mode (apparmor_parser(8)).
+fn aa_link(file: &str, sub: &str) -> String {
+    let (dir, name) = file.rsplit_once('/').unwrap_or(("", file));
+    format!("{dir}/{sub}/{name}")
+}
+
+/// The steps that run `tool` (aa-complain, aa-enforce, aa-disable) on the file of profile `r` such
+/// that a rollback puts back exactly what was there. The tools rewrite the file's flags and take the
+/// links in disable/ and force-complain/ away, and none of them undoes another: aa-enforce makes a
+/// confined profile out of one that allowed everything. So the file is saved, the links are removed
+/// as steps of their own, and last, once those are back, the kernel gets the profile again.
+fn aa_steps(r: &Rule, tool: &str) -> Vec<Step> {
+    let linked = |p: &str| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    let loaded = r.state != "disabled";
+    let mut v = Vec::new();
+    if loaded {
+        // the first step's undo runs last
+        v.push(Step::run_undo(&["true"], &["apparmor_parser", "-r", &r.file]));
+    }
+    let disable = aa_link(&r.file, "disable");
+    if tool == "aa-disable" {
+        let undo: Vec<&str> = if linked(&disable) { vec!["true"] } else { vec!["rm", "-f", "--", &disable] };
+        v.push(Step::run_undo(&[tool, &r.file], &undo));
+        return v;
+    }
+    v.push(Step::Snapshot { path: r.file.clone() });
+    v.extend([disable].into_iter().chain((tool == "aa-enforce").then(|| aa_link(&r.file, "force-complain"))).filter(|l| linked(l)).map(|path| Step::Unlink { path }));
+    let undo: Vec<&str> = if loaded { vec!["true"] } else { vec!["apparmor_parser", "-R", &r.file] };
+    v.push(Step::run_undo(&[tool, &r.file], &undo));
+    v
+}
+
 fn profile_plan_for(r: &Rule, enforce: bool) -> Result<Plan, String> {
     if r.file.is_empty() {
         return Err(format!("{}: no file in /etc/apparmor.d defines it (a profile loaded by a program, such as a snap's, is managed by that program)", r.name));
     }
-    let (a, b) = if enforce { ("aa-enforce", "aa-complain") } else { ("aa-complain", "aa-enforce") };
-    let mut p = Plan::new(format!("AppArmor {}: {}", r.name, if enforce { "enforce" } else { "complain" }), "security").step(Step::run_undo(&[a, &r.file], &[b, &r.file]));
+    if enforce && (r.state == "unconfined" || allows_everything(&crate::util::read(&r.file))) {
+        return Err(format!("{} allows its program everything on purpose (flags=(unconfined) in {}): it has no rules for what the program does, so enforcing it would block nearly all of it", r.name, r.file));
+    }
+    let mut p = Plan::new(format!("AppArmor {}: {}", r.name, if enforce { "enforce" } else { "complain" }), "security");
+    p.steps = aa_steps(r, if enforce { "aa-enforce" } else { "aa-complain" });
     p.notes.push(if enforce { "denials are blocked again: a program that needs more than its profile allows fails" } else { "the profile only logs what it would deny (journal: apparmor=\"ALLOWED\"): use it to find what a profile is missing" }.into());
     Ok(p)
 }
@@ -372,11 +420,46 @@ fn valid_spec(s: &str) -> bool {
 /// special character, cut back to the last whole path component ("/srv/web(/.*)?" -> /srv/web).
 /// None for "/" or nothing (relabelling everything is a reboot's job: `fixfiles onboot`).
 pub fn relabel_path(spec: &str) -> Option<String> {
-    let lit: String = spec.chars().take_while(|c| !"()[]{}.*+?^$|\\".contains(*c)).collect();
-    let whole = if spec.len() == lit.len() || lit.ends_with('/') { lit.trim_end_matches('/').to_string() } else { lit.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default() };
+    let (mut lit, mut rest) = (String::new(), spec);
+    while let Some(c) = rest.chars().next() {
+        let next = &rest[c.len_utf8()..];
+        // a dot in a name (site.conf, a\.b) is meant as itself, unlike the one in .*
+        let (c, after) = match c {
+            '\\' if next.starts_with('.') => ('.', &next[1..]),
+            '.' if !next.starts_with(['*', '+', '?', '{']) => (c, next),
+            _ if "()[]{}.*+?^$|\\".contains(c) => break,
+            _ => (c, next),
+        };
+        lit.push(c);
+        rest = after;
+    }
     // "/srv/web(/.*)?": the literal ends exactly at a component boundary, so keep it
-    let whole = if spec[lit.len()..].starts_with("(/") || spec[lit.len()..].starts_with("/") { lit.trim_end_matches('/').to_string() } else { whole };
+    let whole = if rest.is_empty() || lit.ends_with('/') || rest.starts_with("(/") { lit.trim_end_matches('/').to_string() } else { lit.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default() };
     (!whole.is_empty() && whole != "/").then_some(whole)
+}
+
+/// The top directories the system itself runs from.
+const SYSTEM_TOP: [&str; 14] = ["bin", "boot", "dev", "etc", "home", "lib", "lib64", "proc", "root", "run", "sbin", "sys", "usr", "var"];
+
+/// Whether `dir` as a whole belongs to the system, or is somebody's home: a label for all that is in
+/// it would take the files the system needs away from it (/etc/shadow, /usr/bin, ~/.ssh). A folder
+/// further down (/etc/nginx/ssl, /var/www/app, /home/ann/www) can be one service's.
+fn system_dir(dir: &str) -> bool {
+    let parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    match parts.as_slice() {
+        [] => true,
+        [top] => SYSTEM_TOP.contains(top) || *top == "tmp",
+        ["home" | "usr", _] | ["usr", "local", "bin" | "sbin" | "lib" | "lib64" | "libexec" | "etc"] => true,
+        ["var", sub] => matches!(*sub, "cache" | "db" | "empty" | "lib" | "local" | "lock" | "log" | "mail" | "opt" | "run" | "spool" | "tmp"),
+        _ => false,
+    }
+}
+
+/// Whether `dir` is one of the system's, or in one: no place to suggest another label for, whoever
+/// asks. (/var and /home hold data too: the folders in them count for themselves.)
+pub fn in_system_dir(dir: &str) -> bool {
+    let top = dir.split('/').find(|p| !p.is_empty()).unwrap_or("");
+    system_dir(dir) || dir.split('/').any(|p| p == "..") || top == "tmp" || SYSTEM_TOP.contains(&top) && !matches!(top, "var" | "home") || dir.starts_with("/var/tmp/")
 }
 
 /// What to do with a file-context rule.
@@ -395,6 +478,15 @@ pub fn fcontext_plan(local: &[FContext], spec: &str, ftype: &str, ty: &str, acti
     let spec = spec.trim();
     if !valid_spec(spec) {
         return Err("Path: an absolute path or regex, such as /srv/web(/.*)? (no blanks or quotes)".into());
+    }
+    if action != FcAction::Remove {
+        if spec.split('/').any(|p| p == "..") {
+            return Err("Path: without .. in it".into());
+        }
+        // (none: the rule would be about / itself)
+        if let Some(d) = relabel_path(spec).map_or(Some("/".to_string()), |d| Some(d).filter(|d| system_dir(d))) {
+            return Err(format!("{d} holds files the system needs, or is somebody's home: relabelling all of it breaks logins and services. Name the folder the service uses, such as {}", if d.starts_with("/home") { "/home/ann/www(/.*)?" } else { "/srv/web(/.*)?" }));
+        }
     }
     let flag = FTYPES.iter().find(|(n, f)| *n == ftype || *f == ftype).map(|(_, f)| *f).ok_or("File type: all files, regular file, directory...")?;
     let fargs: Vec<&str> = if flag.is_empty() { vec![] } else { vec!["-f", flag] };
@@ -620,7 +712,9 @@ pub fn declared_name(text: &str) -> Option<String> {
 /// The plan that disables a profile (aa-disable) or enables a disabled one (aa-enforce).
 pub fn disable_plan(r: &Rule, disable: bool) -> Result<Plan, String> {
     let (have, fam) = aa_utils();
-    with_aa_utils(disable_plan_for(r, disable)?, have, fam)
+    let p = disable_plan_for(r, disable)?;
+    let uses = p.steps.iter().any(|s| matches!(s, Step::Run { argv, .. } if argv[0].starts_with("aa-")));
+    with_aa_utils(p, have || !uses, fam)
 }
 
 /// Profiles disabled through /etc/apparmor.d/disable (aa-disable links the profile's file
@@ -643,8 +737,8 @@ pub fn local_override(file: &str, text: &str) -> Option<String> {
     text.lines().any(|l| l.trim_start().trim_start_matches('#').trim_start().starts_with("include") && l.contains(&inc)).then(|| format!("/etc/apparmor.d/local/{base}"))
 }
 
-/// Disable profile `r` (unloaded, and kept from loading at boot), undone by putting it back in
-/// the mode it had; or enable a disabled one in enforce mode.
+/// Disable profile `r` (unloaded, and kept from loading at boot), undone by loading it again as it
+/// was; or enable a disabled one, in enforce mode unless it allows everything.
 fn disable_plan_for(r: &Rule, disable: bool) -> Result<Plan, String> {
     if r.file.is_empty() {
         return Err(format!("{}: no file in /etc/apparmor.d defines it (a profile loaded by a program, such as a snap's, is managed by that program)", r.name));
@@ -653,15 +747,23 @@ fn disable_plan_for(r: &Rule, disable: bool) -> Result<Plan, String> {
         if r.state == "disabled" {
             return Err(format!("{} is disabled already", r.name));
         }
-        let back = if r.state == "complain" { "aa-complain" } else { "aa-enforce" };
-        let mut p = Plan::new(format!("AppArmor {}: disable", r.name), "security").step(Step::run_undo(&["aa-disable", &r.file], &[back, &r.file]));
+        let mut p = Plan::new(format!("AppArmor {}: disable", r.name), "security");
+        p.steps = aa_steps(r, "aa-disable");
         p.notes.push("the program runs unconfined from its next start (aa-disable unloads the profile and keeps it from loading at boot)".into());
         Ok(p)
     } else {
         if r.state != "disabled" {
             return Err(format!("{} isn't disabled", r.name));
         }
-        Ok(Plan::new(format!("AppArmor {}: enable (enforce)", r.name), "security").step(Step::run_undo(&["aa-enforce", &r.file], &["aa-disable", &r.file])))
+        if allows_everything(&crate::util::read(&r.file)) {
+            // as its file says: aa-enforce would confine a program the profile has no rules for
+            return Ok(Plan::new(format!("AppArmor {}: enable (unconfined, as its file says)", r.name), "security")
+                .step(Step::Unlink { path: aa_link(&r.file, "disable") })
+                .step(Step::run_undo(&["apparmor_parser", "-r", &r.file], &["apparmor_parser", "-R", &r.file])));
+        }
+        let mut p = Plan::new(format!("AppArmor {}: enable (enforce)", r.name), "security");
+        p.steps = aa_steps(r, "aa-enforce");
+        Ok(p)
     }
 }
 
@@ -834,6 +936,10 @@ mod tests {
         assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "semanage port -a -t http_port_t -p tcp 8888" && u.join(" ") == "semanage port -d -t http_port_t -p tcp 8888"));
         let m = port_plan(&l, "http_port_t", "tcp", "3128", true).unwrap();
         assert!(matches!(&m.steps[0], Step::Run { argv, .. } if argv[2] == "-m") && m.notes[0].contains("http_cache_port_t"));
+        // 2222 has a label of the administrator's: -d would leave it with none, and sshd off its port
+        let p = port_plan(&l, "http_port_t", "tcp", "2222", true).unwrap();
+        assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "semanage port -m -t http_port_t -p tcp 2222" && u.join(" ") == "semanage port -m -t ssh_port_t -p tcp 2222"), "{:?}", p.steps[0]);
+        assert!(p.notes[0].contains("local label ssh_port_t"), "{:?}", p.notes);
         assert!(port_plan(&l, "http_port_t", "tcp", "80", true).unwrap_err().contains("already"));
         assert!(port_plan(&l, "ssh_port_t", "tcp", "2222", false).is_ok());
         assert!(port_plan(&l, "ssh_port_t", "tcp", "22", false).unwrap_err().contains("isn't a local label"));
@@ -864,15 +970,33 @@ mod tests {
         assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "setsebool -P httpd_can_network_connect on" && u.join(" ") == "setsebool -P httpd_can_network_connect off"));
         assert!(boolean_plan("x; rm", true).is_err());
         let r = Rule { name: "/usr/sbin/cupsd".into(), state: "enforce".into(), file: "/etc/apparmor.d/usr.sbin.cupsd".into() };
-        assert!(matches!(&profile_plan_for(&r, false).unwrap().steps[0], Step::Run { argv, .. } if argv.join(" ") == "aa-complain /etc/apparmor.d/usr.sbin.cupsd"));
+        assert!(profile_plan_for(&r, false).unwrap().steps.iter().any(|s| matches!(s, Step::Run { argv, .. } if argv.join(" ") == "aa-complain /etc/apparmor.d/usr.sbin.cupsd")));
         assert!(profile_plan_for(&Rule { file: String::new(), ..r.clone() }, false).is_err());
         // Debian 12's cloud image has no aa-complain: apparmor-utils comes first, and goes on a rollback
         let p = with_aa_utils(profile_plan_for(&r, false).unwrap(), false, crate::distro::Family::Debian).unwrap();
         assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "apt-get -y install apparmor-utils" && u.iter().any(|w| w == "apparmor-utils")), "{:?}", p.steps[0]);
-        assert_eq!(with_aa_utils(profile_plan_for(&r, false).unwrap(), true, crate::distro::Family::Debian).unwrap().steps.len(), 1);
+        assert_eq!(with_aa_utils(profile_plan_for(&r, false).unwrap(), true, crate::distro::Family::Debian).unwrap().steps, profile_plan_for(&r, false).unwrap().steps);
         let m = mode_plan("Enforcing", "SELINUX=enforcing\n", "permissive").unwrap();
         assert!(matches!(&m.steps[0], Step::Run { argv, .. } if argv.join(" ") == "setenforce 0"));
         assert!(mode_plan("Enforcing", "", "disabled").is_err());
+    }
+
+    /// A rule for a directory the system runs from, or a whole home, is refused: restorecon would
+    /// relabel everything in it (/etc/shadow, ~/.ssh). What is in them can be labelled.
+    #[test]
+    fn whole_system_directories_are_not_relabelled() {
+        for spec in ["/etc(/.*)?", "/etc/.*", "/etc", "/", "/.*", "/(.*)?", "/usr(/.*)?", "/usr/lib(/.*)?", "/var(/.*)?", "/var/lib(/.*)?", "/var/log/.*", "/home(/.*)?", "/home/ann(/.*)?", "/root(/.*)?", "/boot(/.*)?", "/lib64(/.*)?", "/etc/../etc(/.*)?"] {
+            let e = fcontext_plan(&[], spec, "all files", "httpd_sys_content_t", FcAction::Add, true).unwrap_err();
+            assert!(e.contains("system") || e.contains("home") || e.contains(".."), "{spec}: {e}");
+            let cur = [FContext { spec: spec.into(), ftype: "all files".into(), context: "system_u:object_r:httpd_sys_content_t:s0".into() }];
+            assert!(fcontext_plan(&cur, spec, "all files", "samba_share_t", FcAction::Modify, true).is_err(), "{spec}");
+        }
+        // one that is there can be taken back
+        let cur = [FContext { spec: "/etc(/.*)?".into(), ftype: "all files".into(), context: "system_u:object_r:httpd_sys_content_t:s0".into() }];
+        assert!(fcontext_plan(&cur, "/etc(/.*)?", "all files", "", FcAction::Remove, true).is_ok());
+        for spec in ["/srv(/.*)?", "/srv/web(/.*)?", "/etc/nginx/ssl(/.*)?", "/home/ann/www(/.*)?", "/var/www/app(/.*)?", "/opt/app(/.*)?", "/etc/app.conf", "/usr/local/share/app(/.*)?"] {
+            assert!(fcontext_plan(&[], spec, "all files", "httpd_sys_content_t", FcAction::Add, true).is_ok(), "{spec}");
+        }
     }
 
     /// File-context rules from the real `semanage fcontext -l -C` of Fedora 44; the plans, with
@@ -888,6 +1012,10 @@ mod tests {
         assert_eq!(relabel_path("/srv/cplogs").as_deref(), Some("/srv/cplogs"));
         assert_eq!(relabel_path("/var/www/html/site[0-9]+(/.*)?").as_deref(), Some("/var/www/html"));
         assert_eq!(relabel_path("/(.*)"), None);
+        // a dot in a name is itself, escaped or not: only that file, not all of /etc
+        assert_eq!(relabel_path("/etc/app.conf").as_deref(), Some("/etc/app.conf"));
+        assert_eq!(relabel_path("/srv/a\\.b(/.*)?").as_deref(), Some("/srv/a.b"));
+        assert_eq!(relabel_path("/srv/web/.*").as_deref(), Some("/srv/web"));
         // add: no-op whose undo relabels, the rule, the relabel
         let p = fcontext_plan(&l, "/srv/app(/.*)?", "all files", "httpd_sys_content_t", FcAction::Add, true).unwrap();
         let argv = |i: usize| match &p.steps[i] { Step::Run { argv, undo } => (argv.join(" "), undo.clone().unwrap_or_default().join(" ")), _ => panic!() };
@@ -938,13 +1066,66 @@ mod tests {
         assert!(module_plan(&mods, "a;b", &ModAction::Disable, 1).is_err());
     }
 
+    /// A rollback puts an AppArmor profile back as it was: the file with its flags, the links in
+    /// disable/ and force-complain/ that the aa-* tools take away or make, and, once those are there,
+    /// the profile the kernel had. Ubuntu 24.04 has some 90 profiles like runc's, which name a program
+    /// and allow it everything (flags=(unconfined)): enforced, they block all it does, so that is
+    /// refused, and enabling one again loads it as its file says.
+    #[test]
+    fn apparmor_rollback_restores_the_profile_exactly() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-aa-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in ["disable", "force-complain"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let f = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let runc = "abi <abi/4.0>,\ninclude <tunables/global>\n\nprofile runc /usr/sbin/runc flags=(unconfined) {\n  userns,\n}\n";
+        std::fs::write(f("runc"), runc).unwrap();
+        std::fs::write(f("man"), "/usr/bin/man {\n  include <abstractions/base>\n}\n").unwrap();
+        let rule = |n: &str, state: &str| Rule { name: n.into(), state: state.into(), file: f(n) };
+        let run = |a: &[&str], u: &[&str]| Step::run_undo(a, u);
+        let reload = |n: &str| run(&["true"], &["apparmor_parser", "-r", &f(n)]);
+
+        let e = profile_plan_for(&rule("runc", "unconfined"), true).unwrap_err();
+        assert!(e.contains("flags=(unconfined)") && e.contains("block"), "{e}");
+        // the kernel may say another mode (a profile changed and not loaded yet): the file decides too
+        assert!(profile_plan_for(&rule("runc", "complain"), true).is_err());
+        let p = profile_plan_for(&rule("runc", "unconfined"), false).unwrap();
+        assert_eq!(p.steps, [reload("runc"), Step::Snapshot { path: f("runc") }, run(&["aa-complain", &f("runc")], &["true"])]);
+        let p = disable_plan_for(&rule("runc", "unconfined"), true).unwrap();
+        assert_eq!(p.steps, [reload("runc"), run(&["aa-disable", &f("runc")], &["rm", "-f", "--", &f("disable/runc")])]);
+
+        symlink(f("runc"), f("disable/runc")).unwrap();
+        let p = disable_plan_for(&rule("runc", "disabled"), false).unwrap();
+        assert_eq!(p.steps, [Step::Unlink { path: f("disable/runc") }, run(&["apparmor_parser", "-r", &f("runc")], &["apparmor_parser", "-R", &f("runc")])]);
+        assert!(p.title.contains("unconfined") && !p.title.contains("enforce"), "{}", p.title);
+
+        // both links, as Debian's packages use them: aa-enforce takes them away
+        symlink(f("man"), f("force-complain/man")).unwrap();
+        let p = profile_plan_for(&rule("man", "complain"), true).unwrap();
+        assert_eq!(p.steps, [reload("man"), Step::Snapshot { path: f("man") }, Step::Unlink { path: f("force-complain/man") }, run(&["aa-enforce", &f("man")], &["true"])]);
+        symlink(f("man"), f("disable/man")).unwrap();
+        let p = disable_plan_for(&rule("man", "disabled"), false).unwrap();
+        assert_eq!(p.steps, [Step::Snapshot { path: f("man") }, Step::Unlink { path: f("disable/man") }, Step::Unlink { path: f("force-complain/man") }, run(&["aa-enforce", &f("man")], &["apparmor_parser", "-R", &f("man")])]);
+        // aa-complain leaves force-complain/ alone; aa-disable leaves a link that is there
+        let p = profile_plan_for(&rule("man", "enforce"), false).unwrap();
+        assert_eq!(p.steps, [reload("man"), Step::Snapshot { path: f("man") }, Step::Unlink { path: f("disable/man") }, run(&["aa-complain", &f("man")], &["true"])]);
+        assert_eq!(disable_plan_for(&rule("man", "enforce"), true).unwrap().steps.last(), Some(&run(&["aa-disable", &f("man")], &["true"])));
+
+        for (t, yes) in [("profile x flags = (attach_disconnected,unconfined) {", true), ("/usr/bin/x (default_allow) {", true), ("  profile x /usr/bin/x {  # unconfined (unconfined)", false), ("# profile x flags=(unconfined) {", false), ("profile \"a b\" flags=(complain) {", false), ("  change_profile -> unconfined,", false)] {
+            assert_eq!(allows_everything(t), yes, "{t}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// AppArmor: disable (undone to the mode it had), enable, a new profile, removing only
     /// ctrlpanel's own.
     #[test]
     fn apparmor_changes() {
         let r = Rule { name: "/usr/bin/man".into(), state: "complain".into(), file: "/etc/apparmor.d/usr.bin.man".into() };
         let d = disable_plan_for(&r, true).unwrap();
-        assert!(matches!(&d.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "aa-disable /etc/apparmor.d/usr.bin.man" && u.join(" ") == "aa-complain /etc/apparmor.d/usr.bin.man"));
+        assert!(matches!(d.steps.last(), Some(Step::Run { argv, undo: Some(u) }) if argv.join(" ") == "aa-disable /etc/apparmor.d/usr.bin.man" && u.join(" ") == "rm -f -- /etc/apparmor.d/disable/usr.bin.man"), "{:?}", d.steps);
         // Debian 12's tcpdump profile, disabled (aa-disable's link in disable/), and man's
         let off = disabled_profiles(&[
             ("/etc/apparmor.d/usr.bin.tcpdump".into(), "# vim:syntax=apparmor\n#include <tunables/global>\n\nprofile tcpdump /usr/bin/tcpdump {\n  #include <abstractions/base>\n  #include <local/usr.bin.tcpdump>\n}\n".into()),
@@ -958,7 +1139,7 @@ mod tests {
         assert_eq!(local_override("/etc/apparmor.d/usr.bin.tcpdump", "  #include <local/usr.bin.tcpdump>\n").as_deref(), Some("/etc/apparmor.d/local/usr.bin.tcpdump"));
         assert_eq!(local_override("/etc/apparmor.d/x", "  include if exists <local/x>\n").as_deref(), Some("/etc/apparmor.d/local/x"));
         assert_eq!(local_override("/etc/apparmor.d/x", "  # see local/README\n"), None);
-        assert!(matches!(&disable_plan_for(&off[0], false).unwrap().steps[0], Step::Run { argv, undo: Some(u) } if argv[0] == "aa-enforce" && u[0] == "aa-disable"));
+        assert!(matches!(disable_plan_for(&off[0], false).unwrap().steps.last(), Some(Step::Run { argv, undo: Some(u) }) if argv[0] == "aa-enforce" && u.join(" ") == "apparmor_parser -R /etc/apparmor.d/usr.bin.tcpdump"));
         assert!(disable_plan_for(&off[0], true).unwrap_err().contains("already"));
         let p = new_profile_plan("myapp", "/usr/local/bin/myapp", true, false, true).unwrap();
         assert!(matches!(&p.steps[0], Step::Write { path, content, .. } if path == "/etc/apparmor.d/ctrlpanel.myapp" && content.contains("abi <abi/3.0>,") && content.contains("profile myapp /usr/local/bin/myapp flags=(complain) {")));

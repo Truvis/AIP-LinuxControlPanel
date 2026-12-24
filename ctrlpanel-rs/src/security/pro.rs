@@ -13,7 +13,7 @@
 //! the same shape as the rest: a plan of reversible steps, previewed before it runs.
 
 use super::checks::{mount_opts, sudo_defaults, sudo_fix};
-use super::sudoers::{exempts, Sudoers};
+use super::sudoers::{self, exempts, Sudoers};
 use super::{group_name, is_enabled, unit_states, Check, Ctx, Finding, Status};
 use crate::distro::Family;
 use crate::engine::{owned, Plan, Step};
@@ -679,8 +679,9 @@ pub fn var_log_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
 
 // ------------------------------------------------------------------------------- cron and at
 
-/// An allow file: exists, owned by root, its group one of `groups`, no mode bits beyond 0640.
-fn allow_file_problems(ctx: &Ctx, path: &str, groups: &[&str]) -> Vec<String> {
+/// An allow file: exists, owned by root, its group one of `groups`, no mode bits beyond 0640, and
+/// readable by the group `reader` its program runs with.
+fn allow_file_problems(ctx: &Ctx, path: &str, groups: &[&str], reader: (&str, u32)) -> Vec<String> {
     let Some(m) = ctx.root.stat(path) else { return vec![format!("{path} doesn't exist, so every user not in the deny file may use it")] };
     let mut p = Vec::new();
     if m.uid != 0 {
@@ -692,6 +693,10 @@ fn allow_file_problems(ctx: &Ctx, path: &str, groups: &[&str]) -> Vec<String> {
     }
     if m.mode & !0o640 != 0 {
         p.push(format!("{path} has mode {:04o} (want 0640 or tighter)", m.mode));
+    }
+    let (group, gid) = reader;
+    if gid != 0 && m.mode & 0o004 == 0 && (m.gid != gid || m.mode & 0o040 == 0) {
+        p.push(format!("{path} isn't readable by the group {group}, so it doesn't do its work: the people it lists are refused too, or, where there is a deny file, nobody is"));
     }
     p
 }
@@ -719,25 +724,24 @@ pub fn cron_allow_detect(ctx: &Ctx, _: &Check) -> Finding {
     }
     let mut problems = Vec::new();
     if cron {
-        problems.extend(allow_file_problems(ctx, "/etc/cron.allow", &["root", "crontab"]));
-        let gid = cron_allow_gid(ctx);
-        if gid != 0 && ctx.root.stat("/etc/cron.allow").is_some_and(|m| m.gid != gid && m.mode & 0o004 == 0) {
-            problems.push("/etc/cron.allow isn't readable by the group crontab, so crontab refuses the people it lists too".into());
-        }
+        problems.extend(allow_file_problems(ctx, "/etc/cron.allow", &["root", "crontab"], ("crontab", allow_gid(ctx, "/etc/cron.allow"))));
     }
     if at_present(ctx) {
-        problems.extend(allow_file_problems(ctx, "/etc/at.allow", &["root", "daemon"]));
+        problems.extend(allow_file_problems(ctx, "/etc/at.allow", &["root", "daemon"], ("daemon", allow_gid(ctx, "/etc/at.allow"))));
     }
     verdict(problems, "cron and at are limited to the users in their allow files", "access-list problems")
 }
 
-/// The group that must read cron.allow: Debian's crontab isn't root's but runs with the group
-/// crontab (dpkg-statoverride in its cron.postinst), and refuses everyone when it can't read the
-/// file (allowed() in <https://sources.debian.org/src/cron/latest/misc.c/>); CIS Ubuntu 24.04
-/// 2.4.1.8 asks for root:crontab there. Elsewhere crontab is set-user-ID root: group root.
-fn cron_allow_gid(ctx: &Ctx) -> u32 {
-    let setgid = ctx.root.stat("/usr/bin/crontab").is_some_and(|m| m.mode & 0o6000 == 0o2000);
-    if setgid { crate::fsys::lookup_id(&ctx.root, "/etc/group", "crontab").unwrap_or(0) } else { 0 }
+/// The group that must read an allow file, 0 for root's. Debian's crontab runs with the group
+/// crontab (dpkg-statoverride in its cron.postinst), and refuses everyone when it can't read
+/// cron.allow (allowed() in <https://sources.debian.org/src/cron/latest/misc.c/>). Its at runs as
+/// daemon, and when it can't read at.allow goes by at.deny, which its package brings: then
+/// everybody may use it (perm.c in <https://sources.debian.org/src/at/latest/>). CIS Ubuntu
+/// 24.04 2.4.1.8 and 2.4.2.1 ask for these groups. Elsewhere both are set-user-ID root.
+fn allow_gid(ctx: &Ctx, path: &str) -> u32 {
+    let (program, group) = if path == "/etc/cron.allow" { ("/usr/bin/crontab", "crontab") } else { ("/usr/bin/at", "daemon") };
+    let setgid = ctx.root.stat(program).is_some_and(|m| m.mode & 0o2000 != 0);
+    if setgid { crate::fsys::lookup_id(&ctx.root, "/etc/group", group).unwrap_or(0) } else { 0 }
 }
 
 /// Create the missing allow files with root plus everyone who owns a crontab now (so no job
@@ -752,18 +756,20 @@ pub fn cron_allow_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String>
         files.push(("/etc/at.allow", vec!["root".into()]));
     }
     for (path, users) in files {
+        let gid = allow_gid(ctx, path);
         let Some(m) = ctx.root.stat(path) else {
             plan.steps.push(Step::Write { path: path.into(), content: format!("{}\n", users.join("\n")), mode: 0o640 });
-            if path == "/etc/cron.allow" && cron_allow_gid(ctx) != 0 {
-                plan.steps.push(Step::Chown { path: path.into(), uid: 0, gid: cron_allow_gid(ctx) });
+            if gid != 0 {
+                plan.steps.push(Step::Chown { path: path.into(), uid: 0, gid });
             }
             continue;
         };
-        if m.mode & !0o640 != 0 {
-            plan.steps.push(Step::Chmod { path: path.into(), mode: m.mode & 0o640 });
+        let mode = m.mode & 0o640 | if gid != 0 { 0o040 } else { 0 };
+        if m.mode != mode {
+            plan.steps.push(Step::Chmod { path: path.into(), mode });
         }
-        let gid = if path == "/etc/cron.allow" { cron_allow_gid(ctx) } else { 0 };
-        if m.uid != 0 || !["root", "crontab", "daemon"].contains(&group_name(ctx, m.gid).as_str()) || (gid != 0 && m.gid != gid && m.mode & 0o004 == 0) {
+        // whatever mode it had: at 0640 only its group reads it
+        if m.uid != 0 || !["root", "crontab", "daemon"].contains(&group_name(ctx, m.gid).as_str()) || (gid != 0 && m.gid != gid) {
             plan.steps.push(Step::Chown { path: path.into(), uid: 0, gid });
         }
     }
@@ -833,13 +839,13 @@ pub fn ssh_banner_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String>
 // ------------------------------------------------------------------------------- sudo and su
 
 /// No rule lets a user run sudo without a password: no NOPASSWD tag, no !authenticate, no group
-/// exempted (exempt_group), in any file sudo reads. Report only: automation accounts depend on
-/// these, so the person decides.
+/// exempted (exempt_group), in any file sudo or sudo-rs reads. Report only: automation accounts
+/// depend on these, so the person decides.
 pub fn sudo_auth_detect(ctx: &Ctx, _: &Check) -> Finding {
-    if !ctx.exists("/etc/sudoers") {
+    if !sudoers::installed(ctx) {
         return Finding::na("sudo is not installed");
     }
-    let Some(s) = Sudoers::of(ctx) else { return Finding::error("can't read /etc/sudoers (needs root)") };
+    let Some(s) = Sudoers::of_both(ctx) else { return Finding::error("can't read the sudoers file (needs root)") };
     let mut hits = Vec::new();
     for l in &s.lines {
         let skips = match l.defaults() {
@@ -859,13 +865,25 @@ pub fn sudo_auth_detect(ctx: &Ctx, _: &Check) -> Finding {
     }
 }
 
-/// timestamp_timeout at most 15 minutes and not negative (a negative value never expires). sudo
-/// defaults to 15 (sudoers(5)).
+/// The Defaults lines that give some users, hosts, commands or targets a timestamp_timeout over
+/// 15 minutes, or one that never ends, as FILE:LINE: TEXT.
+fn long_timeouts_for_some(ctx: &Ctx) -> Vec<String> {
+    let long = |o: &String| o.strip_prefix("timestamp_timeout=").and_then(|v| v.trim_matches('"').parse::<f64>().ok()).is_some_and(|n| !(0.0..=15.0).contains(&n));
+    let lines = Sudoers::of(ctx).unwrap_or_default().lines;
+    lines.iter().filter(|l| l.defaults().is_some_and(|(global, o)| !global && o.iter().any(long))).map(|l| format!("{}: {}", l.place(), l.text)).collect()
+}
+
+/// timestamp_timeout at most 15 minutes and not negative (a negative value never expires), for
+/// everyone and for each user or command it is set for. sudo defaults to 15 (sudoers(5)).
 pub fn sudo_timeout_detect(ctx: &Ctx, _: &Check) -> Finding {
-    if !ctx.exists("/etc/sudoers") {
+    if !sudoers::installed(ctx) {
         return Finding::na("sudo is not installed");
     }
-    let Some(d) = sudo_defaults(ctx) else { return Finding::error("can't read /etc/sudoers (needs root)") };
+    let Some(d) = sudo_defaults(ctx) else { return Finding::error("can't read the sudoers file (needs root)") };
+    let some = long_timeouts_for_some(ctx);
+    if !some.is_empty() {
+        return Finding::fail("some users' or commands' sudo timestamp lasts longer than 15 minutes, or never ends").items(some);
+    }
     match d.iter().rev().find_map(|o| o.strip_prefix("timestamp_timeout=")) {
         None => Finding::pass("timestamp_timeout is not set: sudo's default of 15 minutes applies"),
         Some(v) => match v.trim_matches('"').parse::<f64>() {
@@ -877,8 +895,12 @@ pub fn sudo_timeout_detect(ctx: &Ctx, _: &Check) -> Finding {
     }
 }
 
-/// Defaults timestamp_timeout=15.
+/// Defaults timestamp_timeout=15. It is for everyone: a longer one of someone's own still wins, so
+/// that has to be changed where it is.
 pub fn sudo_timeout_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
+    if let Some(l) = long_timeouts_for_some(ctx).first() {
+        return Err(format!("{l}: change it there (visudo)"));
+    }
     sudo_fix(ctx, "Defaults timestamp_timeout=15")
 }
 
@@ -918,7 +940,7 @@ pub fn su_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
     let text = ctx.file(PAM_SU).ok_or("su has no PAM file here")?;
     let mut plan = Plan::default();
     if group_members(ctx, SU_GROUP).is_none() {
-        plan.steps.push(Step::Snapshot { path: "/etc/group".into() });
+        plan.steps.push(Step::SnapshotExact { path: "/etc/group".into() });
         plan.steps.push(Step::run_undo(&["groupadd", SU_GROUP], &["groupdel", SU_GROUP]));
     }
     let rule = format!("auth       required   pam_wheel.so use_uid group={SU_GROUP}");

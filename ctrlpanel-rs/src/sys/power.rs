@@ -74,6 +74,12 @@ pub fn unit_of(cgroup: &str) -> Option<String> {
     rest.split('/').find(|p| p.ends_with(".service")).map(str::to_string)
 }
 
+/// Whether `dnf needs-restarting -r` says a reboot is needed: exit 1 and the words, as dnf exits 1 for any
+/// failure too (dnf 4 without the plugin: "No such command"; a repository out of reach).
+pub fn dnf_wants_reboot(o: &crate::util::Output) -> bool {
+    o.code == 1 && o.out.contains("Reboot is required")
+}
+
 /// What needs a reboot or a restart, now (reads every process's maps: run it off the UI thread).
 pub fn needs(fam: crate::distro::Family) -> Needs {
     let mut n = Needs::default();
@@ -83,9 +89,8 @@ pub fn needs(fam: crate::distro::Family) -> Needs {
         n.reboot = Some(if list.is_empty() { "the package manager asked for one".into() } else { format!("updated: {}", list.join(", ")) });
     }
     if n.reboot.is_none() && fam == crate::distro::Family::Rhel && crate::util::which("dnf") {
-        // exit 1: a reboot is needed (core libraries or the kernel were updated)
         let o = crate::util::run(&["dnf", "-q", "needs-restarting", "-r"]);
-        if o.code == 1 {
+        if dnf_wants_reboot(&o) {
             n.reboot = Some("dnf needs-restarting: core libraries or the kernel were updated".into());
         }
     }
@@ -99,12 +104,12 @@ pub fn needs(fam: crate::distro::Family) -> Needs {
     let mut by_unit: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
         let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
-        let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) else { continue };
+        let Ok(maps) = crate::sys::proc::text(format!("/proc/{pid}/maps")) else { continue };
         let files = deleted_maps(&maps);
         if files.is_empty() {
             continue;
         }
-        match unit_of(&std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default()) {
+        match unit_of(&crate::sys::proc::text(format!("/proc/{pid}/cgroup")).unwrap_or_default()) {
             Some(u) => {
                 let v = by_unit.entry(u).or_default();
                 v.extend(files);
@@ -208,6 +213,17 @@ pub fn restart_plan(services: &[(String, Vec<String>)]) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// dnf exits 1 for any failure too: without its plugin, or with a repository out of reach, no reboot is
+    /// needed for that. dnf 4's and dnf5's own words say it is.
+    #[test]
+    fn a_reboot_is_needed_when_dnf_says_so() {
+        let o = |code, out: &str, err: &str| crate::util::Output { code, out: out.into(), err: err.into() };
+        assert!(dnf_wants_reboot(&o(1, "Core libraries or services have been updated since boot-up:\n  * kernel\n\nReboot is required to fully utilize these updates.\nMore information: https://access.redhat.com/solutions/27943\n", "")));
+        assert!(!dnf_wants_reboot(&o(1, "", "No such command: needs-restarting. Please use /usr/bin/dnf --help\nIt could be a DNF plugin command, try: \"dnf install 'dnf-command(needs-restarting)'\"\n")));
+        assert!(!dnf_wants_reboot(&o(1, "", "Error: Failed to download metadata for repo 'appstream': Cannot download repomd.xml\n")));
+        assert!(!dnf_wants_reboot(&o(0, "No core libraries or services have been updated since boot-up.\nReboot should not be necessary.\n", "")));
+    }
 
     /// Reading the scheduled shutdown, maps and cgroups.
     #[test]

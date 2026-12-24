@@ -102,7 +102,11 @@ id alice >/dev/null 2>&1 || useradd -m -s /bin/bash -G $ADMIN alice
 # where sudoers doesn't grant the admin group (Arch), a drop-in does for this test
 GRANTED=1; sudo -l -U alice 2>/dev/null | grep -q '(ALL.*) ALL' || { GRANTED=0; echo "%$ADMIN ALL=(ALL:ALL) ALL" > /etc/sudoers.d/90-cptest-admin; chmod 440 /etc/sudoers.d/90-cptest-admin; }
 mkdir -p /home/alice/.ssh; rm -f $O/alice_key $O/alice_key.pub; ssh-keygen -q -t ed25519 -N "" -f $O/alice_key >/dev/null 2>&1; cp $O/alice_key.pub /home/alice/.ssh/authorized_keys; chown -R alice:alice /home/alice/.ssh; chmod 700 /home/alice/.ssh; chmod 600 /home/alice/.ssh/authorized_keys
-$CP fix ssh-root-login --yes > $O/fix-root.txt 2>&1 && ok "allowed once alice (sudo, key) exists" || { bad "fix failed"; cat $O/fix-root.txt; }
+# she gets in with her key, but sudo asks for a password and useradd gave her none: nobody would be root
+$CP fix ssh-root-login --yes > $O/fix-root-nopw.txt 2>&1 && bad "should refuse while alice has no password for sudo" || ok "refused while alice has no password for sudo"
+grep -q "alice: sudo asks for a password" $O/fix-root-nopw.txt && ok "and says that" || { bad "missing reason"; cat $O/fix-root-nopw.txt; }
+echo "alice:$(head -c 18 /dev/urandom | base64)" | chpasswd
+$CP fix ssh-root-login --yes > $O/fix-root.txt 2>&1 && ok "allowed once alice (sudo, key, password) can become root" || { bad "fix failed"; cat $O/fix-root.txt; }
 t "sshd -T permitrootlogin no" sh -c "sshd -T | grep -qix 'permitrootlogin no'"
 t "alice can still log in with her key" ssh -i $O/alice_key -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null alice@127.0.0.1 true
 $CP rollback latest --yes >/dev/null 2>&1 && ok "rolled back" || bad "rollback failed"

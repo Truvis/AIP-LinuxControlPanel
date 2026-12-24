@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::util::{du, read, run, sanitize};
+use crate::util::{du_without, read, run, sanitize};
 
 /// One block device, flattened out of lsblk's tree.
 #[derive(Clone, Debug, Default)]
@@ -111,7 +111,7 @@ pub fn is_network(fstype: &str) -> bool {
 /// File systems whose statvfs can wait for ever: the network ones, and every FUSE one, where a
 /// program answers for it (a bucket or a share mounted by gcsfuse, mount-s3 or rclone, a pool of
 /// local disks by mergerfs) and may be stuck. fuseblk is a local disk's (ntfs-3g).
-fn can_hang(fstype: &str) -> bool {
+pub fn can_hang(fstype: &str) -> bool {
     is_network(fstype) || fstype == "fuse" || fstype.starts_with("fuse.")
 }
 
@@ -146,8 +146,9 @@ impl Answer {
 /// How long a network file system has to answer before it counts as not answering.
 pub const NET_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Mount points whose statvfs is still waiting in the kernel. Looked at again, they answer No at
-/// once: a thread blocked there can't be stopped, so another one would only wait behind it.
+/// Mount points, and devices, whose question is still waiting in the kernel. Looked at again, they
+/// answer No at once: a thread blocked there can't be stopped, so another one would only wait behind
+/// it.
 static WAITING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// statvfs(3) of `path` within `limit`, on a thread of its own: whether the file system
@@ -158,31 +159,38 @@ pub fn probe(path: &str, limit: std::time::Duration) -> (Answer, Option<Numbers>
 
 /// [`probe`] with the call to make, for tests.
 fn probe_with(path: &str, limit: std::time::Duration, call: Statvfs) -> (Answer, Option<Numbers>) {
+    match within(path, limit, call) {
+        Ok(Some(Ok(v))) => (Answer::Yes, Some(v)),
+        Ok(Some(Err(e))) if e == libc::ESTALE => (Answer::Stale, None),
+        Ok(Some(Err(e))) => (Answer::Error(std::io::Error::from_raw_os_error(e).to_string()), None),
+        Ok(None) => (Answer::No, None),
+        Err(e) => (Answer::Error(e), None),
+    }
+}
+
+/// What `call` says of `path`, on a thread of its own, or None when it doesn't within `limit` (or an
+/// earlier question about `path` still waits). Err: there was no thread to ask from.
+pub(crate) fn within<T: Send + 'static>(path: &str, limit: std::time::Duration, call: fn(&str) -> T) -> Result<Option<T>, String> {
     let lock = || WAITING.lock().unwrap_or_else(|e| e.into_inner());
     {
         let mut w = lock();
         if w.iter().any(|p| p == path) {
-            return (Answer::No, None);
+            return Ok(None);
         }
         w.push(path.to_string());
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let p = path.to_string();
-    let started = std::thread::Builder::new().name("statvfs".into()).spawn(move || {
+    let started = std::thread::Builder::new().name("ask".into()).spawn(move || {
         let r = call(&p);
         WAITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| *x != p);
         let _ = tx.send(r);
     });
     if let Err(e) = started {
         lock().retain(|x| x != path);
-        return (Answer::Error(format!("no thread to ask it from: {e}")), None);
+        return Err(format!("no thread to ask it from: {e}"));
     }
-    match rx.recv_timeout(limit) {
-        Ok(Ok(v)) => (Answer::Yes, Some(v)),
-        Ok(Err(e)) if e == libc::ESTALE => (Answer::Stale, None),
-        Ok(Err(e)) => (Answer::Error(std::io::Error::from_raw_os_error(e).to_string()), None),
-        Err(_) => (Answer::No, None),
-    }
+    Ok(rx.recv_timeout(limit).ok())
 }
 
 /// Pseudo and virtual file systems, left out of the mount list unless all are asked for;
@@ -325,11 +333,23 @@ fn statvfs_errno(path: &str) -> Result<Numbers, i32> {
 pub type Scanned = (String, Result<u64, String>, bool);
 
 /// Sizes of the entries directly under `dir`, largest first; each is measured on its own file
-/// system. The kernel's own file systems and network ones mounted there are left out: counting /proc
-/// (hundreds of entries for each process) used up the budget on a busy server, so /var and /home
-/// showed as a few KiB, and a share whose server is down would never answer.
+/// system. The kernel's own file systems and network ones mounted there or further down are left out:
+/// counting /proc (hundreds of entries for each process) used up the budget on a busy server, so /var
+/// and /home showed as a few KiB, and a share whose server is down would never answer. A FUSE one is
+/// left out when the program behind it doesn't answer.
 pub fn scan(dir: &str, budget: usize) -> Vec<Scanned> {
-    scan_with(dir, budget, &left_out(&read("/proc/self/mountinfo")))
+    let mountinfo = read("/proc/self/mountinfo");
+    let mut skip = left_out(&mountinfo);
+    skip.extend(stuck(&mountinfo, dir, NET_LIMIT, statvfs_errno));
+    scan_with(dir, budget, &skip)
+}
+
+/// The FUSE mount points in `dir` that don't answer within `limit`, with their types.
+fn stuck(mountinfo: &str, dir: &str, limit: std::time::Duration, call: Statvfs) -> std::collections::HashMap<String, String> {
+    let mut list = parse_mountinfo(mountinfo, true);
+    list.retain(|m| can_hang(&m.fstype) && !is_network(&m.fstype) && std::path::Path::new(&m.target).starts_with(dir));
+    measure(&mut list, limit, call);
+    list.into_iter().filter(|m| m.answer == Some(Answer::No)).map(|m| (m.target, m.fstype)).collect()
 }
 
 /// The mount points a scan leaves out, with their types, from /proc/self/mountinfo: where a path is
@@ -346,6 +366,13 @@ fn scan_with(dir: &str, budget: usize, skip: &std::collections::HashMap<String, 
     // One budget shared by every du call below: once it is spent, sizes stop growing and are
     // lower bounds.
     let mut left = budget;
+    // those further down, by the directory they are in
+    let mut below: std::collections::HashMap<std::path::PathBuf, Vec<String>> = Default::default();
+    for t in skip.keys().map(std::path::Path::new) {
+        if let (Some(d), Some(n)) = (t.parent(), t.file_name()) {
+            below.entry(d.to_path_buf()).or_default().push(n.to_string_lossy().into_owned());
+        }
+    }
     let mut out: Vec<Scanned> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.flatten()
@@ -355,7 +382,7 @@ fn scan_with(dir: &str, budget: usize, skip: &std::collections::HashMap<String, 
                     // mount points come sanitized
                     let size = match skip.get(&sanitize(&p.to_string_lossy())) {
                         Some(t) => Err(t.clone()),
-                        None => Ok(du(&p, &mut left)),
+                        None => Ok(du_without(&p, &mut left, &below)),
                     };
                     (sanitize(&e.file_name().to_string_lossy()), size, is_dir)
                 })
@@ -420,6 +447,24 @@ mod tests {
         assert!(v.len() == 4 && v[0].1.is_ok() && v[3].1.is_err(), "{v:?}");
     }
 
+    /// A share is left out below the entry it is under too: /mnt/nas, when / is scanned. (Its server
+    /// down, the scan never came back.)
+    #[test]
+    fn a_scan_leaves_out_mounts_further_down() {
+        let d = std::env::temp_dir().join(format!("ctrlpanel-scan-deep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for sub in ["mnt/nas/x", "mnt/a/nas", "mnt/nas2"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+            std::fs::write(d.join(sub).join("f"), vec![b'x'; 1 << 20]).unwrap();
+        }
+        let at = d.to_string_lossy();
+        let skip = left_out(&format!("22 1 0:41 / {at}/mnt/nas rw - nfs4 srv:/x rw\n"));
+        let v = scan_with(&at, 100, &skip);
+        let _ = std::fs::remove_dir_all(&d);
+        let mnt = v.iter().find(|e| e.0 == "mnt").and_then(|e| e.1.clone().ok()).unwrap();
+        assert!((2 << 20..3 << 20).contains(&mnt), "the two that aren't the share, and only they: {mnt}");
+    }
+
     #[test]
     fn a_network_mount_that_doesnt_answer_doesnt_block() {
         use std::time::{Duration, Instant};
@@ -438,6 +483,22 @@ mod tests {
         std::thread::sleep(Duration::from_millis(900));
         assert_eq!(probe_with("/t/slow", Duration::from_secs(5), slow).0, Answer::Yes);
         assert!(is_network("nfs4") && is_network("cifs") && !is_network("ext4") && !is_network("tmpfs"));
+    }
+
+    /// A FUSE mount is asked before the scan: only one that doesn't answer is left out, and only where
+    /// the scan would come by it.
+    #[test]
+    fn a_scan_leaves_out_stuck_fuse_mounts() {
+        fn call(p: &str) -> Result<Numbers, i32> {
+            if p.contains("stuck") {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+            Ok((1, 0, 0, 0, 0))
+        }
+        let info = "30 1 0:50 / /srv/pool rw - fuse.mergerfs a:b rw\n31 1 0:51 / /srv/b/stuck1 rw - fuse.gcsfuse bucket rw\n32 1 0:52 / /mnt/stuck2 rw - fuse.gcsfuse bucket rw\n33 1 0:53 / /srv/nas rw - nfs4 srv:/x rw\n";
+        let limit = std::time::Duration::from_millis(300);
+        let got: Vec<(String, String)> = stuck(info, "/srv", limit, call).into_iter().collect();
+        assert_eq!(got, [("/srv/b/stuck1".to_string(), "fuse.gcsfuse".to_string())]);
     }
 
     /// Mounts that don't answer are waited for together, the numbers go to the right ones, and any

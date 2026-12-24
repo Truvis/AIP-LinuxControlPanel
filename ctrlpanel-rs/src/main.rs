@@ -338,7 +338,7 @@ USAGE
                                               sssd.conf, NSS and PAM (authselect or pam-auth-update),
                                               home directories at first login; keep it within 180
                                               seconds, after a directory user logs in, or it is undone
-  ctrlpanel ldap leave NAME                   remove an SSSD domain (with no domain left, sssd stops)
+  ctrlpanel ldap leave NAME                   remove an SSSD domain (with none turned on, sssd stops)
   ctrlpanel ldap lookup USER                  look a user up the way logins do (getent passwd, id)
   ctrlpanel ldap flush                        clear SSSD's cache, so the next lookup asks the server
 
@@ -360,7 +360,8 @@ USAGE
   ctrlpanel pkg search TERM                   search package names (apt-cache, dnf, pacman)
   ctrlpanel pkg install|remove PACKAGE        install or remove a package, previewed with a dry run
   ctrlpanel pkg install /path/FILE            install a package file on this machine (.deb, .rpm,
-                                              .pkg.tar.zst); the rollback removes it
+                                              .pkg.tar.zst); the rollback removes it, if it
+                                              wasn't installed before
   ctrlpanel pkg hold|unhold PACKAGE           keep a package at its version, or let it update again
   ctrlpanel pkg repos [--json]                the distribution's repositories (on by default or not,
                                               what each holds) and common third-party ones
@@ -997,6 +998,7 @@ fn apply(engine: &Engine, plan: &Plan, o: &Opts) -> ExitCode {
             // a command that needs the terminal (passwd, smbpasswd): run it now, as the panel does
             if let Some((cmd, args)) = plan.then_run.split_first() {
                 let ok = std::process::Command::new(cmd).args(args).status().is_ok_and(|s| s.success());
+                engine.terminal_done(&rec.id);
                 if !ok {
                     eprintln!("{} {} didn't finish; the change itself stays (undo it with `ctrlpanel rollback {}`)", paint("note:", "33"), cmd, rec.id);
                     return ExitCode::from(1);
@@ -1915,7 +1917,7 @@ fn backups_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some("run") if rest.len() == 2 => backups::find(&st, arg).and_then(|j| backups::run_plan(j, st.systemd)),
-        Some(v @ ("enable" | "disable")) if rest.len() == 2 => backups::find(&st, arg).and_then(|j| backups::timer_plan(j, v == "enable")),
+        Some(v @ ("enable" | "disable")) if rest.len() == 2 => backups::find(&st, arg).and_then(|j| backups::timer_plan(j, v == "enable", sys::systemd::unit_now(&util::run, &j.timer))),
         Some(v @ ("run" | "enable" | "disable")) => Err(format!("wrong arguments for backups {v}; see `ctrlpanel --help`")),
         Some(other) => Err(format!("unknown backups command {}; see `ctrlpanel --help`", util::sanitize(other))),
     };
@@ -3499,8 +3501,8 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
         ("fw", Some("preset")) => {
             use sys::fwpresets;
             let st = sys::firewall::state(&ctx);
-            let listeners = sys::net::sockets(true);
-            let ssh = fwpresets::ssh_ports(&listeners, std::env::var("SSH_CONNECTION").ok().as_deref());
+            let (listeners, conns) = sys::net::sockets_both();
+            let ssh = fwpresets::ssh_ports(&listeners, sys::sshkeys::checked_connection(&conns).as_deref());
             let (mut from, mut only) = (String::new(), false);
             let mut words = rest.get(2..).unwrap_or(&[]).iter();
             let mut bad = None;
@@ -3821,7 +3823,7 @@ fn netmon_cmd(d: &Distro, verb: &str, rest: &[String], o: &Opts) -> ExitCode {
                 });
             }
             println!("{} (the last {}, per minute: peaks are the busiest minute)", paint("Network usage", "1"), range.0);
-            let h = ["IFACE", "↓ AVG", "↑ AVG", "↓ PEAK", "↑ PEAK", "↓ TOTAL", "↑ TOTAL", "ERRORS", "DROPS", "DOWN", "MB/S"];
+            let h = ["IFACE", "↓ AVG", "↑ AVG", "↓ PEAK", "↑ PEAK", "↓ TOTAL", "↑ TOTAL", "ERRORS", "DROPS", "DOWN", "Mb/s"];
             println!("  {:<15} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>7} {:>7} {:>5}  {}", h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10]);
             for x in u {
                 let sum: Vec<f64> = x.rx_series.iter().zip(&x.tx_series).map(|(a, b)| if *a < 0.0 { -1.0 } else { a + b }).collect();
@@ -4436,7 +4438,7 @@ fn netdiag_cmd(verb: &str, rest: &[String], o: &Opts) -> ExitCode {
             match nd::path(&host, iface.as_deref(), 10) {
                 Ok((tool, hops)) => {
                     let worst = hops.iter().filter_map(|h| h.loss).fold(0.0, f64::max);
-                    let _ = nd::record(&nd::Entry { when: util::now_epoch(), kind: "path".into(), iface: iface.clone().unwrap_or_default(), summary: format!("{} hops to {host} ({tool}), worst loss {worst:.0}%", hops.len()), ..Default::default() });
+                    let _ = nd::record(&nd::Entry { when: util::now_epoch(), kind: "path".into(), iface: iface.clone().filter(|_| tool != nd::TRACEPATH).unwrap_or_default(), summary: format!("{} hops to {host} ({tool}), worst loss {worst:.0}%", hops.len()), ..Default::default() });
                     if o.json {
                         json(&serde_json::json!({"tool": tool, "hops": hops}));
                     } else {
@@ -4889,7 +4891,7 @@ fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 return ExitCode::from(1);
             }
             let plan = if verb == "load" {
-                sys::modules::load_many_plan(&names)
+                sys::modules::load_many_plan(&names, &|m| sys::modules::proc_modules(&fsys::Root::default()).contains(m))
             } else {
                 let dir = sys::modules::module_dir(&root, &sys::modules::release(&root)).unwrap_or_default();
                 let ifs = sys::modules::system_ifaces(&root, &dir);
@@ -5317,7 +5319,12 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
         ("sshkey", Some(user)) => {
             let Some((_, _, home)) = sys::sshkeys::owner(user) else { return fail(format!("no account named {}", util::sanitize(user))) };
             let path = sys::sshkeys::path_for(&home);
-            let keys = sys::sshkeys::keys(&util::read(&path));
+            let text = util::read(&path);
+            let keys = sys::sshkeys::keys(&text);
+            // on stderr, as --json is a list of keys: a line that isn't understood may still let someone in
+            for (n, l) in sys::sshkeys::unrecognised(&text) {
+                eprintln!("{} {path}:{n} isn't a key ctrlpanel recognises: {}", paint("note:", "33"), util::ellipsize(&util::sanitize(&l), 80));
+            }
             if o.json {
                 let v: Vec<serde_json::Value> = keys.iter().map(|k| serde_json::json!({"kind": k.kind, "fingerprint": k.fingerprint, "comment": k.comment, "options": k.options})).collect();
                 println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -5728,7 +5735,7 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                     let now = util::fmt_local(util::now_epoch() as i64);
                     let local = power::parse_clock(now.get(11..16).unwrap_or("00:00")).unwrap_or((0, 0));
                     let sessions = util::run(&["who"]).out.lines().count();
-                    Ok(power::plan(what == "reboot", &when, &message, local, sessions, std::env::var_os("SSH_CONNECTION").is_some()))
+                    Ok(power::plan(what == "reboot", &when, &message, local, sessions, sys::sshkeys::ssh_connection().is_some()))
                 }
             }
         }
@@ -5784,8 +5791,7 @@ fn system_cmd(rest: &[String], o: &Opts) -> ExitCode {
         Some("hostname") => need("NAME").and_then(|v| systemd::hostname_plan(&util::read_trim("/proc/sys/kernel/hostname"), &v)),
         Some("timezone") => need("ZONE").and_then(|v| systemd::timezone_plan(&systemd::time_settings().timezone, &v, &systemd::timezones())),
         Some("ntp") => match value {
-            Some("on") => Ok(systemd::ntp_plan(true)),
-            Some("off") => Ok(systemd::ntp_plan(false)),
+            Some(v @ ("on" | "off")) => systemd::ntp_plan(&systemd::time_settings().ntp, v == "on"),
             _ => Err("usage: ctrlpanel system ntp on|off".into()),
         },
         Some("locale") => need("LANG").and_then(|v| sys::locale::plan(&sys::locale::current(), &v, "")),
@@ -5911,7 +5917,7 @@ fn service_cmd(rest: &[String], o: &Opts) -> ExitCode {
             return fail(format!("ctrlpanel service {verb} needs root (try --dry-run to preview)"));
         }
         let unit = if unit.contains('.') { unit.clone() } else { format!("{unit}.service") };
-        return match sys::systemd::unit_action_plan(verb, &unit) {
+        return match sys::systemd::unit_action_plan(verb, &unit, sys::systemd::unit_now(&util::run, &unit).active) {
             Ok(p) => apply(&Engine::new(fsys::Root::default(), o.dry), &p, o),
             Err(e) => fail(e),
         };
@@ -6175,14 +6181,12 @@ fn startup_list(root: &fsys::Root, fam: Family, o: &Opts) -> ExitCode {
     }
     let item_line = |it: &st::Item| {
         let state = if it.enabled { paint(&format!("{:<4}", "on"), "32") } else { paint(&format!("{:<4}", "off"), "2") };
-        println!("  {state} {:<16} {:<16} {:<14} {}", it.kind.label(), it.when, it.scope, it.name);
-        let mut extra = format!("id {}", it.id);
-        if !it.state.is_empty() && it.state != "on" && it.state != "off" {
-            extra.push_str(&format!("  ({})", it.state));
-        }
-        println!("       {}", paint(&extra, "2"));
-        if !it.note.is_empty() {
-            println!("       {}", paint(&it.note, "33"));
+        for (i, l) in it.lines().iter().enumerate() {
+            match i {
+                0 => println!("  {state} {l}"),
+                1 => println!("       {}", paint(l, "2")),
+                _ => println!("       {}", paint(l, "33")),
+            }
         }
     };
     println!("\n{}", paint("Apps & scripts (desktop autostart, rc.local, boot modules, lingering, user units)", "1"));
@@ -6222,9 +6226,9 @@ fn print_guests(guests: &[sys::startup::Guest], notes: &[String]) {
         if !g.order.is_empty() {
             extra.push_str(&format!("  order {}", g.order));
         }
-        println!("       {}", paint(&extra, "2"));
+        println!("       {}", paint(&util::sanitize(&extra), "2"));
         if !g.note.is_empty() {
-            println!("       {}", paint(&g.note, "33"));
+            println!("       {}", paint(&util::sanitize(&g.note), "33"));
         }
     }
     for n in notes {

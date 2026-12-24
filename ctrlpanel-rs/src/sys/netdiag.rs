@@ -30,10 +30,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::sys::troubleshoot::Goto;
-use crate::util::{read_trim, run, run_timeout, sanitize, which};
+use crate::util::{read_trim, run, run_timeout, sanitize, which, Output};
 
 /// The name a check resolves and the web host it reaches, unless the person names another.
 pub const DEFAULT_TARGET: &str = "cloudflare.com";
@@ -255,9 +257,14 @@ pub fn parse_ipv6_route(text: &str) -> Vec<Route> {
 
 /// [`links`] from the commands' output (testable): kinds from linkinfo, defaults from the routes.
 pub fn parse_links(addr_json: &str, routes4: &str, routes6: &str) -> Vec<Link> {
+    // ip prints a name as the kernel has it, and one can hold control bytes (only / : and
+    // whitespace are refused), which JSON doesn't allow: the whole list would be unreadable
+    let list = |text: &str| -> Vec<Value> {
+        let t: String = text.chars().map(|c| if c.is_control() && !c.is_whitespace() { '\u{FFFD}' } else { c }).collect();
+        serde_json::from_str(&t).unwrap_or_default()
+    };
     let defaults = |text: &str| -> Vec<Route> {
-        let mut v: Vec<Route> = serde_json::from_str::<Vec<Value>>(text)
-            .unwrap_or_default()
+        let mut v: Vec<Route> = list(text)
             .iter()
             .filter_map(|r| {
                 Some(Route {
@@ -271,8 +278,7 @@ pub fn parse_links(addr_json: &str, routes4: &str, routes6: &str) -> Vec<Link> {
         v
     };
     let (d4, d6) = (defaults(routes4), defaults(routes6));
-    serde_json::from_str::<Vec<Value>>(addr_json)
-        .unwrap_or_default()
+    list(addr_json)
         .iter()
         .filter_map(|l| {
             let name = sanitize(l.get("ifname")?.as_str()?);
@@ -782,6 +788,49 @@ pub fn error_counters(iface: &str) -> [u64; 4] {
     [r("rx_errors"), r("tx_errors"), r("rx_dropped"), r("tx_dropped")]
 }
 
+/// The most taken in of what [`curl`] prints: no answer read this way comes near it.
+const FETCH_MAX: usize = 1 << 20;
+
+/// Run curl (`argv`), taking in [`FETCH_MAX`] of what it prints at most, headers included: the
+/// server chooses how much it sends, and over plain HTTP so does anyone on the way to it. Ended
+/// after `limit`, or when `cancel` is set, with what it had printed by then.
+pub(crate) fn curl(argv: &[String], limit: Duration, cancel: Option<&AtomicBool>) -> Output {
+    use std::io::Read;
+    let spawned = Command::new(crate::util::bin_path(&argv[0])).args(&argv[1..]).env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let mut c = match spawned {
+        Ok(c) => c,
+        Err(e) => return Output { code: 126, out: String::new(), err: format!("curl didn't start: {e}") },
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let from = c.stdout.take();
+    std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = from.map(|o| o.take(FETCH_MAX as u64 + 1).read_to_end(&mut b));
+        let _ = tx.send(b);
+    });
+    let until = Instant::now() + limit;
+    let mut out = loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(b) => break b,
+            Err(_) if Instant::now() < until && !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) => {}
+            Err(_) => {
+                let _ = c.kill();
+                break rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+            }
+        }
+    };
+    let mut err = String::new();
+    if out.len() > FETCH_MAX {
+        let _ = c.kill();
+        out.clear();
+        err = "curl: the answer is larger than 1 MiB".into();
+    } else if let Some(e) = c.stderr.take() {
+        let _ = e.take(8192).read_to_string(&mut err);
+    }
+    let code = c.wait().ok().and_then(|s| s.code()).unwrap_or(124);
+    Output { code, out: String::from_utf8_lossy(&out).into_owned(), err }
+}
+
 /// What `curl` reported for one request.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fetch {
@@ -813,8 +862,7 @@ pub fn fetch(url: &str, iface: Option<&str>, family: Option<u8>, body: bool, tim
         argv.extend(["--interface".into(), i.to_string()]);
     }
     argv.extend(["--".into(), url.to_string()]);
-    let a: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let o = run_timeout(&a, Duration::from_secs(timeout + 3));
+    let o = curl(&argv, Duration::from_secs(timeout + 3), None);
     let mut f = Fetch::default();
     let last = o.out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
     let mut w = last.split_whitespace();
@@ -1384,6 +1432,9 @@ pub struct Hop {
     pub pmtu: Option<u32>,
 }
 
+/// The tool [`path`] names when it was tracepath.
+pub const TRACEPATH: &str = "tracepath (as routed, no loss figures; install mtr to pick the interface and see loss)";
+
 /// The path to `target`: mtr's report (loss and latency per hop, out of `iface`) where mtr is
 /// installed, else tracepath's hops; the tool used and its hops, or why there are none.
 pub fn path(target: &str, iface: Option<&str>, cycles: u32) -> Result<(String, Vec<Hop>), String> {
@@ -1412,7 +1463,7 @@ pub fn path(target: &str, iface: Option<&str>, cycles: u32) -> Result<(String, V
     if which("tracepath") {
         let o = run_timeout(&["tracepath", "-n", "--", target], Duration::from_secs(60));
         let h = parse_tracepath(&o.out);
-        return if h.is_empty() { Err(sanitize(o.err.lines().next().unwrap_or("tracepath found no hops"))) } else { Ok(("tracepath (no loss figures; install mtr for them)".into(), h)) };
+        return if h.is_empty() { Err(sanitize(o.err.lines().next().unwrap_or("tracepath found no hops"))) } else { Ok((TRACEPATH.into(), h)) };
     }
     Err("neither mtr nor tracepath is installed (mtr, iputils-tracepath)".into())
 }
@@ -1627,6 +1678,45 @@ mod tests {
     {"ifindex":2,"ifname":"eth0","mtu":1500,"operstate":"UP","link_type":"ether","addr_info":[{"family":"inet","local":"192.168.1.23","prefixlen":24,"scope":"global","dynamic":true,"valid_life_time":42000},{"family":"inet6","local":"2001:db8::23","prefixlen":64,"scope":"global","valid_life_time":86000},{"family":"inet6","local":"fe80::1","prefixlen":64,"scope":"link","valid_life_time":4294967295}]},
     {"ifindex":3,"ifname":"wg0","mtu":1420,"operstate":"UNKNOWN","link_type":"none","linkinfo":{"info_kind":"wireguard"},"addr_info":[{"family":"inet","local":"10.0.0.2","prefixlen":32,"scope":"global","valid_life_time":4294967295}]},
     {"ifindex":4,"ifname":"veth1a2b","mtu":1500,"operstate":"UP","link_type":"ether","linkinfo":{"info_kind":"veth"},"addr_info":[]}]"#;
+
+    /// A captive portal, or anyone on the way there, chooses how much it answers: no more than
+    /// FETCH_MAX of it is taken in, and the check says why there is no answer.
+    #[test]
+    fn an_endless_answer_is_cut() {
+        use std::io::{Read, Write};
+        if !which("curl") {
+            return;
+        }
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = sent.clone();
+        std::thread::spawn(move || {
+            let Ok((mut c, _)) = l.accept() else { return };
+            let _ = c.read(&mut [0; 4096]);
+            let _ = c.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let b = [b'x'; 65536];
+            // 200 MB at most, should nobody hang up
+            while n.load(std::sync::atomic::Ordering::Relaxed) < 200 << 20 && c.write_all(&b).is_ok() {
+                n.fetch_add(b.len(), std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let f = fetch(&url, None, None, true, 20);
+        assert_eq!((f.code, f.body.as_str()), (0, ""));
+        assert!(f.error.contains("larger than 1 MiB"), "{}", f.error);
+        assert!(sent.load(std::sync::atomic::Ordering::Relaxed) < 50 << 20);
+    }
+
+    /// ip prints an interface's name as it is, control bytes too, which JSON doesn't allow: one
+    /// such name left the list empty, and Diagnose without an interface to test.
+    #[test]
+    fn a_name_with_a_control_byte_hides_no_interface() {
+        let odd = ADDR.replace("veth1a2b", "a\x1b[31mb");
+        let routes = r#"[{"dst":"default","gateway":"192.168.1.1","dev":"eth0","metric":100},{"dst":"default","dev":"XX","metric":200}]"#.replace("XX", "a\x1b[31mb");
+        let v = parse_links(&odd, &routes, "[]");
+        assert_eq!(v.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["lo", "eth0", "wg0", "a\u{FFFD}[31mb"]);
+        assert_eq!(default_iface(&v).as_deref(), Some("eth0"));
+    }
 
     #[test]
     fn links_kinds_addresses_and_defaults() {

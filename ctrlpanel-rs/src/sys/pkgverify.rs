@@ -38,7 +38,8 @@ const LIB_DIRS: [&str; 8] = ["/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu
 pub const PAM_DIRS: [&str; 8] = ["/usr/lib/x86_64-linux-gnu/security", "/lib/x86_64-linux-gnu/security", "/usr/lib64/security", "/lib64/security", "/usr/lib/security", "/lib/security", "/usr/lib/aarch64-linux-gnu/security", "/lib/aarch64-linux-gnu/security"];
 
 /// The modules a pam.d file names: the third word of each rule, after a control that may be a
-/// bracketed list (`[success=1 default=ignore]`); `@include` lines and comments are skipped.
+/// bracketed list (`[success=1 default=ignore]`); comments and the lines that name another file
+/// (`@include`, include, substack) are skipped.
 pub fn pam_modules(text: &str) -> Vec<String> {
     let mut v = Vec::new();
     // continued lines joined: a module's path on a line of its own is a rule's all the same
@@ -56,7 +57,7 @@ pub fn pam_modules(text: &str) -> Vec<String> {
                 }
             }
         }
-        if let Some(m) = w.next() {
+        if let Some(m) = w.next().filter(|_| !ctl.eq_ignore_ascii_case("include") && !ctl.eq_ignore_ascii_case("substack")) {
             v.push(m.to_string());
         }
     }
@@ -86,8 +87,7 @@ pub fn targets(ctx: &Ctx) -> BTreeMap<String, &'static str> {
 /// The PAM modules the pam.d files load, resolved to files: (path, the pam.d file naming it).
 pub fn pam_targets(ctx: &Ctx) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = Vec::new();
-    for f in ctx.list("/etc/pam.d") {
-        let file = format!("/etc/pam.d/{f}");
+    for file in crate::security::pamstack::files(ctx) {
         for m in pam_modules(&ctx.file(&file).unwrap_or_default()) {
             let path = if m.starts_with('/') { Some(m.clone()) } else { PAM_DIRS.iter().map(|d| format!("{d}/{m}")).find(|p| ctx.root.p(p).is_file()) };
             let Some(p) = path else { continue };

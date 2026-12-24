@@ -7,7 +7,7 @@
 # `ctrlpanel ldap join`, then what NSS (getent, id), PAM (a password login through su, the home
 # directory made at first login), sssd.conf and the acct-ldap-tls check say; not kept (rolled
 # back: no sssd.conf, no directory users); leaving; a domain without TLS (lookups, no logins,
-# the check failing) and one over ldaps; refusals.
+# the check failing) and one over ldaps; one of two domains left, the other staying; refusals.
 #   sh e2e-ldap.sh [path to ctrlpanel] [server] [base] [CA file] [user] [password]
 # Defaults fit the test server of tests/e2e/README.md: 172.30.0.10, dc=example,dc=test,
 # /ldap/ca.crt, alice / alice-pass-1 (uid 20001, in the group ldapstaff).
@@ -114,6 +114,24 @@ login "$PW" >/tmp/l12 2>&1
 t "a password login over ldaps" 'grep -q LOGIN-OK /tmp/l12'
 keep leave secure >/dev/null 2>&1
 t "left" '[ ! -e /etc/sssd/sssd.conf ] && wait_for "! known"'
+
+echo "-- two domains: one left, not kept, then kept"
+# (sssd is started often here: its start limit is counted anew before each change)
+again() { systemctl reset-failed sssd 2>/dev/null; "$@"; sleep 3; }
+# SSSD runs a process for each domain it serves
+serves() { pgrep -f "sssd_be .*--domain $1( |\$)"; }
+again keep join "$SRV" "$BASE" ca "$CA" name one nohome >/tmp/l14 2>&1
+again keep join "$SRV" "$BASE" ca "$CA" name two nohome >/tmp/l15 2>&1
+t "sssd serves both" 'serves one && serves two'
+again nokeep leave two >/tmp/l16 2>&1
+t "not kept: sssd serves both again (restarted once its file was back)" 'grep -q "domain/two" /etc/sssd/sssd.conf && serves one && serves two'
+# turned on with enabled = true, no list of domains
+sed -i '/^domains *=/d; s/^\[domain\/.*/&\nenabled = true/' /etc/sssd/sssd.conf
+again systemctl restart sssd
+again keep leave two >/tmp/l17 2>&1
+t "kept: the other one stays, and its users" 'grep -q "domain/one" /etc/sssd/sssd.conf && ! grep -q "domain/two" /etc/sssd/sssd.conf && serves one && ! serves two && wait_for known'
+again keep leave one >/dev/null 2>&1
+t "left" '[ ! -e /etc/sssd/sssd.conf ] && ! systemctl is-active -q sssd'
 
 echo "-- refusals"
 for args in "$SRV example" "ldaps://$SRV $BASE tls starttls" "$SRV $BASE tls tls13" "$SRV $BASE ca relative.crt" "$SRV $BASE ca /nonexistent/ca.crt"; do

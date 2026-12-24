@@ -196,20 +196,23 @@ pub fn parse_avcs(text: &str) -> Vec<Denial> {
     out
 }
 
+/// The types of files nobody gave one: made or mounted where the policy has no rule. A file with any
+/// other type has it for a reason, and another label on it takes something away from its owner.
+const UNLABELLED: [&str; 7] = ["default_t", "unlabeled_t", "file_t", "var_t", "mnt_t", "tmp_t", "user_tmp_t"];
+
 /// What would fix a denial, narrowest first: a label for the port or the files when the
-/// program's type for them is known, then the boolean audit2why names (which applies to every
+/// program's type for them is known (for files, when they have no type of their own and aren't the
+/// system's: the path in a record is whatever the program was made to look at), then the boolean audit2why names (which applies to every
 /// program of the domain, or every domain for nis_enabled), else a policy module.
 pub fn advise(d: &mut Denial) {
     let (stype, ttype, class, perms) = d.key.clone();
     let generic_port = matches!(ttype.as_str(), "unreserved_port_t" | "reserved_port_t" | "hi_reserved_port_t" | "port_t" | "ephemeral_port_t");
     d.label = if class.ends_with("_socket") && (perms.contains("name_bind") || perms.contains("name_connect")) && !d.port.is_empty() {
         PORT_TYPES.iter().find(|(s, _)| *s == stype).filter(|_| generic_port).map(|(_, t)| Label::Port { ty: t.to_string(), proto: if class.starts_with("udp") { "udp".into() } else { "tcp".into() }, port: d.port.clone() })
-    } else if matches!(class.as_str(), "file" | "dir" | "lnk_file") && d.path.starts_with('/') {
-        CONTENT_TYPES.iter().find(|(s, _)| *s == stype).map(|(_, t)| {
-            // the directory the file is in, and everything under it
-            let dir = if class == "dir" { d.path.clone() } else { d.path.rsplit_once('/').map_or(d.path.clone(), |(p, _)| if p.is_empty() { "/".into() } else { p.to_string() }) };
-            Label::Files { path: format!("{dir}(/.*)?"), ty: t.to_string() }
-        })
+    } else if matches!(class.as_str(), "file" | "dir" | "lnk_file") && d.path.starts_with('/') && UNLABELLED.contains(&ttype.as_str()) {
+        // the directory the file is in, and everything under it
+        let dir = if class == "dir" { d.path.as_str() } else { d.path.rsplit_once('/').map_or("", |(p, _)| p) };
+        CONTENT_TYPES.iter().find(|(s, _)| *s == stype).filter(|_| !crate::sys::mac::in_system_dir(dir)).map(|(_, t)| Label::Files { path: format!("{dir}(/.*)?"), ty: t.to_string() })
     } else {
         None
     };
@@ -632,6 +635,21 @@ type=AVC msg=audit(1797070203.605:159): avc:  denied  { name_bind } for  pid=137
 
 	Allow access by executing:
 	# setsebool -P nis_enabled 1"#;
+
+    /// A label is offered only for files with no type of their own, in a directory that is somebody's
+    /// data. Whoever can make a service look at /etc/shadow chooses the path in the record: "label
+    /// /etc(/.*)? httpd_sys_content_t" would have opened /etc to the web server and broken the rest.
+    #[test]
+    fn no_label_is_offered_for_system_files() {
+        let avc = |comm: &str, dom: &str, path: &str, ty: &str, class: &str| format!("type=AVC msg=audit(1797070202.757:156): avc:  denied  {{ getattr }} for  pid=1372 comm=\"{comm}\" path=\"{path}\" dev=\"vda3\" ino=34274 scontext=system_u:system_r:{dom}:s0 tcontext=system_u:object_r:{ty}:s0 tclass={class} permissive=0");
+        for (path, ty, class) in [("/etc/shadow", "shadow_t", "file"), ("/etc/motd", "default_t", "file"), ("/root/x", "default_t", "file"), ("/x", "default_t", "file"), ("/srv/db/key", "postgresql_db_t", "file"), ("/home/ann/x", "default_t", "file"), ("/var/lib", "var_t", "dir"), ("/usr/share/x/y", "usr_t", "file"), ("/tmp/x/y", "default_t", "file")] {
+            let d = parse_avcs(&avc("php-fpm", "httpd_t", path, ty, class));
+            assert_eq!(d[0].label, None, "{path} {ty}");
+            assert!(!d[0].fix.contains("label /"), "{}", d[0].fix);
+        }
+        let d = parse_avcs(&avc("php-fpm", "httpd_t", "/srv/web/site/index.html", "default_t", "file"));
+        assert_eq!(d[0].label, Some(Label::Files { path: "/srv/web/site(/.*)?".into(), ty: "httpd_sys_content_t".into() }));
+    }
 
     /// Grouped by program and what was refused, newest first, with audit2why's booleans and
     /// the narrower label first where the program's type is known.

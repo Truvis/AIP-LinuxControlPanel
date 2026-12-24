@@ -155,6 +155,34 @@ on each tool's own systems when written (the five network tools' `e2e-net.sh`, `
 servers (`e2e-logfwd.sh` and its collector, `e2e-ldap.sh` and its directory, the apps labs,
 `e2e-repos.sh`'s third-party mirrors).
 
+### Results (2026-12-24, second review)
+
+`sweep.py`'s suites with the new binary and with 0.6.1, on nine distributions, in containers without a
+network, so what needs a mirror or an installed kernel fails with either. No suite does worse than
+with 0.6.1, and none has fewer checks.
+
+| Distribution | systemd | Suites | Checks passed | Failed, with 0.6.1 too | Failed with 0.6.1 only |
+|---|---|---|---|---|---|
+| Debian 12 | systemd 252 | 27 | 900 | 1 | |
+| Debian 13 | systemd 257 | 27 | 901 | 1 | 11: `e2e-upgrades.sh` 8 (apt 3's output misread), `e2e-interrupt.py` 3 (a busy machine) |
+| Ubuntu 24.04 | systemd 255 | 27 | 907 | 3 | |
+| Ubuntu 26.04 | systemd 259 | 27 | 908 | 3 | 6: `e2e-upgrades.sh` |
+| AlmaLinux 8 | systemd 239 | 29 | 817 | 30 | |
+| AlmaLinux 9 | systemd 252 | 29 | 823 | 23 | |
+| AlmaLinux 10 | systemd 257 | 29 | 824 | 23 | |
+| Fedora 44 | systemd 259 | 29 | 856 | 30 | |
+| Arch | | 27 | 853 | 11 | |
+
+`e2e.sh` had turned root logins off while the only other admin had no password for sudo: it now
+checks that this is refused. The command-line matrix passed on all nine (300 cases as root, 299 or 300 as
+nobody). `popup_audit.py` on Ubuntu 24.04, every section, and on
+AlmaLinux 9 (four sections), and `popup_audit_user.py` on Debian 12, every section: 2,224 checks,
+none failed. On one machine: `ui_click_test.py` 1,389 actions, each with a reaction; `popup_test.py` 51;
+`status_links_ui.py` 10; `tab_latency.py` 127, the slowest 0.17 s; `tui_fuzz.py` 6 sessions as root
+and 6 as nobody; the fuzz tests at ten times their usual number of cases.
+
+Not run: the QEMU suites (AppArmor and SELinux in force, LVM, RAID, real network cards).
+
 ### Results (2026-12-23, security and performance review)
 
 `sweep.py` with the release binary (`release.sh`) and with the one from before the review, in the

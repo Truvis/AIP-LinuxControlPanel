@@ -92,10 +92,10 @@ echo readme > /srv/pub/readme.txt
 check "  a guest lists it without a password" sh -c "smbclient -N //127.0.0.1/pub -c ls | grep -q readme.txt"
 check "  and can't write to it" sh -c "smbclient -N //127.0.0.1/pub -c 'put /tmp/h.txt g.txt' 2>&1 | grep -q NT_STATUS_ACCESS_DENIED"
 check "mount //127.0.0.1/team at /mnt/team as alice, files owned by alice (password typed in the terminal)" sh -c "printf '%s\n' '$PW' | $BIN -y shares mount smb //127.0.0.1/team /mnt/team alice alice > /tmp/sh-out 2>&1"
-check "  the password is in a root-only credentials file, not in fstab" sh -c "[ \"\$(stat -c %a /etc/ctrlpanel/cifs/127.0.0.1-team)\" = 600 ] && grep -qx 'password=$PW' /etc/ctrlpanel/cifs/127.0.0.1-team && ! grep -q '$PW' /etc/fstab"
+check "  the password is in a root-only credentials file, not in fstab" sh -c "[ \"\$(stat -c %a /etc/ctrlpanel/cifs/mnt-team)\" = 600 ] && grep -qx 'password=$PW' /etc/ctrlpanel/cifs/mnt-team && ! grep -q '$PW' /etc/fstab"
 check "  it is mounted" sh -c "findmnt -n -t cifs /mnt/team"
 check "  alice writes through it" sh -c "su alice -s /bin/sh -c 'echo x > /mnt/team/from-mount.txt' && test -f /srv/team/from-mount.txt"
-check "unmount /mnt/team and forget it: fstab line and credentials file gone" sh -c "$BIN -y shares unmount /mnt/team >/dev/null && ! grep -q /mnt/team /etc/fstab && test ! -e /etc/ctrlpanel/cifs/127.0.0.1-team"
+check "unmount /mnt/team and forget it: fstab line and credentials file gone" sh -c "$BIN -y shares unmount /mnt/team >/dev/null && ! grep -q /mnt/team /etc/fstab && test ! -e /etc/ctrlpanel/cifs/mnt-team"
 check "share [drop] read-write for guests" cp_ shares smb add drop /srv/drop rw guest
 "$BIN" shares > /tmp/s2 2>&1; rc=$?
 check "  guests who can write are flagged as a risk (exit 2)" sh -c "grep -q 'guests can write here without a password' /tmp/s2 && [ $rc -eq 2 ]"

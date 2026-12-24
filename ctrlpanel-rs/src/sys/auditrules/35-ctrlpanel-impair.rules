@@ -50,10 +50,16 @@
 -a always,exit -F arch=b64 -S unlinkat,truncate,linkat,symlinkat -F path=/root/.bash_history -F key=cp_impair_history
 ## root's bash history opened with O_TRUNC (": > ~/.bash_history", "cat /dev/null > ..."), including from inside bash. [T1070.003] src: [new]. test: sudo cp /root/.bash_history /tmp/h; sudo sh -c ': > /root/.bash_history'; sudo cp /tmp/h /root/.bash_history
 -a always,exit -F arch=b64 -S openat -F a2&01000 -F path=/root/.bash_history -F key=cp_impair_history
-## Carve-out: bash itself appending to its history under /root at the end of every root session, giving it its owner again and renaming a trimmed copy over it (O_TRUNC opens were already caught above). dir= + exe= is used because path= + exe= stopped matching after the file was replaced (seen on 6.18; finding F6). [n/a] src: [new]; verified on 6.18. test: sudo bash -c 'echo y >> /root/.bash_history' (no event)
--a never,exit -F arch=b64 -S openat,renameat,renameat2,fchownat -F dir=/root -F exe=/usr/bin/bash
-## The same with the calls glibc's rename() and chown() make on x86_64 (aarch64 has only the *at ones; ctrlpanel drops this line there). [n/a] src: bash lib/readline/histfile.c; strace of bash 5.2.21. test: sudo -i, then exit (no event)
--a never,exit -F arch=b64 -S rename,chown -F dir=/root -F exe=/usr/bin/bash
+## bash renaming a new copy over a history file under /root, and the only trace of `history -c; history -w` and `HISTFILESIZE=0`, which empty it so. bash trims a full file (HISTFILESIZE lines) the same way when a session ends, so expect one record at the end of a root session then; more than that, or one while the session goes on, is a wipe. dir= + exe= is used because path= + exe= stopped matching after the file was replaced (seen on 6.18; finding F6). [T1070.003] src: bash lib/readline/histfile.c; strace of bash 4.4 to 5.3. test: sudo -i, then history -w
+-a always,exit -F arch=b64 -S renameat,renameat2 -F dir=/root -F exe=/usr/bin/bash -F key=cp_impair_history_rewrite
+## The same with the call glibc's rename() makes on x86_64 (aarch64 has only the *at ones; ctrlpanel drops this line there). [T1070.003] src: bash lib/readline/histfile.c; strace of bash 4.4 to 5.3. test: sudo -i, then history -w
+-a always,exit -F arch=b64 -S rename -F dir=/root -F exe=/usr/bin/bash -F key=cp_impair_history_rewrite
+## Carve-out: bash itself appending to its history under /root at the end of every root session: an open for appending without O_CREAT (02001; `>> file` typed in bash has O_CREAT and is recorded, as are O_TRUNC opens above). [n/a] src: strace of bash 4.4 to 5.3. test: sudo -i, then exit (no event)
+-a never,exit -F arch=b64 -S openat -F a2=02001 -F dir=/root -F exe=/usr/bin/bash
+## bash giving the history file its owner again after that. [n/a] src: bash lib/readline/histfile.c; strace of bash 4.4 to 5.3. test: sudo -i, then exit (no event)
+-a never,exit -F arch=b64 -S fchownat -F dir=/root -F exe=/usr/bin/bash
+## The same with the call glibc's chown() makes on x86_64 (aarch64 has only the *at one; ctrlpanel drops this line there). [n/a] src: strace of bash 4.4 to 5.3. test: sudo -i, then exit (no event)
+-a never,exit -F arch=b64 -S chown -F dir=/root -F exe=/usr/bin/bash
 ## Any other write, rename or attribute change of root's history (truncate -s0 uses ftruncate on an fd; ln -sf and mv rename over it; editors rewrite it). [T1070.003] src: [new]. test: sudo cp /root/.bash_history /tmp/h; sudo truncate -s0 /root/.bash_history; sudo cp /tmp/h /root/.bash_history
 -a always,exit -F arch=b64 -F path=/root/.bash_history -F perm=wa -F key=cp_impair_history
 ## FS_IOC_SETFLAGS ioctl (chattr +i/+a/-i): Kinsing clears +i on ld.so.preload, Outlaw and TeamTNT lock authorized_keys; catches renamed chattr copies too. Human-initiated only here. [T1222.002] src: TM-KINSING; GIB-TNT; [new] ioctl filter. test: touch /tmp/cp-i && sudo chattr +i /tmp/cp-i && sudo chattr -i /tmp/cp-i && rm /tmp/cp-i

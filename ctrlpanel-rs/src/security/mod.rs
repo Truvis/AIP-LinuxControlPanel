@@ -30,6 +30,10 @@ pub mod baseline;
 pub mod persist;
 /// Sudoers as sudo reads it: includes followed, continued lines joined.
 pub mod sudoers;
+/// Who is certain to become root when root itself can't log in.
+mod admins;
+/// Whether a PAM stack refuses somebody without credentials, walked as libpam walks it.
+pub mod pamstack;
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1443,6 +1447,43 @@ fn sshd_installed(ctx: &Ctx) -> bool {
     ctx.exists("/etc/ssh/sshd_config") || ctx.exists("/usr/sbin/sshd")
 }
 
+/// A connection no Match block is likely to be about, for `sshd -T -C` (sshd(8)): addresses from
+/// the documentation range, a user there isn't.
+const NOBODY: &str = "user=ctrlpanel-nobody,host=ctrlpanel.invalid,addr=192.0.2.1,laddr=192.0.2.2,lport=1";
+
+/// The command that prints the settings in effect. `sshd -T` alone answers for no connection at
+/// all, and stops at a `Match LocalPort` or LocalAddress, which asks for one.
+fn sshd_test(ctx: &Ctx) -> Vec<String> {
+    let sshd = ctx.bin("sshd");
+    let o = ctx.cmd(&[&sshd, "-T"]);
+    if !o.ok() && o.err.contains("not in connection test specification") { owned(&[&sshd, "-T", "-C", NOBODY]) } else { owned(&[&sshd, "-T"]) }
+}
+
+/// The settings in `sshd -T`'s output, several lines of one keyword joined with commas.
+fn sshd_output(out: &str) -> HashMap<String, String> {
+    let mut values: HashMap<String, String> = HashMap::new();
+    for (k, v) in out.lines().filter_map(|l| l.trim().split_once(' ')) {
+        let add = |e: &mut String| {
+            e.push(',');
+            e.push_str(v.trim());
+        };
+        values.entry(k.to_ascii_lowercase()).and_modify(add).or_insert_with(|| v.trim().to_string());
+    }
+    values
+}
+
+/// The global section's settings read from the files, after the unit's -o options, which win.
+fn sshd_from_files(ctx: &Ctx) -> HashMap<String, String> {
+    let mut values = HashMap::new();
+    for o in sshd_unit_options(ctx).iter().filter(|o| *o != "-o") {
+        if let Some((k, v)) = sshd_setting(o) {
+            values.entry(k).or_insert(v);
+        }
+    }
+    parse_sshd_file(ctx, "/etc/ssh/sshd_config", &mut values, 0);
+    values
+}
+
 /// Prefer `sshd -T` (root only): the effective configuration, after Includes, defaults and
 /// compiled-in settings. Otherwise approximate it from the files plus SSHD_DEFAULTS, and say
 /// why it is approximate.
@@ -1459,30 +1500,34 @@ fn sshd_effective(ctx: &Ctx) -> Result<Sshd, String> {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions("/run/sshd", std::fs::Permissions::from_mode(0o755));
         }
-        let sshd = ctx.bin("sshd");
         // with the options its unit gives it: -o on the command line wins over every file
-        let with = |test: &str| [vec![sshd.clone(), test.to_string()], sshd_unit_options(ctx)].concat();
-        let run = |test: &str| ctx.cmd(&with(test).iter().map(String::as_str).collect::<Vec<_>>());
-        let mut o = run("-T");
+        let run = |argv: Vec<String>| ctx.cmd(&[argv, sshd_unit_options(ctx)].concat().iter().map(String::as_str).collect::<Vec<_>>());
+        let test = sshd_test(ctx);
+        let made_up = test.len() > 2;
+        let mut o = run(test);
         // sshd -T loads the host keys and stops without them. Arch generates them when sshd
         // first starts (sshdgenkeys.service), so an sshd that hasn't run yet has none. sshd -G
         // (sshd(8): "Parse and print configuration file") prints the same configuration without
         // loading them, where this OpenSSH has it.
         let no_keys = |o: &Output| o.err.contains("no hostkeys available") || o.out.contains("no hostkeys available");
         if !o.ok() && no_keys(&o) {
-            let g = run("-G");
+            let g = run(vec![ctx.bin("sshd"), "-G".into()]);
             if g.ok() {
                 o = g;
             }
         }
         if o.ok() {
-            let mut values: HashMap<String, String> = HashMap::new();
-            for line in o.out.lines() {
-                if let Some((k, v)) = line.trim().split_once(' ') {
-                    values.entry(k.to_ascii_lowercase()).and_modify(|e| {
-                        e.push(',');
-                        e.push_str(v.trim());
-                    }).or_insert_with(|| v.trim().to_string());
+            let mut values = sshd_output(&o.out);
+            if made_up {
+                // a block may be about the made-up connection after all (`Match User *,!root`):
+                // what one sets is read from the global section
+                let files = sshd_from_files(ctx);
+                for m in sshd_matched(ctx) {
+                    let default = SSHD_DEFAULTS.iter().find(|(k, _)| *k == m.key).map(|(_, v)| v.to_string());
+                    match files.get(&m.key).cloned().or(default) {
+                        Some(v) => values.insert(m.key, v),
+                        None => values.remove(&m.key),
+                    };
                 }
             }
             return Ok(Sshd { values, approximate: None });
@@ -1494,13 +1539,7 @@ fn sshd_effective(ctx: &Ctx) -> Result<Sshd, String> {
         }
         why = format!("sshd -T failed: {}", o.reason());
     }
-    let mut values = HashMap::new();
-    for o in sshd_unit_options(ctx).iter().filter(|o| *o != "-o") {
-        if let Some((k, v)) = sshd_setting(o) {
-            values.entry(k).or_insert(v);
-        }
-    }
-    parse_sshd_file(ctx, "/etc/ssh/sshd_config", &mut values, 0);
+    let mut values = sshd_from_files(ctx);
     for (k, v) in SSHD_DEFAULTS {
         values.entry(k.to_string()).or_insert_with(|| v.to_string());
     }
@@ -1558,7 +1597,15 @@ fn sshd_setting(l: &str) -> Option<(String, String)> {
     }
     let i = l.find(|c: char| c.is_whitespace() || c == '=')?;
     let v = l[i + 1..].trim_start_matches(|c: char| c.is_whitespace() || c == '=');
-    let v = v.split_once(" #").map_or(v, |(v, _)| v).trim();
+    // a # starts a comment where a word would, outside quotes (argv_split in OpenSSH's misc.c)
+    let (mut quoted, mut blank) = (false, true);
+    let end = v.find(|c: char| {
+        let comment = c == '#' && blank && !quoted;
+        quoted ^= c == '"';
+        blank = c.is_whitespace();
+        comment
+    });
+    let v = v[..end.unwrap_or(v.len())].trim();
     Some((l[..i].to_ascii_lowercase(), v.trim_matches('"').to_string()))
 }
 
@@ -1821,7 +1868,7 @@ pub fn fix_sshd(ctx: &Ctx, settings: &[(&str, String)]) -> Result<Plan, String> 
     }
     // Turning root logins off (anything but yes) first makes sure another admin can log in.
     if settings.iter().any(|(k, v)| k.eq_ignore_ascii_case("PermitRootLogin") && !v.eq_ignore_ascii_case("yes")) {
-        admin_access_guard(ctx)?;
+        admins::guard(ctx)?;
     }
     let (path, content, mode) = sshd_managed_content(ctx, settings)?;
     let sshd = ctx.bin("sshd");
@@ -1835,7 +1882,7 @@ pub fn fix_sshd(ctx: &Ctx, settings: &[(&str, String)]) -> Result<Plan, String> 
     // Each setting must then be the effective one: an earlier file or a Match block could still
     // win.
     for (k, v) in settings {
-        plan.steps.push(Step::Verify { argv: vec![sshd.clone(), "-T".into()], expect: format!("{} {v}", k.to_ascii_lowercase()) });
+        plan.steps.push(Step::Verify { argv: sshd_test(ctx), expect: format!("{} {v}", k.to_ascii_lowercase()) });
     }
     let unit = ssh_unit(ctx);
     plan.after.push(vec!["systemctl".into(), ssh_apply_verb(ctx, &unit).into(), unit]);
@@ -1843,65 +1890,23 @@ pub fn fix_sshd(ctx: &Ctx, settings: &[(&str, String)]) -> Result<Plan, String> 
     Ok(plan)
 }
 
-/// Refuse to turn off root SSH logins unless another admin account can log in.
-fn admin_access_guard(ctx: &Ctx) -> Result<(), String> {
-    let RootGrants { mut users, groups, commented, .. } = root_grants(ctx);
-    let group = ctx.file("/etc/group").unwrap_or_default();
-    // members of the granted groups, by name, and the groups' ids for accounts whose primary
-    // group it is
-    let mut gids: HashSet<u32> = HashSet::new();
-    for l in group.lines() {
-        let f: Vec<&str> = l.split(':').collect();
-        if f.len() >= 4 && groups.contains(f[0]) {
-            if let Ok(g) = f[2].parse() {
-                gids.insert(g);
-            }
-            users.extend(f[3].split(',').filter(|m| !m.is_empty()).map(str::to_string));
-        }
-    }
-    let shadow = ctx.file("/etc/shadow").unwrap_or_default();
-    let pw_ok = |name: &str| shadow.lines().any(|l| l.split(':').next() == Some(name) && crate::sys::users::password_state(l.split(':').nth(1).unwrap_or("")) == "set");
-    let password_auth = match ctx.sshd() {
-        Ok(s) => s.values.get("passwordauthentication").is_none_or(|v| v.eq_ignore_ascii_case("yes")),
-        Err(_) => true,
-    };
-    for (name, uid, gid, _, home, shell) in crate::sys::users::parse_passwd(&ctx.file("/etc/passwd").unwrap_or_default()) {
-        if uid == 0 || !(users.contains(&name) || gids.contains(&gid)) || shell.ends_with("nologin") || shell.ends_with("false") {
-            continue;
-        }
-        // Can the account log in? A key in ~/.ssh/authorized_keys (other AuthorizedKeysFile places
-        // aren't looked at), or a password while password logins are on.
-        let keys = ctx.file(&format!("{home}/.ssh/authorized_keys")).is_some_and(|t| t.lines().any(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')));
-        if keys || (password_auth && pw_ok(&name)) {
-            return Ok(());
-        }
-    }
-    Err(format!(
-        "refusing to turn off root logins: no account that sudo or doas lets become root can log in over SSH (no key, or no password while password logins are on), so this could lock you out. Create one first, for example: useradd -m -G {} NAME, give it an SSH key, and make sure sudoers grants that group{}",
-        if ctx.family == Family::Debian { "sudo" } else { "wheel" },
-        if commented { " (a %group line in /etc/sudoers is commented out here)" } else { "" }
-    ))
-}
-
-/// Who sudo or doas lets become root, read from sudoers (with sudoers.d) and doas.conf.
+/// The groups sudo or doas lets become root, read from sudoers (with sudoers.d) and doas.conf.
 pub(crate) struct RootGrants {
-    /// Users named in a sudoers line that mentions ALL, or in a doas permit rule.
-    pub users: HashSet<String>,
-    /// Groups named the same way (`%name` in sudoers, `:name` in doas.conf).
+    /// Groups that a sudoers rule lets run any command (`%name`), or that a doas permit rule names
+    /// (`:name`).
     pub groups: HashSet<String>,
     /// A `%group` line in sudoers is commented out (Arch ships `# %wheel ALL=(ALL:ALL) ALL`).
     pub commented: bool,
     /// /etc/sudoers or /etc/doas.conf could be read: without either (sudo not installed, or not
-    /// root), the sets say nothing.
+    /// root), the groups say nothing.
     pub known: bool,
 }
 
-/// Who sudo or doas lets become root: users and groups named in sudoers lines that mention ALL
-/// (a rough reading: a line limited to a few commands counts too, aliases don't), and in
-/// doas.conf permit rules. Being in wheel or sudo alone grants nothing: Arch's sudoers ships its
-/// %wheel line commented out.
+/// The groups sudo or doas lets become root, for a note about an account that joins one (a rough
+/// reading; what a fix may rely on is [`admins`]' to say). Being in wheel or sudo alone grants
+/// nothing: Arch's sudoers ships its %wheel line commented out.
 pub(crate) fn root_grants(ctx: &Ctx) -> RootGrants {
-    let main = ctx.file("/etc/sudoers");
+    let main = ctx.file(sudoers::main_file(ctx));
     let doas = ctx.file("/etc/doas.conf");
     let known = main.is_some() || doas.is_some();
     let read = sudoers::Sudoers::of(ctx).unwrap_or_default();
@@ -1921,58 +1926,24 @@ pub(crate) fn root_grants(ctx: &Ctx) -> RootGrants {
             raw.push_str(&t);
         }
     }
-    let (mut users, mut groups) = sudo_grants(&text);
-    let (du, dg) = doas_grants(&doas.unwrap_or_default());
-    users.extend(du);
-    groups.extend(dg);
+    let mut groups = sudo_grants(&text).1;
+    groups.extend(admins::doas_grants(&doas.unwrap_or_default()).1);
     let commented = raw.lines().map(str::trim).any(|l| l.strip_prefix('#').is_some_and(|r| r.trim_start().starts_with('%')));
-    RootGrants { users, groups, commented, known }
+    RootGrants { groups, commented, known }
 }
 
-/// Users and groups (from `%name`) that sudoers lines mentioning ALL grant; comments, Defaults
-/// and aliases are skipped.
+/// Users and groups (from `%name`) that sudoers rules let run any command as root; comments,
+/// Defaults, aliases, %#gid and non-Unix groups (%:name) are skipped.
 fn sudo_grants(text: &str) -> (HashSet<String>, HashSet<String>) {
     let (mut users, mut groups) = (HashSet::new(), HashSet::new());
-    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("Defaults") && l.contains("ALL")) {
-        let Some(who) = l.split_whitespace().next() else { continue };
-        if let Some(g) = who.strip_prefix('%') {
-            // %#gid and non-Unix groups (%:name) aren't resolved
-            if !g.starts_with('#') && !g.starts_with(':') {
-                groups.insert(g.to_string());
-            }
-        } else if !who.ends_with("_Alias") {
-            users.insert(who.to_string());
-        }
-    }
-    (users, groups)
-}
-
-/// Users and groups (`:name`) that doas.conf permit rules name (doas.conf(5): `permit [options]
-/// identity [as target] [cmd command]`); deny rules are skipped.
-fn doas_grants(text: &str) -> (HashSet<String>, HashSet<String>) {
-    let (mut users, mut groups) = (HashSet::new(), HashSet::new());
-    for l in text.lines().map(|l| l.split('#').next().unwrap_or("").trim()) {
-        let mut toks = l.split_whitespace();
-        if toks.next() != Some("permit") {
-            continue;
-        }
-        let mut in_env = false;
-        for t in toks {
-            if in_env {
-                in_env = !t.ends_with('}');
-                continue;
-            }
-            match t {
-                "nopass" | "nolog" | "persist" | "keepenv" => {}
-                "setenv" => in_env = true,
-                _ if t.starts_with('{') => in_env = !t.ends_with('}'),
-                _ => {
-                    match t.strip_prefix(':') {
-                        Some(g) => groups.insert(g.to_string()),
-                        None => users.insert(t.to_string()),
-                    };
-                    break;
-                }
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let line = sudoers::Line { file: String::new(), no: 0, text: l.to_string() };
+        for who in line.root_rule(true).filter(|r| r.gives).map(|r| r.who).unwrap_or_default() {
+            match who.strip_prefix('%') {
+                Some(g) if g.starts_with(['#', ':']) => {}
+                Some(g) => drop(groups.insert(g.to_string())),
+                None if who.starts_with('!') => {}
+                None => drop(users.insert(who)),
             }
         }
     }

@@ -12,7 +12,8 @@
 //!
 //! The command runs through `/bin/sh -c` in both, so pipes and redirections work the same.
 
-use crate::engine::{Plan, Step};
+use crate::engine::{owned, Plan, Step};
+use crate::sys::systemd::UNIT_DIRS;
 
 /// How often: once (at a date and time, as at(1) does), or again and again.
 pub const PRESETS: [&str; 6] = ["once", "hourly", "daily", "weekly", "monthly", "custom"];
@@ -91,6 +92,17 @@ pub fn next_elapse(expr: &str) -> Result<String, String> {
     }
 }
 
+/// Hand `command` to at(1) for `t` on `d`, as `user`: at queues a job for whoever runs it, with that
+/// one's environment and directory, so for anyone but root it runs in their login shell's place (runuser
+/// -l; -s, as the account's own shell may be nologin). The command and the time reach at as arguments,
+/// never as shell text.
+fn at_step(command: &str, user: &str, t: &str, d: &str) -> Step {
+    let script = "printf '%s\\n' \"$1\" | at \"$2\" \"$3\"";
+    let mut argv = if user == "root" { owned(&["sh", "-c", script]) } else { owned(&["runuser", "-l", "-s", "/bin/sh", "-c", script, user]) };
+    argv.extend(owned(&["sh", command, t, d]));
+    Step::Run { argv, undo: None }
+}
+
 /// The plan that creates `j`. `exists` says whether a file it would write is there already;
 /// `next` is the next run (from [`next_elapse`]), for the preview.
 pub fn plan(j: &Job, exists: impl Fn(&str) -> bool, next: impl Fn(&str) -> Result<String, String>) -> Result<Plan, String> {
@@ -110,12 +122,8 @@ pub fn plan(j: &Job, exists: impl Fn(&str) -> bool, next: impl Fn(&str) -> Resul
         if !crate::util::which("at") {
             return Err("cron can't run a job once: choose systemd timer, or install at (atd)".into());
         }
-        // the command and the time reach at as positional arguments, never as shell text
-        let mut p = Plan::new(format!("Run {} once at {d} {t} (at)", j.name), "startup").step(Step::Run {
-            argv: vec!["sh".into(), "-c".into(), "printf '%s\\n' \"$1\" | at \"$2\" \"$3\"".into(), "sh".into(), j.command.trim().to_string(), t, d],
-            undo: None,
-        });
-        p.notes.push("at queues it for atd (atq lists it, atrm removes it); it runs as root with the panel's environment, output goes to root's mail".into());
+        let mut p = Plan::new(format!("Run {} once at {d} {t} (at)", j.name), "startup").step(at_step(j.command.trim(), &j.user, &t, &d));
+        p.notes.push(format!("at queues it for atd (atq lists it, atrm removes it); it runs as {0}, output goes to {0}'s mail", j.user));
         for s in signs {
             p.notes.push(format!("⚠ the command {s}"));
         }
@@ -155,10 +163,12 @@ pub fn plan(j: &Job, exists: impl Fn(&str) -> bool, next: impl Fn(&str) -> Resul
         }
         let svc = format!("/etc/systemd/system/{}.service", j.name);
         let tmr = format!("/etc/systemd/system/{}.timer", j.name);
-        for f in [&svc, &tmr] {
-            if exists(f) {
-                return Err(format!("{f} already exists"));
-            }
+        // a file in /etc/systemd/system takes the place of the unit of that name in every other
+        // directory: a job called ssh would be what starts at boot instead of the SSH server
+        let dirs = UNIT_DIRS.iter().chain(&["/run/systemd/transient", "/run/systemd/generator", "/run/systemd/generator.early", "/run/systemd/generator.late"]);
+        let taken = dirs.flat_map(|d| ["service", "timer"].map(|k| format!("{d}/{}.{k}", j.name))).chain([format!("/etc/init.d/{}", j.name)]).find(|f| exists(f));
+        if let Some(f) = taken {
+            return Err(format!("{f} is there already: a job named {} would take its place, so give it another name", j.name));
         }
         let service = format!("[Unit]\nDescription={} (made with ctrlpanel)\n\n[Service]\nType=oneshot\nUser={}\nExecStart={}\n", j.name, j.user, exec_start(&j.command));
         let mut timer = format!("[Unit]\nDescription=Run {} on schedule\n\n[Timer]\nOnCalendar={cal}\n", j.name);
@@ -224,6 +234,28 @@ mod tests {
         assert!(plan(&Job { preset: "custom".into(), custom: "bogus".into(), ..job() }, |_| false, |_| Err("no".into())).is_err());
         assert!(plan(&job(), |f| f.ends_with(".timer"), |_| Ok(String::new())).is_err());
         assert!(plan(&Job { name: "a.b".into(), ..job() }, |_| false, |_| Ok(String::new())).is_err());
+    }
+
+    /// A name a unit has already, wherever its file is: a file in /etc/systemd/system would take its place
+    /// (systemd.unit(5)), and at the next boot a job named ssh would run instead of the SSH server.
+    #[test]
+    fn a_unit_of_the_system_is_never_replaced() {
+        for there in ["/usr/lib/systemd/system/backup.service", "/lib/systemd/system/backup.timer", "/run/systemd/generator.late/backup.service", "/etc/init.d/backup", "/usr/local/lib/systemd/system/backup.service", "/etc/systemd/system/backup.service"] {
+            let e = plan(&job(), |f| f == there, |_| Ok(String::new())).expect_err(there);
+            assert!(e.contains(there) && e.contains("another name"), "{e}");
+        }
+        // cron's files are their own
+        assert!(plan(&Job { cron: true, ..job() }, |f| f == "/usr/lib/systemd/system/backup.service", |_| Ok(String::new())).is_ok());
+    }
+
+    /// Once, through at: queued as the account the job runs as (its login environment and home), root's
+    /// directly; the command an argument, never part of the script.
+    #[test]
+    fn at_runs_it_as_the_account_chosen() {
+        let (script, tail) = ("printf '%s\\n' \"$1\" | at \"$2\" \"$3\"", ["sh", "echo \"a\" $HOME", "03:00", "2026-12-24"]);
+        let words = |s: &Step| if let Step::Run { argv, undo: None } = s { argv.clone() } else { panic!("{s:?}") };
+        assert_eq!(words(&at_step(tail[1], "root", tail[2], tail[3])), [&["sh", "-c", script][..], &tail].concat());
+        assert_eq!(words(&at_step(tail[1], "ann", tail[2], tail[3])), [&["runuser", "-l", "-s", "/bin/sh", "-c", script, "ann"][..], &tail].concat());
     }
 
     /// cron: one file in /etc/cron.d, % escaped; the schedule checked.

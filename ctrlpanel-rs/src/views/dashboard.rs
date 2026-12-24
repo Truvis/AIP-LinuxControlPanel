@@ -775,7 +775,7 @@ impl View for Dashboard {
             },
             KeyCode::Char('n') => {
                 let on = self.info.as_ref().is_some_and(|i| i.time.ntp == "yes");
-                Act::Confirm(systemd::ntp_plan(!on))
+                Act::plan(systemd::ntp_plan(&systemd::time_settings().ntp, !on))
             }
             KeyCode::Char('b') => self.power_form(),
             // who is using the disks: Processes at Disk I/O
@@ -835,7 +835,7 @@ impl View for Dashboard {
         let now = crate::util::fmt_local(crate::util::now_epoch() as i64);
         let local = power::parse_clock(now.get(11..16).unwrap_or("00:00")).unwrap_or((0, 0));
         let sessions = self.info.as_ref().map_or(0, |i| i.sessions.len());
-        let remote = std::env::var_os("SSH_CONNECTION").is_some();
+        let remote = crate::sys::sshkeys::ssh_connection().is_some();
         Ok(Act::Confirm(power::plan(get(0) == "reboot", &when, &get(3), local, sessions, remote)))
     }
 

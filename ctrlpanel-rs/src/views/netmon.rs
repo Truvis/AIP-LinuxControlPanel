@@ -259,7 +259,7 @@ impl Mon {
                             f,
                             area,
                             &title,
-                            &["IFACE", "↓ AVG", "↑ AVG", "↓ PEAK", "↑ PEAK", "↓ TOTAL", "↑ TOTAL", "ERRORS", "DROPS", "NO LINK", "MB/S OVER THE RANGE"],
+                            &["IFACE", "↓ AVG", "↑ AVG", "↓ PEAK", "↑ PEAK", "↓ TOTAL", "↑ TOTAL", "ERRORS", "DROPS", "NO LINK", "Mb/s OVER THE RANGE"],
                             &[Constraint::Length(15), Constraint::Length(8), Constraint::Length(8), Constraint::Length(8), Constraint::Length(8), Constraint::Length(10), Constraint::Length(10), Constraint::Length(7), Constraint::Length(7), Constraint::Length(8), Constraint::Min(20)],
                             true,
                         );

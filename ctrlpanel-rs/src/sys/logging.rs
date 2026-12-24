@@ -737,7 +737,7 @@ fn ng_dests(body: &str) -> Vec<Dest> {
                 note = if a.contains("transport(\"tcp\")") || a.contains("transport(tcp)") { "TCP".into() } else if a.contains("tls") { "TLS".into() } else { "UDP".into() };
             }
             v.push(Dest { kind, target: target.to_string(), note });
-            r = &a[1.min(a.len())..];
+            r = &a[a.chars().next().map_or(0, char::len_utf8)..];
         }
     }
     v
@@ -1555,6 +1555,14 @@ pub fn collect(ctx: &Ctx) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A no-break space, which text copied from a web page brings, between a driver and its parenthesis:
+    /// read like any other space (it ended the program).
+    #[test]
+    fn a_no_break_space_in_syslog_ng() {
+        let d = ng_dests("file\u{a0}(\"/var/log/x\"); udp\u{2003}(\"10.0.0.1\");");
+        assert_eq!(d.iter().map(|d| d.target.as_str()).collect::<Vec<_>>(), ["/var/log/x", "10.0.0.1"]);
+    }
     use crate::distro::Family;
     use crate::sys::startup::testutil::tree;
 

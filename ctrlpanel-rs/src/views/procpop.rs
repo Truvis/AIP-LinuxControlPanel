@@ -172,8 +172,8 @@ pub fn build(pid: i32) -> Result<(String, Vec<Line<'static>>, ProcRef), String> 
         lines.push(heading(&h));
         lines.extend(body.into_iter().map(|l| Line::from(Span::styled(format!("  {l}"), fg(FG)))));
     }
-    let name = crate::util::read_trim(&format!("/proc/{pid}/comm"));
-    let title = format!("{} (process {pid})", if name.is_empty() { "?".to_string() } else { crate::util::sanitize(&name) });
+    let name = crate::sys::proc::text(format!("/proc/{pid}/comm")).unwrap_or_default();
+    let title = format!("{} (process {pid})", if name.trim().is_empty() { "?".to_string() } else { crate::util::sanitize(name.trim()) });
     Ok((title, lines, r))
 }
 

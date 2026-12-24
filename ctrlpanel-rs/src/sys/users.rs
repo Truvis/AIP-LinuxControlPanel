@@ -455,13 +455,11 @@ pub fn parse_who(text: &str) -> Vec<Session> {
 /// What runs in the foreground on a session's terminal: the terminal's foreground process
 /// group (tpgid, field 8 of /proc/PID/stat, proc(5)) and that process's command line.
 fn foreground(pid: &str) -> String {
-    let stat = crate::util::read(&format!("/proc/{pid}/stat"));
+    let stat = crate::sys::proc::text(format!("/proc/{pid}/stat")).unwrap_or_default();
     // the fields after the command name, which is in parentheses and may hold spaces
     let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else { return String::new() };
     let Some(tpgid) = rest.split_whitespace().nth(5).filter(|t| *t != "-1" && *t != "0") else { return String::new() };
-    let cmd = std::fs::read(format!("/proc/{tpgid}/cmdline")).unwrap_or_default();
-    let cmd: Vec<String> = cmd.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).to_string()).collect();
-    sanitize(&cmd.join(" "))
+    crate::sys::proc::command_line(tpgid)
 }
 
 /// The sessions open now, from `who -u`, each with what runs in its foreground.

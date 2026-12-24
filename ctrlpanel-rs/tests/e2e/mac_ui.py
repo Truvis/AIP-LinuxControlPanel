@@ -137,7 +137,7 @@ else:
     key("\x1b", 1)
     key("\x1b", 0.5)
     key("d", 2)
-    check("d previews disabling it (aa-disable, undone by aa-enforce)", "AppArmor tcpdump: disable" in text() and "aa-disable /etc/apparmor.d/usr.bin.tcpdump" in text())
+    check("d previews disabling it (aa-disable; a rollback puts the profile and its links back)", "AppArmor tcpdump: disable" in text() and "aa-disable /etc/apparmor.d/usr.bin.tcpdump" in text())
     key("\x1b", 1)
     key("x", 1.5)
     check("x on a packaged profile is refused", "disable it (d) instead" in text())

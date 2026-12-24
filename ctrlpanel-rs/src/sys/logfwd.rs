@@ -40,6 +40,7 @@ use crate::engine::{owned, Plan, Step};
 use crate::security::checks::systemd_conf_value;
 use crate::security::Ctx;
 use crate::sys::logging::{self, Kind};
+use crate::sys::systemd::{self, Now};
 
 /// Where the panel's rsyslog forwards go.
 pub const RSYSLOG_DIR: &str = "/etc/rsyslog.d";
@@ -126,6 +127,9 @@ pub struct State {
     pub upload: bool,
     /// It runs.
     pub upload_active: bool,
+    /// It starts at boot.
+    #[serde(skip)]
+    pub upload_enabled: bool,
     /// Its URL, and the file that sets it.
     pub upload_url: Option<(String, String)>,
     /// systemd runs the machine.
@@ -178,6 +182,7 @@ pub fn read(ctx: &Ctx) -> State {
     st.rsyslog_active = active("rsyslog.service");
     st.upload = units.iter().any(|u| u.name == UPLOAD_UNIT);
     st.upload_active = active(UPLOAD_UNIT);
+    st.upload_enabled = units.iter().any(|u| u.name == UPLOAD_UNIT && u.enabled == "enabled");
     let conf = logging::rsyslog(ctx);
     let forward_to_syslog = logging::journal(ctx, None).get("ForwardToSyslog") == "yes";
     st.gets_journal = conf.imjournal || (conf.imuxsock && forward_to_syslog);
@@ -323,7 +328,7 @@ pub fn add_plan(ctx: &Ctx, st: &State, host: &str, port: Option<u16>, proto: Pro
     if st.rsyslog_active {
         plan.after.push(owned(&["systemctl", "restart", "rsyslog.service"]));
     } else if st.systemd {
-        plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "rsyslog.service"], &["systemctl", "disable", "--now", "rsyslog.service"]));
+        plan.steps.push(systemd::start_step("rsyslog.service", systemd::unit_now(&|a| ctx.cmd(a), "rsyslog.service")));
         plan.notes.push("rsyslog wasn't running: it is started, and at boot".into());
     } else {
         plan.notes.push("rsyslog isn't running, and nothing here starts it".into());
@@ -423,7 +428,7 @@ pub fn upload_plan(ctx: &Ctx, st: &State, url: &str, key: &str, cert: &str, ca: 
     if st.upload_active {
         plan.after.push(owned(&["systemctl", "restart", UPLOAD_UNIT]));
     } else {
-        plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", UPLOAD_UNIT], &["systemctl", "disable", "--now", UPLOAD_UNIT]));
+        plan.steps.push(systemd::start_step(UPLOAD_UNIT, Now { enabled: st.upload_enabled, active: false }));
     }
     plan.notes.push("it sends the journal from its start the first time, then follows it; where it got to is kept in /var/lib/systemd/journal-upload/state".into());
     if https {
@@ -441,10 +446,12 @@ pub fn upload_off_plan(st: &State) -> Result<Plan, String> {
         Some((u, f)) if f != UPLOAD_DROPIN => return Err(format!("{f} sets the upload to {u}, not the panel: change it there")),
         _ => {}
     }
-    let mut plan = Plan::new("Stop uploading the journal (systemd-journal-upload)", "logfwd").step(Step::Remove { path: UPLOAD_DROPIN.into() });
+    let mut plan = Plan::new("Stop uploading the journal (systemd-journal-upload)", "logfwd");
+    // before its URL goes, so that a rollback, which runs backwards, starts it with the URL back
     if st.upload_active {
-        plan.steps.push(Step::run_undo(&["systemctl", "disable", "--now", UPLOAD_UNIT], &["systemctl", "enable", "--now", UPLOAD_UNIT]));
+        plan.steps.push(systemd::stop_step(UPLOAD_UNIT, Now { enabled: st.upload_enabled, active: true }));
     }
+    plan.steps.push(Step::Remove { path: UPLOAD_DROPIN.into() });
     Ok(plan)
 }
 
@@ -622,9 +629,11 @@ mod tests {
         let other = State { upload_url: Some(("http://x:19532".into(), "/etc/systemd/journal-upload.conf".into())), ..s.clone() };
         assert!(upload_plan(&ctx, &other, "http://collector:19532", "", "", "").unwrap_err().contains("change it there"));
         assert!(upload_off_plan(&other).unwrap_err().contains("not the panel"));
-        let ours = State { upload_url: Some(("http://collector:19532".into(), UPLOAD_DROPIN.into())), upload_active: true, ..s.clone() };
+        let ours = State { upload_url: Some(("http://collector:19532".into(), UPLOAD_DROPIN.into())), upload_active: true, upload_enabled: true, ..s.clone() };
         let off = upload_off_plan(&ours).unwrap();
-        assert!(matches!(&off.steps[..], [Step::Remove { .. }, Step::Run { argv, .. }] if argv.join(" ") == "systemctl disable --now systemd-journal-upload.service"));
+        // stopped before its URL goes, so that a rollback starts it with the URL back: without one it fails
+        assert!(matches!(&off.steps[..], [Step::Run { argv, .. }, Step::Remove { .. }] if argv.join(" ") == "systemctl disable --now systemd-journal-upload.service"), "{:?}", off.steps);
+        assert!(matches!(&off.steps[0], Step::Run { undo: Some(u), .. } if u.join(" ") == "systemctl enable --now systemd-journal-upload.service"));
         assert!(upload_plan(&ctx, &s, "ftp://x", "", "", "").is_err());
         let _ = std::fs::remove_dir_all(&r.0);
     }

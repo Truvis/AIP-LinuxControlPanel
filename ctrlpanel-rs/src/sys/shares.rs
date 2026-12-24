@@ -42,6 +42,7 @@ use serde::Serialize;
 use crate::distro::Family;
 use crate::engine::{owned, Plan, Step};
 use crate::security::Ctx;
+use crate::sys::systemd;
 
 /// The panel's NFS exports.
 pub const NFS_FILE: &str = "/etc/exports.d/ctrlpanel.exports";
@@ -715,7 +716,7 @@ fn nfs_apply(ctx: &Ctx, st: &State, plan: &mut Plan, ours: &[Export]) {
         plan.steps.push(Step::check(&["exportfs", "-ra"]));
         plan.after.push(owned(&["exportfs", "-ra"]));
     } else if st.systemd && !ours.is_empty() {
-        plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", NFS_UNIT], &["systemctl", "disable", "--now", NFS_UNIT]));
+        plan.steps.push(systemd::start_step(NFS_UNIT, systemd::unit_now(&|a| ctx.cmd(a), NFS_UNIT)));
         plan.steps.push(Step::check(&["exportfs", "-ra"]));
         plan.notes.push(format!("{NFS_UNIT} wasn't running: it is started, and at boot"));
     }
@@ -774,7 +775,10 @@ pub fn nfs_add_plan(ctx: &Ctx, st: &State, path: &str, clients: &str, rw: bool, 
 
 /// Stop exporting `path` (to `client`, or to every client) from the panel's file.
 pub fn nfs_remove_plan(ctx: &Ctx, st: &State, path: &str, client: Option<&str>) -> Result<Plan, String> {
-    let path = path.trim().trim_end_matches('/');
+    let path = match path.trim().trim_end_matches('/') {
+        "" if path.contains('/') => "/",
+        p => p,
+    };
     let hit = |e: &Export| e.path == path && client.is_none_or(|c| e.client == c);
     if !st.exports.iter().any(|e| e.ours && hit(e)) {
         return match st.exports.iter().find(|e| hit(e)) {
@@ -784,7 +788,8 @@ pub fn nfs_remove_plan(ctx: &Ctx, st: &State, path: &str, client: Option<&str>) 
     }
     let ours: Vec<Export> = st.exports.iter().filter(|e| e.ours && !hit(e)).cloned().collect();
     let mut plan = Plan::new(format!("Stop exporting {path}{} over NFS", client.map(|c| format!(" to {c}")).unwrap_or_default()), "shares");
-    nfs_apply(ctx, &State { nfs_active: st.nfs_active, systemd: st.systemd, ..Default::default() }, &mut plan, &ours);
+    // a server that is stopped stays so: starting it would publish the exports that are left
+    nfs_apply(ctx, &State { nfs_active: st.nfs_active, ..Default::default() }, &mut plan, &ours);
     plan.notes.push("clients with it mounted get \"stale file handle\" errors until they unmount it".into());
     Ok(plan)
 }
@@ -839,13 +844,13 @@ fn without_block(conf: &str, name: &str) -> String {
 }
 
 /// The steps that write smb.conf, check it with testparm and make smbd read it.
-fn smb_apply(st: &State, plan: &mut Plan, content: String, unit: &str) {
+fn smb_apply(ctx: &Ctx, st: &State, plan: &mut Plan, content: String, unit: &str) {
     plan.steps.push(Step::Write { path: SMB_CONF.into(), content, mode: 0o644 });
     plan.steps.push(Step::check(&["sh", "-c", "testparm -s >/dev/null"]));
     if st.smb_active {
         plan.after.push(owned(&["smbcontrol", "all", "reload-config"]));
     } else if st.systemd && !unit.is_empty() {
-        plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", unit], &["systemctl", "disable", "--now", unit]));
+        plan.steps.push(systemd::start_step(unit, systemd::unit_now(&|a| ctx.cmd(a), unit)));
         plan.notes.push(format!("{unit} wasn't running: it is started, and at boot"));
     }
 }
@@ -891,7 +896,7 @@ pub fn smb_add_plan(ctx: &Ctx, st: &State, name: &str, path: &str, writable: boo
     conf.push('\n');
     conf.push_str(&share_block(name, path, writable, users, guest));
     let st2 = if st.smb { st.clone() } else { State { smb_active: false, ..st.clone() } };
-    smb_apply(&st2, &mut plan, conf, &unit);
+    smb_apply(ctx, &st2, &mut plan, conf, &unit);
     if guest && writable {
         plan.notes.push("guests can write here without a password: anything on the network can fill or change it".into());
     }
@@ -940,13 +945,18 @@ pub fn smb_remove_plan(ctx: &Ctx, st: &State, name: &str) -> Result<Plan, String
     }
     let conf = without_block(&ctx.file(SMB_CONF).unwrap_or_default(), &s.name);
     let mut plan = Plan::new(format!("Stop sharing [{}] over SMB", s.name), "shares");
-    smb_apply(&State { smb_active: st.smb_active, ..Default::default() }, &mut plan, conf, "");
+    smb_apply(ctx, &State { smb_active: st.smb_active, ..Default::default() }, &mut plan, conf, "");
     plan.notes.push(format!("the files in {} stay; connections open now keep it until they close", s.path));
     Ok(plan)
 }
 
-/// Set `user`'s Samba password: smbpasswd runs in the terminal; the password database is saved
-/// first, so a rollback puts it back.
+/// Takes `user` ($1) out of Samba's password database, if it is in it.
+const FORGET_SMB: &str = "pdbedit -L -u \"$1\" >/dev/null 2>&1 || exit 0; exec smbpasswd -x -- \"$1\"";
+
+/// Set `user`'s Samba password: smbpasswd runs in the terminal. Its first one is undone by taking it out of
+/// the password database again; for another, the database is saved first, and a rollback puts it back
+/// while nothing else changed in it since (its records can't be told apart: every Samba password would
+/// go back with this one).
 pub fn smb_password_plan(ctx: &Ctx, st: &State, user: &str) -> Result<Plan, String> {
     let user = user.trim();
     if user.is_empty() || !user.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
@@ -959,22 +969,38 @@ pub fn smb_password_plan(ctx: &Ctx, st: &State, user: &str) -> Result<Plan, Stri
     if !known {
         return Err(format!("{user} isn't a user here: Samba needs the Unix account first (smbpasswd(8))"));
     }
-    let mut p = Plan::new(format!("Set the Samba password of {user}"), "shares").step(Step::Snapshot { path: PASSDB.into() });
+    let first = st.smb_users.as_ref().is_some_and(|l| !l.iter().any(|u| u == user));
+    let step = if first { Step::run_undo(&["true"], &["sh", "-c", FORGET_SMB, "sh", user]) } else { Step::SnapshotLines { path: PASSDB.into(), name: user.into(), group: false } };
+    let mut p = Plan::new(format!("Set the Samba password of {user}"), "shares").step(step);
     p.then_run = vec!["smbpasswd".into(), "-a".into(), "--".into(), user.into()];
     p.notes.push("smbpasswd runs in this terminal next: type the new password there (ctrlpanel never sees it)".into());
-    p.notes.push("it is separate from the login password; rolling this back puts the Samba passwords back as they were".into());
+    p.notes.push(format!("it is separate from the login password; rolling this back {}", if first { "takes it away again" } else { "puts the old one back, while no other Samba password changed since" }));
     Ok(p)
 }
 
-/// The credentials file for an SMB mount: /etc/ctrlpanel/cifs/HOST-SHARE.
-pub fn cred_file(source: &str) -> String {
-    let slug: String = source.trim_start_matches('/').chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '-' }).collect();
+/// The credentials file for the SMB mount at `target`: /etc/ctrlpanel/cifs/mnt-team for /mnt/team. By
+/// the mount point, as one share can be mounted twice, for two people; `-` for each / and +XX for what
+/// isn't a letter, digit, dot or _, so that no two mount points share a name.
+pub fn cred_file(target: &str) -> String {
+    let slug: String = target.trim_matches('/').bytes().map(|b| match b {
+        b'/' => "-".to_string(),
+        b if b.is_ascii_alphanumeric() || b == b'.' || b == b'_' => char::from(b).to_string(),
+        b => format!("+{b:02x}"),
+    }).collect();
     format!("{CRED_DIR}/{slug}")
+}
+
+/// Whether a line of fstab other than that of `target` reads its credentials from `file`.
+fn cred_in_use(fstab: &str, file: &str, target: &str) -> bool {
+    crate::sys::manage::fstab(fstab, &Default::default()).iter().any(|e| e.target != target && e.options.split(',').any(|o| o.split_once('=').is_some_and(|(k, v)| matches!(k, "credentials" | "cred") && v == file)))
 }
 
 /// The shell that asks for an SMB password in the terminal and writes the credentials file: the
 /// user name, host and file come as arguments, never inside the script.
 const ASK_PASSWORD: &str = "umask 077; printf 'Password for %s on %s: ' \"$1\" \"$2\"; stty -echo 2>/dev/null; IFS= read -r p; stty echo 2>/dev/null; echo; printf 'username=%s\\npassword=%s\\n' \"$1\" \"$p\" > \"$3\" && echo \"saved in $3 (root only); mounting $4\" && mount \"$4\" && echo mounted";
+
+/// Unmounts $1 if anything is mounted there: the share, then the automount under it.
+const UNMOUNT: &str = "for n in 1 2; do findmnt -n --mountpoint \"$1\" >/dev/null || exit 0; umount -- \"$1\" || exit 1; done";
 
 /// Mount another machine's share at `target`: `kind` nfs (host:/path) or smb (//host/share), for
 /// SMB as `user` (empty or "guest": no password), files owned locally by `owner` (SMB, optional).
@@ -1013,7 +1039,10 @@ pub fn mount_plan(ctx: &Ctx, st: &State, kind: &str, source: &str, target: &str,
                 return Err("User: a user name on that server (DOMAIN\\user and user@domain work too)".into());
             }
             let mut opts = String::new();
-            let cred = cred_file(source);
+            // (a mount an older ctrlpanel added has its file by the share's name, which may be this one)
+            let name = cred_file(target);
+            let fstab = ctx.file("/etc/fstab").unwrap_or_default();
+            let cred = std::iter::once(name.clone()).chain((2..).map(|n| format!("{name}+{n}"))).find(|f| !cred_in_use(&fstab, f, target)).unwrap_or(name);
             if guest {
                 opts.push_str("guest");
             } else {
@@ -1041,6 +1070,8 @@ pub fn mount_plan(ctx: &Ctx, st: &State, kind: &str, source: &str, target: &str,
                 // the file exists, root only, before the password is typed into it
                 plan.steps.push(Step::Write { path: cred.clone(), content: format!("username={user}\n"), mode: 0o600 });
                 plan.then_run = vec!["sh".into(), "-c".into(), ASK_PASSWORD.into(), "sh".into(), user.into(), host.into(), cred.clone(), target.into()];
+                // that mounts it once the change is recorded: a rollback unmounts it first
+                plan.steps.push(Step::run_undo(&["true"], &["sh", "-c", UNMOUNT, "sh", target]));
                 plan.notes.push(format!("the password is asked for in this terminal next and saved in {cred} (mode 0600, root only), not in /etc/fstab; then it is mounted"));
             }
             if owner.is_empty() {
@@ -1058,14 +1089,24 @@ pub fn unmount_plan(ctx: &Ctx, st: &State, target: &str) -> Result<Plan, String>
     let target = target.trim().trim_end_matches('/');
     let Some(m) = st.mounts.iter().find(|m| m.target == target) else { return Err(format!("nothing is mounted at {} from another machine", crate::util::sanitize(target))) };
     if !m.fstab {
-        return Ok(Plan::new(format!("Unmount {target}"), "shares").step(Step::run_undo(&["umount", target], &["mount", "-t", if m.kind == "smb" { "cifs" } else { "nfs" }, &m.source, target])).note("it isn't in /etc/fstab, so it won't come back at boot"));
+        // mounted again with the options it has (/proc/mounts), read-only and sec= among them, less the
+        // addresses, which mount(8) looks up itself
+        let options = m.options.split(',').filter(|o| !["addr=", "clientaddr=", "mountaddr="].iter().any(|k| o.starts_with(k))).collect::<Vec<_>>().join(",");
+        let has = |k: &str| m.options.split(',').any(|o| o.starts_with(k));
+        // the kernel keeps an SMB password to itself
+        let known = m.kind != "smb" || has("sec=none") || !has("username=");
+        let undo = known.then(|| owned(&["mount", "-t", if m.kind == "smb" { "cifs" } else { "nfs" }, "-o", &options, &m.source, target]));
+        return Ok(Plan::new(format!("Unmount {target}"), "shares")
+            .step(Step::Run { argv: owned(&["umount", target]), undo })
+            .note("it isn't in /etc/fstab, so it won't come back at boot")
+            .note(if known { "" } else { "a rollback can't mount it again: its password isn't known here" }));
     }
     let text = ctx.file("/etc/fstab").unwrap_or_default();
     let entries = crate::sys::manage::fstab(&text, &Default::default());
     let e = entries.iter().find(|e| e.target == target).ok_or("not in /etc/fstab")?;
     let mut plan = crate::sys::manage::fstab_remove(ctx, &crate::sys::manage::Entry { mounted: m.mounted, ..e.clone() })?;
     plan.title = format!("Unmount {} from {target} and forget it", m.source);
-    if m.ours && !m.credentials.is_empty() && ctx.exists(&m.credentials) {
+    if m.ours && !m.credentials.is_empty() && ctx.exists(&m.credentials) && !cred_in_use(&text, &m.credentials, target) {
         plan.steps.push(Step::Remove { path: m.credentials.clone() });
     }
     Ok(plan)
@@ -1270,12 +1311,130 @@ mod tests {
         assert!(runs.iter().any(|r| r == "restorecon -RF -- /srv/team"), "{runs:?}");
         let p = smb_add_plan(&ctx, &State { selinux: true, ..s.clone() }, "dots", "/srv/my.files", false, "", false).unwrap();
         assert!(p.notes.iter().any(|n| n.contains("regex characters")) && !p.steps.iter().any(|x| matches!(x, Step::Run { argv, .. } if argv[0] == "semanage")));
-        // a Samba password: the database saved, smbpasswd in the terminal
+        // a Samba password: the database saved, smbpasswd in the terminal; a first one is taken out again,
+        // and nobody else's is touched
         let p = smb_password_plan(&ctx, &s, "alice").unwrap();
-        assert!(matches!(&p.steps[0], Step::Snapshot { path } if path == PASSDB) && p.then_run == ["smbpasswd", "-a", "--", "alice"]);
+        assert!(matches!(&p.steps[0], Step::SnapshotLines { path, name, group: false } if path == PASSDB && name == "alice") && p.then_run == ["smbpasswd", "-a", "--", "alice"]);
+        let first = smb_password_plan(&ctx, &State { smb_users: Some(vec!["bob".into()]), ..s.clone() }, "alice").unwrap();
+        assert!(matches!(&first.steps[..], [Step::Run { argv, undo: Some(u) }] if argv == &["true"] && u.join(" ") == format!("sh -c {FORGET_SMB} sh alice")), "{:?}", first.steps);
         assert!(smb_password_plan(&ctx, &s, "nobody-here").is_err());
         let _ = std::fs::remove_dir_all(&r.0);
         let _ = std::fs::remove_dir_all(&ra.0);
+    }
+
+    /// Rolling back a changed Samba password: the database as it was, while only this change touched it;
+    /// refused, touching nothing, once somebody else's password changed too.
+    #[test]
+    fn a_samba_password_goes_back_alone_or_not_at_all() {
+        for later in [false, true] {
+            let r = root(&[("/etc/passwd", "alice:x:1000:1000::/home/alice:/bin/sh\n"), (PASSDB, "alice=old bob=1")]);
+            let ctx = Ctx::fake(r.clone(), Family::Debian, &[]);
+            let p = smb_password_plan(&ctx, &State { smb: true, smb_users: Some(vec!["alice".into(), "bob".into()]), ..Default::default() }, "alice").unwrap();
+            let e = crate::engine::Engine::new(r.clone(), false);
+            let rec = e.apply(&p).unwrap();
+            let put = |t: &str| r.write_atomic(PASSDB, t.as_bytes(), 0o600, None).unwrap();
+            put("alice=new bob=1");
+            e.terminal_done(&rec.id);
+            if later {
+                put("alice=new bob=2");
+                let err = e.rollback(&rec.id).unwrap_err();
+                assert!(err.contains("changed since") && err.contains("nothing was changed"), "{err}");
+                assert_eq!(r.read_string(PASSDB).unwrap(), "alice=new bob=2");
+            } else {
+                e.rollback(&rec.id).unwrap();
+                assert_eq!(r.read_string(PASSDB).unwrap(), "alice=old bob=1");
+            }
+            let _ = std::fs::remove_dir_all(&r.0);
+        }
+    }
+
+    /// Each mount has a credentials file of its own: a share mounted twice, for two people, kept one between
+    /// them, so the second password replaced the first and forgetting one mount broke the other. One that
+    /// several lines of fstab name (written before) stays until the last of them goes.
+    #[test]
+    fn a_mount_has_its_own_credentials() {
+        let line = |t: &str, c: &str| format!("//nas/data {t} cifs credentials={c},_netdev,nofail 0 0\n");
+        let old = "/etc/ctrlpanel/cifs/nas-data";
+        // an older line of another mount has the very name the new one would get
+        let fstab = [line("/home/a", old), line("/srv/x", "/etc/ctrlpanel/cifs/home-b")].concat();
+        let r = root(&[("/etc/fstab", &fstab), (old, "username=alice\npassword=alicepw\n"), ("/etc/ctrlpanel/cifs/home-b", "username=x\npassword=xpw\n")]);
+        let ctx = Ctx::fake(r.clone(), Family::Debian, &[]);
+        let p = mount_plan(&ctx, &read(&ctx), "smb", "//nas/data", "/home/b", "bob", "").unwrap();
+        let written: Vec<&String> = p.steps.iter().filter_map(|s| if let Step::Write { path, .. } = s { path.starts_with(CRED_DIR).then_some(path) } else { None }).collect();
+        assert!(matches!(&written[..], [f] if ![old, "/etc/ctrlpanel/cifs/home-b"].contains(&f.as_str()) && p.then_run.contains(f)), "{written:?}");
+        assert!(p.steps.iter().any(|s| matches!(s, Step::Write { path, content, .. } if path == "/etc/fstab" && content.contains(&format!("/home/b cifs credentials={},", written[0])))));
+        assert_ne!(cred_file("/mnt/a-b"), cred_file("/mnt/a/b"));
+        // two lines, one file: it goes with the second
+        let r2 = root(&[("/etc/fstab", &[line("/home/a", old), line("/home/b", old)].concat()), (old, "username=alice\npassword=alicepw\n")]);
+        let removes = |ctx: &Ctx, t: &str| unmount_plan(ctx, &read(ctx), t).unwrap().steps.iter().any(|s| matches!(s, Step::Remove { path } if path == old));
+        assert!(!removes(&Ctx::fake(r2.clone(), Family::Debian, &[]), "/home/a"));
+        r2.write_atomic("/etc/fstab", line("/home/b", old).as_bytes(), 0o644, None).unwrap();
+        assert!(removes(&Ctx::fake(r2.clone(), Family::Debian, &[]), "/home/b"));
+        for r in [r, r2] {
+            let _ = std::fs::remove_dir_all(&r.0);
+        }
+    }
+
+    /// No password in a preview, the history or the log: not the credentials file's, replaced or removed, nor
+    /// one written into fstab by hand, next to the line that changes.
+    #[test]
+    fn passwords_are_never_shown() {
+        let fstab = "//nas/pub /mnt/p cifs username=u,password=in-fstab,nofail 0 0\n//nas/data /home/a cifs credentials=/etc/ctrlpanel/cifs/home-a,nofail 0 0\n//nas/q /mnt/q cifs nofail,pass=in-fstab 0 0\n";
+        let r = root(&[("/etc/fstab", fstab), ("/etc/ctrlpanel/cifs/home-a", "username=alice\npassword=alicepw\n"), ("/etc/passwd", "alice:x:1000:1000::/home/alice:/bin/sh\n")]);
+        let ctx = Ctx::fake(r.clone(), Family::Debian, &[]);
+        let e = crate::engine::Engine::new(r.clone(), false);
+        let over = Plan::new("t", "t").step(Step::Write { path: "/etc/ctrlpanel/cifs/home-a".into(), content: "username=bob\npassword=bobpw\n".into(), mode: 0o600 });
+        let forget = unmount_plan(&ctx, &read(&ctx), "/home/a").unwrap();
+        for p in [&over, &forget] {
+            let shown = e.preview(p).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
+            assert!(!["alicepw", "bobpw", "in-fstab"].iter().any(|w| shown.contains(w)), "{shown}");
+        }
+        assert!(e.preview(&forget).iter().any(|l| l.text.contains("username=u,password=(hidden),nofail")) && e.preview(&forget).iter().any(|l| l.text.ends_with("nofail,pass=(hidden) 0 0")), "the rest of the line is");
+        let rec = e.apply(&forget).unwrap();
+        assert!(!r.exists("/etc/ctrlpanel/cifs/home-a"));
+        let told = format!("{}\n{}\n{}", serde_json::to_string(&e.history()).unwrap(), r.read_string("/var/lib/ctrlpanel/changes.log").unwrap(), crate::app::undo_lines(&rec).join("\n"));
+        assert!(!told.contains("alicepw") && !told.contains("in-fstab"), "{told}");
+        e.rollback(&rec.id).unwrap();
+        assert_eq!(r.read_string("/etc/ctrlpanel/cifs/home-a").unwrap(), "username=alice\npassword=alicepw\n");
+        let _ = std::fs::remove_dir_all(&r.0);
+    }
+
+    /// Taking an export away never starts a server that is stopped: that published the ones left. The root
+    /// directory's export, which the panel can add, it can take away too.
+    #[test]
+    fn stopping_an_export_starts_nothing() {
+        let r = root(&[(NFS_FILE, "/srv/a 10.0.0.0/24(rw)\n/srv/b 10.0.0.0/24(rw)\n/ 10.0.0.5(ro)\n"), ("/run/systemd/system/x", "")]);
+        let ctx = Ctx::fake(r.clone(), Family::Debian, &[("exportfs -v", 0, "")]);
+        let s = read(&ctx);
+        assert!(s.systemd && !s.nfs_active);
+        for path in ["/srv/a", "/srv/a/", "/"] {
+            let p = nfs_remove_plan(&ctx, &s, path, None).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert!(matches!(&p.steps[..], [Step::Write { content, .. }] if content.contains("/srv/b ") && content.contains("10.0.0.5") == (path != "/")), "{path}: {:?}", p.steps);
+        }
+        let _ = std::fs::remove_dir_all(&r.0);
+    }
+
+    /// Rolling back an unmount mounts the share as it was: read-only stays read-only and Kerberos stays; one
+    /// whose password isn't known can't be mounted again, which is said instead of tried. And rolling
+    /// back a mount whose password was typed unmounts it.
+    #[test]
+    fn unmounting_and_mounting_are_undone_as_they_were() {
+        let mount = |kind: &str, options: &str| State { mounts: vec![Mount { kind: kind.into(), source: "srv:/x".into(), target: "/mnt/x".into(), options: options.into(), mounted: true, ..Default::default() }], ..Default::default() };
+        let r = root(&[("/etc/fstab", ""), ("/etc/passwd", "alice:x:1000:1000::/home/alice:/bin/sh\n")]);
+        let ctx = Ctx::fake(r.clone(), Family::Debian, &[]);
+        let undo = |s: &State| {
+            let p = unmount_plan(&ctx, s, "/mnt/x").unwrap();
+            let Step::Run { undo, .. } = &p.steps[0] else { panic!() };
+            (undo.as_ref().map(|u| u.join(" ")), p.notes.join("\n"))
+        };
+        assert_eq!(undo(&mount("nfs", "ro,relatime,vers=4.2,soft,sec=krb5p,clientaddr=10.0.0.1,local_lock=none,addr=10.0.0.5")).0.as_deref(), Some("mount -t nfs -o ro,relatime,vers=4.2,soft,sec=krb5p,local_lock=none srv:/x /mnt/x"));
+        assert_eq!(undo(&mount("smb", "ro,vers=3.1.1,sec=none,uid=0,addr=10.0.0.5")).0.as_deref(), Some("mount -t cifs -o ro,vers=3.1.1,sec=none,uid=0 srv:/x /mnt/x"));
+        let (none, notes) = undo(&mount("smb", "rw,vers=3.1.1,username=alice,uid=0"));
+        assert!(none.is_none() && notes.contains("password"), "{none:?} {notes}");
+        let p = mount_plan(&ctx, &State::default(), "smb", "//nas/team", "/mnt/team", "alice", "").unwrap();
+        let written = p.steps.iter().rposition(|s| matches!(s, Step::Write { .. })).unwrap();
+        assert!(p.steps[written..].iter().any(|s| matches!(s, Step::Run { undo: Some(u), .. } if u.join(" ").contains("umount") && u.last().unwrap() == "/mnt/team")), "{:?}", p.steps);
+        let _ = std::fs::remove_dir_all(&r.0);
     }
 
     /// Mounts: NFS with automount and nofail; SMB with a credentials file and the password asked
@@ -1291,18 +1450,18 @@ mod tests {
         assert!(p.steps.iter().any(|x| matches!(x, Step::Run { argv, .. } if argv.join(" ") == "mount /mnt/a")));
         let p = mount_plan(&ctx, &s, "smb", "//nas/team", "/mnt/team", "alice", "alice").unwrap();
         let w = p.steps.iter().find_map(|x| match x { Step::Write { path, content, .. } if path == "/etc/fstab" => Some(content.clone()), _ => None }).unwrap();
-        assert!(w.contains("//nas/team /mnt/team cifs credentials=/etc/ctrlpanel/cifs/nas-team,uid=1000,gid=1000,_netdev,nofail,x-systemd.automount"), "{w}");
+        assert!(w.contains("//nas/team /mnt/team cifs credentials=/etc/ctrlpanel/cifs/mnt-team,uid=1000,gid=1000,_netdev,nofail,x-systemd.automount"), "{w}");
         assert!(!w.contains("password"));
-        assert!(p.steps.iter().any(|x| matches!(x, Step::Write { path, content, mode: 0o600 } if path == "/etc/ctrlpanel/cifs/nas-team" && content == "username=alice\n")));
+        assert!(p.steps.iter().any(|x| matches!(x, Step::Write { path, content, mode: 0o600 } if path == "/etc/ctrlpanel/cifs/mnt-team" && content == "username=alice\n")));
         assert_eq!(&p.then_run[..2], ["sh", "-c"]);
-        assert_eq!(&p.then_run[4..], ["alice", "nas", "/etc/ctrlpanel/cifs/nas-team", "/mnt/team"]);
+        assert_eq!(&p.then_run[4..], ["alice", "nas", "/etc/ctrlpanel/cifs/mnt-team", "/mnt/team"]);
         let p = mount_plan(&ctx, &s, "smb", "//nas/pub", "/mnt/pub", "guest", "").unwrap();
         assert!(p.then_run.is_empty() && p.steps.iter().any(|x| matches!(x, Step::Write { content, .. } if content.contains("cifs guest,_netdev"))));
         for (k, src, t) in [("nfs", "nas/srv", "/mnt/x"), ("smb", "nas/x", "/mnt/x"), ("nfs", "nas:/srv", "rel"), ("smb", "//n;as/x", "/mnt/x"), ("ftp", "x", "/mnt/x")] {
             assert!(mount_plan(&ctx, &s, k, src, t, "", "").is_err(), "{k} {src} {t}");
         }
         assert!(mount_plan(&ctx, &s, "smb", "//nas/x", "/mnt/x", "alice", "nobody").unwrap_err().contains("Owner"));
-        assert_eq!(cred_file("//nas.example/team share"), "/etc/ctrlpanel/cifs/nas.example-team-share");
+        assert_eq!(cred_file("/mnt/team share"), "/etc/ctrlpanel/cifs/mnt-team+20share");
         let _ = std::fs::remove_dir_all(&r.0);
     }
 

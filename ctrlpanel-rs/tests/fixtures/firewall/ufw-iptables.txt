@@ -1,0 +1,75 @@
+-P INPUT DROP -c 0 0
+-N ufw-after-input
+-N ufw-after-logging-input
+-N ufw-before-input
+-N ufw-before-logging-input
+-N ufw-logging-allow
+-N ufw-logging-deny
+-N ufw-not-local
+-N ufw-reject-input
+-N ufw-skip-to-policy-input
+-N ufw-track-input
+-N ufw-user-input
+-N ufw-user-limit
+-N ufw-user-limit-accept
+-N ufw-user-logging-input
+-A INPUT -i docker0 -c 0 0 -j ACCEPT
+-A INPUT -i tailscale0 -c 0 0 -j ACCEPT
+-A INPUT -c 0 0 -j ufw-before-logging-input
+-A INPUT -c 0 0 -j ufw-before-input
+-A INPUT -c 0 0 -j ufw-after-input
+-A INPUT -c 0 0 -j ufw-after-logging-input
+-A INPUT -c 0 0 -j ufw-reject-input
+-A INPUT -c 0 0 -j ufw-track-input
+-A ufw-after-input -p udp -m udp --dport 137 -c 0 0 -j ufw-skip-to-policy-input
+-A ufw-after-input -p udp -m udp --dport 138 -c 0 0 -j ufw-skip-to-policy-input
+-A ufw-after-input -p tcp -m tcp --dport 139 -c 0 0 -j ufw-skip-to-policy-input
+-A ufw-after-input -p tcp -m tcp --dport 445 -c 0 0 -j ufw-skip-to-policy-input
+-A ufw-after-input -p udp -m udp --dport 67 -c 0 0 -j ufw-skip-to-policy-input
+-A ufw-after-input -p udp -m udp --dport 68 -c 0 0 -j ufw-skip-to-policy-input
+-A ufw-after-input -m addrtype --dst-type BROADCAST -c 0 0 -j ufw-skip-to-policy-input
+-A ufw-after-logging-input -m limit --limit 3/min --limit-burst 10 -c 0 0 -j LOG --log-prefix "[UFW BLOCK] "
+-A ufw-before-input -i lo -c 0 0 -j ACCEPT
+-A ufw-before-input -m conntrack --ctstate RELATED,ESTABLISHED -c 0 0 -j ACCEPT
+-A ufw-before-input -m conntrack --ctstate INVALID -c 0 0 -j ufw-logging-deny
+-A ufw-before-input -m conntrack --ctstate INVALID -c 0 0 -j DROP
+-A ufw-before-input -p icmp -m icmp --icmp-type 3 -c 0 0 -j ACCEPT
+-A ufw-before-input -p icmp -m icmp --icmp-type 11 -c 0 0 -j ACCEPT
+-A ufw-before-input -p icmp -m icmp --icmp-type 12 -c 0 0 -j ACCEPT
+-A ufw-before-input -p icmp -m icmp --icmp-type 8 -c 0 0 -j ACCEPT
+-A ufw-before-input -p udp -m udp --sport 67 --dport 68 -c 0 0 -j ACCEPT
+-A ufw-before-input -c 0 0 -j ufw-not-local
+-A ufw-before-input -d 224.0.0.251/32 -p udp -m udp --dport 5353 -c 0 0 -j ACCEPT
+-A ufw-before-input -d 239.255.255.250/32 -p udp -m udp --dport 1900 -c 0 0 -j ACCEPT
+-A ufw-before-input -c 0 0 -j ufw-user-input
+-A ufw-before-input -p tcp -m tcp --dport 7000 -c 0 0 -j ACCEPT
+-A ufw-logging-allow -m limit --limit 3/min --limit-burst 10 -c 0 0 -j LOG --log-prefix "[UFW ALLOW] "
+-A ufw-logging-deny -m conntrack --ctstate INVALID -m limit --limit 3/min --limit-burst 10 -c 0 0 -j RETURN
+-A ufw-logging-deny -m limit --limit 3/min --limit-burst 10 -c 0 0 -j LOG --log-prefix "[UFW BLOCK] "
+-A ufw-not-local -m addrtype --dst-type LOCAL -c 0 0 -j RETURN
+-A ufw-not-local -m addrtype --dst-type MULTICAST -c 0 0 -j RETURN
+-A ufw-not-local -m addrtype --dst-type BROADCAST -c 0 0 -j RETURN
+-A ufw-not-local -m limit --limit 3/min --limit-burst 10 -c 0 0 -j ufw-logging-deny
+-A ufw-not-local -c 0 0 -j DROP
+-A ufw-skip-to-policy-input -c 0 0 -j DROP
+-A ufw-user-input -p tcp -m tcp --dport 22 -m comment --comment "\'dapp_OpenSSH\'" -c 0 0 -j ACCEPT
+-A ufw-user-input -i eth0 -p tcp -m tcp --dport 8080 -c 0 0 -j ACCEPT
+-A ufw-user-input -p tcp -m tcp --dport 2222 -m conntrack --ctstate NEW -m recent --set --name DEFAULT --mask 255.255.255.255 --rsource -c 0 0
+-A ufw-user-input -p tcp -m tcp --dport 2222 -m conntrack --ctstate NEW -m recent --update --seconds 30 --hitcount 6 --name DEFAULT --mask 255.255.255.255 --rsource -c 0 0 -j ufw-user-limit
+-A ufw-user-input -p tcp -m tcp --dport 2222 -c 0 0 -j ufw-user-limit-accept
+-A ufw-user-input -s 10.9.0.0/16 -p tcp -m tcp --dport 443 -c 0 0 -j DROP
+-A ufw-user-input -s 192.168.100.200/32 -d 172.17.0.99/32 -p tcp -m tcp --dport 8443 -c 0 0 -j ACCEPT
+-A ufw-user-input -i a-long-if-name -p tcp -m multiport --dports 6000:6007 -c 0 0 -j ACCEPT
+-A ufw-user-input -p tcp -m tcp --dport 25 -c 0 0 -j ufw-user-logging-input
+-A ufw-user-input -p tcp -m tcp --dport 25 -c 0 0 -j ACCEPT
+-A ufw-user-input -s 10.7.0.0/16 -p tcp -m tcp --dport 53 -c 0 0 -j ACCEPT
+-A ufw-user-input -s 10.7.0.0/16 -p udp -m udp --dport 53 -c 0 0 -j ACCEPT
+-A ufw-user-input -p esp -c 0 0 -j ACCEPT
+-A ufw-user-input -p tcp -m tcp --dport 9300 -c 0 0 -j REJECT --reject-with tcp-reset
+-A ufw-user-input -p udp -m udp --dport 9300 -c 0 0 -j REJECT --reject-with icmp-port-unreachable
+-A ufw-user-input -p tcp -m tcp --dport 443 -c 0 0 -j ACCEPT
+-A ufw-user-limit -m limit --limit 3/min -c 0 0 -j LOG --log-prefix "[UFW LIMIT BLOCK] "
+-A ufw-user-limit -c 0 0 -j REJECT --reject-with icmp-port-unreachable
+-A ufw-user-limit-accept -c 0 0 -j ACCEPT
+-A ufw-user-logging-input -p tcp -m tcp --dport 25 -m conntrack --ctstate NEW -m limit --limit 3/min --limit-burst 10 -c 0 0 -j LOG --log-prefix "[UFW ALLOW] "
+-A ufw-user-logging-input -p tcp -m tcp --dport 25 -c 0 0 -j RETURN

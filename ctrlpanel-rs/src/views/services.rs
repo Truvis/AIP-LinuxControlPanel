@@ -136,7 +136,7 @@ impl Services {
             };
             return Act::plan(startup::unit_plan(&crate::fsys::Root::default(), &uf, if verb == "enable" { UnitAction::Enable } else { UnitAction::Disable }));
         }
-        Act::plan(systemd::unit_action_plan(verb, &u))
+        Act::plan(systemd::unit_action_plan(verb, &u, systemd::unit_now(&crate::util::run, &u).active))
     }
 }
 

@@ -156,6 +156,9 @@ pub const UFW_AFTER_INIT: &str = "/etc/ufw/after.init";
 const UFW_OWNED: &str = "# ctrlpanel-nat-script";
 /// Each entry's line in it.
 const UFW_MARK: &str = "# ctrlpanel-nat:";
+/// A route rule of ufw's in it that was there before the panel's first forward to that destination:
+/// the administrator's, so it stays when the last one goes.
+const UFW_THEIRS: &str = "# ctrlpanel-nat-route-not-ours:";
 /// ufw's kernel tunables, read at its start (ufw-framework(8)).
 pub const UFW_SYSCTL: &str = "/etc/ufw/sysctl.conf";
 /// The raw nftables include file with the panel's NAT table.
@@ -271,19 +274,44 @@ fn ipt_args(n: &Nat, add: bool) -> (Vec<String>, Option<Vec<String>>) {
     }
 }
 
+/// The command that puts a rule taken away back where it stood in its chain: `add` is the plain one
+/// (at the end with -A, at the top with -I), `tag` the rule's comment, and `lines` the rules as
+/// `iptables -S` lists them, which lose it here. Undos run last to first, so each finds the chain as
+/// its own command left it. Behind a forward of the same port for every interface, one for eth0 alone
+/// never gets a packet.
+fn back_in_place(lines: &mut Vec<String>, add: &[String], tag: &str) -> Vec<String> {
+    let Some(op) = add.iter().position(|a| a == "-A" || a == "-I") else { return add.to_vec() };
+    let head = format!("-A {} ", add[op + 1]);
+    let chain: Vec<usize> = (0..lines.len()).filter(|i| lines[*i].starts_with(&head)).collect();
+    let Some(n) = chain.iter().position(|i| lines[*i].contains(&format!("\"{tag}\""))) else { return add.to_vec() };
+    lines.remove(chain[n]);
+    let same = if add[op] == "-A" { n + 1 == chain.len() } else { n == 0 };
+    if same {
+        return add.to_vec();
+    }
+    let mut at = add.to_vec();
+    at[op] = "-I".into();
+    at.insert(op + 2, (n + 1).to_string());
+    firewall::placed(&at, add)
+}
+
 /// A shell-quoted iptables command line, for the after.init script.
 fn sh_line(argv: &[String]) -> String {
     argv.iter().map(|a| keep::sq(a)).collect::<Vec<_>>().join(" ")
 }
 
 /// ufw's after.init with these entries: chains of our own in the nat table, made and jumped to
-/// idempotently at `start`, taken away at `stop` and `flush-all`.
-pub fn ufw_after_init(entries: &[Nat]) -> String {
+/// idempotently at `start`, taken away at `stop` and `flush-all`. `theirs`: the route rules they
+/// use that aren't the panel's (see [`UFW_THEIRS`]).
+pub fn ufw_after_init(entries: &[Nat], theirs: &[String]) -> String {
     let mut s = String::from("#!/bin/sh\n# after.init: written by ctrlpanel for its port forwards and masquerading (Network ›\n# Forwarding). ufw-init runs it when executable: start after ufw loads its rules, stop when it\n# unloads them (ufw-framework(8)). The ctrlpanel-nat lines say what the rules are.\n");
     s.push_str(UFW_OWNED);
     s.push('\n');
     for e in entries {
         s.push_str(&format!("{UFW_MARK} {}\n", e.text()));
+    }
+    for r in theirs {
+        s.push_str(&format!("{UFW_THEIRS} {r}\n"));
     }
     s.push_str("set -e\nnat() { iptables -t nat \"$@\"; }\ncase \"$1\" in\nstart)\n");
     s.push_str("    for c in PREROUTING POSTROUTING; do\n        nat -N ctrlpanel-$c 2>/dev/null || true\n        nat -F ctrlpanel-$c\n        nat -C $c -j ctrlpanel-$c 2>/dev/null || nat -A $c -j ctrlpanel-$c\n    done\n");
@@ -445,21 +473,29 @@ pub fn plan(ctx: &Ctx, fw: &firewall::State, st: &State, new: &[Nat], systemd: b
             }
         }
         "iptables" => {
-            let policy_drop = ctx.cmd(&["iptables", "-S", "FORWARD"]).out.lines().any(|l| l.trim() == "-P FORWARD DROP");
-            let mut revert = Vec::new();
-            for (n, add) in gone.iter().map(|n| (*n, false)).chain(added.iter().map(|n| (*n, true))) {
-                let (rule, fwd) = ipt_args(n, add);
-                let (back, fwd_back) = ipt_args(n, !add);
-                revert.push(keep::line(&back));
-                p.steps.push(Step::Run { argv: rule, undo: Some(back) });
+            let lines = |argv: &[&str]| ctx.cmd(argv).out.lines().map(|l| l.trim().to_string()).collect::<Vec<String>>();
+            let mut forward = lines(&["iptables", "-S", "FORWARD"]);
+            let mut nat = lines(&["iptables", "-t", "nat", "-S"]);
+            let policy_drop = forward.iter().any(|l| l == "-P FORWARD DROP");
+            // each command and its undo
+            let mut cmds: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+            for n in &gone {
+                let ((rule, fwd), (back, fwd_back)) = (ipt_args(n, false), ipt_args(n, true));
+                cmds.push((rule, back_in_place(&mut nat, &back, &n.tag())));
                 if let (Some(f), Some(fb)) = (fwd, fwd_back)
-                    && (policy_drop || !add)
-                    && (add || ctx.cmd(&["iptables", "-S", "FORWARD"]).out.contains(&n.tag()))
+                    && forward.iter().any(|l| l.contains(&n.tag()))
                 {
-                    revert.push(keep::line(&fb));
-                    p.steps.push(Step::Run { argv: f, undo: Some(fb) });
+                    cmds.push((f, back_in_place(&mut forward, &fb, &n.tag())));
                 }
             }
+            for n in &added {
+                let ((rule, fwd), (back, fwd_back)) = (ipt_args(n, true), ipt_args(n, false));
+                cmds.push((rule, back));
+                cmds.extend(fwd.zip(fwd_back).filter(|_| policy_drop));
+            }
+            // the timer undoes them last to first, as a rollback does
+            let mut revert: Vec<String> = cmds.iter().rev().map(|(_, back)| keep::line(back)).collect();
+            p.steps.extend(cmds.into_iter().map(|(go, back)| Step::Run { argv: go, undo: Some(back) }));
             if forwarding {
                 ip_forward_steps(ctx, st, true, &mut p);
                 revert.push("sysctl -w net.ipv4.ip_forward=0".into());
@@ -483,12 +519,27 @@ pub fn plan(ctx: &Ctx, fw: &firewall::State, st: &State, new: &[Nat], systemd: b
         }
         "ufw" => {
             let active = ctx.cmd(&["ufw", "status"]).out.contains("Status: active");
-            let init = ufw_after_init(new);
-            // the routes through ufw: deleted for the forwards taken away, added for the new (one
-            // the administrator added already is left alone, by a rollback too)
-            let rules = |v: &[&Nat]| v.iter().filter_map(|n| ufw_route(n)).collect::<Vec<Rule>>();
+            // The routes through ufw: one for each destination, whatever the number of forwards to it.
+            // Added for the new forwards, deleted when no forward needs it any more; one the
+            // administrator added already is left alone, by a rollback too.
+            let rules = |v: &[&Nat]| {
+                let mut all: Vec<Rule> = Vec::new();
+                for r in v.iter().filter_map(|n| ufw_route(n)) {
+                    if !all.contains(&r) {
+                        all.push(r);
+                    }
+                }
+                all
+            };
             let have = ufw_rules(&ctx.cmd(&["ufw", "show", "added"]).out);
-            let routes = firewall::ufw_change(ctx, &have, &rules(&gone), &rules(&added), false)?;
+            let now = ctx.file(UFW_AFTER_INIT).unwrap_or_default();
+            let mut theirs: Vec<String> = now.lines().filter_map(|l| l.strip_prefix(UFW_THEIRS)).map(|r| r.trim().to_string()).collect();
+            let (before, after) = (rules(&st.entries.iter().collect::<Vec<_>>()), rules(&new.iter().collect::<Vec<_>>()));
+            let mut old = rules(&gone);
+            old.retain(|r| !after.contains(r) && !theirs.contains(&r.text));
+            theirs = after.iter().filter(|r| have.iter().any(|h| h.text == r.text) && (theirs.contains(&r.text) || !before.contains(r))).map(|r| r.text.clone()).collect();
+            let init = ufw_after_init(new, &theirs);
+            let routes = firewall::ufw_change(ctx, &have, &old, &rules(&added), false)?;
             let mut revert: Vec<String> = routes.cmds.iter().rev().map(|(_, back)| keep::line(back)).collect();
             p.steps.extend(routes.cmds.into_iter().map(|(go, back)| Step::Run { argv: go, undo: Some(back) }));
             p.notes.extend(routes.notes);
@@ -615,14 +666,14 @@ mod tests {
     #[test]
     fn generated_files() {
         let e = vec![fwd("tcp", 8080, "", "", 8000), fwd("tcp", 8081, "eth0", "10.0.0.5", 80), Nat::Masquerade { iface: "eth0".into() }];
-        let init = ufw_after_init(&e);
+        let init = ufw_after_init(&e, &[]);
         assert!(init.starts_with("#!/bin/sh\n") && init.contains("# ctrlpanel-nat: forward tcp 8081 in eth0 to 10.0.0.5:80\n"));
         assert!(init.contains("    'iptables' '-t' 'nat' '-A' 'ctrlpanel-PREROUTING' '-i' 'eth0' '-p' 'tcp' '--dport' '8081' '-m' 'comment' '--comment' 'ctrlpanel: forward tcp 8081 in eth0 to 10.0.0.5:80' '-j' 'DNAT' '--to-destination' '10.0.0.5:80'\n"), "{init}");
         assert!(init.contains("nat -C $c -j ctrlpanel-$c 2>/dev/null || nat -A $c -j ctrlpanel-$c"), "the jump only when missing");
         let ctx0 = ctx(Family::Debian, &[(UFW_AFTER_INIT, &init)], &[]);
         let st = read(&ctx0, &firewall::State { manager: Manager::Ufw, ..Default::default() });
         assert_eq!(st.entries, e, "read back from the marks");
-        let none = ctx(Family::Debian, &[(UFW_AFTER_INIT, &ufw_after_init(&[]))], &[]);
+        let none = ctx(Family::Debian, &[(UFW_AFTER_INIT, &ufw_after_init(&[], &[]))], &[]);
         let st0 = read(&none, &firewall::State { manager: Manager::Ufw, ..Default::default() });
         assert!(st0.entries.is_empty() && st0.blocked.is_none(), "with everything taken away it is still the panel's");
         let nft = nft_nat_text(&e);
@@ -632,6 +683,86 @@ mod tests {
         assert!(nft.contains("\t\toifname \"eth0\" masquerade comment \"ctrlpanel: masquerade out eth0\""));
         assert_eq!(tagged(&nft), e);
         assert_eq!(nft_nat_text(&[]), "# ctrlpanel's port forwards and masquerading, loaded by the main nftables configuration.\n# Written by ctrlpanel (Network › Forwarding); check a hand edit with nft -c -f.\ntable ip ctrlpanel_nat\ndelete table ip ctrlpanel_nat\n", "none: the table goes");
+    }
+
+    /// Each command of a plan that changes rules with `tool`, and its undo.
+    fn cmds(p: &Plan, tool: &str) -> Vec<(String, String)> {
+        p.steps.iter().filter_map(|s| if let Step::Run { argv, undo } = s { Some((argv.join(" "), undo.clone().unwrap_or_default().join(" "))) } else { None }).filter(|(a, _)| a.starts_with(tool)).collect()
+    }
+
+    /// The keep timer's script.
+    fn timer(p: &Plan) -> String {
+        p.steps.iter().find_map(|s| if let Step::Guard { argv } = s { argv.last().cloned() } else { None }).unwrap_or_default()
+    }
+
+    /// ufw has one route rule for a destination, however many forwards go there: it goes with the last
+    /// of them. (Taking away one of two left the other without it: its packets were dropped.) A route
+    /// rule that was there before the panel's first forward to it stays for good.
+    #[test]
+    fn ufw_routes_that_are_still_needed_stay() {
+        let fw = firewall::State { manager: Manager::Ufw, ..Default::default() };
+        let (a, b, other) = (fwd("tcp", 8080, "", "10.0.0.5", 80), fwd("tcp", 8081, "", "10.0.0.5", 80), fwd("tcp", 8443, "", "10.0.0.5", 443));
+        let route = "ufw route allow to 10.0.0.5 port 80 proto tcp";
+        let on = |init: &str, added: &str| {
+            let c = ctx(Family::Debian, &[(UFW_AFTER_INIT, init)], &[("ufw status", 0, "Status: active\n"), ("ufw show added", 0, added), ("systemd-run", 0, "")]);
+            let st = State { ip_forward: true, ..read(&c, &fw) };
+            (c, st)
+        };
+        let go = |init: &str, added: &str, new: &[Nat]| {
+            let (c, st) = on(init, added);
+            let p = plan(&c, &fw, &st, new, true).unwrap();
+            let init = p.steps.iter().find_map(|s| if let Step::Write { path, content, .. } = s { (path == UFW_AFTER_INIT).then(|| content.clone()) } else { None }).unwrap();
+            (cmds(&p, "ufw").into_iter().map(|c| c.0).collect::<Vec<_>>(), init)
+        };
+        // the panel's own rule: added once for the two, and deleted with the second
+        let (run, init) = go("", "", &[a.clone(), b.clone()]);
+        assert_eq!(run, [route]);
+        let (run, init) = go(&init, route, std::slice::from_ref(&b));
+        assert!(run.is_empty(), "{run:?}");
+        let (run, _) = go(&init, route, &[]);
+        assert_eq!(run, [route.replace("ufw route", "ufw route delete")]);
+        // both at once: deleted once
+        let (run, _) = go(&ufw_after_init(&[a.clone(), b.clone(), other.clone()], &[]), route, std::slice::from_ref(&other));
+        assert_eq!(run, [route.replace("ufw route", "ufw route delete")]);
+        // the administrator's: not added, and not deleted either, however the forwards come and go
+        let (run, init) = go("", route, std::slice::from_ref(&a));
+        assert!(run.is_empty(), "{run:?}");
+        let (run, init) = go(&init, route, &[a.clone(), b.clone()]);
+        assert!(run.is_empty(), "{run:?}");
+        let (run, init) = go(&init, route, std::slice::from_ref(&b));
+        assert!(run.is_empty(), "{run:?}");
+        let (run, init) = go(&init, route, &[]);
+        assert!(run.is_empty() && read(&on(&init, route).0, &fw).entries.is_empty(), "{run:?}");
+        // forgotten once no forward goes there: a rule the panel adds later is the panel's
+        let (_, init) = go(&init, "", std::slice::from_ref(&a));
+        assert_eq!(go(&init, route, &[]).0, [route.replace("ufw route", "ufw route delete")]);
+    }
+
+    /// iptables: a forward that comes back goes to its place. (It went last, behind one for every
+    /// interface, which then took its connections to another machine.)
+    #[test]
+    fn ipt_nat_rules_come_back_to_their_place() {
+        let (eth0, every, last) = (fwd("tcp", 80, "eth0", "10.0.0.5", 80), fwd("tcp", 80, "", "10.0.0.6", 80), fwd("udp", 53, "", "", 8053));
+        let line = |n: &Nat, chain: &str| format!("-A {chain} -m comment --comment \"{}\" -j X\n", n.tag());
+        let nat = format!("-P PREROUTING ACCEPT\n-N DOCKER\n-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER\n{}{}{}-A POSTROUTING -o eth1 -j MASQUERADE\n", line(&eth0, "PREROUTING"), line(&every, "PREROUTING"), line(&last, "PREROUTING"));
+        let forward = format!("-P FORWARD DROP\n{}{}", line(&every, "FORWARD"), line(&eth0, "FORWARD"));
+        let c = ctx(Family::Debian, &[], &[("iptables -S FORWARD", 0, &forward), ("iptables -S", 0, &forward), ("iptables -t nat -S", 0, &nat), ("systemd-run", 0, "")]);
+        let fw = firewall::State { manager: Manager::Iptables, ..Default::default() };
+        let st = State { ip_forward: true, ..read(&c, &fw) };
+        assert_eq!(st.entries, [eth0.clone(), every.clone(), last.clone()]);
+        let p = plan(&c, &fw, &st, &[every.clone(), last.clone()], true).unwrap();
+        let v = cmds(&p, "iptables");
+        assert!(v[0].1.starts_with("sh -c iptables -t nat -I PREROUTING 2 -i eth0 ") && v[0].1.contains("|| iptables -t nat -A PREROUTING -i eth0 "), "{v:?}");
+        assert!(v[1].1.starts_with("sh -c iptables -I FORWARD 2 -p tcp ") && v[1].1.contains("|| iptables -I FORWARD -p tcp "), "{v:?}");
+        // both of them: each place is where the rule goes back once the ones after it are back
+        let p = plan(&c, &fw, &st, std::slice::from_ref(&last), true).unwrap();
+        let nat_undo: Vec<String> = cmds(&p, "iptables -t nat").into_iter().map(|c| c.1).collect();
+        assert!(nat_undo.len() == 2 && nat_undo.iter().all(|u| u.contains("-I PREROUTING 2 ")), "{nat_undo:?}");
+        let t = timer(&p);
+        assert!(t.find("in eth0 to 10.0.0.5") > t.find("to 10.0.0.6"), "the timer undoes the last first: {t}");
+        // the last of the chain is appended as before
+        let p = plan(&c, &fw, &st, &[eth0, every], true).unwrap();
+        assert!(cmds(&p, "iptables")[0].1.starts_with("iptables -t nat -A PREROUTING -p udp "), "{:?}", cmds(&p, "iptables"));
     }
 
     #[test]

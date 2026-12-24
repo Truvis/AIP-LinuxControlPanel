@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::fsys::Root;
+use crate::sys::fileperm::Privileges;
 use crate::util::{actor, compact_utc, iso_utc, now_epoch, run_owned, which};
 
 /// One action in a [`Plan`]. Each kind knows how to describe itself in the preview, how to
@@ -68,6 +69,19 @@ pub enum Step {
     SnapshotExact {
         /// The file's absolute path.
         path: String,
+    },
+    /// Save a file with a line for each account or group (/etc/passwd, /etc/shadow, /etc/group...),
+    /// which a later step's tool rewrites for one of them. A rollback puts the saved copy back while the
+    /// file is as the change left it; changed since (another account added, another password set), it puts
+    /// back only that one's lines ([`crate::sys::manage::lines_back`]), and does nothing at all when they
+    /// no longer fit: the name or its ID is somebody else's now.
+    SnapshotLines {
+        /// The file's absolute path.
+        path: String,
+        /// The account, or with `group` the group.
+        name: String,
+        /// `name` is a group's.
+        group: bool,
     },
     /// Delete a file for good (clean-up). Not reversible.
     Delete {
@@ -214,7 +228,7 @@ impl Step {
         match self {
             Step::Write { path, .. } => format!("write {path}"),
             Step::Remove { path } | Step::Delete { path } => format!("remove {path}"),
-            Step::Snapshot { path } | Step::SnapshotExact { path } => format!("save {path}"),
+            Step::Snapshot { path } | Step::SnapshotExact { path } | Step::SnapshotLines { path, .. } => format!("save {path}"),
             Step::Chmod { path, mode } => format!("chmod {mode:04o} {path}"),
             Step::Chown { path, uid, gid } => format!("chown {uid}:{gid} {path}"),
             Step::Sysctl { key, value } => format!("sysctl {key}={value}"),
@@ -256,8 +270,8 @@ pub struct Plan {
     /// session is cut off; confirming stops it.
     #[serde(default)]
     pub keep: Option<Keep>,
-    /// Content hashes of the files the plan touches, taken when it was previewed
-    /// ([`Engine::snapshot`]); apply refuses to run if any of them changed since.
+    /// Content hashes of the files the plan touches (for a file it deletes, which file it is), taken
+    /// when it was previewed ([`Engine::snapshot`]); apply refuses to run if any of them changed since.
     #[serde(default)]
     pub base: Vec<(String, String)>,
     /// Running services that read the files this plan writes: once it is applied, the panel
@@ -375,6 +389,25 @@ pub enum Undo {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         exact: bool,
     },
+    /// Put one account's (or group's) lines of a file back: `Step::SnapshotLines`.
+    Lines {
+        /// The file's absolute path.
+        path: String,
+        /// The account, or with `group` the group.
+        name: String,
+        /// `name` is a group's.
+        group: bool,
+        /// The saved copy in the change directory.
+        backup: String,
+        /// The file's permission bits, owner and group before the step.
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        /// The file's fingerprint once the change was complete; empty until then.
+        sha256_after: String,
+        /// Whether `name` had a line of its own in the file then.
+        there: Option<bool>,
+    },
     /// Restore a file's permission bits.
     Mode {
         /// The file's absolute path.
@@ -390,6 +423,13 @@ pub enum Undo {
         uid: u32,
         /// The group ID to put back.
         gid: u32,
+    },
+    /// Give a program back the setuid and setgid bits and capabilities a change of owner took.
+    Privileges {
+        /// The file's absolute path.
+        path: String,
+        /// What it had.
+        of: Privileges,
     },
     /// Write a kernel parameter's old value back.
     Sysctl {
@@ -620,7 +660,7 @@ impl Drop for Signals {
 /// It is field 22 (starttime) of /proc/PID/stat, see proc_pid_stat(5). A PID is reused once
 /// its process is gone, so a PID together with its start time is what identifies a process.
 fn process_start(pid: u64) -> Option<u64> {
-    fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|t| crate::sys::proc::parse_stat(&t)).map(|s| s.6)
+    crate::sys::proc::stat(pid).map(|s| s.6)
 }
 
 /// Applies, records and rolls back plans against a [`Root`].
@@ -630,6 +670,9 @@ pub struct Engine {
     /// `--dry-run`: preview and report, but change nothing (apply returns a "dry-run" record).
     pub dry_run: bool,
 }
+
+/// How an [`Engine::identity`] starts, which tells it from a content hash in [`Plan::base`].
+const INODE: &str = "inode ";
 
 /// Lower-case hex SHA-256, used to notice files that changed under a plan or after a change.
 pub fn sha256(data: &[u8]) -> String {
@@ -667,10 +710,11 @@ impl Engine {
     pub fn snapshot(&self, plan: &mut Plan) {
         plan.base.clear();
         for s in &plan.steps {
-            if let Step::Write { path, .. } | Step::Remove { path } | Step::Delete { path } | Step::Snapshot { path } | Step::SnapshotExact { path } = s
+            if let Step::Write { path, .. } | Step::Remove { path } | Step::Delete { path } | Step::Snapshot { path } | Step::SnapshotExact { path } | Step::SnapshotLines { path, .. } = s
                 && !plan.base.iter().any(|(p, _)| p == path)
             {
-                plan.base.push((path.clone(), self.fingerprint(path)));
+                let now = if matches!(s, Step::Delete { .. }) { self.identity(path) } else { self.fingerprint(path) };
+                plan.base.push((path.clone(), now));
             }
         }
     }
@@ -679,6 +723,14 @@ impl Engine {
     /// the preview counts as a change too.
     fn fingerprint(&self, path: &str) -> String {
         self.root.read(path).map(|d| sha256(&d)).unwrap_or_else(|_| "absent".into())
+    }
+
+    /// Which file a path to be deleted is: the inode, its size and its times, as stat(2) gives them,
+    /// changed by any write to it and by another file in its place. Its contents aren't read: a crash
+    /// dump can be gigabytes, and they don't matter for a file that goes.
+    fn identity(&self, path: &str) -> String {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(self.root.p(path)).map_or_else(|_| format!("{INODE}none"), |m| format!("{INODE}{}:{} size {} times {}.{} {}.{}", m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
     }
 
     /// Everything the plan will do, line by line: a diff for each file written, the commands,
@@ -696,9 +748,19 @@ impl Engine {
                     let verb = if pending.insert(path, content).is_some() || self.root.exists(path) { "replace" } else { "create" };
                     out.push(pl(Pk::Info, format!("{verb} {path} (mode {mode:04o}): a private key, {} lines, not shown", content.trim_end().lines().count())));
                 }
+                // nor is what the panel keeps because it can hold a password
+                Step::Write { path, content, mode } if secret_file(path) => {
+                    let verb = if pending.insert(path, content).is_some() || self.root.exists(path) { "replace" } else { "create" };
+                    out.push(pl(Pk::Info, format!("{verb} {path} (mode {mode:04o}): it can hold a password, {} line(s), not shown", content.lines().count())));
+                }
                 Step::Write { path, content, mode } => match pending.insert(path, content).map(str::to_string).or_else(|| self.root.read_string(path)) {
                     Some(old) if is_private_key(&old) => out.push(pl(Pk::Info, format!("replace {path}: it holds a private key now (not shown)"))),
                     Some(old) if old == *content => out.push(pl(Pk::Info, format!("{path}: already up to date"))),
+                    // a share's password can stand in fstab, next to the line that changes
+                    Some(old) if path == "/etc/fstab" => {
+                        out.push(pl(Pk::Info, format!("edit {path}")));
+                        out.extend(diff(&hide_passwords(&old), &hide_passwords(content)));
+                    }
                     Some(old) => {
                         out.push(pl(Pk::Info, format!("edit {path}")));
                         out.extend(diff(&old, content));
@@ -711,6 +773,10 @@ impl Engine {
                 Step::Remove { path } => out.push(pl(Pk::Del, format!("remove {path} (a backup is kept)"))),
                 Step::Snapshot { path } => out.push(pl(Pk::Ctx, format!("save {path} (a rollback puts it back as it is now)"))),
                 Step::SnapshotExact { path } => out.push(pl(Pk::Ctx, format!("save {path} (a rollback puts it back as it is now, unless it changes again first)"))),
+                Step::SnapshotLines { path, name, .. } => {
+                    let changed = if crate::sys::manage::has_lines(path) { format!("or only {name}'s lines if it changes again first") } else { "unless it changes again first".into() };
+                    out.push(pl(Pk::Ctx, format!("save {path} (a rollback puts it back as it is now, {changed})")));
+                }
                 Step::Delete { path } => out.push(pl(Pk::Del, format!("delete {path} (not reversible)"))),
                 Step::Chmod { path, mode } => {
                     let now = self.root.stat(path).map(|m| format!("{:04o}", m.mode)).unwrap_or_else(|| "missing".into());
@@ -807,7 +873,7 @@ impl Engine {
         let _signals = self.root.is_real().then(Signals::hold);
         // The preview showed a diff against these contents; applying over a file that someone edited
         // since could throw that edit away unseen.
-        if let Some((path, _)) = plan.base.iter().find(|(p, h)| self.fingerprint(p) != *h) {
+        if let Some((path, _)) = plan.base.iter().find(|(p, h)| if h.starts_with(INODE) { self.identity(p) != *h } else { self.fingerprint(p) != *h }) {
             return Err(format!("{path} changed after the preview, so nothing was applied; preview the change again"));
         }
         let id = self.new_id(&plan.title);
@@ -870,12 +936,7 @@ impl Engine {
             self.log(&serde_json::json!({"event": "failed", "title": plan.title, "source": plan.source, "error": e}));
             return Err(format!("{e}{rb}"));
         }
-        // What the commands left in the files saved for an exact rollback: it restores only over this.
-        for u in &mut rec.undo {
-            if let Undo::File { path, exact: true, sha256_after, .. } = u {
-                *sha256_after = self.fingerprint(path);
-            }
-        }
+        self.note_what_is_left(&mut rec.undo);
         // Complete: the final manifest names no step in progress and no process.
         rec.warnings = WARNINGS.with(|v| std::mem::take(&mut *v.borrow_mut()));
         rec.interrupted = None;
@@ -884,6 +945,31 @@ impl Engine {
         save(&rec).map_err(|e| format!("the change was applied, but {e}"))?;
         self.log(&serde_json::json!({"event": "applied", "id": rec.id, "title": rec.title, "source": rec.source, "actor": rec.actor, "reversible": rec.reversible}));
         Ok(rec)
+    }
+
+    /// Record what the change left in the files saved for an exact rollback, or for one account's lines:
+    /// a rollback puts the saved copy back only over this.
+    fn note_what_is_left(&self, undo: &mut [Undo]) {
+        for u in undo {
+            match u {
+                Undo::File { path, exact: true, sha256_after, .. } => *sha256_after = self.fingerprint(path),
+                Undo::Lines { path, name, sha256_after, there, .. } => {
+                    *sha256_after = self.fingerprint(path);
+                    *there = Some(self.root.read(path).is_ok_and(|t| crate::sys::manage::has_line(&t, name)));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The change's command in the terminal (passwd: [`Plan::then_run`]) has ended: what the change left
+    /// is what it wrote too, so it is noted again.
+    pub fn terminal_done(&self, id: &str) {
+        let manifest = self.changes_dir().join(id).join("manifest.json");
+        let Ok(_lock) = self.lock() else { return };
+        let Some(mut rec) = fs::read(&manifest).ok().and_then(|b| serde_json::from_slice::<Record>(&b).ok()) else { return };
+        self.note_what_is_left(&mut rec.undo);
+        let _ = serde_json::to_vec_pretty(&rec).map(|json| write_private(&manifest, &json));
     }
 
     /// An exclusive lock on /var/lib/ctrlpanel/lock for the length of an apply or rollback, so
@@ -950,22 +1036,29 @@ impl Engine {
             }
             // The same backup as a write, but nothing is written here: a later command rewrites the
             // file. `sha256_after` stays empty, as that command's result can't be known in advance.
-            Step::Snapshot { path } => match self.root.stat(path) {
-                Some(meta) => {
+            Step::Snapshot { path } => match (self.behind(path)?, self.root.stat(path)) {
+                (path, Some(meta)) => {
                     let name = format!("{i}.orig");
-                    write_private(&dir.join(&name), &self.root.read(path).map_err(io)?).map_err(io)?;
-                    undo.push(Undo::File { path: path.clone(), existed: true, backup: Some(name), mode: meta.mode, uid: meta.uid, gid: meta.gid, sha256_after: String::new(), exact: false });
+                    write_private(&dir.join(&name), &self.root.read(&path).map_err(io)?).map_err(io)?;
+                    undo.push(Undo::File { path, existed: true, backup: Some(name), mode: meta.mode, uid: meta.uid, gid: meta.gid, sha256_after: String::new(), exact: false });
                 }
-                None => undo.push(Undo::File { path: path.clone(), existed: false, backup: None, mode: 0, uid: 0, gid: 0, sha256_after: String::new(), exact: false }),
+                (path, None) => undo.push(Undo::File { path, existed: false, backup: None, mode: 0, uid: 0, gid: 0, sha256_after: String::new(), exact: false }),
             },
-            Step::SnapshotExact { path } => match self.root.stat(path) {
-                Some(meta) => {
+            Step::SnapshotExact { path } => match (self.behind(path)?, self.root.stat(path)) {
+                (path, Some(meta)) => {
                     let name = format!("{i}.orig");
-                    write_private(&dir.join(&name), &self.root.read(path).map_err(io)?).map_err(io)?;
-                    undo.push(Undo::File { path: path.clone(), existed: true, backup: Some(name), mode: meta.mode, uid: meta.uid, gid: meta.gid, sha256_after: String::new(), exact: true });
+                    write_private(&dir.join(&name), &self.root.read(&path).map_err(io)?).map_err(io)?;
+                    undo.push(Undo::File { path, existed: true, backup: Some(name), mode: meta.mode, uid: meta.uid, gid: meta.gid, sha256_after: String::new(), exact: true });
                 }
-                None => undo.push(Undo::File { path: path.clone(), existed: false, backup: None, mode: 0, uid: 0, gid: 0, sha256_after: String::new(), exact: true }),
+                (path, None) => undo.push(Undo::File { path, existed: false, backup: None, mode: 0, uid: 0, gid: 0, sha256_after: String::new(), exact: true }),
             },
+            Step::SnapshotLines { path, name, group } => {
+                if let Some(meta) = self.root.stat(path) {
+                    let backup = format!("{i}.orig");
+                    write_private(&dir.join(&backup), &self.root.read(path).map_err(io)?).map_err(io)?;
+                    undo.push(Undo::Lines { path: path.clone(), name: name.clone(), group: *group, backup, mode: meta.mode, uid: meta.uid, gid: meta.gid, sha256_after: String::new(), there: None });
+                }
+            }
             Step::Remove { path } => {
                 let meta = self.root.stat(path).ok_or("file not found")?;
                 let name = format!("{i}.orig");
@@ -985,6 +1078,8 @@ impl Engine {
             }
             Step::Delete { path } => {
                 self.root.remove(path).map_err(io)?;
+                // a file this change made and is done with (what a command read once): nothing to undo
+                undo.retain(|u| !matches!(u, Undo::File { path: p, existed: false, .. } if p == path));
                 undo.push(Undo::Irreversible { what: format!("deleted {path}") });
             }
             Step::Chmod { path, mode } => {
@@ -994,7 +1089,12 @@ impl Engine {
             }
             Step::Chown { path, uid, gid } => {
                 let meta = self.root.stat(path).ok_or("file not found")?;
+                let had = self.root.open_to_change(path).ok().and_then(|f| Privileges::of(&f));
                 self.root.chown(path, *uid, *gid).map_err(io)?;
+                // before the owner in the list, so after it in a rollback: chown would clear them again
+                if let Some(of) = had {
+                    undo.push(Undo::Privileges { path: path.clone(), of });
+                }
                 undo.push(Undo::Owner { path: path.clone(), uid: meta.uid, gid: meta.gid });
             }
             Step::Sysctl { key, value } => {
@@ -1099,7 +1199,7 @@ impl Engine {
                 // The PID may have been reused since the plan was made: signal it only while it still has
                 // the start time seen then.
                 if *start != 0 {
-                    let now = fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|t| crate::sys::proc::parse_stat(&t)).map(|s| s.6);
+                    let now = crate::sys::proc::stat(pid).map(|s| s.6);
                     if now != Some(*start) {
                         return Err(format!("process {pid} has exited; the signal was not sent"));
                     }
@@ -1122,6 +1222,27 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// The file a path to be saved really is: a symbolic link there is followed, so that the rollback
+    /// writes to the file behind it, as the command did, and the link stays (on RHEL 8 with UEFI,
+    /// /boot/grub2/grubenv leads to the grubenv that GRUB reads). As in [`Root::at`], not a link that
+    /// another account could have put there: it may lead to any file.
+    fn behind(&self, path: &str) -> Result<String, String> {
+        use std::os::unix::fs::MetadataExt;
+        let mut p = path.to_string();
+        for _ in 0..40 {
+            let real = self.root.p(&p);
+            let Some(m) = fs::symlink_metadata(&real).ok().filter(|m| m.file_type().is_symlink()) else { return Ok(p) };
+            let dir = p.rsplit_once('/').map_or("", |(d, _)| d);
+            let owners = [Some(m.uid()), self.root.stat(&format!("{dir}/")).map(|d| d.uid)];
+            if let Some(uid) = owners.into_iter().flatten().find(|u| *u != 0 && *u != crate::util::euid()) {
+                return Err(format!("{path} is a symbolic link that the account with uid {uid} controls: not followed, as it could point at any file on the system"));
+            }
+            let to = fs::read_link(&real).map_err(|e| e.to_string())?.to_string_lossy().into_owned();
+            p = if to.starts_with('/') { to } else { format!("{dir}/{to}") };
+        }
+        Err(format!("{path} is a symbolic link that leads in a circle"))
     }
 
     /// Undo in reverse order; returns what was and wasn't rolled back, for the error message.
@@ -1153,7 +1274,12 @@ impl Engine {
             // A file that existed but has no backup: the engine never records that, so the manifest
             // was damaged or edited.
             Undo::File { path, .. } => Err(format!("{path}: no backup recorded")),
+            Undo::Lines { path, mode, uid, gid, .. } => {
+                let data = self.lines_back(u, dir)?;
+                self.root.write_atomic(path, &data, *mode, Some((*uid, *gid))).map_err(|e| format!("{path}: {e}"))
+            }
             Undo::Mode { path, mode } => self.root.chmod(path, *mode).map_err(|e| format!("{path}: {e}")),
+            Undo::Privileges { path, of } => self.root.open_to_change(path).map_err(|e| e.to_string()).and_then(|f| of.give_back(&f)).map_err(|e| format!("{path}: {e}")),
             Undo::Owner { path, uid, gid } => self.root.chown(path, *uid, *gid).map_err(|e| format!("{path}: {e}")),
             Undo::Sysctl { key, value } => {
                 fs::write(self.root.p(&sysctl_path(key)), format!("{value}\n")).map_err(|e| format!("{key}: {e}"))
@@ -1210,6 +1336,20 @@ impl Engine {
         }
     }
 
+    /// What an [`Undo::Lines`] writes: the saved copy while the file is as the change left it (or the
+    /// change failed and is undone at once, before its fingerprint was taken), else the file as it is now
+    /// with that account's or group's lines as they were. Err when those no longer fit, or for any other
+    /// undo.
+    fn lines_back(&self, u: &Undo, dir: &Path) -> Result<Vec<u8>, String> {
+        let Undo::Lines { path, name, group, backup, sha256_after, there, .. } = u else { return Err("not an account file".into()) };
+        let saved = fs::read(dir.join(backup)).map_err(|e| format!("{path}: backup unreadable: {e}"))?;
+        if sha256_after.is_empty() || self.fingerprint(path) == *sha256_after {
+            return Ok(saved);
+        }
+        let now = self.root.read(path).map_err(|e| format!("{path}: {e}"))?;
+        crate::sys::manage::lines_back(path, name, *group, *there, &saved, &now)
+    }
+
     // ------------------------------------------------------------------ rollback / history
 
     /// Roll back a recorded change, or "latest" (the newest one that can be): restore every
@@ -1243,6 +1383,30 @@ impl Engine {
         }
         if !rec.undoable() {
             return Err(format!("{id} can't be rolled back: every step was one-way (package changes, deletions, signals)"));
+        }
+        // An account's lines go back whole or not at all: refused before anything is undone.
+        for u in &mut rec.undo {
+            // cut off before the change was complete: what it left isn't known
+            if let Undo::Lines { sha256_after, .. } = u
+                && sha256_after.is_empty()
+            {
+                *sha256_after = "unknown".into();
+            }
+        }
+        let own: Vec<&String> = rec.undo.iter().filter_map(|u| if let Undo::Run { argv } = u { argv.last() } else { None }).collect();
+        for u in &rec.undo {
+            match u {
+                Undo::Lines { .. } => drop(self.lines_back(u, &dir).map_err(|e| format!("{e}; nothing was changed"))?),
+                // saved whole (by 0.6.1 and older for each account change): who came since would go
+                Undo::File { path, backup: Some(b), exact: false, sha256_after, .. } if sha256_after.is_empty() && crate::sys::manage::has_lines(path) => {
+                    let (saved, now) = (fs::read(dir.join(b)).unwrap_or_default(), self.root.read(path).unwrap_or_default());
+                    let since: Vec<String> = crate::sys::manage::added_since(&saved, &now).into_iter().filter(|n| !own.contains(&n)).collect();
+                    if !since.is_empty() {
+                        return Err(format!("{path}: {} added since this change would be gone from it: undo it by hand ({} holds the file as it was); nothing was changed", since.join(", "), dir.join(b).display()));
+                    }
+                }
+                _ => {}
+            }
         }
         if self.dry_run {
             return Ok(rec);
@@ -1429,6 +1593,22 @@ impl Engine {
     }
 }
 
+/// Whether the panel wrote `path` because it can hold a password: an SMB share's credentials, a crontab's
+/// variables for a job run now. The preview names such a file and never shows what is in it, before or
+/// after.
+fn secret_file(path: &str) -> bool {
+    path.starts_with("/etc/ctrlpanel/cifs/") || path.starts_with("/run/ctrlpanel-run-")
+}
+
+/// fstab with the values of its password options (mount.cifs(8): password=, pass=, password2=) left out.
+fn hide_passwords(text: &str) -> String {
+    let option = |o: &str| match o.split_once('=') {
+        Some((k @ ("password" | "pass" | "password2"), v)) => format!("{k}=(hidden){}", &v[v.trim_end().len()..]),
+        _ => o.to_string(),
+    };
+    text.split_inclusive(char::is_whitespace).map(|w| w.split(',').map(option).collect::<Vec<_>>().join(",")).collect()
+}
+
 /// Whether `text` is a private key (PEM or OpenSSH armour, or a PuTTY key file): the preview
 /// says one is written, never what it is.
 pub fn is_private_key(text: &str) -> bool {
@@ -1555,9 +1735,16 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(1800);
 /// "was interrupted"), which is worse than waiting.
 const PACKAGE_TIMEOUT: Duration = Duration::from_secs(4 * 3600);
 
-/// The time limit for a command: longer for package managers.
+/// How long a btrfs balance may take: it moves the file system's data, days of it on a big one, and
+/// stopping it is a failure where nothing failed.
+const BALANCE_TIMEOUT: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// The time limit for a command: longer for package managers and a balance.
 fn step_timeout(argv: &[String]) -> Duration {
     let prog = argv.first().map(|a| a.rsplit('/').next().unwrap_or(a)).unwrap_or("");
+    if prog == "btrfs" && argv.get(1).is_some_and(|a| a == "balance") {
+        return BALANCE_TIMEOUT;
+    }
     if matches!(prog, "apt-get" | "apt" | "aptitude" | "dpkg" | "unattended-upgrade" | "dnf" | "dnf5" | "yum" | "microdnf" | "pacman" | "zypper" | "flatpak" | "snap") { PACKAGE_TIMEOUT } else { STEP_TIMEOUT }
 }
 
@@ -1813,6 +2000,9 @@ mod tests {
         assert!(rollback_note(&[file, up], &["x: failed".into()]).ends_with("can't be undone (apt-get update); rollback problems: x: failed"));
         assert_eq!(step_timeout(&["/usr/bin/apt-get".into(), "upgrade".into()]), PACKAGE_TIMEOUT);
         assert_eq!(step_timeout(&["systemctl".into()]), STEP_TIMEOUT);
+        // a balance of a big file system takes days, and stopping it is reported as a failure
+        assert!(step_timeout(&owned(&["btrfs", "balance", "start", "-dusage=50", "/"])) >= Duration::from_secs(7 * 86_400));
+        assert_eq!(step_timeout(&owned(&["btrfs", "subvolume", "delete", "/x"])), STEP_TIMEOUT);
         // a 404 from out-of-date lists: refresh and run again (not for apt-get update itself)
         let out = |e: &str| crate::util::Output { code: 100, out: String::new(), err: e.into() };
         let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -2177,6 +2367,113 @@ mod tests {
         assert!(e.apply(&failing).is_err());
         assert_eq!(root.read_string("/e/1.conf").unwrap(), "options a b c\n");
         let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// A saved file that is a link (/boot/grub2/grubenv leads to the EFI partition on RHEL 8): the
+    /// file behind it is saved and put back, and the link stays, dangling or not. Another account's
+    /// link is refused before anything runs: it could lead to any file.
+    #[test]
+    fn a_saved_link_stays_and_the_file_behind_it_is_restored() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("behind");
+        let d = root.0.display().to_string();
+        root.write_atomic("/boot/efi/EFI/alma/grubenv", b"kernelopts=ro quiet\n", 0o600, None).unwrap();
+        fs::create_dir_all(root.p("/boot/grub2")).unwrap();
+        symlink("../efi/EFI/alma/grubenv", root.p("/boot/grub2/grubenv")).unwrap();
+        symlink("grubenv", root.p("/boot/grub2/twice")).unwrap();
+        symlink("made", root.p("/boot/grub2/dangling")).unwrap();
+        let e = Engine::new(root.clone(), false);
+        for save in [Step::SnapshotExact { path: "/boot/grub2/twice".into() }, Step::Snapshot { path: "/boot/grub2/grubenv".into() }] {
+            let plan = Plan::new("add a parameter", "t")
+                .step(save)
+                .step(Step::SnapshotExact { path: "/boot/grub2/dangling".into() })
+                .step(Step::run_undo(&["sh", "-c", &format!("echo changed > {d}/boot/grub2/grubenv; echo x > {d}/boot/grub2/dangling")], &["true"]));
+            let rec = e.apply(&plan).unwrap();
+            assert_eq!(root.read_string("/boot/efi/EFI/alma/grubenv").unwrap(), "changed\n");
+            e.rollback(&rec.id).unwrap();
+            assert_eq!(fs::read_link(root.p("/boot/grub2/grubenv")).unwrap(), Path::new("../efi/EFI/alma/grubenv"));
+            assert_eq!(root.read_string("/boot/efi/EFI/alma/grubenv").unwrap(), "kernelopts=ro quiet\n");
+            assert!(fs::read_link(root.p("/boot/grub2/dangling")).is_ok() && !root.exists("/boot/grub2/made"));
+        }
+        // a link in a circle, and (as root) one that another account put there
+        symlink("round", root.p("/boot/round")).unwrap();
+        let mut bad = vec!["/boot/round"];
+        if crate::util::euid() == 0 {
+            symlink("../efi/EFI/alma/grubenv", root.p("/boot/grub2/theirs")).unwrap();
+            std::os::unix::fs::lchown(root.p("/boot/grub2/theirs"), Some(4242), Some(4242)).unwrap();
+            bad.push("/boot/grub2/theirs");
+        }
+        for path in bad {
+            let plan = Plan::new("t", "t").step(Step::Snapshot { path: path.into() }).step(Step::run(&["touch", &format!("{d}/ran")]));
+            let err = e.apply(&plan).unwrap_err();
+            assert!(err.contains("symbolic link"), "{err}");
+            assert!(!root.exists("/ran"));
+        }
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// A file to be deleted is recognized by what stat(2) says, not by reading it: crash dumps run
+    /// to gigabytes. Another file under its name, the same bytes or not, stops the change.
+    #[test]
+    fn a_file_replaced_before_it_is_deleted_is_noticed() {
+        let root = temp_root("replaced");
+        let e = Engine::new(root.clone(), false);
+        let big = root.p("/core.big");
+        root.write_atomic("/core.1", b"dump", 0o600, None).unwrap();
+        fs::File::create(&big).unwrap().set_len(3 << 30).unwrap();
+        let mut plan = Plan::new("t", "t").step(Step::Delete { path: "/core.1".into() }).step(Step::Delete { path: "/core.big".into() });
+        let t = Instant::now();
+        e.snapshot(&mut plan);
+        assert!(t.elapsed() < Duration::from_secs(1), "read {:?}", t.elapsed());
+        root.write_atomic("/core.1", b"dump", 0o600, None).unwrap();
+        assert!(e.apply(&plan).unwrap_err().contains("/core.1 changed after the preview"));
+        e.snapshot(&mut plan);
+        fs::File::options().append(true).open(&big).unwrap().set_len(4 << 30).unwrap();
+        assert!(e.apply(&plan).unwrap_err().contains("/core.big changed after the preview"));
+        assert!(root.exists("/core.1") && root.exists("/core.big"));
+        e.snapshot(&mut plan);
+        e.apply(&plan).unwrap();
+        assert!(!root.exists("/core.1") && !root.exists("/core.big"));
+        // gone at the preview, there again at the apply
+        e.snapshot(&mut plan);
+        root.write_atomic("/core.1", b"dump", 0o600, None).unwrap();
+        assert!(e.apply(&plan).unwrap_err().contains("changed after the preview"));
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// A new owner takes a program's setuid bit and its capabilities (chown(2)); the rollback gives them back
+    /// with the old owner, but only to the same program: whoever owned it meanwhile could have put
+    /// another in its place, which would then run as root.
+    #[test]
+    fn a_chown_rolled_back_gives_setuid_back_to_the_same_program_only() {
+        use std::os::unix::fs::MetadataExt;
+        if !crate::util::is_root() {
+            return;
+        }
+        for swapped in [false, true] {
+            let root = temp_root("suid");
+            root.write_atomic("/bin/tool", b"the program", 0o4755, Some((0, 0))).unwrap();
+            // a file system without them (or a container that may not set them) has none to lose
+            let cap = std::process::Command::new("setcap").arg("cap_net_raw=ep").arg(root.p("/bin/tool")).output().is_ok_and(|o| o.status.success());
+            let caps = || String::from_utf8_lossy(&std::process::Command::new("getcap").arg(root.p("/bin/tool")).output().map(|o| o.stdout).unwrap_or_default()).contains("cap_net_raw");
+            let e = Engine::new(root.clone(), false);
+            let rec = e.apply(&Plan::new("owner", "t").step(Step::Chown { path: "/bin/tool".into(), uid: 4242, gid: 4242 })).unwrap();
+            assert_eq!(root.stat("/bin/tool").unwrap().mode, 0o755, "the kernel took it");
+            if swapped {
+                fs::write(root.p("/bin/tool"), "another one").unwrap();
+            }
+            let r = e.rollback(&rec.id);
+            let m = fs::metadata(root.p("/bin/tool")).unwrap();
+            assert_eq!((m.uid(), m.gid()), (0, 0));
+            if swapped {
+                assert!(r.as_ref().unwrap_err().contains("isn't the program it was"), "{r:?}");
+                assert_eq!((m.mode() & 0o7777, caps()), (0o755, false));
+            } else {
+                r.unwrap();
+                assert_eq!((m.mode() & 0o7777, caps()), (0o4755, cap));
+            }
+            let _ = fs::remove_dir_all(&root.0);
+        }
     }
 
     /// Changes made within the same second list newest first, however their ids would sort.

@@ -541,28 +541,45 @@ pub fn unpackaged(ctx: &Ctx) -> (Vec<Hit>, String) {
 /// What every hook here is: code something else runs as root, on its own schedule.
 const HOOK_NOTE: &str = "It runs as root whenever its host program does (package updates, the daily log rotation, sleep, any Python program or sudo), with nothing in cron or systemd: a quiet place to stay (ATT&CK T1546.016, T1546.018). Software installed by hand does this too.";
 
+/// Who brought the file a hook's command is in.
+#[derive(Clone, Copy, PartialEq)]
+enum From {
+    /// A package.
+    Package,
+    /// An administrator, as files of its kind often are.
+    Admin,
+    /// Nobody known.
+    Nobody,
+}
+
 /// A command a hook runs: an alert when it has the shape of an intruder's or runs a program no
-/// package installed from a package directory, a review when `ours` says no package brought it.
-fn hook(ctx: &Ctx, hits: &mut Vec<Hit>, place: &str, cmd: &str, ours: bool) {
+/// package installed from a package directory; a review when no package brought the hook, or a
+/// package's file runs a program from nowhere: a line somebody added leaves the file its owner.
+fn hook(ctx: &Ctx, hits: &mut Vec<Hit>, place: &str, cmd: &str, from: From) {
     let shown = crate::util::ellipsize(cmd, 160);
     let (strong, _) = crate::security::persist::exec_signs(cmd);
     if !strong.is_empty() {
         hits.push(Hit::new(Level::Alert, "hook", place, format!("runs {shown}: {}", strong.join("; ")), HOOK_NOTE));
     } else if let Some(p) = crate::security::persist::unowned_program(ctx, cmd) {
         hits.push(Hit::new(Level::Alert, "hook", place, format!("runs {shown}: {p} is in a package directory, but no package installed it"), HOOK_NOTE));
-    } else if !ours {
+    } else if from == From::Nobody {
         hits.push(Hit::new(Level::Review, "hook", place, format!("runs {shown}; no package installed this hook"), HOOK_NOTE));
+    } else if from == From::Package
+        && let Some(p) = crate::sys::suspect::programs(cmd).into_iter().find(|p| ctx.root.p(p).is_file() && unowned(ctx, p) == Some(true))
+    {
+        hits.push(Hit::new(Level::Review, "hook", place, format!("runs {shown}: the file is a package's, {p} isn't"), HOOK_NOTE));
     }
 }
 
 /// The commands of apt's hooks in `apt-config dump` (apt.conf(5): DPkg::Pre-Invoke, Post-Invoke,
-/// Pre-Install-Pkgs, APT::Update::Pre-Invoke, Post-Invoke and Post-Invoke-Success).
+/// Pre-Install-Pkgs, APT::Update::Pre-Invoke, Post-Invoke, Post-Invoke-Success and
+/// Post-Invoke-Stats; AptCli::Hooks::Install, Upgrade and Search, apt's json-hooks-protocol.md).
 pub fn apt_hooks(dump: &str) -> Vec<String> {
     dump.lines()
         .filter_map(|l| l.trim_end().trim_end_matches(';').split_once(" \""))
         .filter(|(k, _)| {
             let k = k.to_ascii_lowercase();
-            ["::pre-invoke", "::post-invoke", "::post-invoke-success", "::pre-install-pkgs"].iter().any(|h| k.trim_end_matches(':').ends_with(h))
+            k.contains("aptcli::hooks::") || ["::pre-invoke", "::post-invoke", "::post-invoke-success", "::post-invoke-stats", "::pre-install-pkgs"].iter().any(|h| k.trim_end_matches(':').ends_with(h))
         })
         .map(|(_, v)| v.strip_suffix('"').unwrap_or(v).to_string())
         .filter(|v| !v.trim().is_empty())
@@ -581,23 +598,29 @@ pub fn dpkg_hooks(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The scripts in a logrotate configuration (logrotate(8)): the lines between prerotate,
-/// postrotate, firstaction, lastaction or preremove and endscript, one script each.
+/// The scripts in a logrotate configuration (logrotate(8)), one each: from the keyword prerotate,
+/// postrotate, firstaction, lastaction or preremove, what follows it on its line included, to a
+/// line whose first word is endscript (readConfigFile in
+/// <https://github.com/logrotate/logrotate/blob/main/config.c>). One that never ends is given too.
 pub fn logrotate_scripts(text: &str) -> Vec<String> {
     let mut v = Vec::new();
     let mut cur: Option<Vec<&str>> = None;
     for l in text.lines().map(str::trim) {
+        // outside a script a block may open on the keyword's line: `/var/log/x { postrotate`
+        let at = if cur.is_none() { l.rsplit('{').next().unwrap_or(l).trim_start() } else { l };
+        let (word, rest) = at.split_once(char::is_whitespace).unwrap_or((at, ""));
         match &mut cur {
-            None if matches!(l, "prerotate" | "postrotate" | "firstaction" | "lastaction" | "preremove") => cur = Some(Vec::new()),
+            None if matches!(word, "prerotate" | "postrotate" | "firstaction" | "lastaction" | "preremove") => cur = Some(vec![rest.trim()]),
             None => {}
-            Some(s) if l == "endscript" => {
+            Some(s) if word == "endscript" => {
                 v.push(s.join("\n"));
                 cur = None;
             }
             Some(s) => s.push(l),
         }
     }
-    v
+    v.extend(cur.map(|s| s.join("\n")));
+    v.iter().map(|s| s.trim_start().to_string()).collect()
 }
 
 /// The lines of a .pth file Python runs at every start: those that begin with import (site.py).
@@ -645,6 +668,7 @@ pub fn hooks(ctx: &Ctx) -> (Vec<Hit>, String) {
     let mut hits = Vec::new();
     let mut looked = 0;
     let owned = |p: &str| unowned(ctx, p) != Some(true);
+    let from = |package: bool| if package { From::Package } else { From::Nobody };
     let files = |dir: &str, ext: &str| ctx.list(dir).into_iter().filter(|n| n.ends_with(ext) && !n.starts_with('.')).map(|n| format!("{dir}/{n}")).filter(|p| ctx.root.p(p).is_file()).collect::<Vec<_>>();
     // apt: the merged configuration says what runs, the files say who wrote it
     if ctx.have("apt-config") {
@@ -654,15 +678,15 @@ pub fn hooks(ctx: &Ctx) -> (Vec<Hit>, String) {
             let at = confs.iter().filter(|(_, t)| t.contains(&cmd)).map(|(p, _)| p.as_str()).collect::<Vec<_>>();
             // the Debian and Ubuntu container images' own, which only delete apt's cache
             let clean = cmd.split("||").all(|c| matches!(c.split_whitespace().next(), Some("rm" | "true"))) && crate::sys::suspect::programs(&cmd).is_empty();
-            hook(ctx, &mut hits, at.first().unwrap_or(&"apt-config dump"), &cmd, clean || at.iter().any(|p| owned(p)));
+            hook(ctx, &mut hits, at.first().unwrap_or(&"apt-config dump"), &cmd, from(clean || at.iter().any(|p| owned(p))));
         }
     }
-    for f in files("/etc/dpkg/dpkg.cfg.d", "").into_iter().chain(["/etc/dpkg/dpkg.cfg".to_string()]) {
+    for f in files("/etc/dpkg/dpkg.cfg.d", "").into_iter().chain(["/etc/dpkg/dpkg.cfg".to_string(), "/root/.dpkg.cfg".to_string()]) {
         for cmd in dpkg_hooks(&ctx.file(&f).unwrap_or_default()) {
             looked += 1;
             // needrestart ships one in dpkg.cfg.d; dpkg's own dpkg.cfg has none, so one there was
             // added although dpkg owns the file
-            hook(ctx, &mut hits, &f, &cmd, f != "/etc/dpkg/dpkg.cfg" && owned(&f));
+            hook(ctx, &mut hits, &f, &cmd, from(f != "/etc/dpkg/dpkg.cfg" && owned(&f)));
         }
     }
     // dnf 5's actions are callback:filter:direction:options:command, dnf 4's filter:state:command
@@ -670,21 +694,21 @@ pub fn hooks(ctx: &Ctx) -> (Vec<Hit>, String) {
         for f in files(dir, ext) {
             for l in ctx.file(&f).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
                 looked += 1;
-                hook(ctx, &mut hits, &f, l.splitn(fields, ':').nth(fields - 1).unwrap_or(l), owned(&f));
+                hook(ctx, &mut hits, &f, l.splitn(fields, ':').nth(fields - 1).unwrap_or(l), from(owned(&f)));
             }
         }
     }
     for f in files("/etc/pacman.d/hooks", ".hook").into_iter().chain(files("/usr/share/libalpm/hooks", ".hook")) {
         for l in ctx.file(&f).unwrap_or_default().lines().filter_map(|l| l.split_once('=')).filter(|(k, _)| k.trim() == "Exec").map(|(_, v)| v.trim().to_string()) {
             looked += 1;
-            hook(ctx, &mut hits, &f, &l, owned(&f));
+            hook(ctx, &mut hits, &f, &l, from(owned(&f)));
         }
     }
     // logrotate files are often an administrator's: only what their scripts run is judged
     for f in files("/etc/logrotate.d", "").into_iter().chain(["/etc/logrotate.conf".to_string()]) {
         for s in logrotate_scripts(&ctx.file(&f).unwrap_or_default()) {
             looked += 1;
-            hook(ctx, &mut hits, &f, &s, true);
+            hook(ctx, &mut hits, &f, &s, if owned(&f) { From::Package } else { From::Admin });
         }
     }
     // files that are the hook themselves
@@ -720,12 +744,18 @@ pub fn hooks(ctx: &Ctx) -> (Vec<Hit>, String) {
             }
         }
     }
-    // sudo.conf(5): Plugin SYMBOL PATH, a bare name in sudo's own directory
-    for l in ctx.file("/etc/sudo.conf").unwrap_or_default().lines() {
-        let w: Vec<&str> = l.split_whitespace().collect();
-        let ["Plugin", symbol, path, ..] = w.as_slice() else { continue };
+    // sudo.conf(5): Plugin SYMBOL PATH, a bare name in sudo's own directory or the one that Path
+    // plugin_dir names; sudoers.so without a Plugin line. The keywords' case doesn't matter
+    let conf = crate::security::persist::pam_text(&ctx.file("/etc/sudo.conf").unwrap_or_default());
+    let lines: Vec<Vec<&str>> = conf.iter().map(|l| l.split_whitespace().collect()).collect();
+    let set = lines.iter().rev().find_map(|w| matches!(w.as_slice(), [k, n, _, ..] if k.eq_ignore_ascii_case("path") && n.eq_ignore_ascii_case("plugin_dir")).then(|| w[2].trim_end_matches('/')));
+    let mut plugins: Vec<(&str, &str)> = lines.iter().filter(|w| w.len() > 2 && w[0].eq_ignore_ascii_case("plugin")).map(|w| (w[1], w[2])).collect();
+    if set.is_some() && plugins.is_empty() {
+        plugins.push(("sudoers_policy", "sudoers.so"));
+    }
+    for (symbol, path) in plugins {
         looked += 1;
-        let at = if path.starts_with('/') { Some(path.to_string()) } else { ["/usr/libexec/sudo", "/usr/lib/sudo", "/usr/lib64/sudo"].iter().map(|d| format!("{d}/{path}")).find(|p| ctx.root.p(p).is_file()) };
+        let at = if path.starts_with('/') { Some(path.to_string()) } else { set.into_iter().chain(["/usr/libexec/sudo", "/usr/lib/sudo", "/usr/lib64/sudo"]).map(|d| format!("{d}/{path}")).find(|p| ctx.root.p(p).is_file()) };
         if let Some(p) = at.filter(|p| !owned(p)) {
             hits.push(Hit::new(Level::Alert, "hook", "/etc/sudo.conf", format!("sudo loads the plugin {symbol} from {p}, which no package installed"), "A sudo plugin decides who may run what and sees every password typed (sudo_plugin(5); ATT&CK T1556)."));
         }
@@ -746,6 +776,9 @@ mod tests {
         assert_eq!(apt_hooks(dump), ["/usr/bin/test -e /x && echo \"a\"", "/usr/sbin/dpkg-preconfigure --apt || true", "/x"]);
         assert_eq!(dpkg_hooks("# post-invoke=/a\nno-debsig\nlog /var/log/dpkg.log\npost-invoke=/b --x\npre-invoke \"/c\"\nforce-unsafe-io\n"), ["/b --x", "/c"]);
         assert_eq!(logrotate_scripts("/var/log/a {\n  weekly\n  postrotate\n    /x\n    /y\n  endscript\n}\n  prerotate\n /z\n  endscript\n"), ["/x\n/y", "/z"]);
+        // a script on its keyword's line, a comment after endscript, one that never ends
+        assert_eq!(logrotate_scripts("/a {\n postrotate /x\n /y\n endscript # done\n}\n/b { prerotate\n/z\nendscript\n}\nlastaction # why\n/w\n"), ["/x\n/y", "\n/z", "# why\n/w"].map(|s| s.trim_start()));
+        assert_eq!(apt_hooks("APT::Update::Post-Invoke-Stats:: \"/a\";\nAptCli::Hooks::Upgrade:: \"/b\";\nAptCli::Hooks \"\";\nBinary::apt::AptCli::Hooks::Search:: \"/c\";\n"), ["/a", "/b", "/c"]);
         assert_eq!(pth_code("# c\n/opt/lib\nimport os; x\nimportant\nimport\tsys\n"), ["import os; x", "import\tsys"]);
     }
 
@@ -813,13 +846,21 @@ mod tests {
             // pip's file, with a line added since
             (changed.as_str(), "import os; var = 'SETUPTOOLS_USE_DISTUTILS'\nimport x\n", "", Level::Review),
             ("/etc/sudo.conf", "Plugin sudoers_policy /usr/local/lib/x.so\n", "", Level::Alert),
+            ("/etc/sudo.conf", "# c\nplugin sudoers_policy \\\n /usr/local/lib/x.so\n", "", Level::Alert),
+            // sudoers.so is loaded from there without a Plugin line too
+            ("/etc/sudo.conf", "path plugin_dir /usr/local/lib/\n", "", Level::Alert),
+            ("/etc/logrotate.d/mine", "/a {\n postrotate /tmp/x\n endscript # done\n}\n", "", Level::Alert),
+            ("/root/.dpkg.cfg", "post-invoke=/usr/local/sbin/x\n", "", Level::Review),
+            // a line added to a package's file: what it runs came from nobody
+            ("/etc/apt/apt.conf.d/70debconf", "DPkg::Pre-Install-Pkgs {\"/usr/sbin/dpkg-preconfigure --apt || true\";};\nDPkg::Post-Invoke {\"/usr/local/bin/ship-logs\";};\n", "DPkg::Post-Invoke:: \"/usr/local/bin/ship-logs\";\n", Level::Review),
+            ("/etc/logrotate.d/nginx", "/a {\n postrotate\n  /usr/local/bin/ship-logs\n endscript\n}\n", "", Level::Review),
         ]
         .into_iter()
         .enumerate()
         {
             let mut more = vec![(file, text)];
             if file == "/etc/sudo.conf" {
-                more.push(("/usr/local/lib/x.so", "x"));
+                more.extend([("/usr/local/lib/x.so", "x"), ("/usr/local/lib/sudoers.so", "x")]);
             }
             let h = run(&format!("hooks-{i}"), &more, dump);
             assert_eq!(h.iter().map(|x| (x.level, x.place.as_str())).collect::<Vec<_>>(), [(level, file)], "{h:#?}");

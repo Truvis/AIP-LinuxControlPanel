@@ -183,6 +183,16 @@ fn problems(root: &Root, value: &str, system: bool) -> Vec<(Level, String)> {
     paths_in(value).iter().filter_map(|p| judge_path(root, p, system)).collect()
 }
 
+/// What is wrong with a value's paths, for a note: alerts first, three at most and how many more.
+fn noted(found: &[(Level, String)]) -> String {
+    let (alerts, others): (Vec<_>, Vec<_>) = found.iter().partition(|(l, _)| *l == Level::Alert);
+    let mut n: String = alerts.iter().chain(&others).take(3).map(|(_, w)| format!("{w}. ")).collect();
+    if found.len() > 3 {
+        n.push_str(&format!("(and {} more) ", found.len() - 3));
+    }
+    n
+}
+
 // ------------------------------------------------------------------------------- /etc/ld.so.preload
 
 /// The explanation that goes with every library found in /etc/ld.so.preload.
@@ -320,6 +330,10 @@ fn scan_text(root: &Root, hits: &mut Vec<Hit>, path: &str, text: &str, system: b
     let mut env_files = Vec::new();
     let mut joined = String::new();
     for (i, raw) in text.lines().enumerate() {
+        // neither a shell nor systemd continues a comment line
+        if raw.trim_start().starts_with('#') {
+            continue;
+        }
         // systemd and shells continue a line ending in a backslash
         if let Some(head) = raw.strip_suffix('\\') {
             joined.push_str(head);
@@ -329,7 +343,7 @@ fn scan_text(root: &Root, hits: &mut Vec<Hit>, path: &str, text: &str, system: b
         joined.push_str(raw);
         let line = std::mem::take(&mut joined);
         let t = line.trim();
-        if t.starts_with('#') || t.starts_with(';') || t.is_empty() {
+        if t.starts_with(';') || t.is_empty() {
             continue;
         }
         // EnvironmentFile=-/path: the - means a missing file is fine (systemd.exec(5)); only absolute
@@ -339,12 +353,7 @@ fn scan_text(root: &Root, hits: &mut Vec<Hit>, path: &str, text: &str, system: b
         }
         if let Some(var) = ld_var(t) {
             let found = problems(root, value_after(t, var), system);
-            let mut n = note.to_string();
-            // Each problem goes in front of the general note.
-            for (_, w) in &found {
-                n = format!("{w}. {n}");
-            }
-            hits.push(Hit::new(level_for(var, &found), "setting", format!("{path}:{}", i + 1), t, n));
+            hits.push(Hit::new(level_for(var, &found), "setting", format!("{path}:{}", i + 1), t, noted(&found) + note));
         }
     }
     env_files
@@ -755,10 +764,7 @@ pub fn processes(root: &Root) -> Scan {
         let mut states: Vec<&str> = procs.iter().map(|(_, s)| s.as_str()).filter(|s| !s.is_empty()).collect();
         states.sort();
         states.dedup();
-        let mut note = String::new();
-        for (_, w) in &found {
-            note.push_str(&format!("{w}. "));
-        }
+        let mut note = noted(&found);
         if !states.is_empty() {
             note.push_str(&format!("{}. ", states.join("; ")));
         }
@@ -1033,6 +1039,19 @@ mod tests {
         }
     }
 
+    /// A line that names very many libraries (anybody's ~/.profile, a process's environment) is
+    /// judged whole, in time that grows with it, and its note names a few of them, the worst first.
+    #[test]
+    fn a_line_of_many_libraries() {
+        let long = format!("export LD_PRELOAD={}/tmp/evil.so\n", (0..150_000).map(|i| format!("/no{i}:")).collect::<String>());
+        let root = tree("many", &[("/root/.profile", &long)]);
+        let t = std::time::Instant::now();
+        let hits = settings(&root, None);
+        assert!(t.elapsed().as_secs() < 30, "{:?}", t.elapsed());
+        assert!(hits.len() == 1 && hits[0].level == Level::Alert && hits[0].note.starts_with("/tmp/evil.so is in a temporary directory. ") && hits[0].note.contains("and 149998 more") && hits[0].note.len() < 1000, "{}", crate::util::ellipsize(&hits[0].note, 300));
+        let _ = std::fs::remove_dir_all(&root.0);
+    }
+
     /// Each kind of settings file at its level; EnvironmentFile= targets followed; continued lines
     /// joined; sudo's skipped names and comments honoured; the manager environment read.
     #[test]
@@ -1041,6 +1060,7 @@ mod tests {
             "settings",
             &[
                 ("/etc/profile.d/zz-hook.sh", "# set LD_PRELOAD here\nexport  LD_PRELOAD=/dev/shm/.x/libhook.so\n"),
+                ("/etc/profile.d/after-comment.sh", "# a note \\\nexport LD_PRELOAD=/dev/shm/.x/libhook.so\n"),
                 ("/etc/profile.d/cuda.sh", "export LD_LIBRARY_PATH=/opt/cuda/lib64:$LD_LIBRARY_PATH\n"),
                 ("/etc/fish/conf.d/x.fish", "set -gx LD_AUDIT /tmp/a.so\n"),
                 ("/etc/environment", "PATH=/usr/bin\nLANG=C\n"),
@@ -1062,6 +1082,7 @@ mod tests {
         let owned = if as_root() { Level::Review } else { Level::Alert };
         let at = |place: &str| hits.iter().find(|h| h.place.starts_with(place)).unwrap_or_else(|| panic!("nothing at {place}: {hits:#?}"));
         assert_eq!(at("/etc/profile.d/zz-hook.sh:2").level, Level::Alert, "temporary directory");
+        assert_eq!(at("/etc/profile.d/after-comment.sh:2").level, Level::Alert, "a comment's backslash continues nothing");
         assert_eq!(at("/etc/profile.d/cuda.sh:1").level, Level::Info, "LD_LIBRARY_PATH is shown, not flagged");
         assert_eq!(at("/etc/fish/conf.d/x.fish:1").level, Level::Alert);
         assert_eq!(at("/usr/lib/systemd/system/redis.service:2").level, owned, "an allocator in a unit is worth a look, not an alarm");

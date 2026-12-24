@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+use crate::sys::netdiag::curl;
 use crate::util::{bin_path, sanitize, which};
 
 /// Where the test runs against.
@@ -310,31 +311,35 @@ impl Drop for Kids {
     }
 }
 
-/// One latency batch: `n` requests on one connection; per request the time to first byte less
-/// the server's own time; also the response headers (for Cloudflare's view of the client).
 /// One request to the server before the test: one that doesn't answer fails it in seconds, with
 /// curl's reason, not after twenty connection timeouts (each URL of a batch has its own).
-fn reach(srv: &Server, bind: &Option<String>) -> Result<(), String> {
+fn reach(srv: &Server, bind: &Option<String>, cancel: &AtomicBool) -> Result<(), String> {
     let mut a = curl_args(bind, 10);
     a.extend(["-o".into(), "/dev/null".into(), "-w".into(), "%{http_code}".into(), srv.ping()]);
-    let o = Command::new(&a[0]).args(&a[1..]).env("LC_ALL", "C").stdin(Stdio::null()).output().map_err(|e| format!("curl didn't start: {e}"))?;
-    match String::from_utf8_lossy(&o.stdout).trim().parse::<u16>().unwrap_or(0) {
+    let o = curl(&a, Duration::from_secs(12), Some(cancel));
+    match o.out.trim().parse::<u16>().unwrap_or(0) {
         200..=399 => Ok(()),
-        0 => Err(sanitize(String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("no answer").trim_start_matches("curl: "))),
+        0 => Err(sanitize(o.err.lines().next().unwrap_or("no answer").trim_start_matches("curl: "))),
         code => Err(format!("it answered {code}")),
     }
 }
 
-fn latency_batch(srv: &Server, bind: &Option<String>, n: usize) -> (Vec<f64>, String) {
+/// One latency batch: `n` requests on one connection; per request the time to first byte less
+/// the server's own time; also the response headers (for Cloudflare's view of the client). It
+/// ends when `cancel` is set, or after [`BATCH_SECS`], with the requests done by then: each
+/// request has a limit of its own, and twenty to a slow server took five minutes.
+fn latency_batch(srv: &Server, bind: &Option<String>, n: usize, cancel: &AtomicBool) -> (Vec<f64>, String) {
     let mut a = curl_args(bind, 15);
     a.extend(["-D".into(), "-".into(), "-w".into(), "LAT %{time_pretransfer} %{time_starttransfer} %{http_code} %{time_total}\n".into()]);
     for _ in 0..n {
         a.extend(["-o".into(), "/dev/null".into(), srv.ping()]);
     }
-    let out = Command::new(&a[0]).args(&a[1..]).env("LC_ALL", "C").stdin(Stdio::null()).stderr(Stdio::null()).output();
-    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let text = curl(&a, Duration::from_secs(BATCH_SECS), Some(cancel)).out;
     (parse_latency(&text), text)
 }
+
+/// The longest a batch of latency requests runs, in seconds.
+const BATCH_SECS: u64 = 40;
 
 /// Latencies from [`latency_batch`]'s output: each response's headers, then its "LAT pre start
 /// code total" line (curl reads a -w that starts with @ from a file, so the marker can't); the
@@ -549,7 +554,7 @@ fn direction(srv: &Server, bind: &Option<String>, rate_if: &Option<String>, up: 
             std::thread::sleep(Duration::from_millis(400));
             while !stop.load(Ordering::Relaxed) {
                 let begun = ms();
-                let (_, text) = latency_batch(&srv, &bind, 4);
+                let (_, text) = latency_batch(&srv, &bind, 4, &stop);
                 for (s, e, l) in parse_latency_timed(&text) {
                     if let Some(x) = l {
                         if let Some(t) = &ev {
@@ -663,13 +668,18 @@ pub fn run(o: &Opts, ev: Option<Sender<Event>>) -> SpeedResult {
         r.notes.push(format!("through a proxy ({}): the figures are for the path to and through it", px.join(", ")));
     }
     send(Event::Phase(format!("reaching {}", o.server.label())));
-    if let Err(e) = reach(&o.server, &bind) {
+    let reached = reach(&o.server, &bind, &o.cancel);
+    if o.cancel.load(Ordering::Relaxed) {
+        r.notes.push("cancelled".into());
+        return r;
+    }
+    if let Err(e) = reached {
         r.notes.push(format!("{} didn't answer: {e}", o.server.label()));
         return r;
     }
     // 1. latency at rest
     send(Event::Phase("latency at rest: 20 requests on one connection".into()));
-    let (idle, headers) = latency_batch(&o.server, &bind, 20);
+    let (idle, headers) = latency_batch(&o.server, &bind, 20, &o.cancel);
     // the first request on a connection pays for nothing else (the handshakes come before the
     // pretransfer mark), but the server may be warming up: drop it
     let idle: Vec<f64> = idle.into_iter().skip(1).collect();
@@ -683,7 +693,7 @@ pub fn run(o: &Opts, ev: Option<Sender<Event>>) -> SpeedResult {
     r.city = header(&headers, "cf-meta-city");
     r.client_ip = header(&headers, "cf-meta-ip");
     if r.idle.is_none() {
-        r.notes.push(format!("{} didn't answer: no test", o.server.label()));
+        r.notes.push(if o.cancel.load(Ordering::Relaxed) { "cancelled".into() } else { format!("{} didn't answer: no test", o.server.label()) });
         return r;
     }
     let (bd, bu) = o.size.budget();
@@ -862,6 +872,45 @@ pub fn valid_host(h: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A web server on this machine that answers its first request at once and holds every later
+    /// one for `hold`; its URL.
+    fn slow_server(hold: Duration) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut first = true;
+            for c in l.incoming() {
+                let Ok(mut c) = c else { break };
+                let wait = if std::mem::take(&mut first) { Duration::ZERO } else { hold };
+                std::thread::spawn(move || {
+                    let _ = c.read(&mut [0; 4096]);
+                    std::thread::sleep(wait);
+                    let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                });
+            }
+        });
+        url
+    }
+
+    /// Stop stops the test in every phase: a slow server held the latency phase for as long as
+    /// its twenty requests took.
+    #[test]
+    fn stop_ends_the_latency_phase() {
+        if !which("curl") {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let o = Opts { iface: None, server: Server::LibreSpeed(slow_server(Duration::from_secs(4))), size: Size::Small, streams: 1, cancel: cancel.clone() };
+        let t = Instant::now();
+        let test = std::thread::spawn(move || run(&o, None));
+        std::thread::sleep(Duration::from_secs(1));
+        cancel.store(true, Ordering::Relaxed);
+        let r = test.join().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+        assert_eq!(r.notes.last().map(String::as_str), Some("cancelled"), "{:?}", r.notes);
+    }
 
     #[test]
     fn servers_and_sizes() {

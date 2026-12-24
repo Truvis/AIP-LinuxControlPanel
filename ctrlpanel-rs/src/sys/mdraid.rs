@@ -319,7 +319,7 @@ fn attr(ctx: &Ctx, path: &str) -> String {
 /// The running mdadm monitor's command line, from /proc/PID/cmdline.
 fn monitor(ctx: &Ctx) -> Option<String> {
     ctx.list("/proc").into_iter().filter(|p| p.chars().all(|c| c.is_ascii_digit())).find_map(|pid| {
-        let raw = ctx.root.read(&format!("/proc/{pid}/cmdline")).ok()?;
+        let (raw, _) = crate::sys::proc::strings(ctx.root.p(&format!("/proc/{pid}/cmdline")), crate::sys::proc::ARGS_MAX).ok()?;
         let argv: Vec<String> = raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
         let prog = argv.first()?.rsplit('/').next()?.to_string();
         (prog == "mdadm" && argv.iter().any(|a| a == "--monitor" || a == "--follow" || a == "-F")).then(|| argv.join(" "))

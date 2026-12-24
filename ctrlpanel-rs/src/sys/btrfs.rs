@@ -323,7 +323,9 @@ pub fn read(ctx: &Ctx) -> State {
         let num = |p: &str| ctx.file(&format!("{base}/{p}")).and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0);
         let space = |t: &str| Space { total: num(&format!("allocation/{t}/total_bytes")), used: num(&format!("allocation/{t}/bytes_used")), disk_total: num(&format!("allocation/{t}/disk_total")) };
         let nodes = ctx.list(&format!("{base}/devices"));
-        let fs_mounts: Vec<(String, String)> = mounts.iter().filter(|(n, _, _)| nodes.contains(n)).map(|(_, mp, sub)| (mp.clone(), sub.clone())).collect();
+        // a LUKS or LVM device is dm-0 there and /dev/mapper/NAME in the mounts
+        let named: Vec<String> = nodes.iter().filter_map(|n| ctx.file(&format!("/sys/class/block/{n}/dm/name"))).map(|t| t.trim().to_string()).collect();
+        let fs_mounts: Vec<(String, String)> = mounts.iter().filter(|(n, _, _)| nodes.contains(n) || named.contains(n)).map(|(_, mp, sub)| (mp.clone(), sub.clone())).collect();
         let show = if installed { parse_show(&ctx.cmd(&["btrfs", "filesystem", "show", "--raw", &uuid]).out) } else { Vec::new() };
         let mut devices: Vec<Dev> = ctx
             .list(&format!("{base}/devinfo"))
@@ -453,7 +455,7 @@ pub fn balance_plan(fs: &Fs, usage: u32) -> Result<Plan, String> {
     let mut p = Plan::new(format!("Balance {} ({m}): data chunks up to {usage}% used", fs.name()), "storage").step(Step::run(&["btrfs", "balance", "start", &filter, m]));
     p.notes.push(if usage == 0 { "frees the data chunks with nothing in them (btrfs also removes empty chunks by itself, within a minute or so of the files going)".to_string() } else { format!("moves what the data chunks up to {usage}% used hold into others, giving their space back as unallocated: room for new metadata chunks, and for later balances") });
     p.notes.push(format!("needs unallocated space to work in ({} here): with none at all it fails with \"No space left on device\", even at 0; delete files first", crate::util::fmt_bytes(fs.unallocated)));
-    p.notes.push("one-way: relocated chunks aren't moved back (no data changes); ctrlpanel waits for it to finish, which takes longer the higher the percentage and the bigger the file system".into());
+    p.notes.push("one-way: relocated chunks aren't moved back (no data changes); ctrlpanel waits for it to finish, and makes no other change meanwhile, which takes longer the higher the percentage and the bigger the file system".into());
     Ok(p)
 }
 
@@ -522,6 +524,25 @@ mod tests {
     use super::*;
     use crate::distro::Family;
     use crate::fsys::Root;
+
+    /// On LUKS or LVM, /proc/self/mounts names the volume (/dev/mapper/luks-0a1b) and sysfs the kernel's
+    /// device (dm-0): one file system, mounted.
+    #[test]
+    fn an_encrypted_file_system_is_mounted() {
+        let u = "/sys/fs/btrfs/0a1b2c3d-1111-2222-3333-444455556666";
+        let files: Vec<(String, &str)> = [("allocation/data/total_bytes", "1"), ("devices/dm-0/dev", "253:0"), ("devinfo/1/missing", "0")].map(|(f, t)| (format!("{u}/{f}"), t)).into();
+        let mut files: Vec<(&str, &str)> = files.iter().map(|(f, t)| (f.as_str(), *t)).collect();
+        files.extend([("/sys/class/block/dm-0/dm/name", "luks-0a1b\n"), ("/proc/self/mounts", "/dev/mapper/luks-0a1b / btrfs rw,subvol=/root 0 0\n/dev/mapper/luks-0a1b /home btrfs rw,subvol=/home 0 0\n/dev/mapper/other /x btrfs rw 0 0\n")]);
+        let root = Root(std::env::temp_dir().join(format!("ctrlpanel-btrfs-luks-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&root.0);
+        for (f, t) in files {
+            root.write_atomic(f, t.as_bytes(), 0o644, None).unwrap();
+        }
+        let st = read(&Ctx::fake(root.clone(), Family::Rhel, &[]));
+        assert_eq!(st.filesystems[0].mounts, [("/".to_string(), "/root".to_string()), ("/home".into(), "/home".into())]);
+        assert!(scrub_plan(find(&st, "/").unwrap(), true).is_ok());
+        let _ = std::fs::remove_dir_all(&root.0);
+    }
 
     /// A fake root holding the fixture `case` (tests/fixtures/btrfs/CASE: proc/, sys/, and
     /// cmd/ with each command's output, its name the command with / as %), plus `files` and

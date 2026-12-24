@@ -565,11 +565,11 @@ pub fn all() -> Vec<Check> {
         Check::new("sudo-auth-required", "sudo always asks for a password", C::Accounts, High,
             Custom { detect: crate::security::pro::sudo_auth_detect, fix: None },
             "A NOPASSWD rule makes the account's session as good as root: malware running as that user escalates with no prompt.")
-            .refs(r("sudo_require_authentication (CIS Ubuntu, Debian), sudo_remove_nopasswd (CIS RHEL 9), sudo_remove_no_authenticate", "5.2.4, 5.2.5", "UBTU-24-300020, UBTU-24-300021", "5.2.4, 5.2.5", "5.2.4, 5.2.5", "RHEL-09-611085")),
+            .refs(r("sudo_require_authentication (CIS Ubuntu, Debian), sudo_remove_nopasswd (CIS RHEL 9), sudo_remove_no_authenticate", "5.2.4, 5.2.5", "UBTU-24-300020, UBTU-24-300021", "5.2.4, 5.2.5", "5.2.4, 5.2.5", "RHEL-09-611085").also("ATT&CK T1548.003; sudoers(5); sudo-rs reads /etc/sudoers-rs instead when it exists")),
         Check::new("sudo-timeout", "sudo asks again after 15 minutes", C::Accounts, Low,
             Custom { detect: crate::security::pro::sudo_timeout_detect, fix: Some(crate::security::pro::sudo_timeout_fix) },
             "A long or endless sudo timestamp lets anything that reaches the terminal later run commands as root without a password.")
-            .refs(r("sudo_require_reauthentication", "5.2.6", "", "5.2.6", "5.2.6", "")),
+            .refs(r("sudo_require_reauthentication", "5.2.6", "", "5.2.6", "5.2.6", "").also("ATT&CK T1548.003")),
         Check::new("su-restricted", "su only for root (pam_wheel and an empty group)", C::Accounts, Medium,
             Custom { detect: crate::security::pro::su_detect, fix: Some(crate::security::pro::su_fix) },
             "su with someone else's password leaves no record of who did what; limited to an empty group, people use sudo, which logs each command.")
@@ -694,8 +694,8 @@ pub fn all() -> Vec<Check> {
             .refs(r("ensure_redhat_gpgkey_installed", "1.2.1.1", "", "1.2.1.1", "1.2.1.1", "RHEL-09-214010").also("ATT&CK T1195.002; sources.list(5) Signed-By; apt-key(8) (deprecated; /etc/apt/keyrings since APT 2.4); dnf.conf(5) gpgkey")),
         Check::new("ssh-keys-audit", "No SSH keys on system or no-login accounts", C::Ssh, High,
             Custom { detect: crate::security::extra::ssh_keys_detect, fix: None },
-            "A key on a system account or one with nologin still opens tunnels (ssh -N) unless restrict or a forced command limits it; intruders plant keys where nobody looks (Outlaw/Dota3 adds its own). Also flags authorized_keys2, environment= options, and an AuthorizedKeysCommand others can replace.")
-            .refs(r("", "", "", "", "", "").also("ATT&CK T1098.004 (Kaspersky, Elastic: Outlaw); sshd_config(5) AuthorizedKeysFile, AuthorizedKeysCommand; sshd(8) AUTHORIZED_KEYS FILE FORMAT")),
+            "A key on a system account or one with nologin still opens tunnels (ssh -N) unless restrict or a forced command limits it; intruders plant keys where nobody looks (Outlaw/Dota3 adds its own). Also flags authorized_keys2, environment= options, an AuthorizedKeysCommand or AuthorizedPrincipalsCommand others can replace, and, for review, every CA whose certificates let people in without a key on file.")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1098.004 (Kaspersky, Elastic: Outlaw); sshd_config(5) AuthorizedKeysFile, AuthorizedKeysCommand, TrustedUserCAKeys; sshd(8) AUTHORIZED_KEYS FILE FORMAT")),
         Check::new("acct-root-path", "root's PATH holds only root's directories", C::Accounts, High,
             Custom { detect: crate::security::extra::root_path_detect, fix: None },
             "A directory in root's PATH that another user can write (or the current directory, an empty entry) lets them plant a program root runs by name.")
@@ -800,7 +800,7 @@ pub fn all() -> Vec<Check> {
         // ------------------------------------------------------------------ persistence and tampering from real intrusions (security::persist)
         Check::new("auth-pam-stack", "PAM loads only packaged modules and never lets anyone in", C::Integrity, High,
             Custom { detect: crate::security::persist::pam_stack_detect, fix: None },
-            "A PAM module is the classic Linux credential backdoor: Plague (2025) and UNC3886's MEDUSA log passwords and accept a master one; pam_permit as sufficient in an auth stack accepts any password. Every module PAM loads must come from a package and from the module directories; pam_exec must run packaged programs.")
+            "A PAM module is the classic Linux credential backdoor: Plague (2025) and UNC3886's MEDUSA log passwords and accept a master one. A stack can also be opened without any module: with its pam_deny line taken out or jumped over, or pam_permit put first, it accepts any password, so the auth stacks of logins, su and sudo are run through as libpam does. Every module PAM loads must come from a package and from the module directories; pam_exec must run packaged programs.")
             .refs(r("", "", "", "", "", "").also("ATT&CK T1556.003; Nextron (Plague, 2025); Mandiant (UNC3886); ESET (Ebury)")),
         Check::new("persist-udev-run", "udev rules run only packaged programs", C::Integrity, High,
             Custom { detect: crate::security::persist::udev_run_detect, fix: None },
@@ -808,12 +808,12 @@ pub fn all() -> Vec<Check> {
             .refs(r("", "", "", "", "", "").also("ATT&CK T1546.017; Aon (sedexp, 2024); CISA countermeasure CM0138")),
         Check::new("persist-systemd-units", "Units and generators run only packaged or admin programs", C::Integrity, High,
             Custom { detect: crate::security::persist::units_detect, fix: None },
-            "RotaJakiro and UNC3886 persist as systemd services running a binary planted in a system directory. A unit, drop-in or generator that runs a program in a package directory that no package installed, or anything from a temporary or hidden place, is flagged; an admin's own programs in /usr/local or /opt are fine.")
+            "RotaJakiro and UNC3886 persist as systemd services running a binary planted in a system directory. A unit, drop-in or generator, the system's or a user's own, that runs a program in a package directory that no package installed, or anything from a temporary or hidden place, is flagged; an admin's own programs in /usr/local or /opt are fine.")
             .refs(r("", "", "", "", "", "").also("ATT&CK T1543.002; 360 Netlab (RotaJakiro); Mandiant (UNC3886)")),
         Check::new("persist-suspicious", "Nothing that starts by itself looks like an intruder's", C::Integrity, High,
             Custom { detect: crate::security::persist::suspicious_detect, fix: None },
-            "Cron and at jobs, anacron, periodic scripts, profile.d, motd scripts, desktop autostart, rc.local and udev in /etc, judged as Startup judges them: run from a temporary or hidden place, download and run, decode base64, or look like a reverse shell (Kinsing, Rocke, GoldMax).")
-            .refs(r("", "", "", "", "", "").also("ATT&CK T1053.003, T1546.004, T1547.013")),
+            "Cron and at jobs, anacron, periodic scripts, profile.d, the shells' start files of the system and each account, motd scripts, desktop autostart, rc.local, network hooks (ifupdown, NetworkManager, DHCP clients, pppd) and udev in /etc, each shell script to its last line: run from a temporary or hidden place, download and run, decode base64, or look like a reverse shell (Kinsing, Rocke, GoldMax).")
+            .refs(r("", "", "", "", "", "").also("ATT&CK T1053.002, T1053.003, T1546, T1546.004, T1547.013, T1037, T1105, T1059.004")),
         Check::new("log-shell-history", "Shell history is kept", C::Logging, Medium,
             Custom { detect: crate::security::persist::history_detect, fix: None },
             "Intruders turn history off so their commands leave no trail: Plague sets HISTFILE=/dev/null. A history file linked to /dev/null, or HISTFILE, HISTSIZE or HISTFILESIZE emptied in a shell start file, is flagged.")

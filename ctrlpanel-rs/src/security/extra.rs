@@ -13,7 +13,7 @@
 //! |---|---|---|
 //! | upd-pkg-signatures | dnf.conf and .repo files, `apt-config dump` and sources, pacman.conf | ensure_gpgcheck_globally_activated (CIS R9 1.2.1.2, RHEL-09-214015), enable_gpgcheck_for_all_repositories (RHEL-09-214025), ensure_gpgcheck_local_packages (RHEL-09-214020), apt_conf_disallow_unauthenticated (UBTU-24-300001) |
 //! | upd-repo-keys | apt sources and their Signed-By key files (or embedded keys), /etc/apt/trusted.gpg and trusted.gpg.d with `dpkg-query -S`, .repo gpgkey files; a key lasts as long as a key in it can sign (signing subkeys included) | CIS U24/D12/R9 1.2.1.1 (manual), ensure_redhat_gpgkey_installed (RHEL-09-214010) for the RHEL key itself |
-//! | ssh-keys-audit | /etc/passwd, `sshd -T` (authorizedkeysfile, authorizedkeyscommand), each account's key files | none (ATT&CK T1098.004) |
+//! | ssh-keys-audit | /etc/passwd, `sshd -T` (authorizedkeysfile, authorizedkeyscommand, trustedusercakeys, authorizedprincipalscommand), each account's key files | none (ATT&CK T1098.004) |
 //! | acct-root-path | sudoers secure_path, ENV_SUPATH, /etc/environment, root's shell files | accounts_root_path_dirs_no_write, root_path_no_dot, root_path_all_dirs (CIS 5.4.2.5) |
 //! | acct-password-hashes | /etc/passwd, /etc/shadow, login.defs ENCRYPT_METHOD | accounts_password_all_shadowed (CIS 7.2.1), set_password_hashing_algorithm_logindefs (CIS 5.4.1.4, UBTU-24-400400, RHEL-09-611140), accounts_password_all_shadowed_sha512 (RHEL-09-671015) |
 //! | acct-trust-files | hosts.equiv, shosts.equiv, each home's .rhosts, .shosts, .netrc, .forward | no_rsh_trust_files, no_forward_files, no_netrc_files (CIS U24/D12 7.2.10, R9 7.2.9), no_host_based_files (RHEL-09-252070), no_user_host_based_files (RHEL-09-252075) |
@@ -904,15 +904,22 @@ pub fn key_files(authorized_keys_file: &str, user: &str, home: &str) -> Vec<Stri
 
 /// Keys that let someone in where nobody should log in: on a system account or one with no
 /// login shell, without restrict or a forced command (nologin still allows `ssh -N` tunnels);
-/// the deprecated authorized_keys2; keys setting environment=; an AuthorizedKeysCommand that
-/// isn't root's alone.
+/// the deprecated authorized_keys2; keys setting environment=; an AuthorizedKeysCommand or
+/// AuthorizedPrincipalsCommand that isn't root's alone. Certificates need no key of their own
+/// anywhere: who holds the key of a CA sshd trusts (TrustedUserCAKeys, a key marked
+/// cert-authority) signs one for any account, so these are for review.
 pub fn ssh_keys_detect(ctx: &Ctx, _: &Check) -> Finding {
     if !ctx.have("sshd") && !ctx.exists("/etc/ssh/sshd_config") {
         return Finding::na("no OpenSSH server");
     }
-    let t = if ctx.have("sshd") { ctx.cmd(&["sshd", "-T"]).out } else { String::new() };
-    let opt = |k: &str| t.lines().find_map(|l| l.strip_prefix(&format!("{k} "))).map(str::to_string);
+    let settings = ctx.sshd().as_ref().map(|s| s.values.clone()).unwrap_or_default();
+    let opt = |k: &str| settings.get(k).cloned();
     let matched = super::sshd_matched(ctx);
+    // a keyword's value for everybody and the ones Match blocks give it, each with where it is set
+    let all = |k: &str| -> Vec<(String, String)> {
+        let own = opt(k).map(|v| ("for every connection".to_string(), v));
+        own.into_iter().chain(matched.iter().filter(|m| m.key == k).map(|m| (format!("{}: Match {}", m.place, m.criteria), m.value.clone()))).filter(|(_, v)| v != "none" && !v.is_empty()).collect()
+    };
     let mut akf = opt("authorizedkeysfile").unwrap_or_else(|| ".ssh/authorized_keys .ssh/authorized_keys2".into());
     // sshd -T leaves out what a Match block names for some accounts
     for m in matched.iter().filter(|m| m.key == "authorizedkeysfile") {
@@ -956,13 +963,26 @@ pub fn ssh_keys_detect(ctx: &Ctx, _: &Check) -> Finding {
             if keys.iter().any(|k| k.split_whitespace().next().is_some_and(|o| o.contains("environment="))) {
                 warn.push(format!("{f}: a key sets environment= (it can set LD_PRELOAD for the session when PermitUserEnvironment allows it)"));
             }
+            if keys.iter().any(|k| k.split_whitespace().next().is_some_and(|o| o.split(',').any(|o| o == "cert-authority"))) {
+                warn.push(format!("{f}: a key marked cert-authority: whoever has its private half signs certificates that let in as {user}"));
+            }
         }
     }
-    for cmd in opt("authorizedkeyscommand").into_iter().chain(matched.iter().filter(|m| m.key == "authorizedkeyscommand").map(|m| m.value.clone())).filter(|c| c != "none") {
-        let prog = cmd.split_whitespace().next().unwrap_or("").to_string();
-        if let Err(e) = root_safe(ctx, &prog) {
-            bad.push(format!("AuthorizedKeysCommand {prog}: {e}"));
+    for (name, key) in [("AuthorizedKeysCommand", "authorizedkeyscommand"), ("AuthorizedPrincipalsCommand", "authorizedprincipalscommand")] {
+        for (_, cmd) in all(key) {
+            let prog = cmd.split_whitespace().next().unwrap_or("").to_string();
+            let signs = crate::sys::suspect::startup_signs(&prog);
+            if let Err(e) = root_safe(ctx, &prog).and_then(|_| if signs.is_empty() { Ok(()) } else { Err(signs.join("; ")) }) {
+                bad.push(format!("{name} {prog}: {e}"));
+            }
         }
+    }
+    for (place, f) in all("trustedusercakeys") {
+        let n = ctx.file(&f).unwrap_or_default().lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).count();
+        if let Err(e) = root_safe(ctx, &f) {
+            bad.push(format!("TrustedUserCAKeys {f} ({place}): {e}"));
+        }
+        warn.push(format!("TrustedUserCAKeys {f} ({place}): whoever has the private half of its {n} key(s) signs certificates that let in as any account, root too, with nothing in its authorized_keys"));
     }
     verdict(bad, warn, "SSH keys let someone in where nobody should log in", "SSH key files worth a look", "no keys on system or no-login accounts; key files as expected").unless_blocked(ctx.blocked(looked))
 }

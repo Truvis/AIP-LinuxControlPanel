@@ -995,7 +995,7 @@ pub(crate) struct Change {
 
 /// `at`, which adds a rule at its place, or `plain`, which adds it where the tool puts a new one,
 /// when the tool refuses the place: by the time an undo runs there may be fewer rules.
-fn placed(at: &[String], plain: &[String]) -> Vec<String> {
+pub(crate) fn placed(at: &[String], plain: &[String]) -> Vec<String> {
     crate::engine::owned(&["sh", "-c", &format!("{} 2>/dev/null || {}", crate::sys::keep::line(at), crate::sys::keep::line(plain))])
 }
 

@@ -146,6 +146,21 @@ impl Item {
         }
     }
 
+    /// Its lines on the command line: what it is, its id with how it is off, and its note if any.
+    /// The id and the path keep the file name as it is, so that they find it: made harmless here,
+    /// where they are printed.
+    pub fn lines(&self) -> Vec<String> {
+        let mut id = format!("id {}", self.id);
+        if !self.state.is_empty() && self.state != "on" && self.state != "off" {
+            id.push_str(&format!("  ({})", self.state));
+        }
+        let mut v = vec![format!("{:<16} {:<16} {:<14} {}", self.kind.label(), self.when, self.scope, self.name), id];
+        if !self.note.is_empty() {
+            v.push(self.note.clone());
+        }
+        v.iter().map(|l| sanitize(l)).collect()
+    }
+
     /// Make it unchangeable, with the reason as its note.
     pub(crate) fn locked(mut self, why: impl Into<String>) -> Item {
         self.changeable = false;
@@ -1025,6 +1040,21 @@ mod tests {
         assert!(toggle_cron_line(sys, "deadbeef", false).unwrap_err().contains("isn't there"));
         let user = parse_crontab("MAILTO=me\n*/5 * * * * /home/alice/bin/sync  --quiet\n", false, "alice");
         assert_eq!((user[0].user.as_str(), user[0].command.as_str()), ("alice", "/home/alice/bin/sync  --quiet"));
+    }
+
+    /// What the command line prints of an item holds no escape sequence, wherever it came from: a file
+    /// name in a home, a crontab.
+    #[test]
+    fn printed_items_are_plain_text() {
+        let evil = "a\u{1b}]0;PWNED\u{7}\u{1b}[2Jb";
+        let mut it = Item::new(format!("desktop:/home/bob/.config/autostart/{evil}.desktop"), ItemKind::Desktop, evil, false);
+        (it.when, it.scope, it.state, it.note) = (evil.into(), evil.into(), evil.into(), evil.into());
+        let lines = it.lines();
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|l| !l.contains(char::is_control)), "{lines:?}");
+        assert!(lines[1].starts_with("id desktop:/home/bob/.config/autostart/a") && lines[2].contains("PWNED"));
+        let on = Item::new("rc-local".into(), ItemKind::RcLocal, "/etc/rc.local", true);
+        assert_eq!(on.lines().len(), 2, "no note, no line for it");
     }
 
     /// Desktop entries: GNOME's switch, Hidden=true right after the header, other sections left

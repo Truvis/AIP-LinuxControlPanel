@@ -272,21 +272,22 @@ impl AppView {
         Act::Detail(c.path.clone(), lines)
     }
 
-    /// Run the profile's configuration check now and show its output.
+    /// Run the profile's configuration check and show its output. In the background: nginx -t looks
+    /// up every upstream's name, and with DNS down that takes as long as it is given.
     fn check_now(&self) -> Act {
         match self.app.check_argv() {
             None => Act::info(format!("{} has no configuration check command", self.app.title)),
+            Some(argv) if !which(&argv[0]) => Act::warn(format!("{} isn't installed or isn't on the PATH", argv[0])),
             Some(argv) => {
-                let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-                if !which(argv[0]) {
-                    return Act::warn(format!("{} isn't installed or isn't on the PATH", argv[0]));
-                }
-                // sshd -t needs /run/sshd, which only exists while sshd runs
-                apps::prepare(&self.app);
-                let o = run(&argv);
-                let mut lines = vec![kv("Command", argv.join(" "), FG), kv("Result", if o.ok() { "OK".to_string() } else { format!("failed (exit {})", o.code) }, if o.ok() { GREEN } else { RED }), Line::from("")];
-                lines.extend(format!("{}{}", o.out, o.err).lines().map(|l| Line::from(sanitize(l))));
-                Act::Detail(format!("{}: configuration check", self.app.title), lines)
+                let app = self.app.clone();
+                Act::read(format!("Checking {}'s configuration", app.title), move || {
+                    // sshd -t needs /run/sshd, which only exists while sshd runs
+                    apps::prepare(&app);
+                    let o = crate::util::run_owned(&argv);
+                    let mut lines = vec![kv("Command", argv.join(" "), FG), kv("Result", if o.ok() { "OK".to_string() } else { format!("failed (exit {})", o.code) }, if o.ok() { GREEN } else { RED }), Line::from("")];
+                    lines.extend(format!("{}{}", o.out, o.err).lines().map(|l| Line::from(sanitize(l))));
+                    Ok((format!("{}: configuration check", app.title), lines))
+                })
             }
         }
     }
@@ -547,6 +548,28 @@ impl View for AppView {
 /// The view's own helpers.
 #[cfg(test)]
 mod tests {
+    /// The configuration check can take as long as its timeout (nginx -t looks up every upstream's
+    /// name): it runs in the background, and its popup is titled with the app it was asked for.
+    #[test]
+    fn the_configuration_check_doesnt_hold_the_panel() {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = std::env::temp_dir().join(format!("cp-check-{}", std::process::id()));
+        std::fs::write(&exe, "#!/bin/sh\nsleep 1\necho \"checked $*\"\nexit 3\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let unit = crate::sys::apps::Unit { name: "exim4.service".into(), exec: exe.display().to_string(), ..Default::default() };
+        let app = crate::sys::apps::App { id: "exim".into(), title: "Exim".into(), package: String::new(), version: String::new(), units: vec![unit], profile: Some("exim"), confs: vec![], dirs: vec![] };
+        let t = std::time::Instant::now();
+        let a = super::AppView::new(app).check_now();
+        assert!(t.elapsed() < std::time::Duration::from_millis(700), "{:?}", t.elapsed());
+        let crate::app::Act::Lookup { title, job, .. } = a else { panic!("not in the background") };
+        assert_eq!(title, "Checking Exim's configuration");
+        let (title, lines) = job().unwrap();
+        let _ = std::fs::remove_file(&exe);
+        assert_eq!(title, "Exim: configuration check");
+        let text: String = lines.iter().flat_map(|l| l.spans.iter().map(|s| s.content.as_ref())).collect();
+        assert!(text.contains("checked -bV") && text.contains("failed (exit 3)"), "{text}");
+    }
+
     /// Lexical normalization drops `.`, empty parts and climbs `..`.
     #[test]
     fn link_targets_are_normalized() {

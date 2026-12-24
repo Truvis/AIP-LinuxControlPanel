@@ -192,7 +192,7 @@ pub fn reboot_detect(ctx: &Ctx, _: &Check) -> Finding {
         let list: Vec<&str> = pkgs.split_whitespace().collect();
         why.push(if list.is_empty() { "/run/reboot-required: the package manager asked for a reboot".to_string() } else { format!("/run/reboot-required: updated {}", list.join(", ")) });
     }
-    if ctx.family == Family::Rhel && ctx.have("dnf") && ctx.cmd(&["dnf", "-q", "needs-restarting", "-r"]).code == 1 {
+    if ctx.family == Family::Rhel && ctx.have("dnf") && crate::sys::power::dnf_wants_reboot(&ctx.cmd(&["dnf", "-q", "needs-restarting", "-r"])) {
         why.push("dnf needs-restarting -r: the kernel or core libraries were updated".into());
     }
     let release = ctx.file("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string();
@@ -216,7 +216,7 @@ pub fn sysbin_detect(ctx: &Ctx, _: &Check) -> Finding {
     let s = super::checks::fs_scan(ctx);
     let note = if s.truncated { " (the scan stopped early; results are partial)" } else { "" };
     if s.sysbin.is_empty() {
-        return Finding::pass(format!("only root can change the system's commands and libraries{note}"));
+        return s.clean("only root can change the system's commands and libraries");
     }
     let v: Vec<String> = s.sysbin.iter().map(|(p, why)| format!("{p} ({why})")).collect();
     Finding::fail(format!("{} system command(s), libraries or directories someone other than root can change{note}", v.len())).items(items(v))

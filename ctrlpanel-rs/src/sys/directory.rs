@@ -31,6 +31,7 @@ use crate::distro::Family;
 use crate::engine::{Plan, Step};
 use crate::security::Ctx;
 use crate::sys::keep::{self, sq, Touched};
+use crate::sys::systemd;
 
 /// SSSD's main configuration file.
 pub const SSSD_CONF: &str = "/etc/sssd/sssd.conf";
@@ -542,6 +543,36 @@ fn backup_name() -> String {
     format!("ctrlpanel-{}", crate::util::now_epoch())
 }
 
+/// `systemctl restart sssd` around the steps that write its configuration: the first goes before them and
+/// the second after. SSSD reads the file as it starts, so a rollback, which runs backwards, has to
+/// restart it once they are undone: the first does nothing until then.
+fn restarts() -> (Step, Step) {
+    let restart = ["systemctl", "restart", "sssd"];
+    (Step::run_undo(&["true"], &restart), Step::run_undo(&restart, &["true"]))
+}
+
+/// Start `unit`, at boot too: the step, and the command the keep timer undoes it with.
+fn start(plan: &mut Plan, unit: &str, now: systemd::Now) -> String {
+    let step = systemd::start_step(unit, now);
+    let back = if let Step::Run { undo: Some(u), .. } = &step { keep::line(u) } else { "true".into() };
+    plan.steps.push(step);
+    back
+}
+
+/// Turns a PAM profile ($1) off again. Not with --disable: it came with pam 1.5.2-6 (Debian 12), and Ubuntu
+/// 22.04's pam-auth-update skips an option it doesn't know and says it went well. --remove is older;
+/// it forgets that the profile was seen, which would turn one on by default (sss) back on at the next
+/// run, so that is noted as --disable does.
+const PAM_OFF: &str = "pam-auth-update --package --remove \"$1\" && { grep -qxF -- \"$1\" /var/lib/pam/seen || echo \"$1\" >> /var/lib/pam/seen; }";
+
+/// Turn a PAM profile on (pam-auth-update): the step, and the command the keep timer undoes it with.
+fn pam_on(plan: &mut Plan, profile: &str) -> String {
+    let undo = crate::engine::owned(&["sh", "-c", PAM_OFF, "sh", profile]);
+    let back = keep::line(&undo);
+    plan.steps.push(Step::Run { argv: crate::engine::owned(&["pam-auth-update", "--enable", profile]), undo: Some(undo) });
+    back
+}
+
 /// Join an LDAP directory through SSSD: packages, sssd.conf, NSS and PAM, sssd started. The
 /// change waits to be kept (a new login should work first); the keep timer puts the files back,
 /// restores authselect's backup or turns pam_mkhomedir off again, and stops or restarts sssd.
@@ -566,6 +597,9 @@ pub fn join_plan(ctx: &Ctx, st: &State, j: &Join, systemd: bool) -> Result<Plan,
         plan.steps.push(Step::Run { argv: inst, undo: Some(rm) });
         plan.notes.push(format!("installs {}{}", missing.join(", "), if family == Family::Debian { " (with libnss-sss and libpam-sss, which add sss to nsswitch.conf and pam_sss to PAM)" } else { "" }));
     }
+    let running = (st.sssd_active == "active").then(restarts);
+    let (before, after) = running.unzip();
+    plan.steps.extend(before);
     // sssd.conf: socket-activated responders must not be listed in services (sssd.conf(5))
     let sockets = ctx.cmd(&["systemctl", "is-enabled", "sssd-nss.socket"]).out.trim() == "enabled";
     let old = ctx.file(SSSD_CONF);
@@ -592,10 +626,9 @@ pub fn join_plan(ctx: &Ctx, st: &State, j: &Join, systemd: bool) -> Result<Plan,
             plan.steps.push(Step::Run { argv, undo: Some(vec!["authselect".into(), "backup-restore".into(), backup.clone()]) });
             revert.push(format!("authselect backup-restore {}", sq(&backup)));
             if j.mkhomedir {
-                let active = ctx.cmd(&["systemctl", "is-active", "oddjobd"]).out.trim() == "active";
-                if !active {
-                    plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "oddjobd"], &["systemctl", "disable", "--now", "oddjobd"]));
-                    revert.push("systemctl disable --now oddjobd".into());
+                let now = systemd::unit_now(&|a| ctx.cmd(a), "oddjobd.service");
+                if !now.active {
+                    revert.push(start(&mut plan, "oddjobd", now));
                 }
             }
             if profile != "sssd" && !profile.is_empty() {
@@ -613,22 +646,19 @@ pub fn join_plan(ctx: &Ctx, st: &State, j: &Join, systemd: bool) -> Result<Plan,
                 plan.steps.push(Step::Write { path: NSSWITCH.into(), content: new, mode: 0o644 });
             }
             if missing.is_empty() && !st.pam_sss {
-                plan.steps.push(Step::run_undo(&["pam-auth-update", "--enable", "sss"], &["pam-auth-update", "--disable", "sss"]));
-                revert.push("pam-auth-update --disable sss".into());
+                revert.push(pam_on(&mut plan, "sss"));
             }
             if j.mkhomedir && !st.mkhomedir {
-                plan.steps.push(Step::run_undo(&["pam-auth-update", "--enable", "mkhomedir"], &["pam-auth-update", "--disable", "mkhomedir"]));
-                revert.push("pam-auth-update --disable mkhomedir".into());
+                revert.push(pam_on(&mut plan, "mkhomedir"));
             }
         }
     }
     // sssd: restarted when running (it reads its configuration at start), else enabled and started
-    if st.sssd_active == "active" {
-        plan.steps.push(Step::run_undo(&["systemctl", "restart", "sssd"], &["systemctl", "restart", "sssd"]));
+    if let Some(restart) = after {
+        plan.steps.push(restart);
         revert.push("systemctl restart sssd".into());
     } else {
-        plan.steps.push(Step::run_undo(&["systemctl", "enable", "--now", "sssd"], &["systemctl", "disable", "--now", "sssd"]));
-        revert.push("systemctl disable --now sssd".into());
+        revert.push(start(&mut plan, "sssd", systemd::unit_now(&|a| ctx.cmd(a), "sssd.service")));
     }
     plan.after.push(vec!["sh".into(), "-c".into(), "sss_cache -E >/dev/null 2>&1; exit 0".into()]);
     keep::files(&mut plan, &format!("ldap-{}", j.name), &touched, &revert, &format!("joining {}", j.uri), systemd);
@@ -642,8 +672,9 @@ pub fn join_plan(ctx: &Ctx, st: &State, j: &Join, systemd: bool) -> Result<Plan,
     Ok(plan)
 }
 
-/// Leave an SSSD domain: its section goes from sssd.conf; with no domain left the file goes and
-/// sssd is stopped and disabled, else sssd restarts. NSS and PAM stay as they are (SSSD with no
+/// Leave an SSSD domain: its section goes from sssd.conf, and the file with the last one; sssd restarts
+/// while another domain is turned on (in any of its files), else it is stopped and disabled. NSS and
+/// PAM stay as they are (SSSD with no
 /// domain answers nothing); authselect's profile too.
 pub fn leave_plan(ctx: &Ctx, st: &State, name: &str, systemd: bool) -> Result<Plan, String> {
     if !st.conf_readable {
@@ -654,25 +685,29 @@ pub fn leave_plan(ctx: &Ctx, st: &State, name: &str, systemd: bool) -> Result<Pl
     if !text.contains(&format!("[domain/{}]", d.name)) {
         return Err(format!("the domain {} is in a conf.d snippet: remove it there", d.name));
     }
-    let (left_text, left) = conf_without(&text, &d.name);
+    let (left_text, _) = conf_without(&text, &d.name);
+    // listed in [sssd] domains or enabled = true, here or in conf.d
+    let others_on = st.domains.iter().any(|x| x.name != d.name && x.enabled);
+    let others_here = ini(&left_text).iter().any(|(s, _)| s.starts_with("domain/"));
     let mut plan = Plan::new(format!("Leave the directory domain {}{}", d.name, if d.uri.is_empty() { String::new() } else { format!(" ({})", d.uri) }), "directory");
     let mut revert: Vec<String> = Vec::new();
-    let touched;
-    if left {
-        touched = vec![Touched { path: SSSD_CONF.into(), new: Some(left_text.clone()), existed: true }];
-        plan.steps.push(Step::Write { path: SSSD_CONF.into(), content: left_text, mode: 0o600 });
-        plan.steps.push(Step::check(&["sssctl", "config-check"]));
-        plan.steps.push(Step::run_undo(&["systemctl", "restart", "sssd"], &["systemctl", "restart", "sssd"]));
+    let touched = vec![Touched { path: SSSD_CONF.into(), new: (others_on || others_here).then(|| left_text.clone()), existed: true }];
+    let write = Step::Write { path: SSSD_CONF.into(), content: left_text, mode: 0o600 };
+    if others_on {
+        let (before, after) = restarts();
+        plan.steps.extend([before, write, Step::check(&["sssctl", "config-check"]), after]);
         revert.push("systemctl restart sssd".into());
     } else {
-        touched = vec![Touched { path: SSSD_CONF.into(), new: None, existed: true }];
         // stopped first, while its configuration is still there
         if st.sssd_active == "active" {
-            plan.steps.push(Step::run_undo(&["systemctl", "disable", "--now", "sssd"], &["systemctl", "enable", "--now", "sssd"]));
-            revert.push("systemctl enable --now sssd".into());
+            let step = systemd::stop_step("sssd", systemd::Now { active: true, ..systemd::unit_now(&|a| ctx.cmd(a), "sssd.service") });
+            if let Step::Run { undo: Some(u), .. } = &step {
+                revert.push(keep::line(u));
+            }
+            plan.steps.push(step);
         }
-        plan.steps.push(Step::Remove { path: SSSD_CONF.into() });
-        plan.notes.push("no domain is left: sssd stops and is disabled; nsswitch.conf and PAM keep sss, which answers nothing".into());
+        plan.steps.push(if others_here { write } else { Step::Remove { path: SSSD_CONF.into() } });
+        plan.notes.push(format!("no domain {}: sssd stops and is disabled; nsswitch.conf and PAM keep sss, which answers nothing", if others_here { "that is turned on is left (the others stay in sssd.conf)" } else { "is left" }));
     }
     plan.after.push(vec!["sh".into(), "-c".into(), "sss_cache -E >/dev/null 2>&1; exit 0".into()]);
     keep::files(&mut plan, &format!("ldap-{}", d.name), &touched, &revert, &format!("leaving {}", d.name), systemd);
@@ -819,6 +854,93 @@ mod tests {
         assert_eq!(tls_problems(&n).0.len(), 1);
         let n = State { nslcd: Some(("ldap://h".into(), "dc=a".into())), nslcd_tls: ("start_tls".into(), "".into()), ..Default::default() };
         assert!(tls_problems(&n).0.is_empty());
+    }
+
+    /// sssd.conf with these domains, joined (sssd running), as [`read`] sees it.
+    fn joined(tag: &str, conf: &str, snippets: &[(&str, &str)], cmds: &[(&str, i32, &str)]) -> (Ctx, State) {
+        let root = crate::fsys::Root(std::env::temp_dir().join(format!("ctrlpanel-directory-{tag}-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&root.0);
+        for (f, t) in [(SSSD_CONF, conf)].iter().chain(snippets) {
+            root.write_atomic(f, t.as_bytes(), 0o600, None).unwrap();
+        }
+        let all: Vec<(&str, i32, &str)> = [("sssd --version", 0, "2.9.4\n"), ("systemctl is-active sssd", 0, "active\n")].iter().chain(cmds).copied().collect();
+        let ctx = Ctx::fake(root, Family::Debian, &all);
+        let st = read(&ctx);
+        (ctx, st)
+    }
+
+    /// What a rollback does, in its order: the files put back and the commands run.
+    fn rolled_back(p: &Plan) -> Vec<String> {
+        p.steps.iter().rev().filter_map(|s| match s {
+            Step::Write { path, .. } | Step::Remove { path } => Some(format!("restore {path}")),
+            Step::Run { undo: Some(u), .. } if u[0] != "true" => Some(u.join(" ")),
+            _ => None,
+        }).collect()
+    }
+
+    const TWO: &str = "[sssd]\ndomains = corp.example, lab.example\n\n[domain/corp.example]\nid_provider = ldap\nldap_uri = ldaps://a\n\n[domain/lab.example]\nid_provider = ldap\nldap_uri = ldaps://b\n";
+
+    /// A rollback restarts SSSD after its configuration is back, not before: a restart that reads the file
+    /// still without the domain left its users locked out of a change that said it was undone.
+    #[test]
+    fn a_rollback_restarts_sssd_on_the_old_configuration() {
+        let (ctx, st) = joined("order", TWO, &[], &[("dpkg-query -W -f ${db:Status-Abbrev} sssd-ldap", 0, "ii "), ("dpkg-query -W -f ${db:Status-Abbrev} sssd-tools", 0, "ii ")]);
+        let j = join(&st, "h", "dc=new,dc=test", "", "", "", o(false, false)).unwrap();
+        for p in [leave_plan(&ctx, &st, "corp.example", false).unwrap(), join_plan(&ctx, &st, &j, false).unwrap()] {
+            let back = rolled_back(&p);
+            let at = |w: &str| back.iter().rposition(|l| l == w).unwrap_or_else(|| panic!("{w} in {back:?}"));
+            assert!(at("systemctl restart sssd") > at(&format!("restore {SSSD_CONF}")), "{}: {back:?}", p.title);
+            let runs = p.steps.iter().filter(|s| matches!(s, Step::Run { argv, .. } if argv.join(" ") == "systemctl restart sssd")).count();
+            assert_eq!(runs, 1, "and once when it is applied");
+        }
+        let _ = std::fs::remove_dir_all(&ctx.root.0);
+    }
+
+    /// PAM's part of a join undone in a way every pam-auth-update knows: --disable came with pam 1.5.2-6
+    /// (Debian 12), and Ubuntu 22.04's 1.4.0 ignores it and says it went well.
+    #[test]
+    fn pam_is_undone_on_every_release() {
+        let (ctx, st) = joined("pam", TWO, &[], &[("dpkg-query -W -f ${db:Status-Abbrev} sssd-ldap", 0, "ii "), ("dpkg-query -W -f ${db:Status-Abbrev} sssd-tools", 0, "ii ")]);
+        let j = join(&st, "h", "dc=new,dc=test", "", "", "", o(true, false)).unwrap();
+        let p = join_plan(&ctx, &st, &j, true).unwrap();
+        for profile in ["sss", "mkhomedir"] {
+            let undo = p.steps.iter().find_map(|s| match s { Step::Run { argv, undo } if argv.join(" ") == format!("pam-auth-update --enable {profile}") => undo.clone(), _ => None }).unwrap_or_else(|| panic!("{profile}"));
+            assert_eq!(undo, crate::engine::owned(&["sh", "-c", PAM_OFF, "sh", profile]));
+            let guard = p.steps.iter().find_map(|s| if let Step::Guard { argv } = s { argv.last() } else { None }).unwrap();
+            assert!(guard.contains(&keep::line(&undo)) && !guard.contains("--disable"), "{guard}");
+        }
+        assert!(PAM_OFF.contains("--package --remove") && !PAM_OFF.contains("${"), "systemd would fill ${{}} in itself");
+        let _ = std::fs::remove_dir_all(&ctx.root.0);
+    }
+
+    /// Leaving a domain leaves the others: whether they are listed in [sssd] domains, turned on with
+    /// enabled = true, in a snippet, or off for now. Only with none left does sssd.conf go, and sssd stop
+    /// for good only with none turned on.
+    #[test]
+    fn leaving_one_domain_keeps_the_others() {
+        let on = |n: &str, e: &str| format!("[domain/{n}]\n{e}id_provider = ldap\nldap_uri = ldaps://{n}\n");
+        let both_enabled = format!("[sssd]\nservices = nss, pam\n\n{}\n{}", on("corp.example", "enabled = true\n"), on("lab.example", "enabled = true\n"));
+        let alone = format!("[sssd]\ndomains = lab.example\n\n{}", on("lab.example", ""));
+        let one_off = format!("[sssd]\ndomains = lab.example\n\n{}\n{}", on("corp.example", ""), on("lab.example", ""));
+        let snippet = on("corp.example", "enabled = true\n");
+        let cases: [(&str, &str, &[(&str, &str)], bool, bool); 5] = [
+            ("listed", TWO, &[], true, true),
+            ("enabled", &both_enabled, &[], true, true),
+            ("snippet", &alone, &[("/etc/sssd/conf.d/corp.conf", &snippet)], true, true),
+            ("off", &one_off, &[], true, false),
+            ("last", &alone, &[], false, false),
+        ];
+        for (tag, conf, snippets, file_stays, runs_on) in cases {
+            let (ctx, st) = joined(tag, conf, snippets, &[]);
+            let p = leave_plan(&ctx, &st, "lab.example", false).unwrap();
+            let written = p.steps.iter().find_map(|s| if let Step::Write { path, content, .. } = s { (path == SSSD_CONF).then_some(content) } else { None });
+            assert_eq!(written.is_some(), file_stays, "{tag}: {:?}", p.steps);
+            assert_eq!(p.steps.iter().any(|s| matches!(s, Step::Remove { path } if path == SSSD_CONF)), !file_stays, "{tag}");
+            assert!(written.is_none_or(|t| !t.contains("lab.example") && (snippets.len() == 1 || t.contains("[domain/corp.example]"))), "{tag}: {written:?}");
+            let has = |w: &str| p.steps.iter().any(|s| matches!(s, Step::Run { argv, .. } if argv.join(" ") == w));
+            assert_eq!((has("systemctl restart sssd"), has("systemctl disable --now sssd")), (runs_on, !runs_on), "{tag}: {:?}", p.steps);
+            let _ = std::fs::remove_dir_all(&ctx.root.0);
+        }
     }
 
     /// nsswitch: sources read without actions; sss added after files to passwd, group and shadow,

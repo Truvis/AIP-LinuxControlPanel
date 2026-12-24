@@ -146,6 +146,10 @@ pub fn run_owned(argv: &[String]) -> Output {
 /// running (a daemon a SysV script started, a wrapper's own child) can hold it for ever.
 const QUIET: Duration = Duration::from_secs(2);
 
+/// The most of one pipe that is kept, as much as [`crate::fsys::read_file`] reads: some of what
+/// programs print comes from the network or from other accounts, who choose how much.
+const OUTPUT_MAX: usize = 256 << 20;
+
 /// One of a program's output pipes, read on a thread of its own.
 struct Pipe {
     /// What it has printed so far.
@@ -170,7 +174,9 @@ impl Pipe {
                     // pipe closed on a daemon that still writes to it would end it with SIGPIPE.
                     Ok(n) => {
                         if let Some(t) = to.upgrade() {
-                            t.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&b[..n]);
+                            let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
+                            let room = OUTPUT_MAX - t.len();
+                            t.extend_from_slice(&b[..n.min(room)]);
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -208,12 +214,57 @@ impl Pipe {
     }
 }
 
+/// Kill `child`, not waited for yet, and everything it started that is still under it. A step that
+/// ran out of time is undone next, and what `sh -c`, dracut or fsadm had running went on with the
+/// change beside that. What has let go of its parent (a daemon) isn't found, and goes on.
+///
+/// Not by a process group of its own: Ctrl-C reaches the commands only in the terminal's.
+fn kill_tree(child: u32) {
+    // (its parent, when it started), from /proc/PID/stat
+    let stat = |pid: i32| std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|t| crate::sys::proc::parse_stat(&t)).map(|s| (s.2, s.6));
+    // SAFETY: kill(2) with a PID and a signal number; one that is gone is no matter.
+    let send = |pid: i32, sig: i32| unsafe { libc::kill(pid, sig) };
+    // Stopped first, parents before children: a stopped process starts nothing more, and doesn't
+    // take the exit of its children, so that no PID found here can become another process's before
+    // the kill.
+    let mut tree: Vec<(i32, (i32, u64))> = vec![(child as i32, (0, 0))];
+    send(child as i32, libc::SIGSTOP);
+    // again until nothing new turns up: one may have started another just before it stopped
+    for _ in 0..16 {
+        let all: Vec<(i32, (i32, u64))> = crate::sys::proc::pids().into_iter().filter_map(|p| Some((p, stat(p)?))).collect();
+        let known = tree.len();
+        // a parent's children are looked at after it, whatever the order of the PIDs
+        let mut i = 0;
+        while i < tree.len() {
+            for (p, s) in all.iter().filter(|(_, s)| s.0 == tree[i].0).copied().collect::<Vec<_>>() {
+                if !tree.iter().any(|t| t.0 == p) && stat(p) == Some(s) {
+                    send(p, libc::SIGSTOP);
+                    tree.push((p, s));
+                }
+            }
+            i += 1;
+        }
+        if tree.len() == known {
+            break;
+        }
+    }
+    // Children before parents, so no parent is left to take a PID back while its children are gone
+    // through. The start time says it is still the process stopped above; its parent needn't be the
+    // same any more (something else may have ended that), and it can't be left standing still.
+    for (p, s) in tree[1..].iter().rev() {
+        if stat(*p).is_some_and(|now| now.1 == s.1) {
+            send(*p, libc::SIGKILL);
+        }
+    }
+    send(child as i32, libc::SIGKILL);
+}
+
 /// Run argv with a timeout, capturing stdout and stderr (lossy UTF-8).
 ///
 /// stdout and stderr are each read on their own thread while the main thread waits: a
 /// program that fills one pipe's buffer (64 KiB on Linux) blocks until someone reads it, so
 /// reading them one after the other could deadlock with a chatty program. When the timeout
-/// passes the child is killed and reaped, so no zombie is left behind.
+/// passes the child is killed, with what it started, and reaped, so no zombie is left behind.
 ///
 /// The output is complete when the program and everything it started have ended. Something it
 /// leaves running that keeps the pipes open is waited for only while it prints ([`QUIET`]), and
@@ -281,7 +332,7 @@ pub fn run_env_timeout(argv: &[&str], env: &[(&str, &str)], timeout: Duration) -
             // Too slow: kill it (SIGKILL), then reap it so it doesn't stay a zombie.
             // 124 is what timeout(1) exits with, a convention scripts and people recognise.
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
+                kill_tree(child.id());
                 killed = true;
                 break 124;
             }
@@ -678,11 +729,17 @@ pub fn ellipsize(s: &str, max: usize) -> String {
 /// The disk-usage browser uses it to size each entry of a directory. Sizes are allocated
 /// blocks (st_blocks × 512, as `du` reports), not apparent sizes, so sparse files count for
 /// what they really occupy. Filesystems mounted below `path` are skipped (as `du -x` does);
-/// `path` may be a mount point itself (the scan leaves out /proc, /sys or a mounted NAS before
-/// it asks, see storage::scan). The budget caps how many entries are
+/// `path` may be a mount point itself. The budget caps how many entries are
 /// examined, so one huge tree can't keep the background thread busy for minutes; it is
 /// shared and decremented across calls, which bounds a whole listing.
 pub fn du(path: &Path, budget: &mut usize) -> u64 {
+    du_without(path, budget, &Default::default())
+}
+
+/// [`du`] that doesn't even ask about some entries: `without` has their names (sanitized), by the
+/// directory they are in. Skipping a mount needs its device number, and a share whose server is
+/// down doesn't give that: the question waits for ever (see storage::scan).
+pub fn du_without(path: &Path, budget: &mut usize, without: &std::collections::HashMap<std::path::PathBuf, Vec<String>>) -> u64 {
     use std::os::unix::fs::MetadataExt;
     // symlink_metadata: a symlink counts as itself (a few bytes) and is never followed, so a
     // link to / can't make the walk loop or leave the starting filesystem.
@@ -697,7 +754,11 @@ pub fn du(path: &Path, budget: &mut usize) -> u64 {
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let out = without.get(&dir);
         for e in entries.flatten() {
+            if out.is_some_and(|names| names.contains(&sanitize(&e.file_name().to_string_lossy()))) {
+                continue;
+            }
             // Out of budget: return the partial total; the caller shows it as a lower bound.
             if *budget == 0 {
                 return total;
@@ -739,12 +800,42 @@ mod run_tests {
         assert!(took < Duration::from_secs(12), "{took:?}");
     }
 
+    /// What a program prints is kept up to OUTPUT_MAX, and read to its end all the same.
+    #[test]
+    fn endless_output_is_cut() {
+        use std::io::Read;
+        let p = super::Pipe::read(std::io::repeat(b'x').take(super::OUTPUT_MAX as u64 + (20 << 20)));
+        assert!(p.open.recv_timeout(Duration::from_secs(60)).is_err());
+        assert_eq!(p.len(), super::OUTPUT_MAX);
+    }
+
     /// The timeout holds too when the program it kills started another: 124, and its reason.
     #[test]
     fn the_timeout_holds_with_a_child_of_the_killed_program() {
         let (o, took) = sh("echo first; sleep 25; echo never", Duration::from_secs(1));
         assert_eq!((o.code, o.out.as_str(), o.err.as_str()), (124, "first\n", "sh: timed out after 1s"));
         assert!(took < Duration::from_secs(12), "{took:?}");
+    }
+
+    /// The timeout ends what the program started too, however deep: a step that ran out of time is
+    /// undone next, and its children worked on beside that. One that let go of it (a daemon) lives.
+    #[test]
+    fn the_timeout_ends_the_whole_tree() {
+        let f = std::env::temp_dir().join(format!("ctrlpanel-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&f);
+        std::fs::create_dir_all(&f).unwrap();
+        let d = f.display();
+        let (o, took) = sh(&format!("(sleep 3; echo x > '{d}/background') >/dev/null 2>&1 & sh -c \"(sleep 3; echo x > '{d}/deep'); echo x > '{d}/next'\"; echo x > '{d}/last'"), Duration::from_secs(1));
+        assert_eq!(o.code, 124);
+        // nobody holds the pipes any more
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        let (o, _) = sh(&format!("(setsid sh -c \"sleep 3; echo x > '{d}/daemon'\" >/dev/null 2>&1 &); sleep 25"), Duration::from_secs(1));
+        assert_eq!(o.code, 124);
+        std::thread::sleep(Duration::from_secs(4));
+        let mut left: Vec<String> = std::fs::read_dir(&f).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        let _ = std::fs::remove_dir_all(&f);
+        assert_eq!(left, ["daemon"]);
     }
 
     /// Output that comes after the program itself has ended still counts, and so does more than a

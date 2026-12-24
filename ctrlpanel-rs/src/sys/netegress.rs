@@ -185,7 +185,7 @@ pub fn identify(proc: &Path, pid: u32) -> Option<Who> {
     let base = exe.rsplit('/').next().unwrap_or("").trim_end_matches(" (deleted)");
     // python3, python3.11, python3.6m (an ABI suffix), perl5.36.0, php8.2
     let interp = INTERPRETERS.iter().any(|i| base.strip_prefix(i).is_some_and(|v| v.trim_end_matches('m').chars().all(|c| c.is_ascii_digit() || c == '.')));
-    if interp && let Ok(raw) = std::fs::read(d.join("cmdline")) {
+    if interp && let Ok((raw, _)) = crate::sys::proc::strings(d.join("cmdline"), crate::sys::proc::ARGS_MAX) {
         let args: Vec<String> = raw.split(|b| *b == 0).skip(1).map(|a| String::from_utf8_lossy(a).into_owned()).filter(|a| !a.is_empty()).collect();
         let mut it = args.iter();
         while let Some(a) = it.next() {
@@ -205,7 +205,7 @@ pub fn identify(proc: &Path, pid: u32) -> Option<Who> {
             }
         }
     }
-    let cg = std::fs::read_to_string(d.join("cgroup")).unwrap_or_default();
+    let cg = crate::sys::proc::text(d.join("cgroup")).unwrap_or_default();
     let unit = cg
         .lines()
         .filter_map(|l| l.rsplit_once(':').map(|x| x.1))

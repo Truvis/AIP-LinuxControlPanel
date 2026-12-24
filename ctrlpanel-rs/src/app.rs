@@ -917,8 +917,9 @@ pub struct App {
     /// The popups under the one shown, opened one from another (a file from the list of files a
     /// popup refers to): Esc goes back to the last.
     back: Vec<Dialog>,
-    /// A command that needs the terminal (passwd), run between frames: see [`Plan::then_run`].
-    pending_cmd: Option<Vec<String>>,
+    /// A command that needs the terminal (passwd), run between frames, and the change it belongs to: see
+    /// [`Plan::then_run`].
+    pending_cmd: Option<(Vec<String>, String)>,
     /// What was last copied or cut in the panel (Ctrl-V pastes it; the terminal's clipboard
     /// gets it too, through OSC 52).
     clipboard: String,
@@ -1173,11 +1174,12 @@ impl App {
             // The editor runs here, between frames: it needs the terminal itself, which only this loop
             // holds.
             // a command that needs the terminal (passwd): the panel steps aside while it runs
-            if let Some(argv) = self.pending_cmd.take() {
+            if let Some((argv, id)) = self.pending_cmd.take() {
                 let r = suspend(t, || {
                     println!("ctrlpanel: running {} (the panel comes back when it ends)\n", argv.join(" "));
                     std::process::Command::new(&argv[0]).args(&argv[1..]).status()
                 })?;
+                Engine::new(Root::default(), false).terminal_done(&id);
                 match r {
                     Ok(s) if s.success() => self.set_status(format!("{}: done", argv.join(" ")), Level::Ok),
                     Ok(s) => self.set_status(format!("{} ended with {s}: nothing changed (the saved copy is in the history)", argv.join(" ")), Level::Warn),
@@ -1636,7 +1638,7 @@ impl App {
                             offer = std::mem::take(restart);
                             // a command that needs the terminal runs next, between frames
                             if !then_run.is_empty() && rec.id != "dry-run" {
-                                self.pending_cmd = Some(std::mem::take(then_run));
+                                self.pending_cmd = Some((std::mem::take(then_run), rec.id.clone()));
                             }
                         }
                         next = Some(None);
@@ -4785,8 +4787,11 @@ pub fn undo_lines(rec: &Record) -> Vec<String> {
             Undo::File { path, exact: true, .. } => format!("remove {path} (it didn't exist before), if it is still as this change left it"),
             Undo::File { path, existed: true, .. } => format!("restore {path} from the backup"),
             Undo::File { path, .. } => format!("remove {path} (it didn't exist before)"),
+            Undo::Lines { path, name, .. } if crate::sys::manage::has_lines(path) => format!("restore {path} from the backup, or only {name}'s lines if it changed since"),
+            Undo::Lines { path, .. } => format!("restore {path} from the backup, if nothing changed in it since"),
             Undo::Mode { path, mode } => format!("chmod {mode:04o} {path}"),
             Undo::Owner { path, uid, gid } => format!("chown {uid}:{gid} {path}"),
+            Undo::Privileges { path, of } => format!("chmod {:04o} {path}{}, while its content is the same", of.mode, if of.caps.is_empty() { "" } else { " and its capabilities" }),
             Undo::Sysctl { key, value } => format!("sysctl -w {key}={value}"),
             Undo::Run { argv } => format!("$ {}", crate::engine::shell_quote(argv)),
             Undo::Rmdir { path } => format!("rmdir {path} (if empty)"),

@@ -160,6 +160,8 @@ $CP fix ssh-root-login --yes > $O/root-wheel.txt 2>&1
 t "wheel alone isn't enough while sudoers doesn't grant it" sh -c "grep -q 'lock you out' $O/root-wheel.txt && grep -q 'commented out' $O/root-wheel.txt && $SSH root@127.0.0.1 true"
 echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/90-cptest-wheel; chmod 440 /etc/sudoers.d/90-cptest-wheel
 t "  sudo now lets alice run commands as root" sh -c "sudo -l -U alice | grep -q '(ALL : ALL) ALL'"
+# sudo asks her for a password
+echo "alice:$(head -c 18 /dev/urandom | base64)" | chpasswd
 apply ssh-root fix ssh-root-login
 t "with alice an admin with a key, root can't log in over SSH any more" sh -c "! $SSH root@127.0.0.1 true"
 t "  and alice still can" $SSH alice@127.0.0.1 true

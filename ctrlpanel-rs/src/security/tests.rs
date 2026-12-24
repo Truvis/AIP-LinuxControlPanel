@@ -159,6 +159,8 @@ fn ssh_root(tag: &str, include: bool) -> Root {
             ("/etc/group", "root:x:0:\nsudo:x:27:alice\nalice:x:1000:\n"),
             ("/etc/shadow", "root:$y$j9T$x:19000::::::\nalice:!:19000::::::\n"),
             ("/etc/sudoers", "Defaults env_reset\nroot ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\n@includedir /etc/sudoers.d\n"),
+            ("/usr/bin/sudo", ""),
+            ("/usr/bin/doas", ""),
         ],
     )
 }
@@ -217,12 +219,17 @@ fn root_login_fix_needs_another_admin() {
     let err = plan_fix(&ctx, &[&check("ssh-root-login")]).unwrap_err();
     assert!(err.contains("lock you out"), "{err}");
     root.write_atomic("/home/alice/.ssh/authorized_keys", b"ssh-ed25519 AAAAC3Nza alice@laptop\n", 0o600, None).unwrap();
+    // she can log in now, but sudo asks for a password and hers is locked
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T)]);
+    let err = plan_fix(&ctx, &[&check("ssh-root-login")]).unwrap_err();
+    assert!(err.contains("lock you out") && err.contains("alice: sudo asks for a password"), "{err}");
+    root.write_atomic("/etc/shadow", b"root:$y$j9T$x:19000::::::\nalice:$y$j9T$x:19000::::::\n", 0o640, None).unwrap();
     let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T)]);
     assert!(plan_fix(&ctx, &[&check("ssh-root-login")]).is_ok());
     // Arch: alice is in wheel, but sudoers ships the %wheel line commented out, so wheel grants
     // nothing and she couldn't become root
     root.write_atomic("/etc/group", b"root:x:0:\nwheel:x:998:alice\nalice:x:1000:\n", 0o644, None).unwrap();
-    root.write_atomic("/etc/sudoers", b"root ALL=(ALL:ALL) ALL\n## Uncomment to allow members of group wheel to execute any command\n# %wheel ALL=(ALL:ALL) ALL\n", 0o440, None).unwrap();
+    root.write_atomic("/etc/sudoers", b"root ALL=(ALL:ALL) ALL\n## Uncomment to allow members of group wheel to execute any command\n# %wheel ALL=(ALL:ALL) ALL\n@includedir /etc/sudoers.d\n", 0o440, None).unwrap();
     let ctx = Ctx::fake(root.clone(), Family::Arch, &[("sshd -T", 0, SSHD_T)]);
     let err = plan_fix(&ctx, &[&check("ssh-root-login")]).unwrap_err();
     assert!(err.contains("lock you out") && err.contains("commented out") && err.contains("-G wheel"), "{err}");
@@ -235,6 +242,102 @@ fn root_login_fix_needs_another_admin() {
     std::fs::remove_file(root.p("/etc/sudoers.d/wheel")).unwrap();
     root.write_atomic("/etc/doas.conf", b"permit persist setenv { PATH=/bin } :wheel\n", 0o400, None).unwrap();
     assert!(plan_fix(&Ctx::fake(root.clone(), Family::Arch, &[("sshd -T", 0, SSHD_T)]), &[&check("ssh-root-login")]).is_ok());
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// Turning root logins off is refused unless an account is certain to become root after it: one
+/// that sudo lets run any command as root, that has what sudo asks for, and that the SSH server
+/// lets in.
+#[test]
+fn root_login_fix_is_certain_of_the_admin() {
+    let root = ssh_root("sshd-guard-sure", true);
+    root.write_atomic("/etc/group", b"root:x:0:\nsudo:x:27:\nssh:x:50:alice\nalice:x:1000:\n", 0o644, None).unwrap();
+    let hash = "root:$y$j9T$x:19000::::::\nalice:$y$j9T$x:19000::::::\n";
+    let locked = "root:$y$j9T$x:19000::::::\nalice:!:19000::::::\n";
+    let keyed = "ssh-ed25519 AAAAC3Nza alice@laptop\n";
+    // (sudoers rules, shadow, authorized_keys, lines before sshd -T's own, sshd_config's end)
+    let try_it = |rules: &str, shadow: &str, keys: &str, t: &str, conf: &str| {
+        root.write_atomic("/etc/sudoers", format!("root ALL=(ALL:ALL) ALL\n{rules}\n").as_bytes(), 0o440, None).unwrap();
+        root.write_atomic("/etc/shadow", shadow.as_bytes(), 0o640, None).unwrap();
+        root.write_atomic("/home/alice/.ssh/authorized_keys", keys.as_bytes(), 0o600, None).unwrap();
+        root.write_atomic("/etc/ssh/sshd_config", format!("Include /etc/ssh/sshd_config.d/*.conf\n{conf}\n").as_bytes(), 0o600, None).unwrap();
+        let own: String = SSHD_T.lines().filter(|l| !t.lines().any(|x| x.split(' ').next() == l.split(' ').next())).map(|l| format!("{l}\n")).collect();
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, &format!("{t}{own}"))]);
+        plan_fix(&ctx, &[&check("ssh-root-login")]).map(|_| ())
+    };
+    // what lets her stay root
+    for rule in ["alice ALL=(ALL) ALL", "alice ALL=ALL", "alice\tALL = (root) NOPASSWD: ALL", "%ssh ALL=(ALL:ALL) ALL, !/usr/bin/su", "#1000 ALL=(#0) ALL", "bob, alice ALL=(www-data) /bin/ls, (ALL, !bob) ALL", "ALL ALL=(ALL) TYPE=sysadm_t ROLE=sysadm_r ALL", "alice web=/bin/ls : ALL=(ALL)ALL", "Defaults !lecture\nalice ALL=(ALL) !SHELLS, ALL"] {
+        assert_eq!(try_it(rule, hash, keyed, "", ""), Ok(()), "{rule}");
+    }
+    // monitoring's one command, another user, other hosts, a rule taken back, and what isn't
+    // resolved here
+    for rule in [
+        "alice ALL=(root) NOPASSWD: /usr/lib/nagios/plugins/check_raid",
+        "alice ALL=(www-data) ALL",
+        "alice ALL=(:adm) ALL",
+        "alice ALL=(ALL, !root) ALL",
+        "alice web=(ALL) ALL",
+        "alice ALL=(ALL) ALL\nalice ALL=(ALL) !ALL",
+        "alice ALL=(ALL) ALL, !SHELLS",
+        "alice ALL=(ALL) ALL, !/usr/bin/*",
+        "alice ALL=(ALL) ALL\n%ssh ALL = ALL, !ALL",
+        "ALL, !alice ALL=(ALL) ALL",
+        "alice ALL=(ALL) CHROOT=/srv ALL",
+        "alice ALL=(ALL) NOEXEC: ALL",
+        "Defaults runas_default=www-data\nalice ALL=ALL",
+        "User_Alias ALICE = alice\nALICE ALL=/bin/ls",
+        "alice ALL=(ALL) /bin/echo ALL",
+    ] {
+        let e = try_it(rule, hash, keyed, "", "").expect_err(rule);
+        assert!(e.contains("lock you out"), "{e}");
+    }
+    let sudo = "alice ALL=(ALL) ALL";
+    // a password sudo asks for: hers, unless it asks for none, or for root's
+    for (rules, shadow, ok) in [
+        (sudo, locked, false),
+        ("alice ALL=(ALL) NOPASSWD: ALL", locked, true),
+        ("alice ALL=(ALL) NOPASSWD: /bin/ls, PASSWD: ALL", locked, false),
+        ("Defaults !authenticate\nalice ALL=(ALL) ALL", locked, true),
+        ("Defaults targetpw\nalice ALL=(ALL) ALL", "root:!:1::::::\nalice:$y$j9T$x:1::::::\n", false),
+        // expired long ago
+        (sudo, "root:!:1::::::\nalice:$y$j9T$x:1:::::100:\n", false),
+    ] {
+        assert_eq!(try_it(rules, shadow, keyed, "", "").is_ok(), ok, "{rules} {shadow}");
+    }
+    // the SSH server: keys that only run one command, access lists, methods, Match blocks
+    for (keys, t, conf, ok) in [
+        ("", "", "", true),
+        ("", "passwordauthentication no\n", "", false),
+        (keyed, "passwordauthentication no\n", "", true),
+        ("command=\"/bin/backup x\",no-pty ssh-ed25519 AAAAC3Nza b\nrestrict ssh-ed25519 AAAAC3Nza b\n", "passwordauthentication no\n", "", false),
+        (keyed, "passwordauthentication no\npubkeyauthentication no\n", "", false),
+        (keyed, "passwordauthentication no\nauthorizedkeysfile /etc/ssh/keys/%u\n", "", false),
+        (keyed, "allowusers root\nallowusers bob\n", "", false),
+        (keyed, "allowusers root\nallowusers al*\n", "", true),
+        (keyed, "allowusers alice@10.0.0.*\n", "", false),
+        (keyed, "denyusers alice\n", "", false),
+        (keyed, "allowgroups ssh\n", "", true),
+        (keyed, "allowgroups admins\n", "", false),
+        (keyed, "denygroups ssh\n", "", false),
+        (keyed, "authenticationmethods publickey,password\n", "", true),
+        ("", "authenticationmethods publickey,password\n", "", false),
+        (keyed, "authenticationmethods publickey,keyboard-interactive:pam publickey,hostbased\n", "", false),
+        (keyed, "forcecommand internal-sftp\n", "", false),
+        (keyed, "", "Match Group sftponly\n ForceCommand internal-sftp\nMatch User git,!alice\n PasswordAuthentication no\n PubkeyAuthentication no", true),
+        (keyed, "", "Match User al*\n ForceCommand /bin/false", false),
+        (keyed, "", "Match Address *,!10.0.0.0/8\n PasswordAuthentication no", true),
+        ("", "", "Match Address *,!10.0.0.0/8\n PasswordAuthentication no", false),
+        (keyed, "", "Match Group ssh\n DenyUsers alice", false),
+    ] {
+        assert_eq!(try_it(sudo, hash, keys, t, conf).is_ok(), ok, "{keys:?} {t:?} {conf:?}");
+    }
+    // sudo gone, its sudoers left behind; doas in its place
+    std::fs::remove_file(root.p("/usr/bin/sudo")).unwrap();
+    assert!(try_it(sudo, hash, keyed, "", "").is_err());
+    for (conf, ok) in [("permit persist alice", true), ("permit nopass alice as root cmd reboot", false), ("permit alice as www-data", false), ("permit :ssh\ndeny alice", false), ("deny :ssh\npermit nopass setenv { A=b } alice", true), ("permit 1000 as root", true)] {
+        root.write_atomic("/etc/doas.conf", format!("{conf}\n").as_bytes(), 0o400, None).unwrap();
+        assert_eq!(try_it(sudo, hash, keyed, "", "").is_ok(), ok, "{conf}");
+    }
     let _ = std::fs::remove_dir_all(&root.0);
 }
 
@@ -272,7 +375,7 @@ fn batch_leaves_out_what_cant_be_fixed() {
 fn sudo_and_doas_grants() {
     let (u, g) = super::sudo_grants("# %wheel ALL=(ALL) ALL\nDefaults:alice !requiretty\nroot ALL=(ALL) ALL\n%admin ALL=(ALL) ALL\nbob host=(root) /usr/bin/systemctl\nUser_Alias OPS = carol\n%#27 ALL=(ALL) ALL\n");
     assert_eq!((u.into_iter().collect::<std::collections::BTreeSet<_>>(), g.into_iter().collect::<std::collections::BTreeSet<_>>()), (["root".to_string()].into(), ["admin".to_string()].into()));
-    let (u, g) = super::doas_grants("deny :guests\npermit nopass keepenv dave as root cmd reboot\npermit setenv { -ENV PS1=$DOAS_PS1 } :staff # admins\n");
+    let (u, g) = super::admins::doas_grants("deny :guests\npermit nopass keepenv dave as root cmd reboot\npermit setenv { -ENV PS1=$DOAS_PS1 } :staff # admins\n");
     assert!(u.contains("dave") && g.contains("staff") && !g.contains("guests") && u.len() == 1 && g.len() == 1);
 }
 
@@ -1047,6 +1150,32 @@ fn file_system_walk() {
     }
     assert!(why("/usr/bin/ww").starts_with("world-writable") && why("/usr/lib/x/g").starts_with("group-writable"), "{:?}", s.sysbin);
     assert!(!s.truncated);
+    assert_eq!(s.clean("all right").status, Status::Pass);
+    // a walk that had to stop early, by its budget or its time, says so, and is no pass
+    let hour = std::time::Duration::from_secs(3600);
+    for s in [checks::scan_within(&ctx, 5, hour), checks::scan_within(&ctx, 1000, std::time::Duration::ZERO)] {
+        assert!(s.truncated);
+        assert_eq!(s.clean("all right").status, Status::Error);
+    }
+    assert_eq!(checks::FsScan { unread: 2, ..Default::default() }.clean("all right").status, Status::Error);
+}
+
+/// The threads of the walk share one list of directories: each file is looked at once, however
+/// wide or deep the tree.
+#[test]
+fn the_walk_sees_each_file_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let files: Vec<(String, &str)> = (0..40).flat_map(|a| (0..12).map(move |b| (format!("/srv/{a}/x/{b}/deep/er/f{b}"), "x"))).collect();
+    let root = tree("walk-threads", &files.iter().map(|(p, c)| (p.as_str(), *c)).collect::<Vec<_>>());
+    for (p, _) in &files {
+        std::fs::set_permissions(root.p(p), std::fs::Permissions::from_mode(0o666)).unwrap();
+    }
+    let s = checks::scan_within(&Ctx::fake(root, Family::Debian, &[]), 1_000_000, std::time::Duration::from_secs(3600));
+    let mut want: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+    want.sort();
+    assert_eq!(s.ww_files, want);
+    // /srv, 40 numbers, 40 x, 480 of each of the three below it, and the files
+    assert_eq!((s.scanned, s.truncated), (1 + 40 + 40 + 3 * 480 + 480, false));
 }
 
 #[test]
@@ -1106,6 +1235,61 @@ fn sudo_rules_wherever_sudo_reads_them() {
         let (a, e) = run(&format!("sudo-stock-{name}"), &[("/etc/sudoers", main)]);
         assert_eq!((a.status, e.status), (Status::Pass, Status::Pass), "{name}: {a:?} {e:?}");
     }
+}
+
+/// sudo-rs (Ubuntu's sudo from 25.10 on) starts from /etc/sudoers-rs when there is one and doesn't
+/// read /etc/sudoers then: a rule planted there is found, whichever sudo is in use, and the
+/// settings are those of the file the sudo here reads.
+#[test]
+fn the_file_sudo_rs_reads() {
+    const RS: (&str, i32, &str) = ("sudo -V", 0, "sudo-rs 0.2.13-0ubuntu1.3\n");
+    const SUDO: (&str, i32, &str) = ("sudo -V", 0, "Sudo version 1.9.17p2\n");
+    let run = |tag: &str, files: &[(&str, &str)], sudo: (&str, i32, &str), id: &str| {
+        let root = tree(tag, files);
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[sudo]);
+        let (f, plan) = (evaluate(&ctx, &check(id)), plan_fix(&ctx, &[&check(id)]));
+        let _ = std::fs::remove_dir_all(&root.0);
+        (f, plan)
+    };
+    let main = ("/etc/sudoers", "Defaults use_pty\n%sudo ALL=(ALL:ALL) ALL\n@includedir /etc/sudoers.d\n");
+    let planted = ("/etc/sudoers-rs", "root ALL=(ALL:ALL) ALL\nu1 ALL=(ALL:ALL) NOPASSWD: ALL\n");
+    for (i, sudo) in [RS, SUDO].into_iter().enumerate() {
+        let (f, _) = run(&format!("rs-planted-{i}"), &[main, planted], sudo, "sudo-auth-required");
+        assert!(f.status == Status::Fail && f.items[0].starts_with("/etc/sudoers-rs:2:"), "{f:?}");
+        let (f, _) = run(&format!("rs-env-{i}"), &[main, ("/etc/sudoers-rs", "Defaults env_keep += \"LD_PRELOAD\"\n")], sudo, "sudo-ld-env");
+        assert_eq!(f.status, Status::Fail, "{f:?}");
+        assert_eq!(run(&format!("rs-none-{i}"), &[main], sudo, "sudo-auth-required").0.status, Status::Pass);
+    }
+    // the file alone, without /etc/sudoers
+    assert_eq!(run("rs-alone", &[planted], RS, "sudo-auth-required").0.status, Status::Fail);
+    // use_pty in the file sudo-rs doesn't read isn't set; nor would the fix's drop-in be read
+    assert_eq!(run("rs-pty-ws", &[main, planted], SUDO, "acct-sudo-pty").0.status, Status::Pass);
+    let (f, plan) = run("rs-pty", &[main, planted], RS, "acct-sudo-pty");
+    assert_eq!(f.status, Status::Fail, "{f:?}");
+    assert!(plan.unwrap_err().contains("/etc/sudoers-rs doesn't read /etc/sudoers.d"));
+}
+
+/// A sudo that never asks again for one user is found like one for everybody; the fix, which
+/// sets the default, says where to change it instead.
+#[test]
+fn sudo_timeouts_for_some() {
+    let root = tree("sudo-timeout", &[("/etc/sudoers", "x")]);
+    let run = |text: &str| {
+        root.write_atomic("/etc/sudoers", format!("{text}\n@includedir /etc/sudoers.d\n").as_bytes(), 0o440, None).unwrap();
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+        (evaluate(&ctx, &check("sudo-timeout")), plan_fix(&ctx, &[&check("sudo-timeout")]))
+    };
+    let (f, plan) = run("Defaults:nagios, bob timestamp_timeout=-1");
+    assert!(f.status == Status::Fail && f.items.iter().any(|i| i.starts_with("/etc/sudoers:1:")), "{f:?}");
+    assert!(plan.unwrap_err().contains("/etc/sudoers:1"), "the default wouldn't change nagios's");
+    let (f, plan) = run("Defaults timestamp_timeout=5\nDefaults:bob timestamp_timeout=60");
+    assert!(f.status == Status::Fail && plan.is_err(), "{f:?}");
+    for t in ["Defaults:bob timestamp_timeout=0", "Defaults timestamp_timeout=60\nDefaults timestamp_timeout=15", "Defaults:bob !lecture"] {
+        assert_eq!(run(t).0.status, Status::Pass, "{t}");
+    }
+    let (f, plan) = run("Defaults timestamp_timeout=60");
+    assert!(f.status == Status::Fail && plan.is_ok(), "{f:?}");
+    let _ = std::fs::remove_dir_all(&root.0);
 }
 
 /// A check that couldn't read what it judges is unknown: a pass becomes an error that names what
@@ -1189,6 +1373,47 @@ fn cron_allow_is_readable_by_crontab() {
     }
 }
 
+/// An allow file the fix narrows stays readable by the program that reads it, or everyone it lists
+/// is refused: Debian's crontab runs with the group crontab, its at with daemon's. One the check
+/// has nothing against isn't touched, and one fix is enough.
+#[test]
+fn allow_files_keep_the_people_they_list() {
+    let root = tree("allow-files", &[("/usr/bin/crontab", ""), ("/usr/bin/at", ""), ("/etc/group", "root:x:0:\ndaemon:x:1:\ncrontab:x:105:\nusers:x:100:\n")]);
+    root.chmod("/usr/bin/crontab", 0o2755).unwrap();
+    root.chmod("/usr/bin/at", 0o6755).unwrap();
+    let files = [("/etc/cron.allow", 105), ("/etc/at.allow", 1)];
+    let plan = || plan_fix(&Ctx::fake(root.clone(), Family::Debian, &[]), &[&check("files-cron-allow")]);
+    // created
+    let p = plan().unwrap();
+    for (f, gid) in files {
+        assert!(p.steps.contains(&Step::Chown { path: f.into(), uid: 0, gid }), "{f}: {:?}", p.steps);
+    }
+    // there already, as an editor leaves it, or with another group
+    for (mode, own) in [(0o644, 0), (0o640, 0), (0o664, 100), (0o600, 0)] {
+        for (f, gid) in files {
+            root.write_atomic(f, b"root\nalice\n", mode, None).unwrap();
+            if crate::util::is_root() {
+                std::os::unix::fs::chown(root.p(f), Some(0), Some(own)).unwrap();
+            }
+            let p = plan().unwrap();
+            assert!(p.steps.contains(&Step::Chown { path: f.into(), uid: 0, gid }), "{f} {mode:o}: {:?}", p.steps);
+            assert_eq!(p.steps.contains(&Step::Chmod { path: f.into(), mode: 0o640 }), mode != 0o640, "{f} {mode:o}: {:?}", p.steps);
+        }
+    }
+    if crate::util::is_root() {
+        for (f, gid) in files {
+            let run = || evaluate(&Ctx::fake(root.clone(), Family::Debian, &[]), &check("files-cron-allow"));
+            assert!(run().status == Status::Fail && run().items.iter().any(|i| i.contains(f) && i.contains("isn't readable")), "{:?}", run());
+            std::os::unix::fs::chown(root.p(f), Some(0), Some(gid)).unwrap();
+            assert!(run().items.iter().any(|i| i.contains(f) && i.contains("isn't readable")), "its group, at 0600: {:?}", run());
+            root.chmod(f, 0o640).unwrap();
+        }
+        assert_eq!(evaluate(&Ctx::fake(root.clone(), Family::Debian, &[]), &check("files-cron-allow")).status, Status::Pass);
+        assert!(plan().is_err());
+    }
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
 /// unattended-upgrades counts only when something runs it: Enable 0 and a masked or stopped timer
 /// fail, lists nobody refreshes warn, and the fix turns each back on; without systemd cron runs it.
 #[test]
@@ -1211,11 +1436,38 @@ fn unattended_upgrades_that_run() {
     let (f, p) = run(&format!("{on}APT::Periodic::Enable \"0\";\n"), Some(good));
     assert!(f.status == Status::Fail && f.detail.contains("Enable is 0") && p.contains("APT::Periodic::Enable"), "{f:?} {p}");
     let (f, p) = run(on, Some("LoadState=masked\nActiveState=inactive\nUnitFileState=masked\n"));
-    assert!(f.status == Status::Fail && p.contains("\"unmask\"") && p.contains("\"enable\""), "{f:?} {p}");
+    assert!(f.status == Status::Fail && p.contains("\"unmask\"") && p.contains("\"enable\"") && p.contains("\"start\""), "{f:?} {p}");
     let (f, p) = run(on, Some("LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n"));
     assert!(f.status == Status::Fail && !p.contains("\"unmask\"") && p.contains("\"enable\""), "{f:?} {p}");
     let (f, _) = run("APT::Periodic::Unattended-Upgrade \"1\";\n", Some(good));
     assert_eq!(f.status, Status::Warn, "{f:?}");
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// A rollback of the automatic updates fix leaves apt's timer as it was: each step undoes only
+/// what it changed, so one that was enabled and stopped starts at the next boot again.
+#[test]
+fn apt_timer_goes_back_to_what_it_was() {
+    const T: &str = "apt-daily-upgrade.timer";
+    let root = tree("auto-undo", &[("/etc/debian_version", "13")]);
+    let undone = |state: &str| {
+        let list = packages::installed_argv(Family::Debian).unwrap().join(" ");
+        let show = "systemctl show --property=LoadState,UnitFileState,ActiveState apt-daily-upgrade.timer";
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[(list.as_str(), 0, "ii \tunattended-upgrades\t2.9\n"), ("apt-config dump APT::Periodic", 0, ""), (show, 0, state)]);
+        let steps = plan_fix(&ctx, &[&check("upd-auto")]).unwrap().steps;
+        steps.iter().filter_map(|s| if let Step::Run { argv, undo } = s { Some((argv[1..].join(" "), undo.clone().map(|u| u[1..].join(" ")).unwrap_or_default())) } else { None }).collect::<Vec<_>>()
+    };
+    let pair = |a: &str, b: &str| (format!("{a} {T}"), format!("{b} {T}"));
+    let (enable, start, unmask) = (pair("enable", "disable"), pair("start", "stop"), pair("unmask", "mask"));
+    assert_eq!(undone("LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n"), []);
+    assert_eq!(undone("LoadState=loaded\nActiveState=inactive\nUnitFileState=enabled\n"), std::slice::from_ref(&start));
+    assert_eq!(undone("LoadState=loaded\nActiveState=active\nUnitFileState=disabled\n"), std::slice::from_ref(&enable));
+    assert_eq!(undone("LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n"), [enable.clone(), start.clone()]);
+    let masked = "LoadState=masked\nActiveState=inactive\nUnitFileState=masked\n";
+    assert_eq!(undone(masked), [unmask.clone(), enable, start.clone()]);
+    // masked over an enabled one: its link is still there
+    root.write_atomic("/etc/systemd/system/timers.target.wants/apt-daily-upgrade.timer", b"", 0o644, None).unwrap();
+    assert_eq!(undone(masked), [unmask, start]);
     let _ = std::fs::remove_dir_all(&root.0);
 }
 
@@ -1275,6 +1527,67 @@ fn ipv6_settings_of_each_interface() {
     let _ = std::fs::remove_dir_all(&root.0);
 }
 
+/// `sshd -T` stops at a `Match LocalPort` unless it is told a connection's port. Then the settings
+/// come from the files, what they don't set from sshd -T for a made-up connection, and what only a
+/// Match block sets isn't taken for everybody's; the fix verifies with the same connection.
+#[test]
+fn sshd_with_a_match_on_the_local_port() {
+    let why = "'Match LocalPort' in configuration but 'lport' not in connection test specification.\n";
+    let run = |tag: &str, conf: &str, given: &str| {
+        let root = tree(tag, &[("/etc/ssh/sshd_config", conf)]);
+        let at = format!("sshd -T -C {}", super::NOBODY);
+        let mut ctx = Ctx::fake(root.clone(), Family::Debian, &[(at.as_str(), 0, given)]);
+        if let Some(f) = &mut ctx.fake {
+            f.insert("sshd -T".into(), crate::util::Output { code: 255, out: String::new(), err: why.into() });
+        }
+        (ctx, root)
+    };
+    let conf = "PermitRootLogin yes\nMatch LocalPort 22\n PermitEmptyPasswords yes\n X11Forwarding no\n";
+    let (ctx, root) = run("lport", conf, "permitrootlogin yes\npermitemptypasswords yes\nx11forwarding no\nmaxauthtries 3\nmaxstartups 10:30:100\nciphers aes128-cbc\n");
+    for (id, want) in [("ssh-root-login", Status::Fail), ("ssh-empty-passwords", Status::Warn), ("ssh-max-auth-tries", Status::Pass), ("ssh-ciphers", Status::Fail)] {
+        let f = evaluate(&ctx, &check(id));
+        assert_eq!(f.status, want, "{id}: {f:?}");
+    }
+    let p = plan_fix(&ctx, &[&check("ssh-max-startups")]).unwrap();
+    assert!(p.steps.iter().any(|s| matches!(s, Step::Verify { argv, .. } if argv.join(" ") == format!("sshd -T -C {}", super::NOBODY))), "{:?}", p.steps);
+    let _ = std::fs::remove_dir_all(&root.0);
+    // any other complaint is the configuration's
+    let (mut ctx, root) = run("lport-broken", "Nonsense yes\n", "");
+    if let Some(f) = &mut ctx.fake {
+        f.insert("sshd -T".into(), crate::util::Output { code: 255, out: String::new(), err: "/etc/ssh/sshd_config: line 1: Bad configuration option: Nonsense\n".into() });
+    }
+    assert_eq!(evaluate(&ctx, &check("ssh-root-login")).status, Status::Error);
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// Certificates let people in without a line in any authorized_keys (T1098.004): the CA sshd
+/// trusts, for everybody or in a Match block, a key marked cert-authority, and the program that
+/// says whom a certificate is for.
+#[test]
+fn ssh_certificates_are_keys_too() {
+    let run = |tag: &str, t: &str, more: &[(&str, &str)]| {
+        let mut files = vec![("/etc/passwd", "root:x:0:0::/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\n"), ("/etc/ssh/sshd_config", "UsePAM yes\n"), ("/etc/ssh/.ca.pub", "# ours\nssh-ed25519 AAAA ca\nssh-ed25519 BBBB ca2\n"), ("/usr/local/bin/who", "")];
+        files.retain(|f| !more.iter().any(|m| m.0 == f.0));
+        files.extend(more);
+        let root = tree(tag, &files);
+        let f = evaluate(&Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, t)]), &check("ssh-keys-audit"));
+        let _ = std::fs::remove_dir_all(&root.0);
+        f
+    };
+    // the test's own files belong to whoever runs it, which is a finding of its own unless it's root
+    let review = if crate::util::is_root() { Status::Warn } else { Status::Fail };
+    let has = |f: &Finding, a: &str, b: &str| f.items.iter().any(|i| i.contains(a) && i.contains(b));
+    let f = run("ca", "trustedusercakeys /etc/ssh/.ca.pub\n", &[]);
+    assert!(f.status == review && has(&f, "/etc/ssh/.ca.pub", "2 key"), "{f:?}");
+    let f = run("ca-match", "trustedusercakeys none\n", &[("/etc/ssh/sshd_config", "Match Address 203.0.113.9\n TrustedUserCAKeys /etc/ssh/.ca.pub\n")]);
+    assert!(f.status == review && has(&f, "/etc/ssh/sshd_config:2", "any account"), "{f:?}");
+    let f = run("ca-key", "", &[("/home/alice/.ssh/authorized_keys", "cert-authority,principals=\"a\" ssh-ed25519 AAAA ca\n")]);
+    assert!(f.status == Status::Warn && has(&f, "/home/alice/.ssh/authorized_keys", "cert-authority"), "{f:?}");
+    let f = run("ca-command", "trustedusercakeys none\nauthorizedprincipalscommand /tmp/x %u\n", &[]);
+    assert!(f.status == Status::Fail && f.items[0].contains("AuthorizedPrincipalsCommand /tmp/x"), "{f:?}");
+    assert_eq!(run("ca-none", "trustedusercakeys none\nauthorizedprincipalscommand none\nauthorizedkeyscommand none\n", &[]).status, Status::Pass);
+}
+
 /// What a Match block or the unit's command line makes of a setting that is right in the global
 /// section: a failure for everyone, a warning for some; a block that tightens is quiet, and the
 /// fix, which writes the global section, says where to look instead.
@@ -1312,6 +1625,14 @@ fn sshd_settings_outside_the_global_section() {
     }
     let (f, e) = run("unit-opts", inc, "SSHD_OPTS=\"-o PermitRootLogin=yes\"\n", "ssh-root-login");
     assert!(f.status == Status::Fail && e.contains("command line"), "{f:?} {e}");
+
+    // a comment after a tab, a # in quotes and one in a word: the first is no part of a value
+    for (i, line) in ["X11Forwarding no\t# none", "X11Forwarding \"no\" # none", "X11Forwarding no #", "Banner \"/etc/a #b\" # x"].iter().enumerate() {
+        let (f, _) = run(&format!("match-comment-{i}"), &format!("{inc}Match User git\n  {line}\n"), "", "ssh-x11");
+        assert_eq!(f.status, Status::Pass, "{line}: {f:?}");
+    }
+    assert_eq!(super::sshd_setting("Banner \"/etc/a #b\"\t# x"), Some(("banner".into(), "/etc/a #b".into())));
+    assert_eq!(super::sshd_setting("DenyUsers a#b # x"), Some(("denyusers".into(), "a#b".into())));
 
     // without root: an included file's Match is its own; what follows the Include still counts
     let root = tree("match-files", &[("/etc/ssh/sshd_config", "Include /etc/ssh/sshd_config.d/*.conf\nX11Forwarding yes # wanted\nPermitEmptyPasswords yes\n"), ("/etc/ssh/sshd_config.d/10-backup.conf", "Match User backup\n  X11Forwarding no\n"), ("/etc/ssh/sshd_config.d/20-x.conf", "MaxAuthTries 3\n")]);

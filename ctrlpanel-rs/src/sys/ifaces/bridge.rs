@@ -663,9 +663,12 @@ fn nm_remove(ctx: &Ctx, net: &Net, i: &Iface, plan: &mut Plan) -> Result<(), Str
         return Err(format!("NetworkManager has no saved profile for {}", i.name));
     }
     let netplan = netplan_files(ctx);
+    // The entry of netplan's that a profile is made from. NetworkManager names those it keeps there
+    // itself after the profile (NM-UUID), not after the interface.
+    let entry_of = |f: &str| f.strip_prefix("/run/NetworkManager/system-connections/netplan-").and_then(|x| x.strip_suffix(".nmconnection")).map(str::to_string);
     // A profile's file: its keyfile or ifcfg file, or the netplan file NetworkManager keeps it in.
     let file_of = |f: &str| -> Option<String> {
-        match f.strip_prefix("/run/NetworkManager/system-connections/netplan-").and_then(|x| x.strip_suffix(".nmconnection")) {
+        match entry_of(f).as_deref() {
             Some(id) => netplan_file_for(&netplan, id),
             None => Some(f.to_string()).filter(|f| !f.is_empty() && !f.starts_with("/run/")),
         }
@@ -673,9 +676,14 @@ fn nm_remove(ctx: &Ctx, net: &Net, i: &Iface, plan: &mut Plan) -> Result<(), Str
     let group_file = if i.file.is_empty() { None } else { Some(i.file.clone()) }.ok_or_else(|| format!("NetworkManager keeps {}'s profile in memory only", i.name))?;
     let mut files = vec![group_file];
     let mut ports: Vec<String> = Vec::new();
+    // what goes, as netplan names it
+    let mut going: Vec<String> = [&i.name].into_iter().chain(&i.ports).cloned().collect();
     for l in ctx.cmd(&["nmcli", "-t", "-f", "UUID,FILENAME", "connection", "show"]).out.lines() {
         let v = super::terse(l);
         let (Some(u), Some(f)) = (v.first(), v.get(1)) else { continue };
+        if *u == i.id {
+            going.extend(entry_of(f));
+        }
         let master = ctx.cmd(&["nmcli", "-g", "connection.master", "connection", "show", "uuid", u]).out.trim().to_string();
         if master.is_empty() || !(master == i.id || master == i.name || master == i.profile) {
             continue;
@@ -684,12 +692,13 @@ fn nm_remove(ctx: &Ctx, net: &Net, i: &Iface, plan: &mut Plan) -> Result<(), Str
         if !files.contains(&pf) {
             files.push(pf);
         }
+        going.extend(entry_of(f));
         ports.push(u.clone());
     }
     let netplan_backed = files.iter().any(|f| f.starts_with("/etc/netplan/"));
     // the whole file goes, so it may define nothing but the group and its ports
     for f in files.iter().filter(|f| f.starts_with("/etc/netplan/")) {
-        let other: Vec<String> = netplan_names(&ctx.file(f).unwrap_or_default()).into_iter().filter(|n| *n != i.name && !i.ports.contains(n)).collect();
+        let other: Vec<String> = netplan_names(&ctx.file(f).unwrap_or_default()).into_iter().filter(|n| !going.contains(n)).collect();
         if !other.is_empty() {
             return Err(format!("{f} defines {} too: edit it (e)", other.join(", ")));
         }
@@ -952,6 +961,33 @@ mod tests {
             assert_eq!(p.is_ok(), ok, "{tag}: {p:?}");
             if let Err(e) = p {
                 assert!(e.contains("defines eth0 too"), "{e}");
+            }
+        }
+    }
+
+    /// Profiles made with nmcli on Ubuntu: NetworkManager keeps each in a netplan file of its own,
+    /// where an Ethernet port's entry is named NM-UUID, not after the interface. Both files go with
+    /// the bridge; one that holds another profile's entry too is refused.
+    #[test]
+    fn nm_remove_knows_its_own_netplan_entries() {
+        // as libnetplan 1.1.2 (Ubuntu 24.04) writes them
+        let port = "network:\n  version: 2\n  ethernets:\n    NM-pppp:\n      renderer: NetworkManager\n      match:\n        name: \"eth1\"\n      networkmanager:\n        uuid: \"pppp\"\n        name: \"br0-eth1\"\n        passthrough:\n          connection.master: \"br0\"\n";
+        let shared = format!("{port}    NM-oooo:\n      renderer: NetworkManager\n      match:\n        name: \"eth0\"\n");
+        // the bridge's own entry: its name, or NM-UUID from an older libnetplan
+        for (tag, id, ports, ok) in [("nm-uuid", "br0", port, true), ("nm-uuid-old", "NM-bbbb", port, true), ("nm-uuid-shared", "br0", shared.as_str(), false)] {
+            let group = format!("network:\n  version: 2\n  bridges:\n    {id}:\n      renderer: NetworkManager\n      dhcp4: true\n");
+            let r = root(tag, &[("/etc/netplan/90-NM-bbbb.yaml", &group), ("/etc/netplan/90-NM-pppp.yaml", ports)]);
+            let list = format!("bbbb:/run/NetworkManager/system-connections/netplan-{id}.nmconnection\npppp:/run/NetworkManager/system-connections/netplan-NM-pppp.nmconnection\n");
+            let ctx = Ctx::fake(r, Family::Debian, &[("nmcli -t -f UUID,FILENAME connection show", 0, &list), ("nmcli -g connection.master connection show uuid pppp", 0, "br0\n"), ("systemd-run", 0, "")]);
+            let mut br = iface("br0", Owner::NetworkManager);
+            (br.id, br.file, br.group, br.ports) = ("bbbb".into(), "/etc/netplan/90-NM-bbbb.yaml".into(), "bridge".into(), vec!["eth1".into()]);
+            let p = remove_plan(&ctx, &net(Owner::NetworkManager, vec![br.clone()]), &br, None);
+            match p {
+                Ok(p) => {
+                    let gone: Vec<&str> = p.steps.iter().filter_map(|s| if let Step::Remove { path } = s { Some(path.as_str()) } else { None }).collect();
+                    assert!(ok && gone == ["/etc/netplan/90-NM-bbbb.yaml", "/etc/netplan/90-NM-pppp.yaml"], "{tag}: {gone:?}");
+                }
+                Err(e) => assert!(!ok && e.contains("90-NM-pppp.yaml defines NM-oooo too"), "{tag}: {e}"),
             }
         }
     }
