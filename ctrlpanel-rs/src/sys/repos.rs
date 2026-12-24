@@ -383,6 +383,9 @@ pub fn hold_plan(fam: Family, pkg: &str, hold: bool) -> Result<Plan, String> {
     if hold && crate::sys::manage::valid_package(pkg) {
         crate::sys::manage::not_installed(&crate::security::Ctx::system(fam), pkg)?;
     }
+    if fam == Family::Rhel && !crate::util::run(&["dnf", "versionlock", "--help"]).ok() {
+        return Err("holding a package needs dnf's versionlock plugin: dnf install 'dnf-command(versionlock)' (or Packages › Recommended)".into());
+    }
     hold_plan_of(fam, pkg, hold, holds_read(fam).as_deref())
 }
 
@@ -421,9 +424,6 @@ fn hold_plan_of(fam: Family, pkg: &str, hold: bool, held: Option<&[String]>) -> 
     let mut p = Plan::new(format!("{} {pkg}", if hold { "Hold" } else { "Release the hold on" }), "packages").step(Step::run_undo(&a, &b));
     if hold {
         p.notes.push(format!("{pkg} stays at its version through upgrades, security fixes included, until the hold is released"));
-    }
-    if fam == Family::Rhel && !crate::util::run(&["dnf", "versionlock", "--help"]).ok() {
-        p.notes.push("needs the versionlock plugin: dnf install 'dnf-command(versionlock)'".into());
     }
     Ok(p)
 }
