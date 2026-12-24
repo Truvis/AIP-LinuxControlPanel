@@ -1312,6 +1312,9 @@ impl Engine {
     fn set_sysctl(&self, key: &str, value: &str, put: &dyn Fn(&str, &str) -> Result<(), String>, undo: &mut Vec<Undo>) -> Result<(), String> {
         let p = sysctl_path(key);
         let old = self.param(&p).ok_or("parameter not present in this kernel")?;
+        if key == "vm.overcommit_memory" && value == "2" && let Some(e) = crate::sys::tuning::Commit::read(&self.root).and_then(|c| c.refusal()) {
+            return Err(e);
+        }
         // 0 because its twin counts: the twin is what goes back, and makes this one 0 again
         let other = twin(key).filter(|_| old == "0").and_then(|t| self.param(&sysctl_path(t)).filter(|v| v != "0").map(|v| (t, v)));
         let (each, kept) = self.along(key);
@@ -2370,6 +2373,22 @@ mod tests {
             assert_eq!((back[key].as_str(), back[twin].as_str()), ("0", had), "{key}");
             let _ = fs::remove_dir_all(&root.0);
         }
+    }
+
+    /// Strict overcommit is refused, whoever asks, while more is committed than it would allow: with it
+    /// on, not even the rollback could start.
+    #[test]
+    fn strict_overcommit_is_refused_where_nothing_could_start() {
+        let root = params("oc", &[("vm/overcommit_memory", "0")]);
+        let e = Engine::new(root.clone(), false);
+        let plan = Plan::new("Strict overcommit", "test").step(Step::Sysctl { key: "vm.overcommit_memory".into(), value: "2".into() });
+        root.write_atomic("/proc/meminfo", b"CommitLimit:     8236572 kB\nCommitted_AS:   11711212 kB\n", 0o644, None).unwrap();
+        let err = e.apply(&plan).unwrap_err();
+        assert!(err.contains("11.2 GiB") && err.contains("7.9 GiB"), "{err}");
+        assert_eq!(root.read_string("/proc/sys/vm/overcommit_memory").unwrap().trim(), "0");
+        root.write_atomic("/proc/meminfo", b"CommitLimit:     8236572 kB\nCommitted_AS:   1048576 kB\n", 0o644, None).unwrap();
+        e.apply(&plan).unwrap();
+        let _ = fs::remove_dir_all(&root.0);
     }
 
     /// A guarded change reads "waiting" until confirmed and "undone by its timer" once overdue,

@@ -1776,6 +1776,10 @@ pub fn advice(k: &Knob) -> Option<&'static str> {
 pub fn set_plan(ctx: &Ctx, row: &Row, value: &str, keep: bool) -> Result<Plan, String> {
     let k = row.knob();
     let value = norm(value);
+    let commit = (k.id() == "vm.overcommit_memory" && value == "2").then(|| Commit::read(&ctx.root)).flatten();
+    if let Some(e) = commit.and_then(Commit::refusal) {
+        return Err(e);
+    }
     let off_list = !row.choices.is_empty() && !row.choices.contains(&value);
     if off_list {
         let Source::Sysctl(key) = k.source else { return Err(format!("{} takes one of: {}", k.name, row.choices.join(", "))) };
@@ -1792,7 +1796,11 @@ pub fn set_plan(ctx: &Ctx, row: &Row, value: &str, keep: bool) -> Result<Plan, S
         });
         return Ok(p);
     }
-    set_plan_any(ctx, row, &value, keep)
+    let mut p = set_plan_any(ctx, row, &value, keep)?;
+    if let Some(c) = commit {
+        p.notes.push(format!("{}: past that, programs can't reserve memory or start", c.says()));
+    }
+    Ok(p)
 }
 
 /// [`set_plan`] once the value has been checked.
@@ -2084,6 +2092,39 @@ pub struct Facts {
     pub swappiness: Option<i64>,
     /// Each whole disk and whether it spins (queue/rotational).
     pub rotational: std::collections::BTreeMap<String, bool>,
+    /// What strict overcommit would allow in all, and what is committed now, in bytes.
+    pub commit: Option<Commit>,
+}
+
+/// The memory programs have reserved, against the most that vm.overcommit_memory 2 allows: overcommit_ratio
+/// (50) percent of RAM plus swap, unless changed. The kernel works the limit out in every mode
+/// (/proc/meminfo, CommitLimit and Committed_AS; mm/util.c, __vm_enough_memory).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Commit {
+    /// CommitLimit, in bytes.
+    pub limit: u64,
+    /// Committed_AS, in bytes.
+    pub used: u64,
+}
+
+impl Commit {
+    /// From /proc/meminfo; None where it doesn't say.
+    pub fn read(root: &Root) -> Option<Commit> {
+        let t = root.read_string("/proc/meminfo")?;
+        let kb = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)?.trim_start_matches(':').split_whitespace().next()?.parse::<u64>().ok());
+        Some(Commit { limit: kb("CommitLimit")? * 1024, used: kb("Committed_AS")? * 1024 })
+    }
+
+    /// Both numbers, in words.
+    pub fn says(self) -> String {
+        format!("{} is committed now, and strict overcommit allows {} here", crate::util::fmt_bytes(self.used), crate::util::fmt_bytes(self.limit))
+    }
+
+    /// Why vm.overcommit_memory can't be 2 here, when it can't: at the limit already, every new program
+    /// and every reservation fails, the one that would set it back included.
+    pub fn refusal(self) -> Option<String> {
+        (self.used >= self.limit).then(|| format!("vm.overcommit_memory = 2 would stop every program from starting, a rollback's too: {}. Add swap or raise vm.overcommit_ratio first", self.says()))
+    }
 }
 
 impl Facts {
@@ -2116,6 +2157,7 @@ impl Facts {
         f.conntrack = n("/proc/sys/net/netfilter/nf_conntrack_count").zip(n("/proc/sys/net/netfilter/nf_conntrack_max"));
         f.zram = root.read_string("/proc/swaps").is_some_and(|t| t.lines().any(|l| l.starts_with("/dev/zram")));
         f.zswap = root.read_string("/sys/module/zswap/parameters/enabled").is_some_and(|v| v.trim() == "Y");
+        f.commit = Commit::read(root);
         f.swappiness = root.read_string("/proc/sys/vm/swappiness").and_then(|v| v.trim().parse().ok());
         for d in block_devices(root) {
             let rot = root.read_string(&format!("/sys/block/{d}/queue/rotational")).is_some_and(|v| v.trim() == "1");
@@ -2265,12 +2307,17 @@ pub const RULES: &[Rule] = &[
         when: |f| f.any(&["redis-server", "kubelet"], false).map(|p| if p == "kubelet" { "kubelet runs: it expects overcommit 1 (setupKernelTunables)".to_string() } else { "Redis runs: without overcommit a background save (fork) can fail".to_string() }),
         source: "https://redis.io/docs/latest/operate/oss_and_stack/management/admin/",
     },
-    // PostgreSQL on a dedicated host (not with Redis, MongoDB or Kubernetes, which want 1)
+    // PostgreSQL on a dedicated host (not with Redis, MongoDB or Kubernetes, which want 1), and only
+    // where at most half of what it allows is committed: without much swap the limit is about half of the
+    // memory, and a server that reaches it can't start a program, or a backend, any more
     Rule {
         id: "vm.overcommit_memory",
         want: "2",
         cmp: Cmp::Eq,
-        when: |f| (f.any(&["postgres"], false).is_some() && f.any(&["redis-server", "mongod", "kubelet"], false).is_none() && !f.graphical).then(|| "PostgreSQL runs on what looks like a dedicated server: strict overcommit keeps the OOM killer off the postmaster".into()),
+        when: |f| {
+            let c = f.commit.filter(|c| c.used <= c.limit / 2)?;
+            (f.any(&["postgres"], false).is_some() && f.any(&["redis-server", "mongod", "kubelet"], false).is_none() && !f.graphical).then(|| format!("PostgreSQL runs on what looks like a dedicated server: strict overcommit keeps the OOM killer off the postmaster ({})", c.says()))
+        },
         source: "https://www.postgresql.org/docs/current/kernel-resources.html#LINUX-MEMORY-OVERCOMMIT",
     },
     Rule {
@@ -2509,6 +2556,47 @@ mod tests {
         for r in RULES {
             assert!(knob_by_id(r.id).is_some() && r.source.starts_with("https://"), "{}", r.id);
         }
+    }
+
+    /// A machine where PostgreSQL runs, with this much memory committed of what strict overcommit
+    /// would allow.
+    fn postgres(tag: &str, committed_kb: u64) -> Root {
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-tn-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = Root(dir);
+        root.write_atomic("/proc/4242/comm", b"postgres\n", 0o644, None).unwrap();
+        root.write_atomic("/proc/sys/vm/overcommit_memory", b"0\n", 0o644, None).unwrap();
+        root.write_atomic("/proc/meminfo", format!("MemTotal:       16473148 kB\nCommitLimit:     8236572 kB\nCommitted_AS:   {committed_kb} kB\n").as_bytes(), 0o644, None).unwrap();
+        root
+    }
+
+    /// Strict overcommit where more is committed already than it allows: every new program would fail
+    /// to start, a rollback's too. It was suggested for any server with PostgreSQL.
+    #[test]
+    fn strict_overcommit_only_where_there_is_room() {
+        let suggested = |committed: u64| {
+            let root = postgres("oc", committed);
+            let ctx = Ctx::fake(root.clone(), crate::distro::Family::Debian, &[]);
+            let s = suggest(&read(&ctx), &Facts::gather(&root)).into_iter().find(|s| KNOBS[s.knob].id() == "vm.overcommit_memory" && s.want == "2").map(|s| s.why);
+            let _ = std::fs::remove_dir_all(&root.0);
+            s
+        };
+        assert_eq!(suggested(11_711_212), None, "more than the limit");
+        assert_eq!(suggested(6_000_000), None, "too close to it");
+        let why = suggested(2_097_152).expect("plenty of room");
+        assert!(why.contains("2.0 GiB") && why.contains("7.9 GiB"), "both numbers: {why}");
+        // chosen by hand: refused where it can't work, said where it is close
+        let set = |committed: u64| {
+            let root = postgres("ocset", committed);
+            let ctx = Ctx::fake(root.clone(), crate::distro::Family::Debian, &[]);
+            let rows = read(&ctx);
+            let r = set_plan(&ctx, rows.iter().find(|r| r.knob().id() == "vm.overcommit_memory").unwrap(), "2", true);
+            let _ = std::fs::remove_dir_all(&root.0);
+            r
+        };
+        let e = set(11_711_212).unwrap_err();
+        assert!(e.contains("11.2 GiB") && e.contains("7.9 GiB"), "{e}");
+        assert!(set(6_000_000).unwrap().notes.iter().any(|n| n.contains("5.7 GiB") && n.contains("7.9 GiB")));
     }
 
     /// A per-disk setting has a row per whole disk (loop and dm devices left out), its udev
