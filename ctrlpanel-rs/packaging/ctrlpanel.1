@@ -1737,14 +1737,17 @@ package, hidden files among the system's programs, running programs whose file w
 .TP
 .BI "investigate file " PATH " \fR[\fP\-\-json\fR]\fP"
 One file in depth: content, checksums, all its times, rights, package, who uses it, what starts
-it, and the telling text inside. Its access time stays as it is.
+it, and the telling text inside. Read as root, its access time stays as it is.
 .TP
 .BR "investigate sweep " \fIFILE\fP "|\-|" \fIINDICATOR\fP... " [" \-\-json ]
 Look on this machine for the checksums, addresses, domains, paths and file names of a report, also
-written as hxxp://evil[.]example; from a file, standard input or the command line (a path to look
-for:
+written as hxxp://evil[.]example or 203.0.113[.]9:8080; from a file, standard input or the command
+line (a path to look for:
 .BR "sweep path /tmp/x" ).
-Nothing is sent anywhere.
+What every system has, and what a package of this one installed, isn't looked for and is named.
+Each directory is searched up to a share of its own (60,000 names, 8 GiB; the homes together that of
+four): what was left out is the last line, and the exit status is 3 when there was no alert in the
+rest. Nothing is sent anywhere.
 .TP
 .BR "investigate collect" " [\fIDIR\fP] [" case " \fIID\fP] [" by " \fINAME\fP] [" why " \fITEXT\fP] [" "files off" "] [" "secrets on" "] [" \-\-json ]
 Copy the evidence into one archive, in the order in which it disappears (RFC 3227): processes and
@@ -2757,6 +2760,10 @@ a risk, or a mounted share that doesn't answer;
 a file added, removed or changed;
 .B investigate
 an alert among the commands, the files or the indicators found, or an archive that was changed.
+.TP
+.B 3
+.B investigate sweep
+found nothing that is an alert, but couldn't look at everything: its last line says what was left out.
 .SH SIGNALS
 While a change is applied or rolled back, a hang\-up (the SSH session dropping) or SIGTERM
 lets it finish and be recorded, then ends the program; Ctrl\-C (SIGINT) stops it before the

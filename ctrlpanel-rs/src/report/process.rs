@@ -261,7 +261,7 @@ fn kib(v: &str) -> String {
 }
 
 /// What the flags of an `rpm -V` line say changed (rpm(8), VERIFY OPTIONS).
-fn rpm_flags(flags: &str) -> Vec<&'static str> {
+pub(crate) fn rpm_flags(flags: &str) -> Vec<&'static str> {
     let names = [('S', "size"), ('M', "mode"), ('5', "digest"), ('D', "device"), ('L', "link"), ('U', "owner"), ('G', "group"), ('T', "modification time"), ('P', "capabilities")];
     flags.chars().filter_map(|c| names.iter().find(|(f, _)| *f == c).map(|(_, n)| *n)).collect()
 }

@@ -201,9 +201,13 @@ pub fn info(path: &str) -> Result<Info, String> {
     Ok(i)
 }
 
-/// What to say about a mode: world-writable, setuid and setgid, the usual traps.
+/// What to say about a mode: world-writable, setuid and setgid, the usual traps. Nothing about a
+/// symbolic link's: it always reads 0777 and is never asked for (symlink(7)).
 pub fn mode_notes(i: &Info, mode: u32) -> Vec<String> {
     let mut v = Vec::new();
+    if i.kind.starts_with("symbolic link") {
+        return v;
+    }
     if mode & 0o002 != 0 && !(i.kind == "directory" && mode & 0o1000 != 0) {
         v.push("anyone can write to it (o+w): any user can change it, or (a directory) replace what is in it".into());
     }
@@ -356,6 +360,9 @@ mod tests {
         let li = info(l.to_str().unwrap()).unwrap();
         assert!(li.kind.starts_with("symbolic link"));
         assert!(chmod_plan(&li, "600").unwrap_err().contains("symbolic link"));
+        // a link reads 0777, which says nothing about who can change anything
+        assert_eq!(li.mode, 0o777);
+        assert!(mode_notes(&li, li.mode).is_empty() && !describe(&li).iter().any(|(k, _)| k == "Watch"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

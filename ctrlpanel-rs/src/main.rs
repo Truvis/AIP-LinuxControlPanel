@@ -172,8 +172,9 @@ USAGE
                                               who uses it, what starts it, telling text inside
   ctrlpanel investigate sweep FILE|-|INDICATOR... [--json]
                                               look for the checksums, addresses, domains, paths and file
-                                              names of a report (also hxxp://evil[.]example); nothing is
-                                              sent anywhere (a path to look for: sweep path /tmp/x)
+                                              names of a report (also hxxp://evil[.]example, 203.0.113[.]9:80);
+                                              nothing is sent anywhere (a path to look for: sweep path /tmp/x);
+                                              exit 3 when nothing was found and a part was left out
   ctrlpanel investigate collect [DIR] [case ID] [by NAME] [why TEXT] [files off] [secrets on] [--json]
                                               copy the evidence into one archive, what disappears first
                                               first, with checksums and a log of every step (default DIR:
@@ -672,6 +673,7 @@ EXIT STATUS
   shares                      a risk, or a mounted share that doesn't answer
   controls aide check         a file added, removed or changed
   investigate                 commands, files, file, sweep: an alert; verify: an archive that was changed
+3 investigate sweep: no alert, but not everything could be looked at (its last line says what)
 
 Changes are recorded in /var/lib/ctrlpanel/changes and the journal (journalctl -t ctrlpanel).
 One change runs at a time. A change cut off part-way (killed, power lost) is listed as interrupted

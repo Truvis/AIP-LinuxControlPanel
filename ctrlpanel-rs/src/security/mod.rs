@@ -792,9 +792,6 @@ impl Ctx {
     pub fn owner(&self, path: &str) -> Option<Option<String>> {
         let db = self.owners.get_or_init(|| crate::sys::pkgverify::owner_db(self)).as_ref()?;
         let mut tries = crate::sys::pkgverify::aliases(path);
-        if let Some(r) = ["/bin/", "/sbin/", "/lib/", "/lib64/", "/lib32/"].iter().find(|d| path.starts_with(**d)).map(|_| format!("/usr{path}")) {
-            tries.push(r);
-        }
         if let Ok(c) = std::fs::canonicalize(self.root.p(path))
             && let Ok(rel) = c.strip_prefix(&self.root.0)
         {

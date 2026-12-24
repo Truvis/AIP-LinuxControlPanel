@@ -730,8 +730,9 @@ fn evidence_never_panics() {
                 let _ = history::judge(&c);
             }
         }
-        for i in indicators::parse(&t) {
-            assert!(!i.value.is_empty() && !i.value.chars().any(char::is_control), "{i:?}");
+        let want = indicators::parse(&t);
+        for w in want.list.iter().map(|i| &i.value).chain(want.ordinary.keys()) {
+            assert!(!w.is_empty() && !w.chars().any(char::is_control), "{w:?}");
         }
         let a = dir.join("x.tar");
         std::fs::write(&a, changed(&mut r, &tar)).unwrap();

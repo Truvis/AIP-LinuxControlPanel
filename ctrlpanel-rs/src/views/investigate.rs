@@ -18,7 +18,7 @@ use crate::security::Ctx;
 use crate::sys::forensics::evidence::{self, Order};
 use crate::sys::forensics::file::{self, Candidate, Facts};
 use crate::sys::forensics::history::{self, Command};
-use crate::sys::forensics::indicators::{self, Sweep};
+use crate::sys::forensics::indicators::{self, Sweep, Wanted};
 use crate::sys::forensics::timeline::{self, stamp, Event, Source, Timeline};
 use crate::sys::preload::Level;
 use crate::ui::*;
@@ -151,7 +151,10 @@ impl Investigate {
                     },
                     "Timeline" if self.line_read => (format!("{} worth a look", self.line.events.iter().filter(|e| e.level != Level::Info).count()), FG),
                     "Commands" if self.commands_read => (format!("{} worth a look", self.commands.iter().filter(|c| c.level != Level::Info).count()), FG),
-                    "Indicators" if !self.sweep.indicators.is_empty() => (format!("{} found", self.sweep.matches.len()), if self.sweep.matches.is_empty() { GREEN } else { RED }),
+                    "Indicators" if !self.sweep.indicators.is_empty() => {
+                        let (n, part) = (self.sweep.matches.len(), !self.sweep.left_out.is_empty());
+                        (format!("{n} found{}", if part { ", part left out" } else { "" }), if n > 0 { RED } else if part { YELLOW } else { GREEN })
+                    }
                     _ => (String::new(), FG),
                 };
                 STEPS.iter().enumerate().map(|(i, (s, w, at))| { let (st, c) = state(at); TRow::new(i.to_string(), vec![s.to_string(), at.to_string(), st, w.to_string()]).color(1, CYAN).color(2, c).named(s[3..].to_string()) }).collect()
@@ -211,16 +214,18 @@ impl Investigate {
         Act::Detail(crate::util::ellipsize(&e.what, 60), l)
     }
 
-    /// Start a search for the indicators in `text`.
-    fn look_for(&mut self, text: String, sh: &Shared) -> Result<Act, String> {
-        let list = indicators::parse(&text);
-        if list.is_empty() {
-            return Err("no indicator in that: a checksum, an address, a domain, a path or a file name".into());
+    /// Start a search for the indicators in `text`; a file with the bytes of `source` is the list they came
+    /// from.
+    fn look_for(&mut self, text: &str, source: Vec<u8>, sh: &Shared) -> Result<Act, String> {
+        let want = Wanted { source, ..indicators::parse(text) };
+        if want.list.is_empty() {
+            let why = want.ordinary.iter().next().map_or(String::new(), |(w, why)| format!(" ({w}: {why})"));
+            return Err(format!("no indicator in that: a checksum, an address, a domain, a path or a file name{why}"));
         }
         let fam = sh.distro.family;
-        let n = list.len();
+        let n = want.list.len();
         self.sweep_note = format!("looking for {n} indicators: checksums mean reading every program, which takes a while");
-        self.sweep_job.start(move || Ok(indicators::sweep(&Ctx::system(fam), list)));
+        self.sweep_job.start(move || Ok(indicators::sweep(&Ctx::system(fam), want)));
         Ok(Act::info(self.sweep_note.clone()))
     }
 }
@@ -266,7 +271,7 @@ pub fn facts_lines(f: &Facts) -> Vec<Line<'static>> {
     if let Some(e) = &f.elf {
         l.push(Line::from(""));
         l.push(heading("The program"));
-        l.push(kv("Loaded by", if e.interpreter.is_empty() { "nothing: statically linked".into() } else { e.interpreter.clone() }, FG));
+        l.push(kv("Loaded by", if !e.interpreter.is_empty() { e.interpreter.clone() } else if e.kind.contains("program") { "nothing: statically linked".into() } else { "the programs that use it".into() }, FG));
         l.push(kv("Libraries", if e.needed.is_empty() { "none".into() } else { e.needed.join(", ") }, FG));
         if !e.runpath.is_empty() {
             l.push(kv("Looks first in", e.runpath.join(", "), FG));
@@ -274,7 +279,7 @@ pub fn facts_lines(f: &Facts) -> Vec<Line<'static>> {
         if !e.build_id.is_empty() {
             l.push(kv("Build ID", e.build_id.clone(), FG));
         }
-        l.push(kv("Names inside", if e.stripped { "taken out (stripped), as distributions do" } else { "still there" }, FG));
+        l.push(kv("Names inside", if e.cut && e.stripped { "not known: the file is too long to be read to its end here" } else if e.stripped { "taken out (stripped), as distributions do" } else { "still there" }, FG));
         l.push(kv("Randomness", format!("{:.1} of 8 bits per byte{}", e.entropy, if e.entropy > 7.2 { ": compressed or encrypted for the most part" } else { "" }), FG));
         if !e.made_with.is_empty() {
             l.push(kv("Made with", e.made_with.join(", "), FG));
@@ -293,7 +298,7 @@ pub fn facts_lines(f: &Facts) -> Vec<Line<'static>> {
 /// Examine `path` in the background, then show it: from any page that shows files.
 pub fn examine(path: &str, sh: &Shared) -> Act {
     let (p, fam) = (path.to_string(), sh.distro.family);
-    Act::Lookup { title: format!("Examining {path}"), note: "reading the file and who uses it; nothing changes, its access time stays", job: Box::new(move || { let f = file::examine(&Ctx::system(fam), &p)?; Ok((format!("Examined: {}", crate::util::ellipsize(&p, 60)), facts_lines(&f))) }) }
+    Act::Lookup { title: format!("Examining {path}"), note: "reading the file and who uses it; nothing changes, and for root its access time stays", job: Box::new(move || { let f = file::examine(&Ctx::system(fam), &p)?; Ok((format!("Examined: {}", crate::util::ellipsize(&p, 60)), facts_lines(&f))) }) }
 }
 
 /// What an archive check found, for a box.
@@ -357,7 +362,8 @@ impl View for Investigate {
         if let Some(s) = self.sweep_job.poll() {
             match s {
                 Ok(s) => {
-                    self.sweep_note = format!("{} found. {}", s.matches.len(), s.looked.iter().map(|(w, n, note)| format!("{w}: {n}{}", if note.is_empty() { String::new() } else { format!(" ({note})") })).collect::<Vec<_>>().join("; "));
+                    // what was left out comes first: the line has room for its start
+                    self.sweep_note = s.answer().iter().rev().map(|l| crate::app::sentence(l)).collect::<Vec<_>>().join(". ");
                     self.sweep = s;
                 }
                 Err(e) => self.sweep_note = e,
@@ -639,11 +645,13 @@ impl View for Investigate {
             "sweep" => {
                 let mut text = v.first().cloned().unwrap_or_default();
                 let p = get(1);
+                let mut source = Vec::new();
                 if !p.is_empty() {
+                    source = crate::fsys::read_file(std::path::Path::new(&p)).map_err(|e| crate::util::unreadable(&p, &e))?;
                     text.push('\n');
-                    text.push_str(&String::from_utf8_lossy(&crate::fsys::read_file(std::path::Path::new(&p)).map_err(|e| crate::util::unreadable(&p, &e))?));
+                    text.push_str(&String::from_utf8_lossy(&source));
                 }
-                self.look_for(text, sh)
+                self.look_for(&text, source, sh)
             }
             "collect" => {
                 let o = Order { case: get(0), examiner: get(1), note: get(2), dir: get(3), files: get(4) == "yes", secrets: get(5) == "yes" };
