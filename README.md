@@ -46,19 +46,35 @@ how it works. The full reference (every key, command, check and limit) is
 
 ## Quick start
 
-**With your package manager** (apt, dnf, yum or pacman), from the first published release on;
-until then this address answers 404, and the source line below is the way in:
+**From a release**: prebuilt, for x86-64 with glibc 2.17 or newer. Take the package for your system:
 
 ```bash
-curl -fsSL https://truvis.github.io/AIP-LinuxControlPanel/install.sh | sudo sh
+# Debian, Ubuntu, Proxmox VE
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/ctrlpanel_0.6.3-1_amd64.deb
+sudo apt install ./ctrlpanel_0.6.3-1_amd64.deb
 ```
 
-It adds ctrlpanel's signed repository to the system's package manager and installs the prebuilt
-binary (x86-64, glibc 2.17 or newer): nothing is compiled. Updates then come with the system's
-own (`apt upgrade`, `dnf upgrade`, `pacman -Syu`), and `| sudo sh -s -- --remove` takes it all
-away again. Tested in containers of all 15 distributions listed above, including an update and a
-repository signed with the wrong key (refused). The steps by hand, and what is verified, are in
-[Package repository](ctrlpanel-rs/docs/DEPLOY.md#package-repository-apt-dnf-pacman).
+```bash
+# RHEL, AlmaLinux, Rocky, Fedora
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/ctrlpanel-0.6.3-1.x86_64.rpm
+sudo dnf install ./ctrlpanel-0.6.3-1.x86_64.rpm
+```
+
+```bash
+# Arch, and any other distribution: the binary, installed with its man page and completions
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/ctrlpanel-x86_64-linux-gnu
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/ctrlpanel-rs-0.6.3.tar.gz
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/SHA256SUMS
+tar xzf ctrlpanel-rs-0.6.3.tar.gz
+sudo sh ctrlpanel-rs/packaging/install.sh --bin ./ctrlpanel-x86_64-linux-gnu
+```
+
+Then `sudo ctrlpanel`. A system without curl can download with `wget ADDRESS`, or `sudo apt install curl` first.
+**Upgrade** by installing the newer version the same way; the
+[releases page](https://github.com/Truvis/AIP-LinuxControlPanel/releases) has every version.
+Releases aren't signed. To check a download against the release's checksums, fetch its
+`SHA256SUMS` into the same folder and run `sha256sum --ignore-missing -c SHA256SUMS`. More, and removal:
+[Deploying ctrlpanel](ctrlpanel-rs/docs/DEPLOY.md#install-pick-one-way).
 
 **From source**, one line. It works out your distribution, installs whatever is missing (git,
 curl, a C compiler, CA certificates, and Rust 1.88 or newer through rustup when the machine has
@@ -74,7 +90,7 @@ packages and the result (as root it needs none). Options go after `sh -s --`, as
 `... | sh -s -- --user`: `--user` installs under `~/.local`, `--ref TAG` builds a branch or tag,
 `--dir DIR` picks where the clone goes, `--dry-run` says what it would do and changes nothing.
 
-**Upgrade** an installed ctrlpanel with the same line. It finds the clone in
+**Upgrade** a ctrlpanel built this way with the same line. It finds the clone in
 `~/AIP-LinuxControlPanel`, fetches the newest `main`, rebuilds, and replaces the binary, man
 page and completions; install.sh says "upgraded A -> B" ("reinstalled" when the version number
 hasn't moved). The change history in `/var/lib/ctrlpanel` stays, and a panel that is running
@@ -106,8 +122,8 @@ installed a working binary; the wget fallback ran on a Debian 12 with no curl.
 
 ## Install step by step
 
-Before the first published release (and on other architectures), the way in is clone, build,
-install. It takes a few minutes, most of it the release build. Build as your normal user and install with `sudo`:
+To build it yourself, or on an architecture releases aren't made for: clone, build, install. It takes
+a few minutes, most of it the release build. Build as your normal user and install with `sudo`:
 rustup puts cargo in your home directory, where root's `PATH` won't find it.
 
 **1. Build tools and git** (one block, for your distribution):

@@ -221,6 +221,8 @@ if [ -z "$bin" ]; then
     [ -n "$bin" ] || die "no binary found next to this script; pass --bin FILE"
 fi
 [ -f "$bin" ] || die "$bin: no such file"
+# a bare name is a file here, not a command to look for in PATH (where an older one may be)
+case $bin in */*) ;; *) bin=./$bin ;; esac
 
 sums=$(dirname "$bin")/SHA256SUMS
 name=$(basename "$bin")

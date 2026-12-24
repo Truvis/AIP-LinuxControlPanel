@@ -20,16 +20,31 @@ a SIEM, and take it off again. Every command, option and key is in [OPTIONS.md](
 
 ## Quick start
 
-With the system's own package manager (apt, dnf, yum or pacman), once the first release is
-published through the [release workflow](#publishing-the-package-repositories) (until then this
-address answers 404, and the source line below is the way in):
+From a [release](https://github.com/Truvis/AIP-LinuxControlPanel/releases), prebuilt for x86-64:
 
 ```bash
-curl -fsSL https://truvis.github.io/AIP-LinuxControlPanel/install.sh | sudo sh
+# Debian, Ubuntu, Proxmox VE
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/ctrlpanel_0.6.3-1_amd64.deb
+sudo apt install ./ctrlpanel_0.6.3-1_amd64.deb
 ```
 
-Updates then come with the system's: `apt upgrade`, `dnf upgrade`, `pacman -Syu`. See
-[Package repository](#package-repository-apt-dnf-pacman).
+```bash
+# RHEL, AlmaLinux, Rocky, Fedora
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/ctrlpanel-0.6.3-1.x86_64.rpm
+sudo dnf install ./ctrlpanel-0.6.3-1.x86_64.rpm
+```
+
+```bash
+# Arch, and any other distribution: the binary, installed with its man page and completions
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/ctrlpanel-x86_64-linux-gnu
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/ctrlpanel-rs-0.6.3.tar.gz
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/SHA256SUMS
+tar xzf ctrlpanel-rs-0.6.3.tar.gz
+sudo sh ctrlpanel-rs/packaging/install.sh --bin ./ctrlpanel-x86_64-linux-gnu
+```
+
+Then `sudo ctrlpanel`. A system without curl can download with `wget ADDRESS`. `install.sh` checks the binary against the `SHA256SUMS` beside it; for the packages, see
+[Get and verify a release](#get-and-verify-a-release).
 
 From source, in one line on any machine (it installs what's missing, builds and installs; see
 the README's [Quick start](https://github.com/Truvis/AIP-LinuxControlPanel#quick-start) and
@@ -39,7 +54,7 @@ the README's [Quick start](https://github.com/Truvis/AIP-LinuxControlPanel#quick
 (curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh || wget -qO- https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh) | sh
 ```
 
-From the unpacked release:
+From a build of your own (`sh packaging/release.sh` fills `dist/`):
 
 ```bash
 cd ctrlpanel-rs
@@ -48,16 +63,9 @@ sudo sh packaging/install.sh                  # binary, man page, completions un
 sudo ctrlpanel                                # the panel
 ```
 
-Or with the package for your system:
-
-```bash
-sudo apt install ./dist/ctrlpanel_0.6.3-1_amd64.deb      # Debian, Ubuntu, Proxmox VE
-sudo dnf install ./dist/ctrlpanel-0.6.3-1.x86_64.rpm     # RHEL, AlmaLinux, Rocky, Fedora
-```
-
 fish: the same lines work, except `(cd dist && sha256sum -c SHA256SUMS)`, which in fish is
 `cd dist; and sha256sum -c SHA256SUMS; cd ..`. macOS and Windows: not supported (ctrlpanel reads
-/proc, /sys and systemd); copy the release to the Linux machine and run it there.
+/proc, /sys and systemd); copy the files to the Linux machine and run it there.
 
 ## What it needs
 
@@ -87,7 +95,8 @@ Each feature calls the tools its system already has, and says so when one is mis
 
 ## Get and verify a release
 
-A release is one archive with the source and a `dist/` folder:
+A [release](https://github.com/Truvis/AIP-LinuxControlPanel/releases) has these files, and a build of your own puts
+them in `dist/`:
 
 | File | What |
 |---|---|
@@ -99,16 +108,21 @@ A release is one archive with the source and a `dist/` folder:
 | `ctrlpanel.cdx.json` | the SBOM (CycloneDX 1.6): the 82 crates the build compiles, procedural macros included |
 | `THIRD-PARTY-LICENSES.txt` | the licenses of those crates |
 | `SHA256SUMS` | checksums of all of the above |
-| `SHA256SUMS.asc`, `RPM-GPG-KEY-ctrlpanel` | the checksums signed with the packaging key, and that key (releases built by the workflow with a key set up) |
+| `SHA256SUMS.asc`, `RPM-GPG-KEY-ctrlpanel` | the checksums signed with the packaging key, and that key: only in a release built with a signing key set up, which none of the published ones is so far |
 
 Check before installing. NIST's Secure Software Development Framework asks software producers to
 give acquirers a way to verify release integrity (SP 800-218, practice PS.2) [1]. SHA256SUMS is
-that information; if the publisher also signs it, check the signature first:
+that information. Download it into the same folder as the files you took:
 
 ```bash
-cd dist
+sha256sum --ignore-missing -c SHA256SUMS      # each file you have must say OK
+```
+
+Unsigned, it finds a damaged or incomplete download, not a release somebody else replaced: the sums come from the
+same place as the files. Where the publisher signs it, check the signature first:
+
+```bash
 gpg --import RPM-GPG-KEY-ctrlpanel && gpg --verify SHA256SUMS.asc SHA256SUMS   # a signed release
-sha256sum -c SHA256SUMS                       # each line must say OK
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
   --certificate-identity=releases@example.org --certificate-oidc-issuer=https://accounts.example.org
 # or, for a minisign key:  minisign -Vm SHA256SUMS -p ctrlpanel.pub
@@ -116,20 +130,19 @@ grype sbom:./ctrlpanel.cdx.json                # optional: known vulnerabilities
 ```
 
 `install.sh`, the Ansible playbook and the cloud-init example check SHA256SUMS themselves and
-refuse a binary that doesn't match. On GitHub, the release workflow attaches the same files to
-the release one by one, instead of in an archive.
+refuse a binary that doesn't match.
 
 ## Install: pick one way
 
 | Way | For | Files go to | Upgrade | Remove |
 |---|---|---|---|---|
-| [package repository](#package-repository-apt-dnf-pacman) | Debian, Ubuntu, RHEL and its rebuilds, Fedora, Amazon Linux 2023, Arch | `/usr` | `apt upgrade`, `dnf upgrade`, `pacman -Syu` | the installer's `--remove` (keeps the history) |
 | [install.sh](#installsh) | any distribution | `/usr/local` (or `--prefix`, or `--user` for `~/.local`) | run it again | `--uninstall` (keeps the history), `--purge` |
 | [.deb](#deb-and-rpm) | Debian, Ubuntu, Proxmox VE | `/usr` | `apt install ./newer.deb` | `apt remove` (keeps), `apt purge` |
 | [.rpm](#deb-and-rpm) | RHEL, AlmaLinux, Rocky, Fedora | `/usr` | `dnf install ./newer.rpm` | `dnf remove` (keeps the history) |
 | [PKGBUILD](#arch-and-cachyos) | Arch, CachyOS | `/usr` | build the new one | `pacman -R ctrlpanel` |
 | [the binary alone](#just-the-binary) | one-off machines, containers | anywhere | copy again | delete it |
 | [from source](#from-source) | other architectures, musl | your choice | rebuild | |
+| [package repository](#package-repository-apt-dnf-pacman), **not published at present** | Debian, Ubuntu, RHEL and its rebuilds, Fedora, Amazon Linux 2023, Arch | `/usr` | `apt upgrade`, `dnf upgrade`, `pacman -Syu` | the installer's `--remove` (keeps the history) |
 
 All of them install the same three things: the binary, its man page, and completions for
 bash, zsh and fish. The man page and completions are also built into the binary
@@ -171,6 +184,10 @@ Where the completions go, and why:
 | fish | `/etc/fish/completions/ctrlpanel.fish` | `~/.config/fish/completions/` | fish always reads `/etc/fish/completions` [4]; it reads `/usr/local/share/fish/vendor_completions.d` only when XDG_DATA_DIRS lists `/usr/local/share` (checked with fish 3.7), which SSH sessions often don't set |
 
 ### Package repository (apt, dnf, pacman)
+
+**Not published at present:** the `truvis.github.io` addresses here answer 404 until the signing key and GitHub
+Pages are [set up](#publishing-the-package-repositories). Until then install the .deb, the .rpm or the binary
+from a [release](https://github.com/Truvis/AIP-LinuxControlPanel/releases).
 
 Signed apt, dnf and pacman repositories, published on GitHub Pages by the
 [release workflow](#publishing-the-package-repositories). Nothing is compiled on the machine:
@@ -250,11 +267,11 @@ manager; and `--remove`. Built with a throwaway RSA 4096 key that has a passphra
 ### .deb and .rpm
 
 ```bash
-sudo apt install ./dist/ctrlpanel_0.6.3-1_amd64.deb
+sudo apt install ./ctrlpanel_0.6.3-1_amd64.deb
 sudo apt remove ctrlpanel        # keeps /var/lib/ctrlpanel (the change history and its backups)
 sudo apt purge ctrlpanel         # deletes it too
 
-sudo dnf install ./dist/ctrlpanel-0.6.3-1.x86_64.rpm
+sudo dnf install ./ctrlpanel-0.6.3-1.x86_64.rpm
 sudo dnf remove ctrlpanel        # keeps /var/lib/ctrlpanel if it holds changes; delete it by hand
 ```
 
@@ -288,9 +305,10 @@ serve (see [Publishing the package repositories](#publishing-the-package-reposit
 
 ### Arch and CachyOS
 
-The [package repository](#package-repository-apt-dnf-pacman) has the release binary as a pacman
-package. On the AUR, once published there, `ctrlpanel-bin` is the same release binary and
-`ctrlpanel` builds from source with the PKGBUILD below. To build from source here:
+The release binary installs with [install.sh](#installsh), as in [Quick start](#quick-start). The
+[package repository](#package-repository-apt-dnf-pacman) and the AUR (`ctrlpanel-bin`, the same binary, and `ctrlpanel`,
+built from source with the PKGBUILD below) would have it as a pacman package; neither is published at present.
+To build a package from source here:
 
 ```bash
 sh packaging/make-source-tarball.sh               # writes the tarball and its sum into packaging/arch
@@ -487,9 +505,9 @@ ATT&CK T1574.006 and T1547.006/T1014 in the matching audit checks.
 
 ## Upgrade, roll back, remove
 
-**Upgrade** the same way you installed: from the package repository, with the system's own
-updates (`apt upgrade`, `dnf upgrade`, `pacman -Syu`); otherwise run install.sh again (it says
-"upgraded A -> B"), `apt install` or `dnf install` the newer package, or build the new PKGBUILD. The change history
+**Upgrade** the same way you installed: `apt install` or `dnf install` the newer package, run install.sh again
+with the newer binary (it says "upgraded A -> B"), or build the new PKGBUILD. Only an install from a
+[package repository](#package-repository-apt-dnf-pacman) is updated with the system. The change history
 stays, and newer versions read records written by older ones (new fields have defaults).
 install.sh, dpkg and rpm put the new binary in place with a rename, so a ctrlpanel that is
 running keeps working while it is replaced.
@@ -585,7 +603,9 @@ actions are pinned to full commit SHAs, as GitHub's hardening guide recommends [
 limits are far above what this needs: a Pages site up to 1 GB with a soft 100 GB of traffic a
 month, and release files up to 2 GiB each [20][21]; five releases make a site of about 100 MB.
 
-**Once, before the first release:**
+**Set up once.** This repository has neither the key nor Pages set up at present, so its releases are unsigned and
+the repositories aren't published. After doing both, put the installer's line back in front in the two READMEs,
+here in [Quick start](#quick-start) and in the notes the workflow writes.
 
 1. Make the packaging key, on a machine you trust, in a fresh keyring:
 

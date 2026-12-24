@@ -185,14 +185,18 @@ fn versions_after<'a>(text: &'a str, prefix: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// The RPM spec, the PKGBUILD and the docs name this version wherever they name one.
+/// The RPM spec, the PKGBUILD and the docs name this version wherever they name one, in the addresses of
+/// the release's files too. The repository's own README is read when it is there.
 #[test]
 fn packages_and_docs_name_this_version() {
     let version = env!("CARGO_PKG_VERSION");
     let field = |text: &str, key: &str| text.lines().find_map(|l| l.strip_prefix(key)).map(str::trim).unwrap_or_default().to_string();
     assert_eq!(field(SPEC, "Version:"), version, "packaging/rpm/ctrlpanel.spec, Version:");
     assert_eq!(field(PKGBUILD, "pkgver="), version, "packaging/arch/PKGBUILD, pkgver=");
+    let top = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md")).unwrap_or_default();
+    let top = if top.contains("\n# AIP Linux Control Panel\n") { top.as_str() } else { "" };
     let files = [
+        ("the repository's README.md", top),
         ("README.md", README),
         ("docs/DEPLOY.md", DEPLOY),
         ("docs/OPTIONS.md", OPTIONS),
@@ -204,7 +208,7 @@ fn packages_and_docs_name_this_version() {
     for (name, text) in files {
         // package and tarball names (ctrlpanel_V-1_amd64.deb, ctrlpanel-V-1.x86_64.rpm,
         // ctrlpanel-rs-V.tar.gz), a release folder (ctrlpanel/V) and "ctrlpanel V" in prose
-        for prefix in ["ctrlpanel_", "ctrlpanel-", "ctrlpanel-rs-", "ctrlpanel/", "ctrlpanel "] {
+        for prefix in ["ctrlpanel_", "ctrlpanel-", "ctrlpanel-rs-", "ctrlpanel/", "ctrlpanel ", "/releases/download/v", "| **Version** | "] {
             for v in versions_after(text, prefix) {
                 seen += 1;
                 if v != version {
