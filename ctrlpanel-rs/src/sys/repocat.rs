@@ -644,7 +644,9 @@ pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
         Err(_) => run(&["wget", "-q", "-O", "-", "--https-only", "--timeout=30", url]).map_err(|_| "neither curl nor wget is installed, so the signing key can't be downloaded".to_string())?,
     };
     if !o.status.success() {
-        return Err(format!("couldn't download {url}: {}", String::from_utf8_lossy(&o.stderr).trim()));
+        // the first line: curl explains a certificate it doesn't trust in five
+        let said = crate::util::Output { code: 1, out: String::new(), err: String::from_utf8_lossy(&o.stderr).into_owned() };
+        return Err(format!("couldn't download {url}: {}", said.reason()));
     }
     Ok(o.stdout)
 }

@@ -665,7 +665,7 @@ pub fn conf_plan(ctx: &Ctx, st: &State) -> Result<Plan, String> {
     }
     let scan = ctx.cmd(&["mdadm", "--detail", "--scan"]);
     if scan.code != 0 {
-        return Err(format!("mdadm --detail --scan failed: {}", scan.err.trim()));
+        return Err(format!("mdadm --detail --scan failed: {}", scan.reason()));
     }
     let text = ctx.file(&st.conf).unwrap_or_default();
     let new = conf_with(&text, &scan.out, &missing, ctx.family);
