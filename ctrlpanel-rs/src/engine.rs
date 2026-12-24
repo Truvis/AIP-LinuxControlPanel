@@ -1061,17 +1061,19 @@ impl Engine {
                     return Err(format!("{path} is a symbolic link; refusing to replace it (edit its target instead)"));
                 }
                 let meta = self.root.stat(path);
-                let backup = match meta {
+                let (backup, data) = match meta {
                     Some(_) => {
                         let name = format!("{i}.orig");
-                        write_private(&dir.join(&name), &self.root.read(path).map_err(io)?).map_err(io)?;
-                        Some(name)
+                        let old = self.root.read(path).map_err(io)?;
+                        let data = as_it_was_written(&old, content).map_err(|e| format!("{path} {e}"))?;
+                        write_private(&dir.join(&name), &old).map_err(io)?;
+                        (Some(name), data)
                     }
-                    None => None,
+                    None => (None, content.as_bytes().to_vec()),
                 };
                 // An existing file keeps its mode and owner; only a new file gets the plan's mode.
                 let (m, owner) = meta.map_or((*mode, None), |mt| (mt.mode, Some((mt.uid, mt.gid))));
-                self.root.write_atomic(path, content.as_bytes(), m, owner).map_err(io)?;
+                self.root.write_atomic(path, &data, m, owner).map_err(io)?;
                 undo.push(Undo::File {
                     path: path.clone(),
                     existed: meta.is_some(),
@@ -1079,7 +1081,7 @@ impl Engine {
                     mode: meta.map_or(0, |x| x.mode),
                     uid: meta.map_or(0, |x| x.uid),
                     gid: meta.map_or(0, |x| x.gid),
-                    sha256_after: sha256(content.as_bytes()),
+                    sha256_after: sha256(&data),
                     exact: false,
                 });
             }
@@ -1892,6 +1894,29 @@ pub fn diff(old: &str, new: &str) -> Vec<PreviewLine> {
 /// mirror, or an SELinux policy rebuild, and its undo is as slow.
 const STEP_TIMEOUT: Duration = Duration::from_secs(1800);
 
+/// The bytes of `new`, a text made from the file that holds `old`: a line it keeps is as it was in the file.
+/// A plan reads text, where bytes that aren't UTF-8 (a Latin-1 name in a comment of /etc/fstab) are
+/// replacement characters, and those were written back in their place. Err for such a line the plan changed,
+/// as what it should be then isn't known.
+fn as_it_was_written(old: &[u8], new: &str) -> Result<Vec<u8>, String> {
+    const LOST: char = char::REPLACEMENT_CHARACTER;
+    if std::str::from_utf8(old).is_ok() {
+        return Ok(new.as_bytes().to_vec());
+    }
+    let mut raw: std::collections::HashMap<String, std::collections::VecDeque<&[u8]>> = Default::default();
+    for l in old.split(|b| *b == b'\n') {
+        let text = String::from_utf8_lossy(l);
+        if text.contains(LOST) {
+            raw.entry(text.into_owned()).or_default().push_back(l);
+        }
+    }
+    let mut out: Vec<&[u8]> = Vec::new();
+    for l in new.split('\n') {
+        out.push(if !l.contains(LOST) { l.as_bytes() } else { raw.get_mut(l).and_then(|q| q.pop_front()).ok_or("has characters that aren't UTF-8 in a line this changes, and they would be lost: convert the file first (iconv -f latin1 -t utf8)")? });
+    }
+    Ok(out.join(&b'\n'))
+}
+
 /// How long a package manager may take: a full upgrade from a slow mirror can run for hours, and
 /// stopping apt or dnf halfway through installing leaves half-configured packages behind (dpkg
 /// "was interrupted"), which is worse than waiting.
@@ -2160,6 +2185,28 @@ mod tests {
         assert!(Step::check(&["sh", "-c", &long]).failed("validation failed: exit 1").starts_with("sh -c true"));
         assert_eq!(Step::check(&["visudo", "-c"]).failed("validation failed: syntax error"), "visudo -c: validation failed: syntax error");
         assert_eq!(Step::check(&["sh", "-n", "/etc/x"]).failed("bad"), "sh -n /etc/x: bad");
+    }
+
+    /// A file with a Latin-1 comment keeps it when another line changes, and gets it back with a rollback.
+    #[test]
+    fn a_line_that_is_not_utf8_stays_as_it_is() {
+        let root = temp_root("latin1");
+        let old = b"# J\xf6rg's disk\n/dev/sdb1 /srv ext4 defaults 0 2\n# J\xe4rg's\n";
+        root.write_atomic("/etc/fstab", old, 0o644, None).unwrap();
+        let e = Engine::new(root.clone(), false);
+        let write = |from: &str, to: &str| {
+            let text = root.read_string("/etc/fstab").unwrap();
+            assert!(text.contains(from));
+            e.apply(&Plan::new("Edit", "test").step(Step::Write { path: "/etc/fstab".into(), content: text.replace(from, to), mode: 0o644 }))
+        };
+        let rec = write("defaults", "noatime").unwrap();
+        assert_eq!(root.read("/etc/fstab").unwrap(), b"# J\xf6rg's disk\n/dev/sdb1 /srv ext4 noatime 0 2\n# J\xe4rg's\n");
+        e.rollback(&rec.id).unwrap();
+        assert_eq!(root.read("/etc/fstab").unwrap(), old);
+        // the line itself changed: what those bytes were meant to be isn't guessed
+        let err = write("'s disk", "'s old disk").unwrap_err();
+        assert!(err.contains("aren't UTF-8") && root.read("/etc/fstab").unwrap() == old, "{err}");
+        let _ = fs::remove_dir_all(&root.0);
     }
 
     /// What a failed change's message says about its rollback.

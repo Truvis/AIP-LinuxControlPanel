@@ -114,6 +114,11 @@ fn plan_with(cur: &(String, String), lang: &str, keymap: &str, debian: Option<Ke
             }
             p.notes.push("the consoles, and a desktop where it has no setting of its own; an encrypted disk's prompt at boot after update-initramfs -u".into());
         } else {
+            // (nothing listed: no keymaps installed, or no localectl to ask)
+            let known = if cfg!(test) { String::new() } else { run(&["localectl", "list-keymaps"]).out };
+            if !known.trim().is_empty() && !known.lines().any(|l| l.trim() == keymap) {
+                return Err(format!("there is no keymap {keymap} here (localectl list-keymaps has them all)"));
+            }
             // without --no-convert localectl changes the X11 layout as well, to its nearest match, and
             // the undo can't bring back what that was (localectl(1)); an empty name sets none, as before
             p.steps.push(Step::run_undo(&["localectl", "--no-convert", "set-keymap", keymap], &["localectl", "--no-convert", "set-keymap", &cur.1]));

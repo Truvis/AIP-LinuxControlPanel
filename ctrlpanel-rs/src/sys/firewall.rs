@@ -1536,7 +1536,7 @@ pub fn batch_plan(ctx: &Ctx, st: &State, old: &[Rule], new: &[Rule], title: Opti
                     plan.notes.push("saved, so it is loaded again at boot".into());
                 }
                 Some(_) => plan.notes.push(format!("not saved for the next boot: saving would also make the rules of {} permanent (add it to the saved rules file by hand)", foreign.join(", "))),
-                None => plan.notes.push("nothing saves iptables rules here (iptables-persistent or iptables-services does): the rule lasts until the next reboot".into()),
+                None => plan.notes.push(format!("nothing saves iptables rules here ({}): the rule lasts until the next reboot", crate::sys::nat::saver_hint(ctx.family))),
             }
             keep::commands(&mut plan, "firewall", &revert, &what, systemd);
         }
