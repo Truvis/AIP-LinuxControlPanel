@@ -1335,6 +1335,63 @@ fn the_walk_sees_each_file_once() {
     assert_eq!((s.scanned, s.truncated), (1 + 40 + 40 + 3 * 480 + 480, false));
 }
 
+/// However many files anybody makes, the walk keeps a part of the list and counts the rest, the
+/// system's own first; and a queue of directories that grows past its limit ends it.
+#[test]
+fn the_walk_keeps_no_endless_lists() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tree("walk-many", &[("/proc/self/mountinfo", "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n"), ("/home/u/a", ""), ("/srv/ww", "")]);
+    let set = |p: &str, m: u32| std::fs::set_permissions(root.p(p), std::fs::Permissions::from_mode(m)).unwrap();
+    set("/home/u/a", 0o6666);
+    set("/srv/ww", 0o666);
+    if crate::util::is_root() {
+        std::os::unix::fs::chown(root.p("/home/u/a"), Some(1000), Some(1000)).unwrap();
+        set("/home/u/a", 0o6666);
+    }
+    // hard links: a name each, and no file
+    for i in 0..3000 {
+        std::fs::hard_link(root.p("/home/u/a"), root.p(&format!("/home/u/a{i:04}"))).unwrap();
+    }
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+    let s = checks::fs_scan(&ctx);
+    assert_eq!((s.count.ww_files, s.count.suid, s.count.sgid, s.scanned >= 3000, s.truncated), (3002, 3001, 3001, true, false));
+    assert!(s.ww_files.len() == 500 && s.suid.len() == 500 && s.sgid.len() == 500);
+    assert!(!crate::util::is_root() || s.ww_files.contains(&"/srv/ww".to_string()), "the system's own is among those shown");
+    let f = evaluate(&ctx, &check("files-world-writable"));
+    assert!(f.detail.starts_with("3002 world-writable") && f.items.len() == 501 && f.items[500] == "... and 2502 more", "{} {:?}", f.detail, f.items.last());
+    // directories waiting to be read take memory too
+    for i in 0..300 {
+        std::fs::create_dir_all(root.p(&format!("/srv/d/{i}"))).unwrap();
+    }
+    let hour = std::time::Duration::from_secs(3600);
+    let s = checks::scan_bounded(&ctx, 1_000_000, hour, 10_000);
+    assert!(s.truncated && s.clean("all right").status == Status::Error);
+    assert!(!checks::scan_bounded(&ctx, 1_000_000, hour, 1 << 20).truncated);
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// Mount points of file systems the walk doesn't cover are left out by what the kernel says of
+/// them: asking a share whose server is down for anything never returns. The last mount on a
+/// place counts. A directory whose name isn't UTF-8 is read like any other.
+#[test]
+fn the_walk_asks_no_share_anything() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let mi = "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n21 20 0:41 / /mnt/nas rw - nfs4 srv:/x rw\n22 20 0:42 / /srv/b\\040ucket rw - fuse.gcsfuse b rw\n23 20 0:43 / /srv/local rw - nfs4 srv:/y rw\n24 20 8:2 / /srv/local rw - ext4 /dev/sdb1 rw\n25 21 8:3 / /mnt/nas/disk rw - ext4 /dev/sdc1 rw\n26 20 0:44 / /auto rw - autofs auto rw\n";
+    let files = ["/mnt/nas/f", "/mnt/nas/disk/f", "/mnt/nas2/f", "/srv/b ucket/f", "/srv/local/f", "/auto/f"];
+    let root = tree("walk-shares", &files.iter().map(|p| (*p, "")).chain([("/proc/self/mountinfo", mi)]).collect::<Vec<_>>());
+    for p in files {
+        std::fs::set_permissions(root.p(p), std::fs::Permissions::from_mode(0o666)).unwrap();
+    }
+    let odd = root.p("/srv").join(std::ffi::OsStr::from_bytes(b"\xff\xfe"));
+    std::fs::create_dir(&odd).unwrap();
+    std::fs::write(odd.join("f"), "").unwrap();
+    std::fs::set_permissions(odd.join("f"), std::fs::Permissions::from_mode(0o666)).unwrap();
+    let s = checks::scan_within(&Ctx::fake(root.clone(), Family::Debian, &[]), 1_000_000, std::time::Duration::from_secs(3600));
+    assert_eq!(s.ww_files, ["/mnt/nas2/f", "/srv/local/f", "/srv/\u{FFFD}\u{FFFD}/f"]);
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
 #[test]
 fn references_list_the_systems_own_benchmarks_first() {
     let r = Refs { cac: "rule_x", cis_u24: "1.1", stig_u24: "UBTU-24-1", cis_d12: "2.2", cis_r9: "3.3", stig_r9: "RHEL-09-1", other: "KSPP" };

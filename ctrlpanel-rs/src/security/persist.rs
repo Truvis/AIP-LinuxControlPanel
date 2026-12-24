@@ -15,7 +15,7 @@
 //! | log-shell-history | history sent nowhere | Plague sets HISTFILE=/dev/null; ATT&CK T1562.003 |
 //! | priv-file-caps | file capabilities that amount to setuid | ATT&CK T1548; Elastic's setcap setuid/setgid rule |
 
-use super::extra::{items, verdict};
+use super::extra::{items_of, verdict};
 use super::pamstack::{self, Verdict};
 use super::{Check, Ctx, Finding};
 use crate::sys::suspect::{programs, runs_decoded, startup_signs};
@@ -744,7 +744,7 @@ pub fn caps_detect(ctx: &Ctx, _: &Check) -> Finding {
     if !bad.is_empty() || !warn.is_empty() {
         return verdict(bad, warn, "a program has capabilities that amount to root", "a packaged program has a capability as strong as root", "");
     }
-    s.clean(format!("no program has capabilities that amount to root ({} with file capabilities)", s.caps.len())).items(items(all))
+    s.clean(format!("no program has capabilities that amount to root ({} with file capabilities)", s.count.caps)).items(items_of(all, s.count.caps))
 }
 
 #[cfg(test)]

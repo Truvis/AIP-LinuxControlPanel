@@ -32,11 +32,17 @@ use crate::distro::Family;
 
 /// Findings' lists, capped like the rest of the catalog's.
 pub(super) fn items(v: Vec<String>) -> Vec<String> {
-    let mut out: Vec<String> = v.iter().take(12).cloned().collect();
-    if v.len() > 12 {
-        out.push(format!("... and {} more", v.len() - 12));
+    let n = v.len();
+    items_of(v, n)
+}
+
+/// [`items`] for the start of a list of `count`.
+pub(super) fn items_of(mut v: Vec<String>, count: usize) -> Vec<String> {
+    v.truncate(12);
+    if count > v.len() {
+        v.push(format!("... and {} more", count - v.len()));
     }
-    out
+    v
 }
 
 /// Fail on `bad`, warn on `warn`, else pass with `ok`.

@@ -7,7 +7,8 @@
 //! systemd drop-ins, sudoers, accounts, mounts, the firewall (with an automatic revert),
 //! updates, and a bounded filesystem scan for permission problems.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use super::{is_enabled, sudoers, unit_states, Check, Ctx, Finding, Status};
 use crate::distro::Family;
@@ -1380,7 +1381,8 @@ pub fn crypto_policy_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, Stri
 
 // ------------------------------------------------------------------------------- filesystem scan
 
-/// What the bounded file system walk found.
+/// What the bounded file system walk found: of each kind at most [`KEEP`], in order, and how many
+/// there were.
 #[derive(Default)]
 pub struct FsScan {
     /// World-writable regular files.
@@ -1391,18 +1393,33 @@ pub struct FsScan {
     pub suid: Vec<String>,
     /// Setgid programs.
     pub sgid: Vec<String>,
-    /// System commands, libraries and their directories that someone other than root could
-    /// change: path and why (group- or world-writable, owned by a regular user).
+    /// System commands, libraries and their directories that someone other than root can change:
+    /// the path and why.
     pub sysbin: Vec<(String, String)>,
     /// Executables with file capabilities: path, the permitted set (bit n is capability n), and
     /// whether they take effect at exec (the effective flag).
     pub caps: Vec<(String, u64, bool)>,
+    /// How many of each there are.
+    pub count: ScanCount,
     /// Directory entries looked at.
     pub scanned: usize,
-    /// The budget or the time ran out, so the lists are partial.
+    /// The walk had to stop, so the lists are partial.
     pub truncated: bool,
     /// Directories the caller may not list.
     pub unread: usize,
+    /// Btrfs snapshots left out: older copies of files looked at where they are.
+    pub snapshots: usize,
+}
+
+/// How many of each kind the walk found, however many are kept.
+#[derive(Default)]
+pub struct ScanCount {
+    pub ww_files: usize,
+    pub ww_dirs: usize,
+    pub suid: usize,
+    pub sgid: usize,
+    pub sysbin: usize,
+    pub caps: usize,
 }
 
 impl FsScan {
@@ -1414,7 +1431,8 @@ impl FsScan {
         if self.unread > 0 {
             return Finding::error(format!("can't list {} director{} (needs root); nothing found in the rest", self.unread, if self.unread == 1 { "y" } else { "ies" }));
         }
-        Finding::pass(detail)
+        let old = if self.snapshots > 0 { format!(" (btrfs snapshots left out: {})", self.snapshots) } else { String::new() };
+        Finding::pass(detail.into() + &old)
     }
 }
 
@@ -1434,7 +1452,13 @@ const SCAN_BUDGET: usize = 5_000_000;
 const SCAN_TIME: std::time::Duration = std::time::Duration::from_secs(120);
 /// Threads that wait for the disk side by side; they need little processor time.
 const SCAN_THREADS: usize = 8;
-/// At most this many items listed, and fixed, per finding.
+/// How long after its time is up the walk waits for a thread the disk doesn't answer.
+const SCAN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+/// The memory the directories still to read may take: a tree of millions of directories in one
+/// ends the walk early rather than the audit.
+const SCAN_QUEUE: usize = 128 << 20;
+/// At most this many items kept, listed and fixed, per finding. Anybody can make millions of
+/// world-writable files, and names of 4 KB for them, at no cost (hard links).
 const KEEP: usize = 500;
 
 /// The walk, done once per context and shared by the checks that need it.
@@ -1448,87 +1472,139 @@ fn scan(ctx: &Ctx) -> FsScan {
     scan_within(ctx, SCAN_BUDGET, SCAN_TIME)
 }
 
+/// Things found, counted, and the first [`KEEP`] of them by their order kept.
+struct Found<T: Ord> {
+    count: usize,
+    first: std::collections::BinaryHeap<T>,
+}
+
+impl<T: Ord> Default for Found<T> {
+    fn default() -> Self {
+        Found { count: 0, first: Default::default() }
+    }
+}
+
+impl<T: Ord> Found<T> {
+    fn add(&mut self, x: T) {
+        self.count += 1;
+        if self.first.len() < KEEP {
+            self.first.push(x);
+        } else if let Some(mut last) = self.first.peek_mut().filter(|last| **last > x) {
+            *last = x;
+        }
+    }
+}
+
+/// What the threads of a walk have found. A path goes with whether a regular account owns it: the
+/// system's own are kept before those, which that account can make any number of.
+#[derive(Default)]
+struct Hits {
+    ww_files: Found<(bool, String)>,
+    ww_dirs: Found<(bool, String)>,
+    suid: Found<(bool, String)>,
+    sgid: Found<(bool, String)>,
+    sysbin: Found<(String, String)>,
+    caps: Found<(bool, String, u64, bool)>,
+}
+
+/// A directory to read. Its parent's path is shared with the others in there; both as the disk has
+/// them, since a name needn't be UTF-8.
+struct ScanDir {
+    parent: std::sync::Arc<std::path::Path>,
+    name: Box<std::ffi::OsStr>,
+    /// The device it is on, and whether that is a btrfs: each subvolume there has a number of its
+    /// own.
+    dev: u64,
+    btrfs: bool,
+}
+
+impl ScanDir {
+    /// About how much memory it takes.
+    fn size(&self) -> usize {
+        size_of::<ScanDir>() + self.name.len() + 16
+    }
+}
+
 /// The directories still to read, shared by the threads of the walk.
+#[derive(Default)]
 struct ScanQueue {
-    dirs: Vec<String>,
+    dirs: Vec<ScanDir>,
+    /// The memory `dirs` takes.
+    size: usize,
     /// Threads reading a directory, which may still add to `dirs`: the walk is over when both
     /// are empty.
     busy: usize,
+    /// The walk had to stop.
     stop: bool,
 }
 
+impl ScanQueue {
+    /// Add directories; `most` is the memory they may all take.
+    fn add(&mut self, dirs: &mut Vec<ScanDir>, most: usize) {
+        self.size += dirs.iter().map(ScanDir::size).sum::<usize>();
+        self.stop |= self.size > most;
+        self.dirs.append(dirs);
+    }
+}
+
 pub(crate) fn scan_within(ctx: &Ctx, budget: usize, limit: std::time::Duration) -> FsScan {
+    scan_bounded(ctx, budget, limit, SCAN_QUEUE)
+}
+
+/// [`scan_within`] with the memory its queue may take.
+pub(crate) fn scan_bounded(ctx: &Ctx, budget: usize, limit: std::time::Duration, queued: usize) -> FsScan {
     use std::os::unix::fs::MetadataExt;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::{Condvar, Mutex};
-    // The device numbers of the local disk file systems (and /): the walk stays on these and
-    // doesn't cross into other mounts.
-    let mut devs = HashSet::new();
-    for m in parse_mountinfo(&ctx.file("/proc/self/mountinfo").unwrap_or_default(), true) {
-        if (LOCAL_FS.contains(&m.fstype.as_str()) || m.target == "/") && !scan_skips(&m.target)
-            && let Ok(md) = std::fs::metadata(ctx.root.p(&m.target))
-        {
-            devs.insert(md.dev());
+    use std::sync::Arc;
+    // what is mounted where; the last on a mount point is the one on top
+    let mounts: BTreeMap<String, String> = parse_mountinfo(&ctx.file("/proc/self/mountinfo").unwrap_or_default(), true).into_iter().map(|m| (m.target, m.fstype)).collect();
+    let local = |target: &str, fstype: &str| LOCAL_FS.contains(&fstype) || target == "/";
+    // Mount points of other file systems, by the directory they are in: they are left out before
+    // anything is asked about them, as a share whose server is down never answers.
+    let mut apart: HashMap<String, Vec<String>> = HashMap::new();
+    for (t, _) in mounts.iter().filter(|(t, f)| !local(t, f)) {
+        if let Some((dir, name)) = t.rsplit_once('/').filter(|(_, n)| !n.is_empty()) {
+            apart.entry(if dir.is_empty() { "/".into() } else { dir.into() }).or_default().push(name.into());
         }
     }
-    let walk = Walk { root: ctx.root.clone(), devs, uid_min: ctx.uid_min(), budget, end: std::time::Instant::now() + limit, seen: AtomicUsize::new(0) };
-    let mut r = FsScan::default();
-    let mut top = Vec::new();
-    walk.dir("/", &mut r, &mut top);
-    // the system trees first (the stack pops from the end), so a budget that runs out leaves out
-    // homes and data, not the commands and libraries
-    const FIRST: [&str; 9] = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/boot", "/opt"];
-    top.sort_by_key(|p| FIRST.iter().position(|f| f == p).map_or(0, |i| FIRST.len() - i));
-    let queue = Mutex::new(ScanQueue { dirs: top, busy: 0, stop: false });
-    let more = Condvar::new();
-    let parts: Vec<FsScan> = std::thread::scope(|sc| {
-        let work = || {
-            let mut part = FsScan::default();
-            let mut subs = Vec::new();
-            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if q.stop {
-                    return part;
-                }
-                let Some(dir) = q.dirs.pop() else {
-                    if q.busy == 0 {
-                        more.notify_all();
-                        return part;
-                    }
-                    q = more.wait(q).unwrap_or_else(|e| e.into_inner());
-                    continue;
-                };
-                q.busy += 1;
-                drop(q);
-                let whole = walk.dir(&dir, &mut part, &mut subs);
-                q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                q.busy -= 1;
-                q.stop |= !whole;
-                q.dirs.append(&mut subs);
-                more.notify_all();
-            }
-        };
-        let threads: Vec<_> = (0..SCAN_THREADS).map(|_| sc.spawn(work)).collect();
-        // a thread that panicked leaves its part out: the lists are then partial
-        threads.into_iter().map(|t| t.join().unwrap_or(FsScan { truncated: true, ..Default::default() })).collect()
+    // The device numbers of the local disk file systems (and /): the walk stays on these and
+    // doesn't cross into other mounts. One mounted below a share is only reached through it.
+    let reached = |t: &str| !mounts.iter().any(|(m, f)| m != t && m != "/" && under(t, m) && crate::sys::storage::can_hang(f));
+    let mut devs: HashMap<u64, bool> = HashMap::new();
+    for (t, f) in mounts.iter().filter(|(t, f)| local(t, f) && !scan_skips(t) && reached(t)) {
+        if let Ok(md) = std::fs::metadata(ctx.root.p(t)) {
+            devs.insert(md.dev(), f == "btrfs");
+        }
+    }
+    let end = std::time::Instant::now() + limit;
+    let (done, ended) = std::sync::mpsc::channel();
+    let walk = Arc::new(Walk { root: ctx.root.clone(), devs, apart, uid_min: ctx.uid_min(), budget, end, queued, seen: Default::default(), unread: Default::default(), snapshots: Default::default(), hits: Default::default(), queue: Default::default(), more: Default::default() });
+    let top = std::fs::metadata(ctx.root.p("/")).map_or(0, |m| m.dev());
+    walk.queue().add(&mut vec![ScanDir { parent: std::path::Path::new("/").into(), name: Default::default(), dev: top, btrfs: walk.devs.get(&top) == Some(&true) }], queued);
+    // Threads of their own rather than scoped ones: a disk that is failing can hold one for ever,
+    // and the audit goes on without it.
+    let started = (0..SCAN_THREADS).filter(|_| {
+        let (walk, done) = (walk.clone(), done.clone());
+        std::thread::Builder::new().name("scan".into()).spawn(move || walk.work(&done)).is_ok()
     });
-    for p in parts {
-        r.ww_files.extend(p.ww_files);
-        r.ww_dirs.extend(p.ww_dirs);
-        r.suid.extend(p.suid);
-        r.sgid.extend(p.sgid);
-        r.sysbin.extend(p.sysbin);
-        r.caps.extend(p.caps);
-        r.scanned += p.scanned;
-        r.truncated |= p.truncated;
-        r.unread += p.unread;
+    let started = started.count();
+    drop(done);
+    let mut whole = started > 0;
+    for _ in 0..started {
+        // (one that panicked closes its end without a word)
+        let wait = end.saturating_duration_since(std::time::Instant::now()) + SCAN_GRACE;
+        whole &= ended.recv_timeout(wait).is_ok();
     }
-    for v in [&mut r.ww_files, &mut r.ww_dirs, &mut r.suid, &mut r.sgid] {
+    let h = std::mem::take(&mut *walk.hits.lock().unwrap_or_else(|e| e.into_inner()));
+    let paths = |f: Found<(bool, String)>| {
+        let mut v: Vec<String> = f.first.into_iter().map(|(_, p)| p).collect();
         v.sort();
-    }
-    r.sysbin.sort();
-    r.caps.sort();
-    r
+        v
+    };
+    let mut caps: Vec<(String, u64, bool)> = h.caps.first.into_iter().map(|(_, p, set, eff)| (p, set, eff)).collect();
+    caps.sort();
+    let count = ScanCount { ww_files: h.ww_files.count, ww_dirs: h.ww_dirs.count, suid: h.suid.count, sgid: h.sgid.count, sysbin: h.sysbin.count, caps: h.caps.count };
+    let truncated = !whole || walk.queue().stop;
+    FsScan { ww_files: paths(h.ww_files), ww_dirs: paths(h.ww_dirs), suid: paths(h.suid), sgid: paths(h.sgid), sysbin: h.sysbin.first.into_sorted_vec(), caps, count, scanned: walk.seen.load(Relaxed), truncated, unread: walk.unread.load(Relaxed), snapshots: walk.snapshots.load(Relaxed) }
 }
 
 /// In a tree the walk never enters.
@@ -1536,86 +1612,197 @@ fn scan_skips(p: &str) -> bool {
     SCAN_SKIP.iter().any(|s| under(p, s))
 }
 
+/// Everything else goes first: the threads of the walk take the disk and the processor when
+/// nobody waits for them. On a machine that does nothing else they are as fast as before. (Best
+/// effort at its lowest, not idle: that class may never get its turn on a busy disk, and the walk
+/// has only so long.)
+fn step_back() {
+    // include/uapi/linux/ioprio.h: IOPRIO_WHO_PROCESS, and a class in the top three bits
+    const WHO_PROCESS: libc::c_int = 1;
+    const BEST_EFFORT_LOWEST: libc::c_int = 2 << 13 | 7;
+    // SAFETY: calls with numbers only, about the calling thread (0). A failure changes nothing.
+    unsafe {
+        if libc::syscall(libc::SYS_ioprio_get, WHO_PROCESS, 0) >> 13 != 3 {
+            libc::syscall(libc::SYS_ioprio_set, WHO_PROCESS, 0, BEST_EFFORT_LOWEST);
+        }
+        if libc::getpriority(libc::PRIO_PROCESS, 0) < 10 {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+        }
+    }
+}
+
+/// Whether the btrfs subvolume at `p` is a snapshot: it has a parent (struct
+/// btrfs_ioctl_get_subvol_info_args in include/uapi/linux/btrfs.h). No where the kernel can't say.
+fn is_snapshot(p: &std::path::Path) -> bool {
+    use std::os::fd::AsRawFd;
+    // _IOR(0x94, 60, 504 bytes): five numbers and a name come before the uuid and the parent's
+    const GET_SUBVOL_INFO: u32 = 0x81F8_943C;
+    const PARENT_UUID: std::ops::Range<usize> = 312..328;
+    let Ok(d) = std::fs::File::open(p) else { return false };
+    let mut info = [0u64; 63];
+    // SAFETY: an open directory and a buffer of the size the number says. (1 is an answer too: there
+    // was no other item after it.)
+    let ok = unsafe { libc::ioctl(d.as_raw_fd(), GET_SUBVOL_INFO as _, info.as_mut_ptr()) } >= 0;
+    ok && info[PARENT_UUID.start / 8..PARENT_UUID.end / 8].iter().any(|b| *b != 0)
+}
+
 /// What the threads of one walk share.
 struct Walk {
     root: crate::fsys::Root,
-    devs: HashSet<u64>,
+    /// The devices it stays on, and whether each is a btrfs.
+    devs: HashMap<u64, bool>,
+    /// The mount points left out, by the directory they are in.
+    apart: HashMap<String, Vec<String>>,
     uid_min: u32,
     budget: usize,
     end: std::time::Instant,
-    /// Directory entries looked at by all of them.
-    seen: std::sync::atomic::AtomicUsize,
+    /// The memory the queue may take.
+    queued: usize,
+    /// Directory entries looked at, directories that can't be, and snapshots left out.
+    seen: AtomicUsize,
+    unread: AtomicUsize,
+    snapshots: AtomicUsize,
+    hits: std::sync::Mutex<Hits>,
+    queue: std::sync::Mutex<ScanQueue>,
+    more: std::sync::Condvar,
 }
 
 impl Walk {
+    fn queue(&self) -> std::sync::MutexGuard<'_, ScanQueue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// One thread's part: read directories until none is left, then say so to `done`.
+    fn work(&self, done: &std::sync::mpsc::Sender<()>) {
+        /// Counts the thread as busy no more, also when it panicked: the others wait for it.
+        struct Busy<'a>(&'a Walk, bool);
+        impl Drop for Busy<'_> {
+            fn drop(&mut self) {
+                let mut q = self.0.queue();
+                q.busy -= 1;
+                q.stop |= !self.1;
+                self.0.more.notify_all();
+            }
+        }
+        step_back();
+        let mut subs = Vec::new();
+        let mut q = self.queue();
+        while !q.stop {
+            let Some(d) = q.dirs.pop() else {
+                if q.busy == 0 {
+                    break;
+                }
+                q = self.more.wait(q).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            q.size -= d.size();
+            q.busy += 1;
+            drop(q);
+            let mut busy = Busy(self, false);
+            busy.1 = self.dir(&d, &mut subs);
+            // before it isn't busy any more, or the others would find nothing left and end
+            self.queue().add(&mut subs, self.queued);
+            drop(busy);
+            q = self.queue();
+        }
+        drop(q);
+        let _ = done.send(());
+    }
+
     /// Look at each entry of one directory; the directories in it go to `subs`. False once the
     /// budget or the time is used up.
-    fn dir(&self, dir: &str, r: &mut FsScan, subs: &mut Vec<String>) -> bool {
+    fn dir(&self, d: &ScanDir, subs: &mut Vec<ScanDir>) -> bool {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let rd = match std::fs::read_dir(self.root.p(dir)) {
+        let here: std::sync::Arc<std::path::Path> = if d.name.is_empty() { d.parent.clone() } else { d.parent.join(&*d.name).into() };
+        // on the disk, and as it is shown
+        let real = self.root.0.join(here.strip_prefix("/").unwrap_or(&here));
+        let dir = here.to_string_lossy();
+        let rd = match std::fs::read_dir(&real) {
             Ok(rd) => rd,
             Err(e) => {
-                r.unread += usize::from(e.kind() == std::io::ErrorKind::PermissionDenied);
+                self.unread.fetch_add(usize::from(e.kind() == std::io::ErrorKind::PermissionDenied), Relaxed);
                 return true;
             }
         };
+        let hits = || self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        // (mount points come sanitized)
+        let apart = if self.apart.is_empty() { None } else { self.apart.get(&crate::util::sanitize(&dir)) };
         // whether the directory is in a tree of system commands and libraries, worked out once
         // for its entries: one of them is in one when the directory is, or when it is the tree
-        let sys_dir = SYS_TREES.iter().any(|t| under(dir, t));
+        let sys_dir = SYS_TREES.iter().any(|t| under(&dir, t));
         for e in rd.flatten() {
-            r.scanned += 1;
-            let seen = self.seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if seen > self.budget || std::time::Instant::now() >= self.end {
-                r.truncated = true;
+            if self.seen.fetch_add(1, Relaxed) >= self.budget || std::time::Instant::now() >= self.end {
                 return false;
             }
-            let path = format!("{}/{}", dir.trim_end_matches('/'), e.file_name().to_string_lossy());
+            let own = e.file_name();
+            let name = own.to_string_lossy();
+            let path = format!("{}/{name}", dir.trim_end_matches('/'));
             // a link is never followed: the type from the directory itself saves a stat
-            if scan_skips(&path) || e.file_type().is_ok_and(|t| t.is_symlink()) {
+            if scan_skips(&path) || e.file_type().is_ok_and(|t| t.is_symlink()) || apart.is_some_and(|a| a.contains(&crate::util::sanitize(&name))) {
                 continue;
             }
             let Ok(md) = e.metadata() else { continue };
-            // DirEntry::metadata doesn't follow links, so a link is seen as one and skipped; so are
-            // entries on other devices.
-            if md.file_type().is_symlink() || (!self.devs.is_empty() && !self.devs.contains(&md.dev())) {
+            // DirEntry::metadata doesn't follow links, so a link is seen as one and skipped
+            if md.file_type().is_symlink() {
                 continue;
             }
+            // Entries on other devices are skipped too. A subvolume of a btrfs has a number of its own
+            // without being mounted; its top directory is always inode 256.
+            let mut btrfs = d.btrfs;
+            if md.dev() != d.dev && !self.devs.is_empty() {
+                match self.devs.get(&md.dev()) {
+                    Some(b) => btrfs = *b,
+                    None if !(d.btrfs && md.is_dir() && md.ino() == 256) => continue,
+                    None if is_snapshot(&real.join(&own)) => {
+                        self.snapshots.fetch_add(1, Relaxed);
+                        continue;
+                    }
+                    None => {}
+                }
+            }
             let mode = md.permissions().mode();
+            let theirs = md.uid() >= self.uid_min;
             if sys_dir || SYS_TREES.contains(&path.as_str()) {
                 let mut why = Vec::new();
                 // a directory with the sticky bit protects its files from other writers
                 if mode & 0o022 != 0 && !(md.is_dir() && mode & 0o1000 != 0) {
                     why.push(if mode & 0o002 != 0 { "world-writable" } else { "group-writable" }.to_string());
                 }
-                if md.uid() >= self.uid_min && md.uid() != 65534 {
+                if theirs && md.uid() != 65534 {
                     why.push(format!("owned by uid {}", md.uid()));
                 }
                 if !why.is_empty() {
-                    r.sysbin.push((path.clone(), format!("{}, mode {:04o}", why.join(", "), mode & 0o7777)));
+                    hits().sysbin.add((path.clone(), format!("{}, mode {:04o}", why.join(", "), mode & 0o7777)));
                 }
             }
             if md.is_dir() {
                 // World-writable without the sticky bit: anyone can delete or rename anyone's files in it.
                 if mode & 0o002 != 0 && mode & 0o1000 == 0 {
-                    r.ww_dirs.push(path.clone());
+                    hits().ww_dirs.add((theirs, path));
                 }
-                subs.push(path);
+                subs.push(ScanDir { parent: here.clone(), name: own.into(), dev: md.dev(), btrfs });
             } else if md.is_file() {
                 if mode & 0o002 != 0 {
-                    r.ww_files.push(path.clone());
+                    hits().ww_files.add((theirs, path.clone()));
                 }
                 if mode & 0o4000 != 0 {
-                    r.suid.push(path.clone());
+                    hits().suid.add((theirs, path.clone()));
                 }
                 if mode & 0o2000 != 0 {
-                    r.sgid.push(path.clone());
+                    hits().sgid.add((theirs, path.clone()));
                 }
                 if mode & 0o111 != 0
-                    && let Some((set, eff)) = file_caps(&self.root.p(&path))
+                    && let Some((set, eff)) = file_caps(&real.join(&own))
                 {
-                    r.caps.push((path, set, eff));
+                    hits().caps.add((theirs, path, set, eff));
                 }
             }
+        }
+        // the system trees first (the queue pops from the end), so a budget that runs out leaves out
+        // homes and data, not the commands and libraries
+        if d.name.is_empty() {
+            const FIRST: [&str; 9] = ["usr", "bin", "sbin", "lib", "lib64", "lib32", "etc", "boot", "opt"];
+            subs.sort_by_key(|s| FIRST.iter().position(|f| **f == *s.name).map_or(0, |i| FIRST.len() - i));
         }
         true
     }
@@ -1677,9 +1864,14 @@ pub fn cap_list(set: u64) -> String {
 
 /// The first KEEP items, then a line saying how many more there are.
 fn capped(v: &[String]) -> Vec<String> {
+    capped_of(v, v.len())
+}
+
+/// [`capped`] for the start of a list of `count`.
+pub(super) fn capped_of(v: &[String], count: usize) -> Vec<String> {
     let mut out: Vec<String> = v.iter().take(KEEP).cloned().collect();
-    if v.len() > KEEP {
-        out.push(format!("... and {} more", v.len() - KEEP));
+    if count > out.len() {
+        out.push(format!("... and {} more", count - out.len()));
     }
     out
 }
@@ -1695,7 +1887,7 @@ pub fn ww_files_detect(ctx: &Ctx, _: &Check) -> Finding {
     if s.ww_files.is_empty() {
         s.clean("no world-writable files on local filesystems")
     } else {
-        Finding::fail(format!("{} world-writable file(s): any user can change them{}", s.ww_files.len(), scan_note(s))).items(capped(&s.ww_files))
+        Finding::fail(format!("{} world-writable file(s): any user can change them{}", s.count.ww_files, scan_note(s))).items(capped_of(&s.ww_files, s.count.ww_files))
     }
 }
 
@@ -1717,7 +1909,7 @@ pub fn sticky_detect(ctx: &Ctx, _: &Check) -> Finding {
     if s.ww_dirs.is_empty() {
         s.clean("every world-writable directory has the sticky bit")
     } else {
-        Finding::fail(format!("{} world-writable director(ies) without the sticky bit: users can delete each other's files{}", s.ww_dirs.len(), scan_note(s))).items(capped(&s.ww_dirs))
+        Finding::fail(format!("{} world-writable director(ies) without the sticky bit: users can delete each other's files{}", s.count.ww_dirs, scan_note(s))).items(capped_of(&s.ww_dirs, s.count.ww_dirs))
     }
 }
 
@@ -1737,7 +1929,7 @@ pub fn suid_detect(ctx: &Ctx, _: &Check) -> Finding {
     let s = fs_scan(ctx);
     let mut items: Vec<String> = s.suid.iter().map(|p| format!("setuid {p}")).collect();
     items.extend(s.sgid.iter().map(|p| format!("setgid {p}")));
-    Finding::info(format!("{} setuid and {} setgid programs: review anything you don't recognize{}", s.suid.len(), s.sgid.len(), scan_note(s))).items(capped(&items))
+    Finding::info(format!("{} setuid and {} setgid programs: review anything you don't recognize{}", s.count.suid, s.count.sgid, scan_note(s))).items(capped_of(&items, s.count.suid + s.count.sgid))
 }
 
 /// How many findings have each status, in the order the summary line shows them.

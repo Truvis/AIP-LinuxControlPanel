@@ -7,7 +7,7 @@
 //! benchmark has but an auditor would ask about: whether the release still gets security
 //! updates, and whether installed fixes are running.
 
-use super::extra::{items, verdict};
+use super::extra::{items, items_of, verdict};
 use super::persist::login_accounts;
 use super::{Check, Ctx, Finding};
 use crate::distro::Family;
@@ -219,7 +219,7 @@ pub fn sysbin_detect(ctx: &Ctx, _: &Check) -> Finding {
         return s.clean("only root can change the system's commands and libraries");
     }
     let v: Vec<String> = s.sysbin.iter().map(|(p, why)| format!("{p} ({why})")).collect();
-    Finding::fail(format!("{} system command(s), libraries or directories someone other than root can change{note}", v.len())).items(items(v))
+    Finding::fail(format!("{} system command(s), libraries or directories someone other than root can change{note}", s.count.sysbin)).items(items_of(v, s.count.sysbin))
 }
 
 /// Take group and other write off them; owners are left for the admin (a chown could break what
