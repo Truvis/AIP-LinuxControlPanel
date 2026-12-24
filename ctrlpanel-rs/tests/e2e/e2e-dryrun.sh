@@ -46,7 +46,7 @@ state() {
     find /var/log /var/lib/systemd -xdev -printf '%p\t%y\t%m\t%u:%g\n' 2>/dev/null | grep -vE '/journal/|/dnf' | sort
     find /run -xdev -maxdepth 2 \( -path "$T" -o -path /run/systemd -o -path /run/udev -o -path /run/user -o -path /run/nginx.pid -o -path /run/ufw.lock -o -path /run/sshd \) -prune -o -printf '%p\t%y\t%m\n' 2>/dev/null | sort
     systemctl list-unit-files --no-legend --no-pager 2>/dev/null | awk '$2 != "transient" { print "unit file", $1, $2 }' | sort
-    systemctl list-units --all --no-legend --no-pager --plain --type=service,socket,timer,mount,swap 2>/dev/null | awk '{ print "unit", $1, $3, $4 }' | grep -vE 'session-|user@|user-runtime|run-|systemd-(hostnamed|localed|timedated|tmpfiles-clean)|dpkg-db-backup|apt-daily|dnf-makecache|sysstat' | sort
+    systemctl list-units --all --no-legend --no-pager --plain --type=service,socket,timer,mount,swap 2>/dev/null | awk '{ print "unit", $1, $3, $4 }' | grep -vE 'session-|user@|user-runtime|run-|systemd-(hostnamed|localed|timedated|tmpfiles-clean|pcrlogin@)|dpkg-db-backup|apt-daily|dnf-makecache|sysstat' | sort
     ip -o addr 2>/dev/null | sed 's/valid_lft.*//'; ip route; ip -o link | sed 's/ qlen.*//'
     nft list ruleset 2>/dev/null | sed 's/counter packets [0-9]* bytes [0-9]*//'; iptables-save 2>/dev/null | grep -v '^[#:]'
     dpkg-query -W 2>/dev/null; rpm -qa 2>/dev/null | sort; pacman -Q 2>/dev/null
