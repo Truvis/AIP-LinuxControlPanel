@@ -244,12 +244,12 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | Command | What it does | Options | Root |
 |---|---|---|---|
 | `user add NAME [shell PATH] [groups G,...] [name FULL-NAME] [admin]` | Add an account with a home directory (`admin`: the sudo or wheel group); it has no password until `passwd` sets one | `--yes`, `--dry-run` | yes |
-| `user del NAME` | Delete an account; its home directory and files stay (not root, system accounts or the sudo user) | `--yes`, `--dry-run` | yes |
-| `user groups NAME G,...\|none` | Set its supplementary groups | `--yes`, `--dry-run` | yes |
-| `user shell NAME PATH` | Set its login shell (from `/etc/shells`, or a nologin shell) | `--yes`, `--dry-run` | yes |
-| `user lock NAME`, `user unlock NAME` | Lock or unlock its password (`usermod -L`/`-U`), unless it is that already; root is refused (lock it from the Security section) | `--yes`, `--dry-run` | yes |
+| `user del NAME` | Delete an account; its home directory and files stay (not root, system accounts, the sudo user, or the last account that can become root where root itself can't log in) | `--yes`, `--dry-run` | yes |
+| `user groups NAME G,...\|none` | Set its supplementary groups; refused when nobody could become root afterwards | `--yes`, `--dry-run` | yes |
+| `user shell NAME PATH` | Set its login shell (from `/etc/shells`, or a nologin shell, which the last account that can become root doesn't get) | `--yes`, `--dry-run` | yes |
+| `user lock NAME`, `user unlock NAME` | Lock or unlock its password (`usermod -L`/`-U`), unless it is that already; root is refused (lock it from the Security section), and so is the last account that can become root | `--yes`, `--dry-run` | yes |
 | `user reset NAME` | Reset its failed logins (`faillock --reset`) | `--yes`, `--dry-run` | yes |
-| `group add NAME`, `group del NAME` | Add or delete a group (not a system group or anyone's primary group) | `--yes`, `--dry-run` | yes |
+| `group add NAME`, `group del NAME` | Add or delete a group (not a system group, anyone's primary group, or the one that lets the last account become root) | `--yes`, `--dry-run` | yes |
 | `fstab` | `/etc/fstab` entries and whether each is mounted (swap: on) | `--json` | no |
 | `fstab add DEVICE MOUNTPOINT TYPE [OPTIONS]` | Add an entry (the mount point is made if missing); `findmnt` checks the file, which may not have more errors than before; systemd reloads | `--now` (mount it too), `--yes`, `--dry-run` | yes |
 | `fstab remove MOUNTPOINT\|DEVICE` | Remove an entry, unmounting it first | `--yes`, `--dry-run` | yes |

@@ -674,7 +674,7 @@ The accounts, their groups, shells and passwords: people by default, `a` for all
 
 **Do.** `n` adds an account, `p` sets a password, `e` its expiry, `g` its groups, `s` its shell, `L` `U` lock and unlock it, `x` deletes it, `F` clears failed logins that locked it.
 
-**Careful.** Locking a password doesn't stop SSH keys: use the expiry, or take the key away. The panel refuses changes that would leave nobody who can become root.
+**Careful.** Locking a password doesn't stop SSH keys: use the expiry, or take the key away. When an account is the last one here that can become root, and root itself can't log in either, the panel refuses to delete, lock or expire it, to take away its login shell or to take it out of its groups, and says why nobody else can. Where accounts come from a directory as well, it warns.
 
 **More.** passwd(5), shadow(5), usermod(8), T1136.001, T1078.003
 

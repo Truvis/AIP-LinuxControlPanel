@@ -426,7 +426,7 @@ impl View for Users {
                 let force = get(5) == "yes" && cur.last != Some(0);
                 let today = (crate::util::now_epoch() / 86_400) as i64;
                 let me = std::env::var("SUDO_USER").unwrap_or_else(|_| "root".into());
-                aging::plan(&user, &cur_cmp, &new, force, today, &me)
+                aging::plan(&ctx, &user, &cur_cmp, &new, force, today, &me)
             }
             "loginfile" => {
                 let name = get(1).trim().to_string();

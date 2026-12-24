@@ -672,10 +672,11 @@ It has no password until one is set with
 .TP
 \fBuser del\fP \fINAME\fP
 Delete an account; its home directory and files stay.
-Root, system accounts and the user running sudo are refused.
+Root, system accounts and the user running sudo are refused, and so is the last account that can
+become root where root itself can't log in.
 .TP
 \fBuser groups\fP \fINAME\fP \fIG\fP,...|\fBnone\fP
-Set its supplementary groups.
+Set its supplementary groups; refused when nobody could become root afterwards.
 .TP
 \fBuser shell\fP \fINAME PATH\fP
 Set its login shell (one of
@@ -712,7 +713,8 @@ Mount or unmount an entry, or turn swap on or off.
 .BR "user lock" | unlock " \fINAME\fP"
 Lock or unlock an account's password
 .RB ( "usermod \-L" / \-U );
-root is locked from the Security section, which first checks another admin can log in.
+root is locked from the Security section, which first checks another admin can log in, and the last
+account that can become root isn't locked at all.
 .TP
 .BI "user reset " NAME
 Reset its failed logins
