@@ -175,9 +175,9 @@ with 0.6.1, and none has fewer checks.
 
 `e2e.sh` had turned root logins off while the only other admin had no password for sudo: it now
 checks that this is refused. The command-line matrix passed on all nine (300 cases as root, 299 or 300 as
-nobody). `popup_audit.py` and `popup_audit_user.py`, every section, on Ubuntu 24.04,
-AlmaLinux 9 (four sections) and Debian 12 as nobody, with 0.6.1: 1,921 checks, none failed. On one
-machine: `ui_click_test.py` 1,389 actions, each with a reaction; `popup_test.py` 51;
+nobody). `popup_audit.py` on Ubuntu 24.04, every section, and on
+AlmaLinux 9 (four sections), and `popup_audit_user.py` on Debian 12, every section: 2,224 checks,
+none failed. On one machine: `ui_click_test.py` 1,389 actions, each with a reaction; `popup_test.py` 51;
 `status_links_ui.py` 10; `tab_latency.py` 127, the slowest 0.17 s; `tui_fuzz.py` 6 sessions as root
 and 6 as nobody; the fuzz tests at ten times their usual number of cases.
 
