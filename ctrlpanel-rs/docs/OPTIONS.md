@@ -113,7 +113,7 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 | `mac lsm set ORDER`, `mac lsm reset` | Set or remove the `lsm=` kernel parameter | `--yes`, `--dry-run` | yes |
 | `swap add PATH SIZE` | A swap file, on now and in `/etc/fstab` | `--yes`, `--dry-run` | yes |
 | `disk` | Disks: tables, partitions, free space, what is in use and why | `--json` | no (root reads more) |
-| `disk table DISK gpt\|dos` | A new, empty partition table; the rollback writes the old one back (a blank disk's wipes it); asks for the disk's name | `--yes`, `--dry-run` | yes |
+| `disk table DISK gpt\|dos` | A new, empty partition table; the rollback writes the old one back (or wipes the new one, where there was none); refused while the disk itself holds a file system, LUKS, LVM, RAID or swap, with the command that clears it; asks for the disk's name | `--yes`, `--dry-run` | yes |
 | `disk part DISK SIZE\|all [linux\|swap\|efi]` | A partition in the first free stretch that holds SIZE (all: the largest); refused on the system's disk and past four on dos | `--yes`, `--dry-run` | yes |
 | `disk format PART ext4\|xfs\|btrfs\|vfat\|swap [LABEL]` | A file system on a partition nothing uses: one-way; asks for the partition's name | `--yes`, `--dry-run` | yes |
 | `disk delete PART` | Delete a partition nothing uses; the rollback writes the old table back; asks for its name | `--yes`, `--dry-run` | yes |

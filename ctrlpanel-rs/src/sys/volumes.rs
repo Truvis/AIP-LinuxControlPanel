@@ -180,7 +180,7 @@ pub fn pv_create_plan(dev: &str, used: &(String, String), pvs: &[Pv]) -> Result<
         return Err(format!("{dev} is mounted at {}: unmount it first", used.1));
     }
     if !used.0.trim().is_empty() {
-        return Err(format!("{dev} holds {}: pvcreate would destroy it (wipe it in Disks first if it is meant to go)", used.0.trim()));
+        return Err(format!("{dev} holds {}: pvcreate would destroy it. If it is meant to go, clear it first: wipefs -a {dev}", used.0.trim()));
     }
     Ok(Plan::new(format!("Make {dev} an LVM physical volume"), "storage").step(Step::run_undo(&["pvcreate", "--", dev], &["pvremove", "--", dev])))
 }

@@ -48,6 +48,10 @@ pub struct Dev {
     pub model: String,
     /// Read-only (a write-protected or read-only device).
     pub ro: bool,
+    /// The signatures on a disk itself, its partition table's among them (disks only, see [`signatures`]).
+    pub holds: Vec<String>,
+    /// Why the disk couldn't be looked at for that, when it couldn't.
+    pub unread: Option<String>,
     /// The partitions (disks) or what is stacked on it (LVM, crypt).
     pub children: Vec<Dev>,
 }
@@ -77,6 +81,8 @@ pub fn parse_lsblk(json: &str) -> Vec<Dev> {
             mounts,
             model: s("model"),
             ro: v.get("ro").and_then(Value::as_bool).unwrap_or(false),
+            holds: Vec::new(),
+            unread: None,
             children: v.get("children").and_then(Value::as_array).map(|c| c.iter().map(dev).collect()).unwrap_or_default(),
         }
     }
@@ -258,7 +264,33 @@ pub fn read() -> Vec<Dev> {
         d.children.iter_mut().for_each(probe);
     }
     devs.iter_mut().for_each(probe);
+    for d in devs.iter_mut().filter(|d| safe_dev(&d.path)) {
+        match signatures(&run(&["wipefs", "-p", &d.path])) {
+            Ok(v) => d.holds = v,
+            Err(e) => d.unread = Some(e),
+        }
+    }
     devs
+}
+
+/// The partition tables blkid knows, as `wipefs` names them. Not minix: that is a file system's name too.
+const TABLES: [&str; 12] = ["gpt", "PMBR", "dos", "mac", "bsd", "sun", "sgi", "atari", "aix", "solaris_x86", "ultrix", "unixware"];
+
+/// The signatures on a device from `wipefs -p` (it only lists them, wipefs(8)), each once. blkid -p
+/// names one, and none at all where it finds two (an old file system under a newer one); wipefs lists
+/// them all. Lines are `OFFSET,UUID,LABEL,TYPE`, and a label can hold a comma, so the type is what comes
+/// after the last.
+fn signatures(o: &crate::util::Output) -> Result<Vec<String>, String> {
+    if !o.ok() {
+        return Err(o.reason());
+    }
+    let mut v: Vec<String> = Vec::new();
+    for t in o.out.lines().filter(|l| l.starts_with("0x")).filter_map(|l| l.rsplit(',').next()).map(|t| crate::util::sanitize(t.trim())) {
+        if !t.is_empty() && !v.contains(&t) {
+            v.push(t);
+        }
+    }
+    Ok(v)
 }
 
 /// A disk's partition table, if it has one.
@@ -293,7 +325,9 @@ fn table_change(p: &mut Plan, d: &Dev, had_table: bool, change: &str) {
     p.steps.push(Step::Run { argv: vec!["sh".into(), "-c".into(), change], undo: Some(vec!["sh".into(), "-c".into(), undo]) });
 }
 
-/// The plan for a new, empty partition table (gpt or dos) on a disk with nothing on it.
+/// The plan for a new, empty partition table (gpt or dos) on a disk with nothing on it. A file system,
+/// LUKS or a volume straight on the disk is refused, with a table beside it or without: the new table is
+/// written over its start (17 KiB for gpt), and no rollback brings that back.
 pub fn new_table_plan(d: &Dev, label: &str, busy: &[(String, Vec<String>)], has_table: bool) -> Result<Plan, String> {
     refuse_busy(busy)?;
     if !["gpt", "dos"].contains(&label) || !safe_dev(&d.path) {
@@ -302,9 +336,26 @@ pub fn new_table_plan(d: &Dev, label: &str, busy: &[(String, Vec<String>)], has_
     if d.ro {
         return Err(format!("{} is read-only", d.path));
     }
+    if let Some(e) = &d.unread {
+        return Err(format!("can't tell what {} holds ({e}): no table is written over it", d.path));
+    }
+    // a table sfdisk reads can be written back; one it doesn't (an Apple partition map) can't. lsblk's
+    // name counts as well: udev's database knows what blkid found when the disk appeared
+    let mut holds: Vec<String> = d.holds.iter().filter(|h| !has_table || !TABLES.contains(&h.as_str())).cloned().collect();
+    if !d.fstype.is_empty() && !holds.contains(&d.fstype) {
+        holds.push(d.fstype.clone());
+    }
+    if !holds.is_empty() {
+        let label = if d.label.is_empty() { String::new() } else { format!(" labelled {}", d.label) };
+        return Err(format!("{} holds {}{label}, on the whole disk: a partition table would destroy it, and a rollback couldn't bring it back. If it is meant to go, clear it first: wipefs -a {}", d.path, holds.join(" and "), d.path));
+    }
     let mut p = Plan::new(format!("New {label} partition table on {}", d.path), "storage");
+    if !has_table {
+        // looked at again when it runs: something may have been put on the disk since it was read
+        p.steps.push(Step::check(&["sh", "-c", "n=$(wipefs -p \"$1\") && [ -z \"$n\" ] || { echo \"$1 isn't empty any more: look at it again\" >&2; exit 1; }", "sh", &d.path]));
+    }
     table_change(&mut p, d, has_table, &format!("printf '%s\\n' 'label: {label}' | sfdisk -q '{}'", d.path));
-    p.notes.push(if has_table { "every partition on it is dropped from the table (a rollback writes the old table back; their data stays until something writes over it)".into() } else { "the disk was blank: a rollback wipes the table again".to_string() });
+    p.notes.push(if has_table { "every partition on it is dropped from the table (a rollback writes the old table back; their data stays until something writes over it)".into() } else { "no partition table, file system, LUKS, LVM, RAID or swap was found on it: a rollback wipes the new table again (data without any signature, a raw database volume say, would be lost where the table is written)".to_string() });
     if label == "dos" && d.size > 2 << 40 {
         p.notes.push("a dos (MBR) table can't use more than 2 TiB: gpt suits this disk".into());
     }
@@ -590,6 +641,39 @@ mod tests {
             assert_eq!(in_use(&d, &format!("{spec} /backup ext4 noauto 0 0\n"), "", "", &[]), ["named in /etc/fstab"], "{spec}");
         }
         assert!(in_use(&d, "LABEL=My\\040Disks /backup ext4 noauto 0 0\nLABEL=My /b ext4 noauto 0 0\n", "", "", &[]).is_empty());
+    }
+
+    /// A disk with a file system, LUKS or LVM straight on it has no partition table, and was called
+    /// blank: the new table went over it, and the rollback offered for it (wipefs -a) wiped the rest.
+    #[test]
+    fn a_disk_that_holds_something_gets_no_new_table() {
+        let disk = |fstype: &str| Dev { name: "sdy".into(), path: "/dev/sdy".into(), size: 4 << 40, kind: "disk".into(), fstype: fstype.into(), ..Default::default() };
+        for what in ["ext4", "crypto_LUKS", "LVM2_member", "linux_raid_member", "swap", "zfs_member"] {
+            // a table as well (a disk image written to a stick, an array of whole disks): the same
+            for has_table in [false, true] {
+                let e = new_table_plan(&disk(what), "gpt", &[], has_table).unwrap_err();
+                assert!(e.contains(&format!("holds {what}")) && e.contains("wipefs -a /dev/sdy"), "{e}");
+            }
+        }
+        // what lsblk doesn't name: two signatures, of which blkid -p names neither; a table sfdisk can't read
+        let said = |out: &str, code: i32| signatures(&crate::util::Output { code, out: out.into(), err: "wipefs: error: /dev/sdy: Permission denied".into() });
+        let two = said("# offset,uuid,label,type\n0x438,37ef28a8,a,b\\x20c,ext4\n0x1fe,,,dos\n0xff6,fc73b496,,swap\n0x10,,,swap\n", 0).unwrap();
+        assert_eq!(two, ["ext4", "dos", "swap"]);
+        let on = |holds: &[&str]| Dev { holds: holds.iter().map(|h| h.to_string()).collect(), ..disk("") };
+        assert!(new_table_plan(&on(&["ext4", "swap"]), "gpt", &[], false).unwrap_err().contains("holds ext4 and swap"));
+        assert!(new_table_plan(&on(&["mac"]), "gpt", &[], false).unwrap_err().contains("holds mac"));
+        assert!(new_table_plan(&on(&["gpt", "PMBR"]), "dos", &[], true).is_ok(), "a table of its own is saved and comes back");
+        assert!(new_table_plan(&on(&["dos", "iso9660"]), "gpt", &[], true).unwrap_err().contains("holds iso9660,"));
+        assert!(new_table_plan(&on(&["dos", "minix"]), "gpt", &[], true).unwrap_err().contains("holds minix,"));
+        // not known: no table either
+        let e = new_table_plan(&Dev { unread: said("", 1).err(), ..disk("") }, "gpt", &[], false).unwrap_err();
+        assert!(e.contains("can't tell") && e.contains("Permission denied"), "{e}");
+        // nothing found: said so, and looked at once more when it runs
+        assert_eq!(said("", 0), Ok(vec![]));
+        let p = new_table_plan(&disk(""), "gpt", &[], false).unwrap();
+        assert!(!p.notes.iter().any(|n| n.contains("blank")), "{:?}", p.notes);
+        assert!(matches!(&p.steps[0], Step::Check { argv } if argv[2].contains("wipefs -p") && argv.last().unwrap() == "/dev/sdy"), "{:?}", p.steps);
+        assert!(!new_table_plan(&disk(""), "gpt", &[], true).unwrap().notes.iter().any(|n| n.contains("blank")));
     }
 
     /// The plans: the table saved and written back as the undo; refusals.
