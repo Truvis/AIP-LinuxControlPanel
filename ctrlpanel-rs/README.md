@@ -176,8 +176,11 @@ Lockout protection:
   rule in sudoers (or doas.conf) lets it run any command as root, not one monitoring command; it
   has the password sudo asks for, or the rule asks for none; and the SSH server lets it in, by
   AllowUsers and the like and the Match blocks about it, with a key that gives it a shell, or
-  with a password while password logins are on. What isn't resolved (aliases, netgroups, rules for
-  one host) doesn't count, and the refusal says what stands in the way. Membership in wheel or
+  with a password while password logins are on. A key counts only where sshd would use it (no
+  limit by address or date, a kind and size it takes, a file and folders others can't change), and
+  the account only where nothing stops it afterwards: an expired password, a missing shell, PAM's
+  account rules. What isn't resolved (aliases, netgroups, rules for one host, whether it can
+  answer a second factor) doesn't count, and the refusal says what stands in the way. Membership in wheel or
   sudo counts only where the rules grant that group: Arch ships its `%wheel` line commented out.
   Adding an admin account says the same in its preview.
 - The **firewall** fix starts a transient systemd timer before enabling ufw or firewalld. You get

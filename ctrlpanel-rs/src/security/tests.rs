@@ -146,13 +146,23 @@ fn one_way_sysctls_are_marked_irreversible() {
     let _ = std::fs::remove_dir_all(&root.0);
 }
 
+/// A key as ssh-keygen writes it, whose private half nobody kept.
+const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtoPc3KLUyV5uFre+GfimIZkgQbX22KmBUHmGRywx5Y";
+
+/// alice's authorized_keys, hers as the file of a real account is.
+fn alices_keys(root: &Root, text: &str) {
+    let hers = crate::util::is_root().then_some((1000, 1000));
+    root.write_atomic("/home/alice/.ssh/authorized_keys", text.as_bytes(), 0o600, hers).unwrap();
+}
+
 /// An sshd setup: the main file includes sshd_config.d (or doesn't, and permits root logins),
 /// a cloud-init drop-in, and one sudo user, alice, with a locked password and no key yet.
 fn ssh_root(tag: &str, include: bool) -> Root {
     let main = if include { "Include /etc/ssh/sshd_config.d/*.conf\nKbdInteractiveAuthentication no\nX11Forwarding yes\n" } else { "PermitRootLogin yes\nX11Forwarding yes\n" };
-    tree(
+    let root = tree(
         tag,
         &[
+            ("/bin/bash", ""),
             ("/etc/ssh/sshd_config", main),
             ("/etc/ssh/sshd_config.d/50-cloud-init.conf", "PasswordAuthentication yes\n"),
             ("/etc/passwd", "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\n"),
@@ -162,7 +172,14 @@ fn ssh_root(tag: &str, include: bool) -> Root {
             ("/usr/bin/sudo", ""),
             ("/usr/bin/doas", ""),
         ],
-    )
+    );
+    root.chmod("/bin/bash", 0o755).unwrap();
+    // whatever the umask of whoever runs the tests
+    std::fs::create_dir_all(root.p("/home/alice/.ssh")).unwrap();
+    for (d, mode) in [("/", 0o755), ("/home", 0o755), ("/home/alice", 0o755), ("/home/alice/.ssh", 0o755)] {
+        std::fs::set_permissions(root.p(d), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    }
+    root
 }
 
 /// With sshd_config.d included, three sshd fixes become one 0600 drop-in: weak algorithms go,
@@ -218,7 +235,7 @@ fn root_login_fix_needs_another_admin() {
     let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T)]);
     let err = plan_fix(&ctx, &[&check("ssh-root-login")]).unwrap_err();
     assert!(err.contains("lock you out"), "{err}");
-    root.write_atomic("/home/alice/.ssh/authorized_keys", b"ssh-ed25519 AAAAC3Nza alice@laptop\n", 0o600, None).unwrap();
+    alices_keys(&root, &format!("{KEY} alice@laptop\n"));
     // she can log in now, but sudo asks for a password and hers is locked
     let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T)]);
     let err = plan_fix(&ctx, &[&check("ssh-root-login")]).unwrap_err();
@@ -254,12 +271,13 @@ fn root_login_fix_is_certain_of_the_admin() {
     root.write_atomic("/etc/group", b"root:x:0:\nsudo:x:27:\nssh:x:50:alice\nalice:x:1000:\n", 0o644, None).unwrap();
     let hash = "root:$y$j9T$x:19000::::::\nalice:$y$j9T$x:19000::::::\n";
     let locked = "root:$y$j9T$x:19000::::::\nalice:!:19000::::::\n";
-    let keyed = "ssh-ed25519 AAAAC3Nza alice@laptop\n";
+    let keyed = &format!("{KEY} alice@laptop\n");
+    let limited = &format!("command=\"/bin/backup x\",no-pty {KEY} b\nrestrict {KEY} b\n");
     // (sudoers rules, shadow, authorized_keys, lines before sshd -T's own, sshd_config's end)
     let try_it = |rules: &str, shadow: &str, keys: &str, t: &str, conf: &str| {
         root.write_atomic("/etc/sudoers", format!("root ALL=(ALL:ALL) ALL\n{rules}\n").as_bytes(), 0o440, None).unwrap();
         root.write_atomic("/etc/shadow", shadow.as_bytes(), 0o640, None).unwrap();
-        root.write_atomic("/home/alice/.ssh/authorized_keys", keys.as_bytes(), 0o600, None).unwrap();
+        alices_keys(&root, keys);
         root.write_atomic("/etc/ssh/sshd_config", format!("Include /etc/ssh/sshd_config.d/*.conf\n{conf}\n").as_bytes(), 0o600, None).unwrap();
         let own: String = SSHD_T.lines().filter(|l| !t.lines().any(|x| x.split(' ').next() == l.split(' ').next())).map(|l| format!("{l}\n")).collect();
         let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, &format!("{t}{own}"))]);
@@ -309,12 +327,13 @@ fn root_login_fix_is_certain_of_the_admin() {
         ("", "", "", true),
         ("", "passwordauthentication no\n", "", false),
         (keyed, "passwordauthentication no\n", "", true),
-        ("command=\"/bin/backup x\",no-pty ssh-ed25519 AAAAC3Nza b\nrestrict ssh-ed25519 AAAAC3Nza b\n", "passwordauthentication no\n", "", false),
+        (limited, "passwordauthentication no\n", "", false),
         (keyed, "passwordauthentication no\npubkeyauthentication no\n", "", false),
         (keyed, "passwordauthentication no\nauthorizedkeysfile /etc/ssh/keys/%u\n", "", false),
         (keyed, "allowusers root\nallowusers bob\n", "", false),
         (keyed, "allowusers root\nallowusers al*\n", "", true),
         (keyed, "allowusers alice@10.0.0.*\n", "", false),
+        (keyed, "allowusers root\nallowusers alice@*\n", "", true),
         (keyed, "denyusers alice\n", "", false),
         (keyed, "allowgroups ssh\n", "", true),
         (keyed, "allowgroups admins\n", "", false),
@@ -338,6 +357,116 @@ fn root_login_fix_is_certain_of_the_admin() {
         root.write_atomic("/etc/doas.conf", format!("{conf}\n").as_bytes(), 0o400, None).unwrap();
         assert_eq!(try_it(sudo, hash, keyed, "", "").is_ok(), ok, "{conf}");
     }
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// An admin sshd or PAM turns away doesn't count as one who can get in, and the refusal says what
+/// about which account isn't certain. Each of these was tried with a real sshd: with root logins
+/// off as well, nobody got in.
+#[test]
+fn root_login_fix_wants_an_admin_sshd_lets_in() {
+    let root = ssh_root("sshd-guard-in", true);
+    let day = crate::util::now_epoch() / 86_400;
+    root.write_atomic("/etc/sudoers", b"alice ALL=(ALL) NOPASSWD: ALL\n", 0o440, None).unwrap();
+    let try_it = |t: &str| {
+        let own: String = SSHD_T.lines().filter(|l| !t.lines().chain(["passwordauthentication no"]).any(|x| x.split(' ').next() == l.split(' ').next())).map(|l| format!("{l}\n")).collect();
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, &format!("passwordauthentication no\n{t}{own}"))]);
+        plan_fix(&ctx, &[&check("ssh-root-login")]).map(|_| ())
+    };
+    let shadow = |aging: &str| root.write_atomic("/etc/shadow", format!("root:$y$j9T$x:19000::::::\nalice:!:{aging}\n").as_bytes(), 0o640, None).unwrap();
+    let keyed = format!("{KEY} alice@laptop\n");
+    alices_keys(&root, &keyed);
+    let no = |t: &str, why: &str| {
+        let e = try_it(t).expect_err(why);
+        assert!(e.contains("lock you out") && e.contains("(alice: ") && e.contains(why), "{why}: {e}");
+    };
+    // the age of the password (shadow(5)): the last change, the days it lasts, those after it
+    for (aging, ok) in [
+        (format!("{}:0:99999:7:::", day - 5000), true),
+        (format!("{}:0:365:7:30::", day - 364), true),
+        ("19000::::::".to_string(), true),
+        ("::::::".to_string(), true),
+        (format!("{}:0:365:7:30::", day - 400), false),
+        (format!("{}:0:365:7:::", day - 366), false),
+    ] {
+        shadow(&aging);
+        if ok { assert_eq!(try_it(""), Ok(()), "{aging}") } else { no("", "its password expired") }
+    }
+    shadow("0:0:99999:7:::");
+    no("", "changed at the next login");
+    shadow("19000::::::");
+    // who may change the file and the folders above it, and whether she can read it herself
+    let modes: &[(&str, u32, u32, &str)] = &[
+        ("/home/alice/.ssh", 0o775, 0o755, "/home/alice/.ssh can be changed by others (mode 0775)"),
+        ("/home/alice", 0o777, 0o755, "/home/alice can be changed by others"),
+        ("/home/alice/.ssh/authorized_keys", 0o666, 0o600, "authorized_keys can be changed by others"),
+        ("/home/alice/.ssh/authorized_keys", 0o000, 0o600, "can't be read by alice"),
+    ];
+    for (p, bad, good, why) in modes {
+        let mode = |m: u32| std::fs::set_permissions(root.p(p), std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+        mode(*bad);
+        // (whoever runs the tests can't read a file of mode 0 either, unless it is root)
+        if *bad != 0 || crate::util::is_root() {
+            no("", why);
+        }
+        mode(*good);
+    }
+    assert_eq!(try_it("strictmodes no\n"), Ok(()));
+    if crate::util::is_root() {
+        let owner = |p: &str, u: u32| std::os::unix::fs::chown(root.p(p), Some(u), Some(u)).unwrap();
+        owner("/home/alice/.ssh", 1234);
+        no("", "/home/alice/.ssh belongs to uid 1234");
+        owner("/home/alice/.ssh", 1000);
+        // left by root with a umask of 077
+        owner("/home/alice/.ssh/authorized_keys", 0);
+        no("", "can't be read by alice");
+        owner("/home/alice/.ssh/authorized_keys", 1000);
+    }
+    // the key: its options, its kind and size, where sshd looks for it
+    let rsa = |old: bool| format!("{} x\n", if old { "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQCp/+9VVqHXnwOfR0+4qdIOGUgKH3oWlDojypUOzSGMesyjQPT4tMsaxe65RbqLZ/ws8OmUaMikO3WjkveIHB2UdWhKZDIlqJZlpSAapC6Ie3++zlzcmN/qndzRIsoGrFSxWLphjHDkKBexxrU/U8k8a6NXBS19OY9ZKEeXQq3DqQ==" } else { "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDFlp9/WfRfmjhe94REP3VHIG04+41rPozbkCSH9cggvE4+kg4YztWdFpJ7E4KyCJ6dSNItGO1381uH2wHU5YbJXiJUvOJ5tviRMasBTe2b0pIhVobbPDdSMB6ubYEF4m6ghACyXuyaFmXUMAr6eI1joALeS9F/XM7ltoe1Z2XosMCb+rFy1y5VHGa+zv3A/m2fl7vU57Rze+FPgkfhsK7O+20PFbBaphBlki4ums/W8J7a0EC28Gs3Je+k/caYli+i1rEmH0KYZuIHXxjxuxHgr2LxPe6gXW5astIZ6aMJgAV6uKckI4fVe4IHJkWWO2xXAdAGY826A2gAK0/e9JrFAoAq6qAaHZk5xLyRs97/sq53QNYxXnIGXjWOL2f7bUKezsFWw9GzjxDDGANbbHbwFn8qMhNCkRT1LwShK7JUuuETNmYupMRgRYfcU+nQPTy4oOTU7l5Na7L495Fc5APRKMOU5GgWeb3XREQz6SyyWDz6bMjUqrSrTRjJuUE73XM=" });
+    for (keys, t, why) in [
+        (format!("from=\"192.0.2.7\" {KEY}\n"), "", "is limited (from)"),
+        (format!("environment=\"A=b, c\",expiry-time=\"20200101\" {KEY}\n"), "", "is limited (expiry-time)"),
+        (format!("cert-authority {KEY}\n"), "", "is limited (cert-authority)"),
+        ("ssh-ed25519 AAAAC3Nza cut short\n".into(), "", "it has no key"),
+        (keyed.clone(), "authorizedkeysfile none\n", "AuthorizedKeysFile none"),
+        (keyed.clone(), "pubkeyacceptedalgorithms rsa-sha2-512,ecdsa-sha2-nistp256\n", "of a kind sshd doesn't take here (ssh-ed25519)"),
+        (keyed.clone(), "revokedkeys /etc/ssh/revoked\n", "RevokedKeys"),
+        (rsa(true), "requiredrsasize 2048\n", "shorter than the 2048 bits"),
+        // a code may be asked for, and whether she has one isn't known
+        (keyed.clone(), "authenticationmethods publickey,keyboard-interactive\n", "asks it for keyboard-interactive as well (AuthenticationMethods publickey,keyboard-interactive)"),
+    ] {
+        alices_keys(&root, &keys);
+        no(t, why);
+    }
+    for (keys, t) in [
+        (format!("no-X11-forwarding,environment=\"A=b, from=c\" {KEY}\n"), ""),
+        (format!("from=\"192.0.2.7\" {KEY}\n{KEY} again\n"), ""),
+        (rsa(false), "requiredrsasize 2048\npubkeyacceptedalgorithms rsa-sha2-512,ssh-ed25519\n"),
+        (keyed.clone(), "authenticationmethods publickey,keyboard-interactive publickey\n"),
+    ] {
+        alices_keys(&root, &keys);
+        assert_eq!(try_it(t), Ok(()), "{keys} {t}");
+    }
+    alices_keys(&root, &keyed);
+    // what PAM's account rules add, on Arch and with authselect's with-pamaccess among others
+    let file = |p: &str, t: &str| root.write_atomic(p, t.as_bytes(), 0o644, None).unwrap();
+    file("/etc/pam.d/sshd", "account include system-login\n");
+    file("/etc/pam.d/system-login", "account required pam_access.so\naccount required pam_nologin.so\naccount sufficient pam_succeed_if.so uid < 1000 quiet\naccount required pam_unix.so\naccount required pam_time.so\n");
+    file("/etc/security/access.conf", "# -:ALL EXCEPT root:tty1\n");
+    assert_eq!(try_it(""), Ok(()));
+    file("/etc/security/access.conf", "+:root:ALL\n-:ALL:ALL\n");
+    no("", "/etc/security/access.conf has rules");
+    file("/etc/pam.d/system-login", "account required pam_listfile.so item=user sense=allow file=/etc/ssh/allowed onerr=fail\naccount required pam_unix.so\n");
+    no("", "pam_listfile.so in the account rules");
+    file("/etc/pam.d/system-login", "account required pam_unix.so\n");
+    assert_eq!(try_it(""), Ok(()));
+    file("/etc/nologin", "maintenance\n");
+    no("", "/etc/nologin");
+    std::fs::remove_file(root.p("/etc/nologin")).unwrap();
+    // a shell that isn't there
+    root.write_atomic("/etc/passwd", b"root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000::/home/alice:/usr/bin/fish\n", 0o644, None).unwrap();
+    no("", "its shell /usr/bin/fish");
     let _ = std::fs::remove_dir_all(&root.0);
 }
 
