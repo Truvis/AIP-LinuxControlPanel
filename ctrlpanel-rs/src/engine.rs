@@ -1612,8 +1612,9 @@ fn secret_file(path: &str) -> bool {
     path.starts_with("/etc/ctrlpanel/cifs/") || path.starts_with("/run/ctrlpanel-run-")
 }
 
-/// fstab with the values of its password options (mount.cifs(8): password=, pass=, password2=) left out.
-fn hide_passwords(text: &str) -> String {
+/// fstab, or the options of a line of it, with the values of the password options (mount.cifs(8):
+/// password=, pass=, password2=) left out.
+pub(crate) fn hide_passwords(text: &str) -> String {
     let option = |o: &str| match o.split_once('=') {
         Some((k @ ("password" | "pass" | "password2"), v)) => format!("{k}=(hidden){}", &v[v.trim_end().len()..]),
         _ => o.to_string(),

@@ -3136,7 +3136,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                 println!("{}", serde_json::to_string_pretty(&e).unwrap_or_default());
             } else {
                 for x in &e {
-                    println!("{:<36} {:<20} {:<8} {:<30} {} {}  {}", x.spec, x.target, x.fstype, x.options, x.dump, x.pass, if x.mounted { paint("mounted", "32") } else { paint("not mounted", "2") });
+                    println!("{:<36} {:<20} {:<8} {:<30} {} {}  {}", x.spec, x.target, x.fstype, engine::hide_passwords(&x.options), x.dump, x.pass, if x.mounted { paint("mounted", "32") } else { paint("not mounted", "2") });
                 }
             }
             return ExitCode::SUCCESS;

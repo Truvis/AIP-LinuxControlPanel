@@ -395,7 +395,9 @@ pub struct Entry {
     pub target: String,
     /// The file system type.
     pub fstype: String,
-    /// The mount options ("defaults" when the field is missing).
+    /// The mount options ("defaults" when the field is missing); as JSON without the password an SMB
+    /// share's can hold.
+    #[serde(serialize_with = "shown_options")]
     pub options: String,
     /// The dump field (0 when missing).
     pub dump: String,
@@ -403,6 +405,11 @@ pub struct Entry {
     pub pass: String,
     /// Mounted now (for swap: active).
     pub mounted: bool,
+}
+
+/// Mount options for a list that is passed on: see [`crate::engine::hide_passwords`].
+pub fn shown_options<S: serde::Serializer>(options: &str, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&crate::engine::hide_passwords(options))
 }
 
 /// fstab(5): six whitespace-separated fields, `\040` for a space, `#` comments.

@@ -172,6 +172,8 @@ pub struct Mount {
     /// host:/path or //host/share.
     pub source: String,
     pub target: String,
+    /// As JSON without the password they can hold.
+    #[serde(serialize_with = "crate::sys::manage::shown_options")]
     pub options: String,
     /// Mounted now.
     pub mounted: bool,
@@ -1396,6 +1398,20 @@ mod tests {
         assert!(!told.contains("alicepw") && !told.contains("in-fstab"), "{told}");
         e.rollback(&rec.id).unwrap();
         assert_eq!(r.read_string("/etc/ctrlpanel/cifs/home-a").unwrap(), "username=alice\npassword=alicepw\n");
+        let _ = std::fs::remove_dir_all(&r.0);
+    }
+
+    /// Nor in what `fstab --json` and `shares --json` print, which is made to be passed on; the options are
+    /// there all the same, and the panel itself still works with the real ones.
+    #[test]
+    fn a_password_in_fstab_is_not_listed() {
+        let r = root(&[("/etc/fstab", "//nas/pub /mnt/p cifs username=u,password=in-fstab,nofail 0 0\n")]);
+        let ctx = Ctx::fake(r.clone(), Family::Debian, &[]);
+        let (st, entries) = (read(&ctx), crate::sys::manage::fstab(&r.read_string("/etc/fstab").unwrap(), &Default::default()));
+        assert!(st.mounts[0].options.contains("in-fstab") && entries[0].options.contains("in-fstab"));
+        for json in [serde_json::to_string(&st).unwrap(), serde_json::to_string(&entries).unwrap()] {
+            assert!(!json.contains("in-fstab") && json.contains("username=u,password=(hidden),nofail"), "{json}");
+        }
         let _ = std::fs::remove_dir_all(&r.0);
     }
 
