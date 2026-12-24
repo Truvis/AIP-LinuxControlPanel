@@ -624,6 +624,9 @@ impl View for Investigate {
             }
             "export" => {
                 let (what, dir, line, fam) = (get(0), get(1), self.line.clone(), sh.distro.family);
+                if sh.dry_run {
+                    return Ok(Act::info(format!("dry run: the file would be written to {dir}")));
+                }
                 Ok(Act::Background {
                     title: "Exporting the time line".into(),
                     job: Box::new(move || {
@@ -689,4 +692,22 @@ fn bold_color() -> Color {
 /// Check an archive in the background, then show what came of it.
 fn check(p: String) -> Act {
     Act::read(format!("Checking {p}"), move || { let c = evidence::verify(&p)?; Ok((format!("Archive: {}", p.rsplit('/').next().unwrap_or(&p)), checked_lines(&p, &c))) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Neither the export of the time line nor a collection writes anything in a dry run, which says so instead.
+    #[test]
+    fn a_dry_run_writes_no_export() {
+        let sh = |dry_run| Shared { distro: crate::distro::detect(), is_root: true, dry_run, summary: Default::default(), notice: None };
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-export-dry-{}", std::process::id())).to_string_lossy().into_owned();
+        let mut v = Investigate::default();
+        for (tag, values) in [("export", vec!["body file".to_string(), dir.clone()]), ("export", vec!["CSV".into(), dir.clone()]), ("collect", vec![String::new(), String::new(), String::new(), dir.clone(), "yes".into(), "no".into()])] {
+            let Ok(Act::Status(said, _)) = v.form(tag, values, &sh(true)) else { panic!("{tag}: it would write") };
+            assert!(said.starts_with("dry run:") && said.contains(&dir), "{said}");
+        }
+        assert!(matches!(v.form("export", vec!["CSV".into(), dir], &sh(false)), Ok(Act::Background { .. })));
+    }
 }
