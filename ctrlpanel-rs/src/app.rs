@@ -5238,14 +5238,35 @@ fn scroll_code(scroll: u16, code: KeyCode) -> u16 {
     }
 }
 
-/// What a rollback will do, from the record's undo list.
-/// Newest first, the order they run in, then the `after` commands.
+/// What a rollback will do, from the record's undo list: newest first, the order they run in, then the
+/// `after` commands; under a file that somebody edited since, what happens to that edit.
 pub fn undo_lines(rec: &Record) -> Vec<String> {
-    let mut v: Vec<String> = rec
-        .undo
-        .iter()
-        .rev()
-        .map(|u| match u {
+    undo_lines_at(&Root::default(), rec)
+}
+
+/// Whether the file of an undo step isn't what the change left any more, and what a rollback then does.
+/// None when it is, or when the change couldn't note what it left. Lines that start with ! are warnings.
+fn edited_since(root: &Root, u: &Undo) -> Option<String> {
+    let Undo::File { path, existed, sha256_after, exact: false, .. } = u else { return None };
+    let now = root.read(path).ok().map(|d| crate::engine::sha256(&d));
+    if sha256_after.is_empty() || now.as_deref().unwrap_or("absent") == sha256_after {
+        return None;
+    }
+    match (now.is_some(), existed) {
+        (true, true) => Some(format!("! {path} was edited since this change: the older text goes over that edit")),
+        (true, false) => Some(format!("! {path} was edited since this change: it is removed with that edit")),
+        (false, true) => Some(format!("! {path} was deleted since this change: it comes back")),
+        (false, false) => None,
+    }
+}
+
+/// [`undo_lines`] of the system under `root`.
+fn undo_lines_at(root: &Root, rec: &Record) -> Vec<String> {
+    let mut v = Vec::new();
+    // the last step on a file, the first here, is the one that left it as it was
+    let mut seen: Vec<&str> = Vec::new();
+    for u in rec.undo.iter().rev() {
+        v.push(match u {
             Undo::File { path, existed: true, exact: true, .. } => format!("restore {path} from the backup, if it is still as this change left it"),
             Undo::File { path, exact: true, .. } => format!("remove {path} (it didn't exist before), if it is still as this change left it"),
             Undo::File { path, existed: true, .. } => format!("restore {path} from the backup"),
@@ -5263,8 +5284,14 @@ pub fn undo_lines(rec: &Record) -> Vec<String> {
             Undo::Rename { from, to } => format!("mv {from} {to}"),
             Undo::Irreversible { what } => format!("! can't undo: {what}"),
             Undo::Socket { path, send } => format!("send \"{send}\" to {path}"),
-        })
-        .collect();
+        });
+        if let Undo::File { path, .. } = u
+            && !seen.contains(&path.as_str())
+        {
+            seen.push(path);
+            v.extend(edited_since(root, u));
+        }
+    }
     for a in &rec.after {
         v.push(format!("$ {}   (afterwards)", crate::engine::shell_quote(a)));
     }
@@ -5434,6 +5461,33 @@ mod tests {
 
     fn texts(rows: &[Vec<BarItem>]) -> Vec<String> {
         rows.iter().flatten().filter_map(|i| if let BarItem::Key { text, .. } = i { Some(text.clone()) } else { None }).collect()
+    }
+
+    /// A file somebody edited after a change says so in the preview of its rollback: the older text goes
+    /// over that edit, and nothing said so before it was gone.
+    #[test]
+    fn a_rollback_says_which_edits_it_loses() {
+        let root = Root(std::env::temp_dir().join(format!("cp-undo-lines-{}", std::process::id())));
+        for (p, t) in [("/etc/same", "ours\n"), ("/etc/edited", "ours, and more\n"), ("/etc/new", "ours, and more\n"), ("/etc/twice", "second\n")] {
+            root.write_atomic(p, t.as_bytes(), 0o644, None).unwrap();
+        }
+        let file = |path: &str, existed: bool, after: &str| Undo::File { path: path.into(), existed, backup: None, mode: 0o644, uid: 0, gid: 0, sha256_after: if after.is_empty() { String::new() } else { crate::engine::sha256(after.as_bytes()) }, exact: false };
+        let mut rec: Record = serde_json::from_str(r#"{"id":"x","time":"","title":"x","source":"","actor":"","undo":[],"after":[["true"]],"reversible":true,"rolled_back":null}"#).unwrap();
+        rec.undo = vec![file("/etc/same", true, "ours\n"), file("/etc/edited", true, "ours\n"), file("/etc/new", false, "ours\n"), file("/etc/gone", true, "ours\n"), file("/etc/unknown", true, ""), file("/etc/twice", true, "first\n"), file("/etc/twice", true, "second\n")];
+        assert_eq!(undo_lines_at(&root, &rec), [
+            "restore /etc/twice from the backup",
+            "restore /etc/twice from the backup",
+            "restore /etc/unknown from the backup",
+            "restore /etc/gone from the backup",
+            "! /etc/gone was deleted since this change: it comes back",
+            "remove /etc/new (it didn't exist before)",
+            "! /etc/new was edited since this change: it is removed with that edit",
+            "restore /etc/edited from the backup",
+            "! /etc/edited was edited since this change: the older text goes over that edit",
+            "restore /etc/same from the backup",
+            "$ true   (afterwards)",
+        ]);
+        let _ = std::fs::remove_dir_all(&root.0);
     }
 
     // Startup › At boot's keys
