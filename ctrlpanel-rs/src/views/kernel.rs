@@ -591,7 +591,7 @@ impl Kernel {
             'u' => security::unblock_modules_plan(&ctx, &refs),
             'x' => {
                 let ifs = kmods::system_ifaces(&root, self.integ.as_ref().and_then(|g| g.inv.dir.as_deref()).unwrap_or(""));
-                kmods::unload_tree_plan(&names, &|m| kmods::holders(&root, m), &|m| kmods::refcnt(&root, m), &|m| ifs.get(m).cloned().unwrap_or_default())
+                kmods::unload_tree_plan(&names, &|m| kmods::holders(&root, m), &|m| kmods::refcnt(&root, m), &|m| ifs.get(m).cloned().unwrap_or_default(), &|m| kmods::system_devices(&root, m), &kmods::requires)
             }
             _ => {
                 let blocked: Vec<String> = picked.iter().filter(|m| m.state == "blocked" || m.state == "blacklisted").map(|m| format!("{} ({})", m.name, m.by)).collect();
@@ -602,7 +602,7 @@ impl Kernel {
                 if todo.is_empty() {
                     return Act::info("loaded already");
                 }
-                kmods::load_many_plan(&todo, &|m| kmods::proc_modules(&root).contains(m))
+                kmods::load_many_plan(&todo, &|m| kmods::proc_modules(&root).contains(m), &kmods::requires)
             }
         };
         self.table.marked.clear();

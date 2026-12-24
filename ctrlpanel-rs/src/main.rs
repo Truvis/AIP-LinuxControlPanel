@@ -4891,11 +4891,11 @@ fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 return ExitCode::from(1);
             }
             let plan = if verb == "load" {
-                sys::modules::load_many_plan(&names, &|m| sys::modules::proc_modules(&fsys::Root::default()).contains(m))
+                sys::modules::load_many_plan(&names, &|m| sys::modules::proc_modules(&fsys::Root::default()).contains(m), &sys::modules::requires)
             } else {
                 let dir = sys::modules::module_dir(&root, &sys::modules::release(&root)).unwrap_or_default();
                 let ifs = sys::modules::system_ifaces(&root, &dir);
-                sys::modules::unload_tree_plan(&names, &|m| sys::modules::holders(&root, m), &|m| sys::modules::refcnt(&root, m), &|m| ifs.get(m).cloned().unwrap_or_default())
+                sys::modules::unload_tree_plan(&names, &|m| sys::modules::holders(&root, m), &|m| sys::modules::refcnt(&root, m), &|m| ifs.get(m).cloned().unwrap_or_default(), &|m| sys::modules::system_devices(&root, m), &sys::modules::requires)
             };
             plan_or_fail(plan, o)
         }
