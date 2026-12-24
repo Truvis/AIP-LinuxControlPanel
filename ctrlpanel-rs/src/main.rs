@@ -3144,6 +3144,13 @@ fn ldap_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     }
 }
 
+/// Whether a user, group, fstab, pkg or fw command only lists or searches; everything else they do
+/// needs root.
+fn manage_reads(cmd: &str, rest: &[String]) -> bool {
+    let sub = rest.first().map(String::as_str);
+    matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list") | Some("bans") | Some("status") | Some("nat") | Some("rules")) | ("pkg", Some("search" | "repos"))) || (cmd == "pkg" && sub == Some("recommended") && rest.get(1).is_none()) || (cmd == "fw" && sub == Some("preset") && rest.len() == 1)
+}
+
 /// The user, group, fstab, pkg and fw subcommands. Each builds a plan that goes through
 /// `apply`; the listing and searching ones print and return instead.
 fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
@@ -3156,9 +3163,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     let engine = || Engine::new(fsys::Root::default(), o.dry);
     let sub = rest.first().map(String::as_str);
     let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
-    // Listing and searching only read; everything else needs root.
-    let reads = matches!((cmd, sub), ("fstab", None | Some("list")) | ("fw", None | Some("list") | Some("bans") | Some("status") | Some("nat") | Some("rules")) | ("pkg", Some("search"))) || (cmd == "pkg" && sub == Some("recommended") && rest.get(1).is_none()) || (cmd == "fw" && sub == Some("preset") && rest.len() == 1);
-    if !reads && !util::is_root() && !o.dry {
+    if !manage_reads(cmd, rest) && !util::is_root() && !o.dry {
         return fail(format!("ctrlpanel {cmd} {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
     }
     let plan: Result<Plan, String> = match (cmd, sub) {
@@ -5302,6 +5307,13 @@ fn sshkey_pairs(hosts_only: bool, user: Option<&str>, o: &Opts) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Whether a sshkey, mac, container or LVM command only lists; every other form changes something.
+fn admin_reads(cmd: &str, rest: &[String]) -> bool {
+    let sub = rest.first().map(String::as_str);
+    matches!((cmd, sub), ("mac" | "container" | "pv" | "vg" | "lv", None) | ("sshkey", Some(_)) if !matches!(sub, Some("add" | "remove" | "fix" | "new" | "import" | "passphrase" | "delete")) && !(sub == Some("export") && rest.len() > 3))
+        || (cmd == "mac" && matches!(sub, Some("summary" | "port" | "fcontext" | "permissive" | "module" | "lsm")) && rest.get(1).is_none_or(String::is_empty))
+}
+
 fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     let fail = |e: String| {
         eprintln!("{e}");
@@ -5309,10 +5321,7 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
     };
     let sub = rest.first().map(String::as_str);
     let arg = |i: usize| rest.get(i).cloned().unwrap_or_default();
-    // the listings only read; every other form changes something
-    let reads = matches!((cmd, sub), ("mac" | "container" | "pv" | "vg" | "lv", None) | ("sshkey", Some(_)) if !matches!(sub, Some("add" | "remove" | "fix" | "new" | "import" | "passphrase" | "delete")) && !(sub == Some("export") && rest.len() > 3))
-        || (cmd == "mac" && matches!(sub, Some("port" | "fcontext" | "permissive" | "module" | "lsm")) && arg(1).is_empty());
-    if !reads && !util::is_root() && !o.dry {
+    if !admin_reads(cmd, rest) && !util::is_root() && !o.dry {
         return fail(format!("ctrlpanel {cmd} {} needs root (try --dry-run to preview)", sub.unwrap_or("")));
     }
     let plan: Result<Plan, String> = match (cmd, sub) {

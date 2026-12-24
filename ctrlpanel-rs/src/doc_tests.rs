@@ -287,6 +287,36 @@ fn commands_take_the_options_their_row_lists() {
     assert!(wrong.is_empty(), "docs/OPTIONS.md and the program differ:\n  {}", wrong.join("\n  "));
 }
 
+/// A command docs/OPTIONS.md says needs no root, or only to read more, doesn't ask for it: `pkg repos`
+/// and `mac summary`, which only list, were refused to anyone else.
+#[test]
+fn what_needs_no_root_is_not_refused() {
+    let mut seen = 0;
+    let mut refused = Vec::new();
+    for (row, forms) in command_rows() {
+        let root = row.trim_end_matches(" |").rsplit(" | ").next().unwrap_or("");
+        // "for changes": the row's first form is the listing
+        let forms = if root == "for changes" { &forms[..1] } else { &forms[..] };
+        if root.starts_with("yes") {
+            continue;
+        }
+        for f in forms {
+            let (cmd, rest) = (f[0].as_str(), &f[1..]);
+            let reads = match cmd {
+                "user" | "group" | "fstab" | "pkg" | "fw" => crate::manage_reads(cmd, rest),
+                "sshkey" | "ca" | "mac" | "swap" | "lv" | "vg" | "pv" | "container" | "power" => crate::admin_reads(cmd, rest),
+                _ => continue,
+            };
+            seen += 1;
+            if !reads {
+                refused.push(f.join(" "));
+            }
+        }
+    }
+    assert!(seen > 15, "only {seen} such commands found");
+    assert!(refused.is_empty(), "documented for anyone, and refused without root: {refused:?}");
+}
+
 /// The bash completion offers an option after a command exactly where the command takes it.
 #[test]
 fn bash_offers_the_options_a_command_takes() {
