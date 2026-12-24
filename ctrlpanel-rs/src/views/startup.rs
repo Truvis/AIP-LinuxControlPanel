@@ -486,13 +486,13 @@ impl View for Startup {
             let boot = self.data.report.as_ref().map(|r| r.boot.clone());
             return match k.code {
                 KeyCode::Char('b') => match self.data.report.as_ref().map(|r| &r.entries) {
-                    Some(e) if e.mode != st::EntryMode::None && !e.entries.is_empty() => Act::Input { prompt: format!("Boot entry number (1-{}) to boot by default", e.entries.len()), initial: String::new(), tag: "default_entry" },
+                    Some(e) if e.mode != st::EntryMode::None && !e.entries.is_empty() => Act::Input { title: "Default boot entry", prompt: format!("Boot entry number (1-{}) to boot by default", e.entries.len()), initial: String::new(), tag: "default_entry" },
                     Some(e) => Act::info(e.how.clone()),
                     None => Act::info("still loading"),
                 },
-                KeyCode::Char('t') => Act::Input { prompt: "Boot into: graphical (desktop) or multi-user (console)".into(), initial: String::new(), tag: "target" },
+                KeyCode::Char('t') => Act::Input { title: "Boot target", prompt: "Boot into: graphical (desktop) or multi-user (console)".into(), initial: String::new(), tag: "target" },
                 KeyCode::Char('w') => match boot {
-                    Some(b) if b.timeout_editable => Act::Input { prompt: "Boot menu timeout in seconds (0-600)".into(), initial: b.timeout.unwrap_or_default(), tag: "timeout" },
+                    Some(b) if b.timeout_editable => Act::Input { title: "Boot menu timeout", prompt: "Boot menu timeout in seconds (0-600)".into(), initial: b.timeout.unwrap_or_default(), tag: "timeout" },
                     Some(b) => Act::info(if b.loader == st::LoaderKind::Grub { b.how } else { "ctrlpanel changes the boot menu timeout for GRUB only".into() }),
                     None => Act::info("still loading"),
                 },
@@ -500,7 +500,7 @@ impl View for Startup {
                     Some(b) if b.params_editable => {
                         let add = k.code == KeyCode::Char('p');
                         Act::Input {
-                            prompt: if add { "Kernel parameter to add (for example intel_iommu=on)".into() } else { "Kernel parameter to remove (name, or name=value)".into() },
+                            title: "Kernel parameter", prompt: if add { "Kernel parameter to add (for example intel_iommu=on)".into() } else { "Kernel parameter to remove (name, or name=value)".into() },
                             initial: String::new(),
                             tag: if add { "param_add" } else { "param_del" },
                         }
@@ -555,8 +555,8 @@ impl View for Startup {
                 Act::plan(st::guest_plan(&Root::default(), &g, enable))
             }
             (GUESTS, KeyCode::Char('o')) => match self.selected().and_then(|k| self.guest(&k).cloned()) {
-                Some(g) if matches!(g.kind, st::GuestKind::ProxmoxVm | st::GuestKind::ProxmoxCt) => Act::Input { prompt: format!("Startup order for {} (order=N[,up=S][,down=S])", g.name), initial: g.order.clone(), tag: "order" },
-                Some(g) if g.kind == st::GuestKind::Lxc => Act::Input { prompt: format!("lxc.start.order for {} (lower starts first)", g.name), initial: g.order.clone(), tag: "order" },
+                Some(g) if matches!(g.kind, st::GuestKind::ProxmoxVm | st::GuestKind::ProxmoxCt) => Act::Input { title: "Startup order", prompt: format!("Startup order for {} (order=N[,up=S][,down=S])", g.name), initial: g.order.clone(), tag: "order" },
+                Some(g) if g.kind == st::GuestKind::Lxc => Act::Input { title: "Startup order", prompt: format!("lxc.start.order for {} (lower starts first)", g.name), initial: g.order.clone(), tag: "order" },
                 Some(g) => Act::info(format!("{} has no startup order ctrlpanel can set", g.kind.label())),
                 None => Act::None,
             },

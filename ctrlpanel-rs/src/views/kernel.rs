@@ -891,9 +891,9 @@ impl View for Kernel {
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            COULD => vec![("Enter", "details"), ("space", "mark"), ("l", "load now"), ("b", "block"), ("u", "unblock"), ("m", "add module")],
+            COULD => vec![("Enter", "details"), ("Space", "mark"), ("l", "load now"), ("b", "block"), ("u", "unblock"), ("m", "add module")],
             PRELOAD => vec![("Enter", "details"), ("S", "deep scan"), ("c", "what was checked"), ("o", "turn ld.so.preload off")],
-            LOADED => vec![("Enter", "why and tree"), ("space", "mark"), ("f", "next group"), ("b", "block"), ("u", "unblock"), ("x", "unload now"), ("m", "add module")],
+            LOADED => vec![("Enter", "why and tree"), ("Space", "mark"), ("f", "next group"), ("b", "block"), ("u", "unblock"), ("x", "unload now"), ("m", "add module")],
             SYSCTL => vec![("Enter", "change value")],
             _ => vec![],
         }

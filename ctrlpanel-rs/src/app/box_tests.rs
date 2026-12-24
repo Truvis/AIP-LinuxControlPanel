@@ -247,7 +247,7 @@ fn walk(app: &mut App, size: (u16, u16), what: &str) {
 
 /// Open a form with these fields, alone or on top of `under` popups.
 fn open(app: &mut App, title: &str, fields: &[Field], under: usize) {
-    app.back = (0..under).map(|_| Dialog::Input { prompt: "under it".into(), value: String::new(), tag: "x" }).collect();
+    app.back = (0..under).map(|_| Dialog::Input { title: "A question", prompt: "under it".into(), value: String::new(), tag: "x" }).collect();
     app.dropdown = None;
     app.dialog = Some(Dialog::Form { title: title.into(), fields: fields.to_vec(), focus: 0, tag: "a view's", error: String::new(), edit: true });
 }
@@ -375,7 +375,7 @@ fn a_drop_down_list_shows_its_choice() {
 #[test]
 fn ctrl_u_clears_an_answer() {
     let mut app = app();
-    app.dialog = Some(Dialog::Input { prompt: "Host name".into(), value: "old-name".into(), tag: "x" });
+    app.dialog = Some(Dialog::Input { title: "A question", prompt: "Host name".into(), value: "old-name".into(), tag: "x" });
     app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
     for c in "new".chars() {
         app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
@@ -405,7 +405,7 @@ fn a_preview_scrolls_to_its_end() {
         for under in [0, 1, 4] {
             app.back.clear();
             app.handle(Act::Confirm(plan()));
-            app.back = (0..under).map(|_| Dialog::Input { prompt: "under it".into(), value: String::new(), tag: "x" }).collect();
+            app.back = (0..under).map(|_| Dialog::Input { title: "A question", prompt: "under it".into(), value: String::new(), tag: "x" }).collect();
             let rows = frame(&mut app, size);
             assert!(!words(&rows).contains("LAST WARNING"), "{size:?}: not a preview longer than the box");
             assert!(find(size, |h| matches!(h, Hit::Bar { .. })).is_some(), "{size:?}: nothing says there is more\n{}", rows.join("\n"));
@@ -436,7 +436,7 @@ fn questions_and_popups_fit() {
     let mut app = app();
     for size in SIZES {
         for under in [0, 1, 4] {
-            let below = || (0..under).map(|_| Dialog::Input { prompt: "under it".into(), value: String::new(), tag: "x" }).collect::<Vec<_>>();
+            let below = || (0..under).map(|_| Dialog::Input { title: "A question", prompt: "under it".into(), value: String::new(), tag: "x" }).collect::<Vec<_>>();
             let check = |app: &mut App, d: Dialog, wants: &[&str]| {
                 app.back = below();
                 app.dialog = Some(d);
@@ -449,7 +449,7 @@ fn questions_and_popups_fit() {
             let rec: Record = serde_json::from_str(r#"{"id":"x","time":"","title":"Turn on the firewall (ufw) and let the services that listen now through it","source":"","actor":"","undo":[],"after":[],"reversible":true,"rolled_back":null}"#).unwrap();
             check(&mut app, Dialog::Keep { rec, deadline: Instant::now() + Duration::from_secs(170), unit: "ctrlpanel-fw-revert-1798080861.timer".into() }, &["Check that you can still connect: open a NEW ssh session now.", "undoes it on its own.", "k Keep it", "r Roll back now"]);
             check(&mut app, Dialog::NeedRoot { what: "Restarting the services that still run replaced files".into() }, &["The panel is read-only for this account."]);
-            check(&mut app, Dialog::Input { prompt: "Trust a certificate authority: the path of its certificate (PEM), as whoever runs the authority gave it to you, not as a site sent it".into(), value: "/root/ca.pem".into(), tag: "x" }, &["not as a site sent it", "/root/ca.pem", "Enter OK"]);
+            check(&mut app, Dialog::Input { title: "A question", prompt: "Trust a certificate authority: the path of its certificate (PEM), as whoever runs the authority gave it to you, not as a site sent it".into(), value: "/root/ca.pem".into(), tag: "x" }, &["not as a site sent it", "/root/ca.pem", "Enter OK"]);
             let actions: Vec<(String, KeyCode)> = [("export it all  E", 'E'), ("priority, CPUs, limits  p", 'p'), ("TERM  x", 'x'), ("KILL  K", 'K'), ("HUP  H", 'H'), ("freeze  z", 'z'), ("resume  c", 'c'), ("any signal  s", 's')].iter().map(|(l, c)| (l.to_string(), KeyCode::Char(*c))).collect();
             let mut pane = TextPane::default();
             pane.set((0..40).map(|i| Line::from(format!("line {i} of what is known about it"))).collect());

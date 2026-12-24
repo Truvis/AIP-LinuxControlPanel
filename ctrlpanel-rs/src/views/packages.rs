@@ -529,7 +529,7 @@ impl View for Packages {
                     crate::distro::Family::Arch => "pacman -Ss",
                     _ => "the package manager's search",
                 };
-                Act::Input { prompt: format!("Search packages (names; {how})"), initial: self.term.clone(), tag: "search" }
+                Act::Input { title: "Search packages", prompt: format!("Search packages (names; {how})"), initial: self.term.clone(), tag: "search" }
             }
             // a package file on this machine (a download, a vendor's package)
             KeyCode::Char('l') => {
@@ -539,7 +539,7 @@ impl View for Packages {
                     crate::distro::Family::Arch => "a .pkg.tar.zst",
                     _ => "a .deb, .rpm or .pkg.tar.zst",
                 };
-                Act::Input { prompt: format!("Install a package file: the full path of {kind} file"), initial: String::new(), tag: "file" }
+                Act::Input { title: "Install a package file", prompt: format!("Install a package file: the full path of {kind} file"), initial: String::new(), tag: "file" }
             }
             KeyCode::Char('i') if self.sub == 2 => match self.table.selected() {
                 // the package manager's dry run takes seconds: worked out in the background
@@ -750,15 +750,15 @@ impl View for Packages {
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
             0 => {
-                let mut v = vec![("r", "refresh"), ("U", "upgrade"), ("S", "security only"), ("D", "full upgrade"), ("f", "find"), ("l", "install a file")];
+                let mut v = vec![("r", "read again"), ("U", "upgrade"), ("S", "security only"), ("D", "full upgrade"), ("f", "find"), ("l", "install a file")];
                 if self.dpkg {
                     v.push(("F", "finish an interrupted install"));
                 }
                 v
             }
             1 => vec![("h", "hold / release"), ("x", "remove"), ("f", "find"), ("l", "install a file")],
-            SOURCES => vec![("t", "on / off"), ("e", "edit its file"), ("r", "refresh")],
-            CATALOG => vec![("t", "on / off (add / remove)"), ("V", "release series"), ("i", "about it"), ("K", "refresh its key"), ("r", "refresh")],
+            SOURCES => vec![("t", "on / off"), ("e", "edit its file"), ("r", "read again")],
+            CATALOG => vec![("t", "on / off (add / remove)"), ("V", "release series"), ("i", "about it"), ("K", "refresh its key"), ("r", "read again")],
             RECOMMENDED => vec![("Enter", "install"), ("a", "install all missing")],
             FLATPAK if matches!(self.fp_browse, Some((_, Some(Err(_))))) => vec![("b", "back to the remotes")],
             FLATPAK if self.fp_browse.is_some() => vec![("i/Enter", "install"), ("b", "back to the remotes")],

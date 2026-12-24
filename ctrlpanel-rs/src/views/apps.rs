@@ -413,7 +413,7 @@ impl View for AppView {
                     return Act::info(format!("{} has no configuration directory of its own", self.app.title));
                 }
                 let dir = self.new_dir();
-                Act::Input { prompt: format!("New file in {dir}/ (a name, or a path such as conf.d/name):"), initial: String::new(), tag: "newfile" }
+                Act::Input { title: "New file", prompt: format!("New file in {dir}/ (a name, or a path such as conf.d/name):"), initial: String::new(), tag: "newfile" }
             }
             KeyCode::Char('x') if self.sub == CONFIG => match self.selected() {
                 Some(c) => Act::plan(apps::remove_plan(&self.app, c)),

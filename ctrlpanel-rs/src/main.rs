@@ -29,6 +29,10 @@ mod meters;
 mod report;
 // System profiles: areas of the configuration exported to a file, and loaded as one change.
 mod sysprofile;
+// documents a text names, and opening them
+mod refs;
+// the guide to every page (docs/GUIDE.md)
+mod guide;
 // The terminal panel: a shell in a pseudo-terminal at the bottom of the screen.
 mod term;
 // Editing a file in the user's editor, the way sudoedit does it.

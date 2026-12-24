@@ -463,8 +463,10 @@ pub enum Hit {
         /// A horizontal bar, which scrolls a table's columns.
         across: bool,
     },
-    /// Open file `.0` of the open popup's list of files it refers to.
+    /// Open file or reference `.0` of the open popup's list.
     Link(usize),
+    /// Open a documentation address shown on screen.
+    Url(String),
 }
 
 thread_local! {
@@ -650,6 +652,9 @@ pub struct TRow {
     pub style: Style,
     /// Extra text searched by the filter but not shown.
     pub search: String,
+    /// What the row is, for the title of its box and the key bar, where its cells don't say it by
+    /// themselves; empty: [`TableView::row_name`] works it out.
+    pub name: String,
 }
 
 impl TRow {
@@ -664,6 +669,12 @@ impl TRow {
             self.colors.resize(col + 1, None);
         }
         self.colors[col] = Some(c);
+        self
+    }
+
+    /// Say what the row is (builder style; see [`TRow::name`]).
+    pub fn named(mut self, s: impl Into<String>) -> TRow {
+        self.name = s.into();
         self
     }
 
@@ -899,6 +910,23 @@ impl TableView {
         Some(lines.join("\n") + "\n")
     }
 
+
+    /// What the selected row is, in a few words: the name it was given, else its first column that
+    /// names something. A column that says a state, a kind or a group is passed over: a box titled "on"
+    /// or "tcp" doesn't say what it is about.
+    pub fn row_name(&self) -> Option<String> {
+        const NOT_NAMES: [&str; 18] = ["", "GROUP", "KIND", "STATE", "STATUS", "SEV", "AREA", "PROTO", "TYPE", "SIGNS", "ACTION", "IP", "ORIGIN", "ON", "PID", "TIME", "WHEN", "CHECKS"];
+        let row = self.selected()?;
+        if !row.name.is_empty() {
+            return Some(row.name.clone());
+        }
+        let cell = |i: usize| row.cells.get(i).map(|c| c.trim()).filter(|c| c.chars().any(char::is_alphanumeric) || *c == "/");
+        let named = (0..row.cells.len()).find(|i| !NOT_NAMES.contains(&self.headers.get(*i).map_or("", |h| h.trim())) && cell(*i).is_some());
+        let i = named.or_else(|| (0..row.cells.len()).find(|i| cell(*i).is_some()));
+        // an app's tree draws its branches in the cell
+        let t = i.and_then(cell).unwrap_or(&row.key).trim_start_matches(|c: char| "│├└─┬▸▾ ".contains(c)).trim_start_matches("unit:").to_string();
+        (!t.is_empty()).then_some(t)
+    }
 
     /// The selected row, if any row is visible.
     pub fn selected(&self) -> Option<&TRow> {
@@ -1209,8 +1237,23 @@ impl TableView {
     }
 }
 
+/// Where the rows after the first start when a line is broken: under the value of a "key   value" line,
+/// under the text of a list item or an indented line; never past a third of the row.
+fn hang(l: &Line, w: usize) -> usize {
+    let first = l.spans.first().map_or("", |s| s.content.as_ref());
+    let n = if l.spans.len() > 1 && first.ends_with(' ') && !first.trim().is_empty() {
+        l.spans[0].width()
+    } else {
+        let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+        let lead = text.chars().take_while(|c| *c == ' ').count();
+        let rest = text[lead..].chars().next().map_or("", |_| &text[lead..]);
+        lead + if ["• ", "- ", "+ ", "! ", "$ "].iter().any(|b| rest.starts_with(b)) { 2 } else { 0 }
+    };
+    if n * 3 > w { 0 } else { n }
+}
+
 /// `l` broken into rows of at most `w` columns, at spaces (a longer word where the row ends),
-/// each part keeping its style. The boxes wrap their text with this and not while it is drawn, so
+/// each part keeping its style; the rows after the first are indented as [`hang`] says. The boxes wrap their text with this and not while it is drawn, so
 /// they know how many rows it takes: how tall to be, and where its end is.
 pub fn wrap_line(l: &Line, w: usize) -> Vec<Line<'static>> {
     let row = |cells: &[(char, Style, usize)]| {
@@ -1224,8 +1267,17 @@ pub fn wrap_line(l: &Line, w: usize) -> Vec<Line<'static>> {
         Line { style: l.style, alignment: l.alignment, spans }
     };
     let cells: Vec<(char, Style, usize)> = l.spans.iter().flat_map(|s| s.content.chars().map(|c| (c, s.style, Span::raw(c.to_string()).width()))).collect();
-    let w = w.max(1);
-    let mut out = Vec::new();
+    let full = w.max(1);
+    let hang = hang(l, full);
+    let mut w = full;
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let row = |cells: &[(char, Style, usize)], n: usize| {
+        let mut l = row(cells);
+        if n > 0 && hang > 0 {
+            l.spans.insert(0, Span::raw(" ".repeat(hang)));
+        }
+        l
+    };
     let mut from = 0;
     while cells[from..].iter().map(|c| c.2).sum::<usize>() > w {
         let mut used = 0;
@@ -1233,14 +1285,15 @@ pub fn wrap_line(l: &Line, w: usize) -> Vec<Line<'static>> {
         // the last space with a word before it, or the space right after the row
         let word = cells[from..].iter().position(|c| c.0 != ' ').unwrap_or(0);
         let cut = (word + 1..=fits).rev().find(|&i| cells.get(from + i).is_some_and(|c| c.0 == ' ')).unwrap_or(fits);
-        out.push(row(&cells[from..from + cut]));
+        out.push(row(&cells[from..from + cut], out.len()));
+        w = full - hang;
         from += cut;
         while cells.get(from).is_some_and(|c| c.0 == ' ') {
             from += 1;
         }
     }
     if from < cells.len() || out.is_empty() {
-        out.push(row(&cells[from..]));
+        out.push(row(&cells[from..], out.len()));
     }
     out
 }
@@ -1260,9 +1313,10 @@ pub fn text_bar(f: &mut Frame, track: Rect, pos: usize, total: usize) {
 pub struct TextPane {
     /// The content.
     pub lines: Vec<Line<'static>>,
-    /// How many lines are scrolled past. ratatui applies this offset after wrapping, while the
-    /// limits below count unwrapped lines, so a pane whose lines wrap can stop short of its end.
+    /// How many lines are scrolled past.
     pub scroll: u16,
+    /// The furthest it scrolls: the last lines then fill the pane (known once it was drawn).
+    end: Option<u16>,
     /// The pane's inner height at the last render, for PgUp and PgDn.
     pub height: u16,
 }
@@ -1282,21 +1336,26 @@ impl TextPane {
     /// Replace the content, keeping the scroll position when it is still in range.
     pub fn set(&mut self, lines: Vec<Line<'static>>) {
         self.lines = lines;
-        let max = self.lines.len().saturating_sub(1) as u16;
-        self.scroll = self.scroll.min(max);
+        self.end = None;
+        self.scroll = self.scroll.min(self.max());
+    }
+
+    /// The furthest it scrolls.
+    fn max(&self) -> u16 {
+        self.end.unwrap_or_else(|| self.lines.len().saturating_sub(1).min(u16::MAX as usize) as u16)
     }
 
     /// Up/Down/j/k/PgUp/PgDn/Home/End. Returns true if the key was used.
     pub fn nav(&mut self, code: KeyCode) -> bool {
         let page = self.height.max(1);
-        let max = self.lines.len().saturating_sub(1) as u16;
+        let max = self.max();
         match code {
             KeyCode::Down | KeyCode::Char('j') => self.scroll = (self.scroll + 1).min(max),
             KeyCode::Up | KeyCode::Char('k') => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::PageDown => self.scroll = (self.scroll + page).min(max),
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(page),
             KeyCode::Home | KeyCode::Char('g') => self.scroll = 0,
-            KeyCode::End | KeyCode::Char('G') => self.scroll = max.saturating_sub(page.saturating_sub(1)),
+            KeyCode::End | KeyCode::Char('G') => self.scroll = max,
             _ => return false,
         }
         true
@@ -1308,38 +1367,42 @@ impl TextPane {
         self.height = area.height;
         let long = area.width > 2 && self.lines.iter().flat_map(|l| wrap_line(l, area.width as usize)).nth(area.height as usize).is_some();
         let text_area = if long { Rect { width: area.width - 1, ..area } } else { area };
-        f.render_widget(Paragraph::new(Text::from(self.window())).wrap(Wrap { trim: false }), text_area);
+        f.render_widget(Paragraph::new(Text::from(self.window(text_area.width))), text_area);
         if long {
             let track = Rect { x: area.x + area.width - 1, width: 1, ..area };
             self.bar(f, track);
         }
     }
 
-    /// The lines from the scroll position, as many as could show (each takes a row at least):
-    /// copying only those keeps a long pane cheap to draw.
-    fn window(&self) -> Vec<Line<'static>> {
-        let from = (self.scroll as usize).min(self.lines.len());
-        self.lines[from..(from + self.height as usize + 1).min(self.lines.len())].to_vec()
+    /// The rows from the scroll position, wrapped to `w` columns, as many as show: working only on
+    /// those keeps a long pane cheap to draw. Sets how far the pane scrolls at this size.
+    fn window(&mut self, w: u16) -> Vec<Line<'static>> {
+        let (w, h) = (w.max(1) as usize, self.height.max(1) as usize);
+        let mut rows = 0;
+        let last = self.lines.iter().rev().take_while(|l| { rows += wrap_line(l, w).len(); rows <= h }).count().max(1);
+        let end = self.lines.len().saturating_sub(last).min(u16::MAX as usize) as u16;
+        self.end = Some(end);
+        self.scroll = self.scroll.min(end);
+        self.lines.iter().skip(self.scroll as usize).flat_map(|l| wrap_line(l, w)).take(h).collect()
     }
 
     /// The pane's scrollbar in `track`, clickable and draggable.
     fn bar(&self, f: &mut Frame, track: Rect) {
-        text_bar(f, track, self.scroll as usize, self.lines.len());
+        text_bar(f, track, self.scroll as usize, self.max() as usize + 1);
     }
 
     /// Scroll so line `line` is at the top (a scrollbar click or drag).
     pub fn scroll_to(&mut self, line: usize) {
-        let max = self.lines.len().saturating_sub(1);
-        self.scroll = line.min(max) as u16;
+        self.scroll = line.min(self.max() as usize) as u16;
     }
 
     /// Draw the pane at its scroll position.
     pub fn render(&mut self, f: &mut Frame, area: Rect, title: &str, focused: bool) {
         self.height = area.height.saturating_sub(2);
-        let p = Paragraph::new(Text::from(self.window())).block(block(title, focused)).wrap(Wrap { trim: false });
-        f.render_widget(p, area);
+        let text = self.window(area.width.saturating_sub(2));
+        f.render_widget(Paragraph::new(Text::from(text)).block(block(title, focused)), area);
         // on the right border, as a table's, when the text is longer than the pane
-        if self.lines.len() > self.height as usize && area.height > 3 {
+        if self.max() > 0 && area.height > 3 {
             let track = Rect { x: area.x + area.width - 1, y: area.y + 1, width: 1, height: area.height - 2 };
             self.bar(f, track);
         }
@@ -1471,7 +1534,11 @@ mod tests {
         assert_eq!(wrap("abcde", 5), ["abcde"]);
         assert_eq!(wrap("one two three", 7), ["one two", "three"]);
         assert_eq!(wrap("one two three", 8), ["one two", "three"]);
-        assert_eq!(wrap("  $ command --with-options", 12), ["  $ command", "--with-optio", "ns"]);
+        assert_eq!(wrap("  $ command --with-options", 12), ["  $ command", "    --with-o", "    ptions"]);
+        assert_eq!(wrap("  • one two three", 12), ["  • one two", "    three"]);
+        let kv = wrap_line(&Line::from(vec![Span::raw("Name  "), Span::raw("some long words here")]), 20);
+        assert_eq!(text(kv), ["Name  some long", "      words here"]);
+        assert_eq!(wrap("          deep text", 12), ["          de", "ep text"], "an indent past a third of the row isn't kept");
         assert_eq!(wrap("日本語日本語", 5), ["日本", "語日", "本語"]);
         let l = wrap_line(&Line::from(vec![Span::styled("red words", fg(RED)), Span::raw(" plain")]), 11);
         assert_eq!((l[0].spans[0].style, l[0].spans.len(), l[1].spans[0].content.as_ref()), (fg(RED), 1, "plain"));

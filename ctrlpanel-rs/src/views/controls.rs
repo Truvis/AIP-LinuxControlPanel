@@ -945,7 +945,7 @@ impl ControlsView {
     /// The keys.
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.page {
-            Page::Overview => vec![("Enter", "open / install"), ("i", "install"), ("D P X F I", "auditd, AppArmor, SELinux, fail2ban, AIDE"), ("r", "look again")],
+            Page::Overview => vec![("Enter", "open / install"), ("i", "install"), ("D P X F I", "auditd, AppArmor, SELinux, fail2ban, AIDE"), ("r", "read again")],
             Page::AppArmor | Page::Selinux => Vec::new(),
             Page::Audit => match self.audit_list {
                 AuditList::Rules | AuditList::Raw => {
@@ -959,7 +959,7 @@ impl ControlsView {
                 AuditList::Files => vec![("l L m f s", "the lists"), ("Enter", "read"), ("x", "remove file"), ("n", "new rule"), ("p", "privileged programs")],
                 AuditList::Samples => vec![("l L m f s", "the lists"), ("Enter", "read"), ("a", "add the file"), ("r", "pick rules"), ("n", "new rule"), ("S", "STIG set"), ("g", "get samples back")],
                 AuditList::Mine => vec![("l L m f s", "the lists"), ("n", "new rule"), ("Enter", "the rule"), ("x", "remove"), ("E", "edit the file")],
-                AuditList::Pick => vec![("space", "pick"), ("a", "add to my rules"), ("Enter", "the rule"), ("s", "back to samples")],
+                AuditList::Pick => vec![("Space", "pick"), ("a", "add to my rules"), ("Enter", "the rule"), ("s", "back to samples")],
             },
             Page::Fail2ban => vec![("Enter", "jail on/off"), ("u", "unban"), ("b", "banned list"), ("i", "install")],
             Page::Aide => vec![("c", "check now"), ("u", "update database"), ("w l", "what it watches, last check"), ("i", "install")],

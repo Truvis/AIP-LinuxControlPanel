@@ -30,6 +30,7 @@ use ratatui::{DefaultTerminal, Frame};
 use crate::distro::Distro;
 use crate::engine::{Engine, Keep, Pk, Plan, PreviewLine, Record, Step, Undo};
 use crate::fsys::Root;
+use crate::sys::links::Link;
 use crate::ui::*;
 use crate::util::{fmt_duration, run, sanitize};
 
@@ -146,6 +147,8 @@ pub enum Act {
     },
     /// Ask for one line of text; the answer goes to [`View::input`] with `tag`.
     Input {
+        /// The box's title: what is being set or asked for, in a few words.
+        title: &'static str,
         /// The question, shown before the answer.
         prompt: String,
         /// The answer to start from.
@@ -781,8 +784,9 @@ enum Dialog {
         deadline: Instant,
     },
     /// A titled, scrollable text pane.
-    /// `links` are the files its text refers to, listed under it (`sel` picked with Tab, Enter
-    /// opens it on top, Esc comes back); `file` is the file it shows, when it shows one (e edits it).
+    /// `links` are the files and documents its text refers to, listed under it (`sel` picked with
+    /// Tab, Enter opens it on top, Esc comes back); `file` is the file it shows, when it shows one (e
+    /// edits it).
     Detail {
         /// The title (the path, when it shows a file).
         title: String,
@@ -790,8 +794,8 @@ enum Dialog {
         pane: TextPane,
         /// The selected row's actions as buttons: a label, and the key the view takes for it.
         actions: Vec<(String, KeyCode)>,
-        /// The files its text refers to.
-        links: Vec<crate::sys::links::Link>,
+        /// The files its text refers to, then the documents.
+        links: Vec<Link>,
         /// The link picked with Tab, if any.
         sel: Option<usize>,
         /// The file it shows, when it shows one.
@@ -813,6 +817,8 @@ enum Dialog {
     },
     /// A one-line prompt; Enter hands the value to the view that asked, with `tag`.
     Input {
+        /// The box's title.
+        title: &'static str,
         /// The question.
         prompt: String,
         /// The answer so far.
@@ -836,10 +842,12 @@ enum Dialog {
         /// The view has a file behind the form, which F2 opens.
         edit: bool,
     },
-    /// The key help.
-    Help {
-        /// The key help, scrollable.
-        pane: TextPane,
+    /// A reference: its whole address, and what can be done with it (see [`crate::refs`]).
+    Link {
+        /// The address, on a documentation site.
+        url: String,
+        /// What it is ("manual page sshd_config(5)").
+        note: String,
     },
 }
 
@@ -937,6 +945,8 @@ pub struct App {
     auto_theme: Option<Config>,
     /// The person asked to restart the panel as root: run_tui says so once it has left.
     restart_sudo: bool,
+    /// The key the section on screen was given last: a box it opens doesn't offer that key again.
+    asked: KeyCode,
     /// An Act from a box is being handled: a box it opens goes on top of that one (see `back`).
     nesting: bool,
     /// The header's live meters, sampled once a second.
@@ -999,7 +1009,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, form_top: 0, form_follow: true, form_page: 0, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), copy_screen: None, mouse_off: false, view_area: Rect::default(), auto_theme: None, restart_sudo: false, nesting: false, meters: Default::default() }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, form_top: 0, form_follow: true, form_page: 0, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), copy_screen: None, mouse_off: false, view_area: Rect::default(), auto_theme: None, restart_sudo: false, asked: KeyCode::Null, nesting: false, meters: Default::default() }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -1007,6 +1017,15 @@ impl App {
         let r = self.event_loop(t);
         self.finish_busy();
         r
+    }
+
+    /// The files and references the open box lists.
+    fn dialog_links(&self) -> &[Link] {
+        match &self.dialog {
+            Some(Dialog::Detail { links, .. }) => links,
+            Some(Dialog::Link { .. }) => &[],
+            _ => &[],
+        }
     }
 
     /// Leaving because the terminal went away (an SSH session dropped) or SIGTERM arrived: let
@@ -1063,6 +1082,9 @@ impl App {
         // for spinners, countdowns and results that arrive in the background).
         let mut last_draw = Instant::now() - Duration::from_secs(1);
         let mut dirty = true;
+        // the terminal's own hyperlinks, written over the addresses each frame shows
+        let hyperlinks = crate::refs::hyperlinks();
+        let mut overlay = crate::refs::Overlay::default();
         while !self.quit {
             // SIGTERM: leave as q does; `main_loop` then lets a change in flight finish.
             if TERMINATE.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1120,10 +1142,20 @@ impl App {
             // while its output comes faster than it can be shown, 30 frames a second are plenty: the
             // time goes to taking it in
             if (dirty && !(behind && last_draw.elapsed() < Duration::from_millis(33))) || moving() || last_draw.elapsed() >= Duration::from_millis(250) {
+                let mut over = String::new();
                 t.draw(|f| {
                     self.draw(f);
                     crate::glyphs::apply(f.buffer_mut());
+                    if hyperlinks {
+                        over = overlay.frame(f.buffer_mut(), self.dialog_links());
+                    }
                 })?;
+                if !over.is_empty() {
+                    use std::io::Write;
+                    let mut o = stdout();
+                    o.write_all(over.as_bytes())?;
+                    o.flush()?;
+                }
                 last_draw = Instant::now();
                 dirty = false;
             }
@@ -1216,7 +1248,7 @@ impl App {
                 self.origin = self.cur;
                 let prompt = format!("Signal to send to process {} (a name such as USR1 or TERM, or a number)", r.pid);
                 self.proc_target = Some((r, None));
-                self.dialog = Some(Dialog::Input { prompt, value: String::new(), tag: procpop::SIGNAL_TAG });
+                self.dialog = Some(Dialog::Input { title: "Send a signal", prompt, value: String::new(), tag: procpop::SIGNAL_TAG });
             }
             'p' => match crate::sys::sched::read(r.pid) {
                 Ok(s) => {
@@ -1321,7 +1353,7 @@ impl App {
     fn scroll(&mut self, down: bool) {
         let code = if down { KeyCode::Down } else { KeyCode::Up };
         match &mut self.dialog {
-            Some(Dialog::Detail { pane, .. } | Dialog::Help { pane }) => {
+            Some(Dialog::Detail { pane, .. }) => {
                 for _ in 0..3 {
                     pane.nav(code);
                 }
@@ -1503,9 +1535,9 @@ impl App {
                 let actions = self.row_actions();
                 self.dialog = Some(detail(title, lines, actions, None));
             }
-            Act::Input { prompt, initial, tag } => {
+            Act::Input { title, prompt, initial, tag } => {
                 self.origin = self.cur;
-                self.dialog = Some(Dialog::Input { prompt, value: initial, tag });
+                self.dialog = Some(Dialog::Input { title, prompt, value: initial, tag });
             }
             Act::Form { title, fields, tag } => {
                 self.origin = self.cur;
@@ -1933,11 +1965,23 @@ impl App {
             KeyCode::Tab => self.switch((self.cur + 1) % self.views.len()),
             KeyCode::BackTab => self.switch((self.cur + self.views.len() - 1) % self.views.len()),
             KeyCode::Char('?') => {
-                let mut pane = TextPane::default();
-                pane.set(self.help_lines());
-                self.dialog = Some(Dialog::Help { pane });
+                self.asked = KeyCode::Null;
+                let (title, lines) = self.help();
+                self.dialog = Some(detail(title, lines, Vec::new(), None));
             }
             KeyCode::Char('A') => self.open_settings_tab(crate::views::settings::ABOUT),
+            // the page read again: by the section's own key for it, else as if it were opened anew
+            KeyCode::F(5) => {
+                let own = self.views[self.cur].hints().iter().find(|(_, d)| *d == "read again").and_then(|(k, _)| hint_key(k));
+                if let Some(code) = own {
+                    let a = self.views[self.cur].key(KeyEvent::new(code, KeyModifiers::NONE), &self.sh);
+                    self.handle(a);
+                } else {
+                    self.views[self.cur].activate(&self.sh);
+                    self.activated[self.cur] = true;
+                    self.set_status("reading again", Level::Info);
+                }
+            }
             // every column in full, or fitted to the screen; remembered like the theme
             KeyCode::Char('W') => self.toggle_wide(),
             KeyCode::Char('y') => self.open_copy(),
@@ -1979,6 +2023,7 @@ impl App {
             }
             // Anything else goes to the view.
             _ => {
+                self.asked = k.code;
                 let (a, row, idle) = view_key(self.views[self.cur].as_mut(), k, &self.sh);
                 if let Some(why) = idle {
                     self.set_status(why, Level::Info);
@@ -2098,8 +2143,8 @@ impl App {
                     self.dialog = Some(Dialog::Detail { title, pane, actions, links, sel, file, proc });
                 }
                 KeyCode::Enter if sel.is_some_and(|i| i < links.len()) => {
-                    let path = links[sel.unwrap_or(0)].path.clone();
-                    match file_detail(&path) {
+                    let Link { path, note } = links[sel.unwrap_or(0)].clone();
+                    match if path.starts_with("https://") { Ok(Dialog::Link { url: path, note }) } else { file_detail(&path) } {
                         Ok(d) => {
                             self.back.push(Dialog::Detail { title, pane, actions, links, sel, file, proc });
                             self.dialog = Some(d);
@@ -2126,7 +2171,8 @@ impl App {
                 }
                 // back to the popup this one was opened from
                 KeyCode::Esc | KeyCode::Backspace if !self.back.is_empty() => self.dialog = self.back.pop(),
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.back.clear(),
+                KeyCode::Esc | KeyCode::Char('q') => self.back.clear(),
+                KeyCode::Enter if !actions.iter().any(|(_, c)| *c == KeyCode::Enter) => self.back.clear(),
                 // the process popup's buttons are the panel's own: the same from any section
                 code if proc.is_some() && crate::views::procpop::is_action(code) => {
                     let r = proc.clone();
@@ -2211,14 +2257,27 @@ impl App {
                 (KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q'), _) | (KeyCode::Enter, None) => self.set_status("read-only: nothing was changed", Level::Info),
                 _ => self.dialog = Some(Dialog::NeedRoot { what }),
             },
-            Dialog::Help { mut pane } => match k.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {}
-                code => {
-                    pane.nav(code);
-                    self.dialog = Some(Dialog::Help { pane });
+            Dialog::Link { url, note } => match k.code {
+                KeyCode::Char('o') if crate::refs::has_browser() => match crate::refs::browser(&url) {
+                    Ok(()) => self.set_status(format!("opening {url} in your browser"), Level::Ok),
+                    Err(e) => {
+                        self.set_status(e, Level::Warn);
+                        self.dialog = Some(Dialog::Link { url, note });
+                    }
+                },
+                KeyCode::Char('y') => {
+                    self.copy(url.clone());
+                    self.dialog = Some(Dialog::Link { url, note });
                 }
+                KeyCode::Char('r') | KeyCode::Enter => {
+                    let u = url.clone();
+                    let a = Act::Lookup { title: format!("Reading {url}"), note: "fetched over HTTPS from the documentation site; nothing changes here", job: Box::new(move || crate::refs::read_here(&u)) };
+                    self.handle_from(Dialog::Link { url, note }, a);
+                }
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace => {}
+                _ => self.dialog = Some(Dialog::Link { url, note }),
             },
-            Dialog::Input { prompt, mut value, tag } => match k.code {
+            Dialog::Input { title, prompt, mut value, tag } => match k.code {
                 KeyCode::Esc => {}
                 KeyCode::Enter if tag == crate::views::procpop::SIGNAL_TAG => {
                     if let Some((r, _)) = self.proc_target.take() {
@@ -2235,15 +2294,15 @@ impl App {
                 }
                 KeyCode::Backspace => {
                     value.pop();
-                    self.dialog = Some(Dialog::Input { prompt, value, tag });
+                    self.dialog = Some(Dialog::Input { title, prompt, value, tag });
                 }
-                KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => self.dialog = Some(Dialog::Input { prompt, value: String::new(), tag }),
+                KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => self.dialog = Some(Dialog::Input { title, prompt, value: String::new(), tag }),
                 // At most 200 bytes; control characters never get in.
                 KeyCode::Char(c) if !c.is_control() && value.len() < 200 => {
                     value.push(c);
-                    self.dialog = Some(Dialog::Input { prompt, value, tag });
+                    self.dialog = Some(Dialog::Input { title, prompt, value, tag });
                 }
-                _ => self.dialog = Some(Dialog::Input { prompt, value, tag }),
+                _ => self.dialog = Some(Dialog::Input { title, prompt, value, tag }),
             },
             Dialog::Form { title, mut fields, mut focus, tag, mut error, edit } => {
                 // an open drop-down list has the keys: move, choose, close
@@ -2427,56 +2486,76 @@ impl App {
         }
     }
 
-    /// The help dialog: the global keys, the current view's keys, how changes work, and About.
-    fn help_lines(&self) -> Vec<Line<'static>> {
-        let mut v = vec![heading("Everywhere")];
-        for (k, d) in [
-            ("1-9 0 - = + * ! ,", "jump to a section (or click it)"),
-            ("Tab / Shift-Tab", "next / previous section"),
-            ("v", "next tab of the section (or click it in the sidebar)"),
-            ("Left Right", "Left: back to the sidebar, Right: into the section; in an app's section, its tabs"),
-            ("Up Down PgUp PgDn", "move (j/k, Home/End, mouse wheel); click a row to select it"),
-            ("Enter", "open the selected row (or double-click it): its details and a button for each action"),
-            ("e (where offered)", "edit the file in the panel: Ctrl-S saves to a preview, F2 opens $EDITOR, Esc closes"),
-            ("/", "type in the filter box (or click it); Esc clears"),
-            ("< >", "sort by the previous / next column (or click a column header)"),
-            ("R", "refresh this section"),
-            ("?", "this help"),
-            ("A", "about ctrlpanel: Settings › About (or click the mark at the top left)"),
-            ("T", "next colour theme (Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate)"),
-            ("status bar", "a click on a file it names opens it (a Markdown report formatted); elsewhere copies the message. Shift+drag selects text in most terminals"),
-            ("W", "table columns at full width, nothing cut short (→ ← scroll sideways), or fitted to the screen; remembered"),
-            ("y", "copy: the selected row, the table, the page or the screen, to the clipboard or a file; or hand the mouse to the terminal"),
-            (",", "the Settings section: Enter changes the setting selected (theme, animations, symbols, where to open...); reports, About"),
-            ("header meters", "a click on CPU, memory, load, disk, network or temperature opens where it is broken down"),
-            ("q / Ctrl-C", "quit"),
-        ] {
-            v.push(Line::from(vec![Span::styled(format!("  {k:<20}"), bold(ACCENT)), Span::styled(d.to_string(), fg(FG))]));
+    /// The help box: the guide to the page on screen (what it shows, why it matters, what to do with it,
+    /// where to read more: docs/GUIDE.md), its keys, then the keys that work everywhere. Its title and
+    /// lines.
+    fn help(&self) -> (String, Vec<Line<'static>>) {
+        let v = &self.views[self.cur];
+        let tab = v.tabs().get(v.tab()).copied().unwrap_or("");
+        // an app's section: the guide to that tab of every app
+        let section = if self.cur < self.fixed { v.name() } else { "Apps" };
+        let title = if tab.is_empty() { format!("Help: {}", v.label()) } else { format!("Help: {} › {tab}", v.label()) };
+        let mut out = crate::guide::lines(section, tab);
+        if !out.is_empty() {
+            out.push(Line::from(""));
         }
-        v.push(Line::from(""));
-        v.push(heading(self.views[self.cur].name()));
-        let hints = self.views[self.cur].hints();
-        for (k, d) in &hints {
-            v.push(Line::from(vec![Span::styled(format!("  {k:<20}"), bold(ACCENT)), Span::styled(d.to_string(), fg(FG))]));
+        // a key column, and the text beside it wrapped under itself
+        let row = |k: &str, d: &str| kvs(k, d.to_string());
+        out.push(heading("Keys on this page"));
+        let hints = v.hints();
+        for (l, k) in hints.iter().flat_map(|(k, d)| pair_up(k, d)).map(|(k, d)| (d, k)) {
+            out.push(row(&k, &l));
         }
         // the section's buttons its keys don't list (the key bar shows them the same way)
         let listed: Vec<KeyCode> = hints.iter().flat_map(|(k, _)| k.split('/').filter_map(hint_key)).collect();
-        for c in self.views[self.cur].chips().into_iter().filter(|c| c.button && !listed.contains(&c.key)) {
-            v.push(Line::from(vec![Span::styled(format!("  {:<20}", key_name(c.key)), bold(ACCENT)), Span::styled(chip_text(&c.label), fg(FG))]));
+        for c in v.chips().into_iter().filter(|c| !listed.contains(&c.key)) {
+            out.push(row(&key_name(c.key), &chip_text(&c.label)));
         }
-        v.push(Line::from(""));
-        v.push(heading("Changes"));
-        for l in [
-            "Every change opens a preview first: the exact commands and a diff for every file.",
-            "y (or the Apply button) applies it, n cancels. Files are backed up and the change is",
-            "recorded in /var/lib/ctrlpanel/changes and the journal (tag ctrlpanel), so it can be",
-            "rolled back later from Security > Change history, or with `ctrlpanel rollback`.",
+        out.push(Line::from(""));
+        out.push(heading("Keys everywhere"));
+        for (k, d) in [
+            ("↑ ↓ PgUp PgDn", "move (also j k, Home, End, the mouse wheel); a click selects a row"),
+            ("Enter", "open the selected row, or do the main thing with it (a double click does the same); its box has a button for each action"),
+            ("i", "the row's details, where Enter does something else"),
+            ("← →", "to the sidebar, into the section; sideways in a wide table; in an app's section, its tabs"),
+            ("Tab, Shift-Tab", "next, previous section; in a box: the next file or reference it names"),
+            ("1-9 0 - = + * ! @ ,", "a section by its key in the sidebar"),
+            ("v", "the section's next page"),
+            ("/", "filter the list: every word must start a word in the row; Esc clears"),
+            ("< >", "sort by the previous, next column (or click its header)"),
+            ("F5", "read the page again"),
+            ("W", "columns in full, or fitted to the screen"),
+            ("y", "copy the row, the table, the page or the screen; or hand the mouse to the terminal to select with"),
+            ("F12", "a terminal in the panel"),
+            ("T", "the next colour theme (all of them: Settings)"),
+            (",", "Settings: theme, symbols, animations, reports, About (also A)"),
+            ("Esc", "close the box on top, one at a time; Ctrl-W closes all"),
+            ("q, Ctrl-C", "quit"),
         ] {
-            v.push(Line::from(Span::styled(format!("  {l}"), fg(MUTED))));
+            out.push(row(k, d));
         }
-        v.push(Line::from(""));
-        v.extend(about_lines());
-        v
+        out.push(Line::from(""));
+        out.push(heading("The mouse"));
+        for l in [
+            "Everything that can be pressed can be clicked: sections, pages, rows, column headers, toggles, the keys at the bottom, buttons, scrollbars, and the meters at the top (each opens what it measures).",
+            "A file named in the status line opens; a click elsewhere on the line copies it.",
+            "An underlined address is a reference: a click shows ways to open it. Shift+drag selects text in most terminals.",
+        ] {
+            out.push(Line::from(vec![Span::styled("  • ", fg(ACCENT)), Span::styled(l, fg(FG))]));
+        }
+        out.push(Line::from(""));
+        out.push(heading("Changes"));
+        for l in [
+            "Every change opens a preview first: the exact commands, and a diff for every file. Nothing has happened yet.",
+            "y applies it, n cancels. The files are backed up, and the change is recorded in /var/lib/ctrlpanel/changes and the journal (tag ctrlpanel).",
+            "It can be rolled back later: Security › Change history, or `ctrlpanel rollback`. What can't be undone says so in its preview.",
+            "A change that could cut you off (network, firewall, SSH) is undone by itself unless you confirm within 180 seconds that you can still connect.",
+        ] {
+            out.push(Line::from(vec![Span::styled("  • ", fg(ACCENT)), Span::styled(l, fg(FG))]));
+        }
+        out.push(Line::from(""));
+        out.extend(about_lines());
+        (title, out)
     }
 
     /// A left click at column `x`, row `y`: whatever the frame on screen registered there.
@@ -2600,6 +2679,19 @@ impl App {
                 self.back.clear();
                 self.dialog = None;
             }
+            // a documentation address: the box with the ways to open it, over the one it is in
+            Hit::Url(url) => {
+                let d = Dialog::Link { url, note: String::new() };
+                match self.dialog.take() {
+                    Some(under @ Dialog::Detail { .. }) => self.back.push(under),
+                    Some(other) => {
+                        self.dialog = Some(other);
+                        return;
+                    }
+                    None => self.back.clear(),
+                }
+                self.dialog = Some(d);
+            }
             // a file in a popup's list: open it, as Tab to it and Enter would
             Hit::Link(i) => {
                 if let Some(Dialog::Detail { sel, .. }) = &mut self.dialog {
@@ -2644,7 +2736,7 @@ impl App {
                 }
             }
             None => match &mut self.dialog {
-                Some(Dialog::Detail { pane, .. } | Dialog::Help { pane }) => pane.scroll_to(target),
+                Some(Dialog::Detail { pane, .. }) => pane.scroll_to(target),
                 Some(Dialog::Confirm { scroll, .. } | Dialog::Rollback { scroll, .. }) => *scroll = target as u16,
                 Some(Dialog::Form { .. }) => {
                     self.form_top = target;
@@ -2688,7 +2780,11 @@ impl App {
         if !self.views[self.cur].table().is_some_and(|t| t.selected().is_some()) {
             return Vec::new();
         }
-        hint_actions(&hints).into_iter().filter(|(_, c)| !matches!(c, KeyCode::Enter | KeyCode::Esc)).collect()
+        // the box is about the row: what acts on the page (its toggles, a new one, read again) stays in
+        // the key bar, and the key that opened the box isn't offered in it
+        let toggles: Vec<KeyCode> = self.views[self.cur].chips().iter().filter(|c| !c.button).map(|c| c.key).collect();
+        let asked = self.asked;
+        hint_actions(&hints).into_iter().filter(|(l, c)| *c != KeyCode::Esc && *c != asked && !toggles.contains(c) && !page_action(l.split_once("  ").map_or("", |(_, t)| t)) && !(*c == KeyCode::Enter && asked == KeyCode::Enter)).collect()
     }
 
     /// The popup for a row its view opens nothing for: each column's header and value, and the
@@ -2707,12 +2803,10 @@ impl App {
             let h = if h.is_empty() { "·".to_string() } else { h.to_lowercase() };
             lines.push(kvw(&h, cell.clone(), w, FG));
         }
-        let title = row.cells.first().cloned().unwrap_or_else(|| row.key.clone());
-        let mut pane = TextPane::default();
-        pane.set(lines);
+        let title = t.row_name().unwrap_or_else(|| row.key.clone());
         let actions = self.row_actions();
         self.back.clear();
-        self.dialog = Some(Dialog::Detail { title: crate::util::ellipsize(&title, 60), pane, actions, links: Vec::new(), sel: None, file: None, proc: None });
+        self.dialog = Some(detail(crate::util::ellipsize(&title, 60), lines, actions, None));
     }
 
     /// Show the Settings section at tab `t` (Settings, Report or About).
@@ -3171,7 +3265,7 @@ impl App {
             let boxes = Rect { height: area.height.saturating_sub(hints.height), ..area };
             let depth = self.back.len().min(4);
             if self.back.is_empty() {
-                let shows = matches!(d, Dialog::Detail { .. } | Dialog::Help { .. });
+                let shows = matches!(d, Dialog::Detail { .. } | Dialog::Link { .. });
                 hit(area, if shows { Hit::Close } else { Hit::Inert });
             } else {
                 // the boxes underneath, each a step down and to the right of the one before and
@@ -3206,6 +3300,17 @@ impl App {
             self.dialog_since.set(None);
         }
         self.draw_hints(f, hints, bar_name, bar_keys);
+        // the documentation addresses on screen: a click opens one (see refs)
+        for (x, y, w, url) in crate::refs::on_screen(f.buffer_mut(), self.dialog_links()) {
+            // one behind a box, or in the terminal panel, stays text
+            if matches!(hit_at(x, y), Some(Hit::Close | Hit::Terminal | Hit::EditorText)) || matches!(hit_at(x, y), Some(Hit::Key(KeyCode::Esc))) {
+                continue;
+            }
+            for i in 0..w {
+                f.buffer_mut()[(x + i, y)].modifier.insert(Modifier::UNDERLINED);
+            }
+            hit(Rect { x, y, width: w, height: 1 }, Hit::Url(url));
+        }
         // the colour theme, over everything drawn (the faded backdrop has its colours already),
         // then the decorated themes' background and bars
         recolor(f.buffer_mut());
@@ -3695,7 +3800,7 @@ impl App {
             Some(Dialog::Detail { links, file, .. }) => {
                 let mut h = vec![("↑↓", "scroll")];
                 if !links.is_empty() {
-                    h.push(("Tab", "pick a file"));
+                    h.push(("Tab", "pick a file or reference"));
                     h.push(("Enter", "open it"));
                 }
                 if file.is_some() {
@@ -3704,7 +3809,13 @@ impl App {
                 h.push(("Esc", if self.back.is_empty() { "close" } else { "back" }));
                 h
             }
-            Some(_) => vec![("↑↓", "scroll"), ("Esc", "close")],
+            Some(Dialog::Link { .. }) => {
+                let mut h = vec![("r", "read it here"), ("y", "copy the address"), ("Esc", if self.back.is_empty() { "close" } else { "back" })];
+                if crate::refs::has_browser() {
+                    h.insert(0, ("o", "open in the browser"));
+                }
+                h
+            }
             // the terminal has the keyboard: only its own keys
             None if self.term_open && self.term_focus => vec![("Ctrl-]", "back to the panel"), ("F12", "hide the terminal"), ("Shift+PgUp/PgDn", "scroll back")],
             // the sidebar's keys, then the section's actions (their keys work either way; Enter goes
@@ -3728,21 +3839,18 @@ impl App {
         let term_keys = self.term_open && self.term_focus;
         if self.dialog.is_none()
             && !term_keys
-            && let Some(name) = self.views[self.cur].table().and_then(|t| t.selected()).map(|r| r.cells.first().filter(|c| !c.trim().is_empty()).cloned().unwrap_or_else(|| r.key.clone()))
+            && let Some(name) = self.views[self.cur].table().and_then(|t| t.row_name())
         {
-            items.push(BarItem::Selected(crate::util::ellipsize(name.trim_start_matches("unit:"), 28)));
+            items.push(BarItem::Selected(crate::util::ellipsize(&name, 28)));
         }
         let mut keys: Vec<KeyCode> = Vec::new();
         for (k, d) in hints {
-            let ks: Vec<&str> = k.split('/').collect();
-            let ds: Vec<&str> = d.split('/').collect();
-            let pairs: Vec<(&str, &str)> = if ks.len() > 1 && ks.len() == ds.len() { ks.into_iter().zip(ds).collect() } else { vec![(k, d)] };
-            for (k, d) in pairs {
-                let code = hint_key(k);
+            for (cap, text) in pair_up(k, d) {
+                let code = hint_key(&cap);
                 if let Some(c) = code {
                     keys.push(c);
                 }
-                items.push(BarItem::Key { cap: k.to_string(), text: d.to_string(), code, quiet: false });
+                items.push(BarItem::Key { cap, text, code, quiet: false });
             }
         }
         if self.dialog.is_none() && !term_keys {
@@ -3865,10 +3973,7 @@ impl App {
                     pane.render_bare(f, body);
                 }
             }
-            Some(Dialog::Help { pane }) => {
-                let body = popup(f, big, "Help", ACCENT, usize::MAX, &[("Esc  Close", KeyCode::Esc, MUTED)]);
-                pane.render_bare(f, body);
-            }
+            Some(Dialog::Link { url, note }) => draw_link(f, area, url, note),
             Some(Dialog::NeedRoot { what }) => draw_need_root(f, area, what),
             Some(Dialog::Editor { path, text, warned, .. }) => {
                 let changed = text.changed();
@@ -4135,7 +4240,7 @@ impl App {
                     }
                 }
             }
-            Some(Dialog::Input { prompt, value, .. }) => {
+            Some(Dialog::Input { title, prompt, value, .. }) => {
                 // the question, then the answer in a lit input box
                 let w = 72.min(area.width.saturating_sub(4)).max(36);
                 let box_w = (w as usize).saturating_sub(10);
@@ -4164,7 +4269,7 @@ impl App {
                 ]));
                 // the answer is last: in view however long the question is
                 let mut end = u16::MAX;
-                text_popup(f, columns(area, w), "Input", ACCENT, &q, &mut end, &[("Enter  OK", KeyCode::Enter, ACCENT), ("Esc  Cancel", KeyCode::Esc, MUTED)]);
+                text_popup(f, columns(area, w), title, ACCENT, &q, &mut end, &[("Enter  OK", KeyCode::Enter, ACCENT), ("Esc  Cancel", KeyCode::Esc, MUTED)]);
             }
             None => {}
         }
@@ -4381,11 +4486,11 @@ fn fit_rows(r: Rect, rows: usize, buttons: &[(&str, KeyCode, Color)]) -> Rect {
 
 /// The files a popup's text refers to, under it: a heading, then a row per file (the picked
 /// one highlighted, the rows scrolled to keep it in view), each clickable.
-fn draw_links(f: &mut Frame, area: Rect, links: &[crate::sys::links::Link], sel: Option<usize>) {
+fn draw_links(f: &mut Frame, area: Rect, links: &[Link], sel: Option<usize>) {
     let rows = area.height.saturating_sub(2) as usize;
     let first = sel.map_or(0, |s| s.saturating_sub(rows.saturating_sub(1)));
     let head = Line::from(vec![
-        Span::styled(format!("Files it refers to ({})", links.len()), bold(ACCENT)),
+        Span::styled(links_title(links), bold(ACCENT)),
         Span::styled("   Tab picks one, Enter or a click opens it, Esc comes back", fg(MUTED)),
     ]);
     f.render_widget(Paragraph::new(head), Rect { y: area.y + 1, height: 1, ..area });
@@ -4407,10 +4512,43 @@ fn detail(title: String, lines: Vec<Line<'static>>, actions: Vec<(String, KeyCod
     // a title that is a path is the file shown: its directory is where relative includes start
     let own = file.clone().or_else(|| title.starts_with('/').then(|| title.clone()));
     let base = own.as_deref().and_then(|p| p.rsplit_once('/')).map(|(d, _)| if d.is_empty() { "/".to_string() } else { d.to_string() });
-    let links = crate::sys::links::find(&text, base.as_deref(), own.as_deref());
+    let mut links = crate::sys::links::find(&text, base.as_deref(), own.as_deref());
+    links.extend(crate::refs::find(&text, own.is_none()));
     let mut pane = TextPane::default();
     pane.set(lines);
     Dialog::Detail { title, pane, actions, links, sel: None, file, proc: None }
+}
+
+/// The heading over a box's list: files, references, or both.
+fn links_title(links: &[Link]) -> String {
+    let refs = links.iter().filter(|l| l.path.starts_with("https://")).count();
+    match (links.len() - refs, refs) {
+        (n, 0) => format!("Files it refers to ({n})"),
+        (0, n) => format!("References ({n})"),
+        (a, b) => format!("Files it refers to ({a}) and references ({b})"),
+    }
+}
+
+/// The box of a reference: the whole address, and the ways to read it.
+fn draw_link(f: &mut Frame, area: Rect, url: &str, note: &str) {
+    let browser = crate::refs::has_browser();
+    let mut text = vec![Line::from(Span::styled(url.to_string(), Style::new().fg(CYAN).add_modifier(Modifier::UNDERLINED)))];
+    if !note.is_empty() {
+        text.push(Line::from(Span::styled(note.to_string(), fg(MUTED))));
+    }
+    text.push(Line::from(""));
+    if browser {
+        text.push(Line::from(Span::styled("o opens it in the browser of your desktop session, as you, not as root.", fg(FG))));
+    } else if crate::refs::hyperlinks() {
+        text.push(Line::from(Span::styled("Most terminals open the address above on their own: Ctrl+click it (Cmd+click on a Mac; some want Shift as well).", fg(FG))));
+    }
+    text.push(Line::from(Span::styled("r reads the page here, as text. This machine fetches it (HTTPS, documentation sites only).", fg(FG))));
+    text.push(Line::from(Span::styled("y copies the address, to paste it into a browser anywhere.", fg(FG))));
+    let mut buttons = vec![("r  Read it here", KeyCode::Char('r'), ACCENT), ("y  Copy address", KeyCode::Char('y'), CYAN), ("Esc  Close", KeyCode::Esc, MUTED)];
+    if browser {
+        buttons.insert(0, ("o  Open in browser", KeyCode::Char('o'), GREEN));
+    }
+    text_popup(f, columns(area, 92), "Reference", ACCENT, &text, &mut 0, &buttons);
 }
 
 /// The files a status message names: (byte start, byte end, path) of each word that is the
@@ -4449,7 +4587,8 @@ fn file_detail(path: &str) -> Result<Dialog, String> {
         lines[0].spans.push(Span::styled("  Markdown, formatted (e opens the text in the editor)", fg(DIM)));
         lines.extend(crate::md::render(&text));
         let base = path.rsplit_once('/').map(|(d, _)| if d.is_empty() { "/".to_string() } else { d.to_string() });
-        let links = crate::sys::links::find(&text, base.as_deref(), Some(path));
+        let mut links = crate::sys::links::find(&text, base.as_deref(), Some(path));
+        links.extend(crate::refs::find(&text, true));
         let mut pane = TextPane::default();
         pane.set(lines);
         return Ok(Dialog::Detail { title: path.to_string(), pane, actions: Vec::new(), links, sel: None, file: Some(path.to_string()), proc: None });
@@ -4464,7 +4603,8 @@ fn file_detail(path: &str) -> Result<Dialog, String> {
     }
     // the links come from the file's own text (the numbered lines would read as paths too)
     let base = path.rsplit_once('/').map(|(d, _)| if d.is_empty() { "/".to_string() } else { d.to_string() });
-    let links = crate::sys::links::find(&text, base.as_deref(), Some(path));
+    let mut links = crate::sys::links::find(&text, base.as_deref(), Some(path));
+    links.extend(crate::refs::find(&text, false));
     let mut pane = TextPane::default();
     pane.set(lines);
     Ok(Dialog::Detail { title: path.to_string(), pane, actions: Vec::new(), links, sel: None, file: Some(path.to_string()), proc: None })
@@ -4589,7 +4729,7 @@ fn chip_text(label: &str) -> String {
 /// A key's name as the key bar shows it.
 fn key_name(k: KeyCode) -> String {
     match k {
-        KeyCode::Char(' ') => "space".into(),
+        KeyCode::Char(' ') => "Space".into(),
         KeyCode::Char(c) => c.to_string(),
         KeyCode::Enter => "Enter".into(),
         KeyCode::Esc => "Esc".into(),
@@ -4605,16 +4745,39 @@ fn key_name(k: KeyCode) -> String {
 fn hint_actions(hints: &[(&'static str, &'static str)]) -> Vec<(String, KeyCode)> {
     let mut out = Vec::new();
     for (k, d) in hints {
-        let ks: Vec<&str> = k.split('/').collect();
-        let ds: Vec<&str> = d.split('/').collect();
-        let pairs: Vec<(&str, &str)> = if ks.len() > 1 && ks.len() == ds.len() { ks.into_iter().zip(ds).collect() } else { vec![(k, d)] };
-        for (k, d) in pairs {
-            if let Some(code) = hint_key(k) {
-                out.push((format!("{d}  {k}"), code));
+        for (k, d) in pair_up(k, d) {
+            if let Some(code) = hint_key(&k) {
+                out.push((button_text(&k, &d), code));
             }
         }
     }
     out
+}
+
+/// A help row: the keys in a column of their own, what they do beside it.
+fn kvs(k: &str, d: String) -> Line<'static> {
+    Line::from(vec![Span::styled(format!("  {k:<20} "), bold(ACCENT)), Span::styled(d, fg(FG))])
+}
+
+/// "s/x/r" and "start/stop/restart" as three pairs; anything else as the one it is.
+fn pair_up(k: &str, d: &str) -> Vec<(String, String)> {
+    let (ks, ds): (Vec<&str>, Vec<&str>) = (k.split('/').collect(), d.split('/').collect());
+    if ks.len() > 1 && ks.len() == ds.len() { ks.into_iter().zip(ds).map(|(a, b)| (a.to_string(), b.to_string())).collect() } else { vec![(k.to_string(), d.to_string())] }
+}
+
+/// A button's text, the same in every box: the key, two spaces, what it does with a capital.
+pub(crate) fn button_text(key: &str, what: &str) -> String {
+    let mut c = what.chars();
+    let what: String = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
+    format!("{key}  {what}")
+}
+
+/// Whether what a key does is about the page rather than the selected row: make a new one, find, read
+/// again. A row's box leaves those out.
+fn page_action(what: &str) -> bool {
+    const STARTS: [&str; 24] = ["new ", "add a ", "add rule", "add module", "add the ", "read again", "find", "install a ", "install all", "import", "details", "everything about", "export over", "share with", "mount a ", "connect an ", "log in to an ", "join ", "look a ", "send to a ", "upload the ", "all", "run a tool", "undo last"];
+    let w = what.to_lowercase();
+    w == "new" || w == "add" || STARTS.iter().any(|s| w.starts_with(s))
 }
 
 /// Where a form field was drawn: its index, the row of its label, and each option's row (from

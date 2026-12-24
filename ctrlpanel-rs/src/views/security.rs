@@ -517,7 +517,7 @@ impl View for Security {
         if self.history_mode {
             if self.history_denied.is_some() { Vec::new() } else { vec![("Enter", "roll back")] }
         } else {
-            vec![("f", "fix"), ("space", "select"), ("a", "select low-risk"), ("F", "fix selected"), ("u", "undo last")]
+            vec![("f", "fix"), ("Space", "select"), ("a", "select low-risk"), ("F", "fix selected"), ("u", "undo last")]
         }
     }
 

@@ -284,7 +284,7 @@ impl ProcTree {
 
     /// The keys, for the bar.
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        let mut h = vec![("Enter", "everything about it"), ("space", "fold"), ("[ ]", "fold, unfold all"), ("t", "kernel threads")];
+        let mut h = vec![("Enter", "everything about it"), ("Space", "fold"), ("[ ]", "fold, unfold all"), ("t", "kernel threads")];
         h.extend(crate::views::procpop::hints());
         h
     }

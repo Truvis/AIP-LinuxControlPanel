@@ -244,7 +244,7 @@ impl Journal {
 
     /// The keys.
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("Enter", "every field"), ("f", "filters"), ("e", "errors this boot"), ("p", "errors previous boot"), ("K", "kernel"), ("a", "everything"), ("r", "again")]
+        vec![("Enter", "every field"), ("f", "filters"), ("e", "errors this boot"), ("p", "errors previous boot"), ("K", "kernel"), ("a", "everything"), ("r", "read again")]
     }
 }
 

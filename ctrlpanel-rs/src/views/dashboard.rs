@@ -756,9 +756,9 @@ impl View for Dashboard {
     /// h and t ask for a new host name or time zone; n turns NTP on or off.
     fn key(&mut self, k: KeyEvent, _sh: &Shared) -> Act {
         match k.code {
-            KeyCode::Char('h') => Act::Input { prompt: "New host name (letters, digits, hyphens; dots separate labels)".into(), initial: read_trim("/proc/sys/kernel/hostname"), tag: "hostname" },
+            KeyCode::Char('h') => Act::Input { title: "Host name", prompt: "New host name (letters, digits, hyphens; dots separate labels)".into(), initial: read_trim("/proc/sys/kernel/hostname"), tag: "hostname" },
             KeyCode::Char('t') => Act::Input {
-                prompt: "Time zone, for example Europe/Berlin or America/Chicago".into(),
+                title: "Time zone", prompt: "Time zone, for example Europe/Berlin or America/Chicago".into(),
                 initial: self.info.as_ref().map(|i| i.time.timezone.clone()).unwrap_or_default(),
                 tag: "timezone",
             },

@@ -45,7 +45,7 @@ pub const ACTIONS: [(&str, char); 8] = [("export it all", 'E'), ("priority, CPUs
 
 /// The buttons as the popup draws them.
 pub fn buttons() -> Vec<(String, KeyCode)> {
-    ACTIONS.iter().map(|(l, k)| (format!("{l}  {k}"), KeyCode::Char(*k))).collect()
+    ACTIONS.iter().map(|(l, k)| (crate::app::button_text(&k.to_string(), l), KeyCode::Char(*k))).collect()
 }
 
 /// Whether `code` is one of the popup's actions.
