@@ -4529,7 +4529,7 @@ fn draw_links(f: &mut Frame, area: Rect, links: &[Link], sel: Option<usize>) {
 
 /// Lines of "key   value" pairs with the values in one column: the keys of a run of such lines are
 /// padded to the longest among them (never beyond 28 columns), whoever wrote them with what width.
-fn aligned(mut lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+pub(crate) fn aligned(mut lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
     let key = |l: &Line| l.spans.first().filter(|s| l.spans.len() > 1 && s.style == fg(MUTED) && s.content.ends_with(' ') && !s.content.starts_with(' ')).map(|s| s.content.trim_end().chars().count()).filter(|n| (1..=26).contains(n));
     let mut i = 0;
     while i < lines.len() {

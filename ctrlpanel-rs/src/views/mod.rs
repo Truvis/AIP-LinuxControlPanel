@@ -68,6 +68,7 @@ use ratatui::text::{Line, Span};
 
 // app sections are made at run time, as discovery finds the apps
 pub use apps::AppView;
+pub use tuning::takes_words;
 
 use crate::app::{Act, Field, Shared, View};
 use crate::ui::*;

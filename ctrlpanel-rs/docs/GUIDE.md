@@ -1122,6 +1122,20 @@ Sets of settings for a purpose (throughput, latency, a virtual guest, saving pow
 
 **More.** tuned-adm(8), tuned.conf(5), https://docs.fedoraproject.org/en-US/
 
+### System settings
+
+Settings of the system's own services, which otherwise live in a dozen files: the SSH server, passwords and lockouts, the journal, lid and power key, sleep, DNS and time, crash dumps, time-outs, automatic updates and, on Red Hat's family, the encryption that the whole system accepts.
+
+**Why.** Each file has its own syntax, its own order of precedence and its own way to be read again. Here each is one line that says what it does, what it is now and which file decides that.
+
+**Look for.** `c` shows what somebody changed. "Set by" in the details names the file, which matters when a value doesn't do what you expect: a drop-in may win over the file you edited.
+
+**Do.** Enter changes a setting, `i` explains its values, `x` takes the panel's value back, `a` lists also what this system doesn't have, with the reason. The values go into a file of the panel's own where the program reads such files, so a package update doesn't ask about them.
+
+**Careful.** A change to how people log in over SSH, or to the encryption policy, has to be confirmed within three minutes, or it is undone: log in from a second terminal first. Password logins can't be turned off before somebody who can become root has a key that works.
+
+**More.** sshd_config(5), logind.conf(5), journald.conf(5), resolved.conf(5), login.defs(5), SP 800-63B, https://wiki.debian.org/UnattendedUpgrades
+
 ## Containers
 
 Containers of Docker and Podman and libvirt's virtual machines: state, image, ports and restart policy.

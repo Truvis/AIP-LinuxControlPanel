@@ -88,6 +88,20 @@ CASES = [
     # answer to a script that asked for JSON, and `fix ID --failed` would have fixed everything
     (BAD, ["checks", "--json"]), (BAD, ["report", "summary", "--json"]), (BAD, ["profile", "list", "--json"]), (BAD, ["startup", "target", "--json"]), (BAD, ["fw", "preset", "--json"]),
     (BAD, ["user", "add", "cpmatrix", "--json", "--yes"]), (BAD, ["fix", "ssh-x11", "--failed", "--yes"]), (BAD, ["service", "start", "cron", "--now", "--yes"]), (BAD, ["--json"]),
+    # the services' settings: read, explained, previewed; a wrong value or name is refused
+    (RO, ["settings"]), (RO, ["settings", "--json"]), (RO, ["settings", "--all", "--json"]), (RO, ["settings", "show", "login.UMASK"]), (RO, ["settings", "show", "pass_max_days", "--json"]),
+    (DRY, ["settings", "set", "logind.HandleLidSwitch", "ignore", "--dry-run"]), (DRY, ["settings", "set", "login.PASS_WARN_AGE", "12", "--dry-run"]), (MAYBE, ["settings", "default", "login.PASS_WARN_AGE", "--dry-run"]),
+    (BAD, ["settings", "frob"]), (BAD, ["settings", "show"]), (BAD, ["settings", "show", "cpmatrix"]), (BAD, ["settings", "set", "login.UMASK"]), (BAD, ["settings", "set", "login.UMASK", "999", "--yes"]),
+    (BAD, ["settings", "set", "logind.HandleLidSwitch", "explode", "--yes"]), (BAD, ["settings", "set", "login.PASS_MAX_DAYS", "90;reboot", "--yes"]), (BAD, ["settings", "default", "cpmatrix", "--yes"]),
+    # Investigate: read-only but for collect, which only writes its archive; as a normal user a part
+    (RO, ["investigate", "timeline", "1h"]), (RO, ["investigate", "timeline", "2h", "1h", "--json"]), (RO, ["investigate", "timeline", "30m", "csv"]),
+    (RO, ["investigate", "commands"]), (RO, ["investigate", "commands", "--all", "--json"]), (RO, ["investigate", "files"]), (RO, ["investigate", "files", "--json"]),
+    (RO, ["investigate", "file", "/usr/bin/env"]), (RO, ["investigate", "file", "/etc/passwd", "--json"]), (RO, ["investigate", "list"]), (RO, ["investigate", "list", "/tmp", "--json"]),
+    (RO, ["investigate", "sweep", "203.0.113[.]77"]), (RO, ["investigate", "sweep", "path", "/etc/passwd", "--json"]), (DRY, ["investigate", "collect", "/tmp", "case", "7", "--dry-run"]),
+    (BAD, ["investigate"]), (BAD, ["investigate", "frob"]), (BAD, ["investigate", "file"]), (BAD, ["investigate", "file", "relative"]), (BAD, ["investigate", "file", "/cpmatrix"]),
+    (BAD, ["investigate", "timeline", "yesterdayish"]), (BAD, ["investigate", "timeline", "1h", "2h"]), (BAD, ["investigate", "timeline", "1h", "csv", "--json"]), (BAD, ["investigate", "sweep", "nothing here"]),
+    (BAD, ["investigate", "collect", "/cpmatrix"]), (BAD, ["investigate", "collect", "case"]), (BAD, ["investigate", "collect", "/tmp", "files", "maybe"]), (BAD, ["investigate", "verify", "/etc/passwd"]), (BAD, ["investigate", "bodyfile", "--json"]),
+    (RO, ["guide"]), (RO, ["guide", "security", "auditd"]), (RO, ["guide", "Investigate"]), (BAD, ["guide", "cpmatrix"]), (BAD, ["guide", "security", "cpmatrix"]),
     # a negative number is an argument: a day back, a nice value
     (MAYBE, ["troubleshoot", "history", "-1"]), (DRY, ["proc", "set", "1", "nice", "-5", "--dry-run"]), (BAD, ["startup", "timeout", "-5", "--yes"]),
     # a name that isn't here (a misspelt unit, account, package, jail, module, interface) is refused

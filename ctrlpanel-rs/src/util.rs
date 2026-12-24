@@ -630,6 +630,7 @@ pub fn fmt_bytes(n: u64) -> String {
 pub fn fmt_duration(secs: u64) -> String {
     let (d, h, m) = (secs / 86400, secs % 86400 / 3600, secs % 3600 / 60);
     match (d, h) {
+        (0, 0) if m == 0 => format!("{secs}s"),
         (0, 0) => format!("{m}m"),
         (0, _) => format!("{h}h {m}m"),
         (_, 0) => format!("{d}d"),

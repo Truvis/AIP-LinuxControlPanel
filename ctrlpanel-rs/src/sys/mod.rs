@@ -108,6 +108,8 @@ pub mod troubleshoot;
 pub mod perfhist;
 // Common kernel settings, curated: value now, default, what each does; set by plan.
 pub mod tuning;
+/// Settings of the system's services: SSH, passwords, journal, power, DNS, updates.
+pub mod sysset;
 // Kernel modules: loaded, loadable, and the configuration that decides it.
 pub mod modules;
 // Interfaces, addresses, routes, DNS and listening sockets.

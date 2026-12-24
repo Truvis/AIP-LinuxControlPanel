@@ -68,6 +68,7 @@ _ctrlpanel() {
             fix) [[ -z $sub ]] && cand+=(--failed) ;;
             history) cand+=(--json) ;;
             cleanup) [[ -z $sub ]] && cand+=(--json) ;;
+            settings) [[ -z $sub ]] && cand+=(--all --json); [[ $sub == show ]] && cand+=(--json) ;;
             tune) [[ -z $sub || $sub == suggest || $sub == check || $sub == profiles ]] && cand+=(--json) ;;
             mac | container) [[ -z $sub || ($cmd == mac && $n == 2 && $sub =~ ^(summary|port|fcontext|permissive|module|lsm)$) ]] && cand+=(--json) ;;
             disk) [[ -z $sub ]] && cand+=(--json); [[ $sub == mount ]] && cand+=(--boot) ;;
@@ -77,6 +78,7 @@ _ctrlpanel() {
             temps) cand+=(--json) ;;
             smart) [[ -z $sub || ! $sub =~ ^(test|abort|on)$ ]] && cand+=(--json --wake) ;;
             troubleshoot) [[ $sub != history || ! ${args[2]-} =~ ^(on|off|every|keep)$ ]] && cand+=(--json) ;;
+            investigate) [[ $sub =~ ^(timeline|commands|files|file|sweep|collect|list|verify)$ ]] && cand+=(--json); [[ $sub == commands && $n -eq 2 ]] && cand+=(--all) ;;
             controls) [[ $sub != install && ${args[2]-} =~ ^(|summary|rules|mine|files|samples|jails|check)$ ]] && cand+=(--json) ;;
             autostart) [[ -z $sub || $sub == status ]] && cand+=(--json) ;;
             scan) cand+=(--json) ;;
@@ -108,7 +110,7 @@ _ctrlpanel() {
         esac
     # the first word: a command
     elif ((n == 0)); then
-        cand=(audit fix rollback history cleanup checks report profile tune service system proc sshkey ca mac swap lv vg pv disk container power startup apps net user group fstab pkg flatpak autofs raid btrfs backups logs shares ldap netdisk fw preload scan temps smart troubleshoot controls autostart modules completions manpage)
+        cand=(audit fix rollback history cleanup checks report profile settings tune service system proc sshkey ca mac swap lv vg pv disk container power startup apps net user group fstab pkg flatpak autofs raid btrfs backups logs shares ldap netdisk fw preload scan temps smart troubleshoot investigate controls autostart modules guide completions manpage)
     # A later word, by command and position: subcommands, or names read from the system or from
     # ctrlpanel's own listings.
     else
@@ -258,6 +260,14 @@ _ctrlpanel() {
                     cand=(nice policy rt io io-level cpus oom nofile)
                 fi
                 ;;
+            settings)
+                if ((n == 1)); then
+                    cand=(show set default)
+                elif ((n == 2)); then
+                    # setting names: the first column of `ctrlpanel settings`
+                    mapfile -t cand < <(_ctrlpanel_run settings | awk '/^  / { print $1 }')
+                fi
+                ;;
             tune)
                 if ((n == 1)); then
                     cand=(suggest check apply set profiles profile buffers)
@@ -391,6 +401,30 @@ _ctrlpanel() {
                     cand=(days on off every keep today yesterday)
                 elif ((n == 3)) && [[ ${args[2]-} == every ]]; then
                     cand=(1 2 5 10 15 20 30 60)
+                fi
+                ;;
+            investigate)
+                if ((n == 1)); then
+                    cand=(timeline bodyfile commands files file sweep collect list verify)
+                elif [[ $sub == collect ]]; then
+                    case ${args[n - 1]} in
+                        files | secrets) cand=(on off) ;;
+                        case | by | why) cand=() ;;
+                        *)
+                            cand=(case by why files secrets)
+                            ((n == 2)) && compopt -o dirnames 2>/dev/null
+                            ;;
+                    esac
+                elif ((n == 2)) && [[ $sub == file || $sub == sweep || $sub == list || $sub == verify ]]; then
+                    compopt -o default 2>/dev/null
+                    cand=()
+                elif [[ $sub == timeline ]] && ((n <= 4)); then
+                    cand=(1h 6h 1d 3d 7d csv)
+                fi
+                ;;
+            guide)
+                if ((n == 1)); then
+                    mapfile -t cand < <(_ctrlpanel_run guide | awk '/^[^ ]/ && !/^ctrlpanel/ { print tolower($1) }')
                 fi
                 ;;
             netdisk)

@@ -159,6 +159,24 @@ fn stack(ctx: &Ctx, typ: &str) -> Vec<(String, PamLine)> {
     pam_stack_files(ctx, typ).into_iter().flat_map(|f| pam_lines(&ctx.file(&f).unwrap_or_default()).into_iter().filter(|l| l.typ == typ).map(move |l| (f.clone(), l))).collect()
 }
 
+/// Whether the shared stack of `typ` uses `module`.
+pub fn in_stack(ctx: &Ctx, typ: &str, module: &str) -> bool {
+    stack(ctx, typ).iter().any(|(_, l)| l.module == module)
+}
+
+/// What pwquality uses for `key` where something sets it, and which file (or PAM line) does.
+pub fn pwquality_set(ctx: &Ctx, key: &str) -> Option<(String, String)> {
+    let line = stack(ctx, "password").into_iter().find(|(_, l)| l.module == "pam_pwquality.so");
+    if let Some((f, l)) = &line
+        && let Some(v) = pam_arg(l, key)
+    {
+        return Some((v.to_string(), f.clone()));
+    }
+    let v = get(&pwquality_values(ctx, None), key)?.to_string();
+    let own = get(&conf_values(&ctx.file(PWQUALITY_CONF).unwrap_or_default()), key).is_some();
+    Some((v, if own { PWQUALITY_CONF.into() } else { "/etc/security/pwquality.conf.d".into() }))
+}
+
 /// A number, for the settings below.
 fn num(v: Option<&str>) -> Option<i64> {
     v.and_then(|s| s.trim().parse().ok())

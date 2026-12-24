@@ -8,8 +8,6 @@
 //! of the evidence (see sys::forensics). It reads; only the evidence collection writes, into its own
 //! archive.
 
-use std::collections::BTreeMap;
-
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Rect};
@@ -18,7 +16,7 @@ use ratatui::text::{Line, Span};
 use crate::app::{Act, Field, Loader, Shared, View};
 use crate::security::Ctx;
 use crate::sys::forensics::evidence::{self, Order};
-use crate::sys::forensics::file::{self, Facts};
+use crate::sys::forensics::file::{self, Candidate, Facts};
 use crate::sys::forensics::history::{self, Command};
 use crate::sys::forensics::indicators::{self, Sweep};
 use crate::sys::forensics::timeline::{self, stamp, Event, Source, Timeline};
@@ -45,16 +43,6 @@ const GROUPS: &[(char, &str, &[Source])] = &[
 /// The windows offered, and how long each is.
 const WINDOWS: [(&str, i64); 6] = [("the last hour", 3600), ("the last 6 hours", 21_600), ("the last day", 86_400), ("the last 3 days", 259_200), ("the last week", 604_800), ("the last 30 days", 2_592_000)];
 const OWN_WINDOW: &str = "from and to";
-
-/// A file worth examining, for the Files page.
-#[derive(Clone, Debug)]
-struct Candidate {
-    path: String,
-    why: String,
-    level: Level,
-    size: u64,
-    changed: i64,
-}
 
 /// What the Start page needs from the machine.
 #[derive(Clone, Debug, Default)]
@@ -142,7 +130,7 @@ impl Investigate {
         match self.sub {
             TIME => self.read_line(sh),
             COMMANDS if !self.commands_job.busy() => self.commands_job.start(move || history::collect(&Ctx::system(fam).root)),
-            FILES if !self.files_job.busy() => self.files_job.start(move || candidates(&Ctx::system(fam))),
+            FILES if !self.files_job.busy() => self.files_job.start(move || file::candidates(&Ctx::system(fam))),
             _ => self.over.archives = evidence::archives(&Ctx::system(fam), evidence::DIR),
         }
     }
@@ -237,47 +225,6 @@ impl Investigate {
     }
 }
 
-/// Files that deserve a look by where they are and what they are: programs in temporary directories,
-/// hidden ones where nothing hides, and programs whose file is gone.
-fn candidates(ctx: &Ctx) -> Vec<Candidate> {
-    let mut v: BTreeMap<String, Candidate> = BTreeMap::new();
-    let mut add = |path: String, why: &str, level, size, changed| {
-        v.entry(path.clone()).or_insert(Candidate { path, why: why.into(), level, size, changed });
-    };
-    for pid in crate::sys::proc::pids() {
-        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        if exe.ends_with(" (deleted)") {
-            let m = std::fs::metadata(format!("/proc/{pid}/exe")).ok();
-            add(format!("/proc/{pid}/exe"), &format!("runs, but its file was deleted: {} (T1070.004; ordinary after an update)", sanitize(exe.trim_end_matches(" (deleted)"))), Level::Review, m.as_ref().map_or(0, |m| m.len()), m.as_ref().map_or(0, std::os::unix::fs::MetadataExt::mtime));
-        }
-    }
-    let week = crate::util::now_epoch() as i64 - 7 * 86_400;
-    let (files, _) = timeline::walk(&ctx.root);
-    // whether a package installed it; None: this system can't tell, and nothing is said about packages
-    let owned = |p: &str| ctx.owner(p).map(|o| o.is_some());
-    for f in files.iter().filter(|f| f.mode & libc::S_IFMT == libc::S_IFREG) {
-        let name = f.path.rsplit('/').next().unwrap_or("");
-        let exec = f.mode & 0o111 != 0;
-        let alone = || owned(&f.path) == Some(false);
-        let bin = ["/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/lib/systemd/", "/usr/lib/security/"].iter().any(|d| f.path.starts_with(d));
-        if exec && ["/tmp/", "/var/tmp/", "/dev/shm/"].iter().any(|d| f.path.starts_with(d)) {
-            add(sanitize(&f.path), "a program in a temporary directory (T1059)", Level::Review, f.size, f.ctime);
-        } else if f.mode & 0o6000 != 0 && exec && alone() {
-            add(sanitize(&f.path), "runs with its owner's rights, and no package installed it (T1548.001)", Level::Alert, f.size, f.ctime);
-        } else if bin && alone() {
-            add(sanitize(&f.path), if f.ctime > week { "among the system's programs, from no package, and new this week (T1036.005)" } else { "among the system's programs, but from no package" }, if f.ctime > week { Level::Review } else { Level::Info }, f.size, f.ctime);
-        } else if name.starts_with('.') && bin {
-            add(sanitize(&f.path), "a hidden file among the system's programs (T1564.001)", Level::Alert, f.size, f.ctime);
-        } else if f.path == "/etc/ld.so.preload" {
-            add(f.path.clone(), "loads a library into every program (T1574.006)", Level::Alert, f.size, f.ctime);
-        }
-    }
-    let mut v: Vec<Candidate> = v.into_values().collect();
-    v.sort_by(|a, b| a.level.cmp(&b.level).then(b.changed.cmp(&a.changed)));
-    v.truncate(2000);
-    v
-}
-
 /// The box of one file: everything about it, what stands out first.
 pub fn facts_lines(f: &Facts) -> Vec<Line<'static>> {
     let mut l = Vec::new();
@@ -350,7 +297,7 @@ pub fn examine(path: &str, sh: &Shared) -> Act {
 }
 
 /// What an archive check found, for a box.
-fn checked_lines(path: &str, c: &evidence::Checked) -> Vec<Line<'static>> {
+pub fn checked_lines(path: &str, c: &evidence::Checked) -> Vec<Line<'static>> {
     let mut l = vec![Line::from(Span::styled(if c.whole() { "Everything in it is as it was collected." } else { "It isn't as it was collected." }, bold(if c.whole() { GREEN } else { RED }))), Line::from("")];
     l.push(kv("Archive", path.to_string(), FG));
     l.push(kv("SHA-256", c.sha256.clone(), FG));

@@ -357,14 +357,18 @@ pub fn examine(ctx: &Ctx, path: &str) -> Result<Facts, String> {
             f.notes.push(Note { level: Level::Review, what: "a device file outside /dev".into(), why: "a way around the rights on the real one, or a hiding place (T1564)".into() });
         }
     }
+    let temporary = ["/tmp/", "/var/tmp/", "/dev/shm/"].iter().any(|d| path.starts_with(d));
     let name = path.rsplit('/').next().unwrap_or("");
     if !name.is_ascii() || name.ends_with(' ') || name.starts_with(' ') || name.chars().any(char::is_control) {
         f.notes.push(Note { level: Level::Review, what: format!("its name has unusual characters: {name:?}"), why: "a name made to be overlooked or mistaken for another (T1036.006)".into() });
     }
     if name.starts_with('.') && ["/tmp/", "/var/tmp/", "/dev/", "/usr/", "/bin/", "/lib", "/etc/"].iter().any(|d| path.starts_with(d)) && !packaged {
-        f.notes.push(Note { level: Level::Review, what: "a hidden name in a system directory".into(), why: "ls doesn't show it (T1564.001)".into() });
+        f.notes.push(Note { level: Level::Review, what: if temporary { "a hidden name in a temporary directory" } else { "a hidden name in a system directory" }.into(), why: "ls doesn't show it (T1564.001)".into() });
     }
     f.started_by = starters(ctx, path);
+    if temporary && let Some((by, _)) = f.started_by.first() {
+        f.notes.push(Note { level: Level::Alert, what: format!("{by} starts it from a temporary directory"), why: "nothing that belongs to the system lives there, and anybody can write there (T1053, T1543)".into() });
+    }
     f.notes.sort_by_key(|n| n.level);
     Ok(f)
 }
@@ -412,6 +416,58 @@ fn look_inside(f: &mut Facts, data: &[u8], packaged: bool, mode: u32) {
     if !packaged && program && mode & 0o6000 != 0 {
         f.notes.push(Note { level: Level::Alert, what: "a setuid or setgid program that no package installed".into(), why: "whoever runs it gets its owner's rights: a common way to come back as root (T1548.001)".into() });
     }
+}
+
+/// A file worth examining, and why.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Candidate {
+    pub path: String,
+    pub why: String,
+    pub level: Level,
+    pub size: u64,
+    /// When its content or rights last changed (its change time can't be set).
+    pub changed: i64,
+}
+
+/// Files that deserve a look by where they are and what they are: programs in temporary directories,
+/// hidden ones where nothing hides, and programs whose file is gone.
+pub fn candidates(ctx: &Ctx) -> Vec<Candidate> {
+    let mut v: std::collections::BTreeMap<String, Candidate> = std::collections::BTreeMap::new();
+    let mut add = |path: String, why: &str, level, size, changed| {
+        v.entry(path.clone()).or_insert(Candidate { path, why: why.into(), level, size, changed });
+    };
+    for pid in crate::sys::proc::pids() {
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        if exe.ends_with(" (deleted)") {
+            let m = std::fs::metadata(format!("/proc/{pid}/exe")).ok();
+            add(format!("/proc/{pid}/exe"), &format!("runs, but its file was deleted: {} (T1070.004; ordinary after an update)", sanitize(exe.trim_end_matches(" (deleted)"))), Level::Review, m.as_ref().map_or(0, |m| m.len()), m.as_ref().map_or(0, std::os::unix::fs::MetadataExt::mtime));
+        }
+    }
+    let week = crate::util::now_epoch() as i64 - 7 * 86_400;
+    let (files, _) = super::timeline::walk(&ctx.root);
+    // whether a package installed it; None: this system can't tell, and nothing is said about packages
+    let owned = |p: &str| ctx.owner(p).map(|o| o.is_some());
+    for f in files.iter().filter(|f| f.mode & libc::S_IFMT == libc::S_IFREG) {
+        let name = f.path.rsplit('/').next().unwrap_or("");
+        let exec = f.mode & 0o111 != 0;
+        let alone = || owned(&f.path) == Some(false);
+        let bin = ["/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/lib/systemd/", "/usr/lib/security/"].iter().any(|d| f.path.starts_with(d));
+        if exec && ["/tmp/", "/var/tmp/", "/dev/shm/"].iter().any(|d| f.path.starts_with(d)) {
+            add(sanitize(&f.path), "a program in a temporary directory (T1059)", Level::Review, f.size, f.ctime);
+        } else if f.mode & 0o6000 != 0 && exec && alone() {
+            add(sanitize(&f.path), "runs with its owner's rights, and no package installed it (T1548.001)", Level::Alert, f.size, f.ctime);
+        } else if bin && alone() {
+            add(sanitize(&f.path), if f.ctime > week { "among the system's programs, from no package, and new this week (T1036.005)" } else { "among the system's programs, but from no package" }, if f.ctime > week { Level::Review } else { Level::Info }, f.size, f.ctime);
+        } else if name.starts_with('.') && bin {
+            add(sanitize(&f.path), "a hidden file among the system's programs (T1564.001)", Level::Alert, f.size, f.ctime);
+        } else if f.path == "/etc/ld.so.preload" {
+            add(f.path.clone(), "loads a library into every program (T1574.006)", Level::Alert, f.size, f.ctime);
+        }
+    }
+    let mut v: Vec<Candidate> = v.into_values().collect();
+    v.sort_by(|a, b| a.level.cmp(&b.level).then(b.changed.cmp(&a.changed)));
+    v.truncate(2000);
+    v
 }
 
 #[cfg(test)]

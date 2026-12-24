@@ -1861,7 +1861,7 @@ fn sshd_managed_content(ctx: &Ctx, settings: &[(&str, String)]) -> Result<(Strin
     if sshd_uses_dropins(&main) {
         let body = merge_kv(&ctx.file(SSHD_DROPIN).unwrap_or_default(), settings);
         let content = format!(
-            "# Managed by ctrlpanel (hardening fixes). sshd uses the first value it reads for each\n\
+            "# Managed by ctrlpanel (hardening fixes and system settings). sshd uses the first value it reads for each\n\
              # keyword and this file sorts first in sshd_config.d, so these settings win.\n{}\n",
             body.join("\n")
         );
@@ -1906,28 +1906,93 @@ pub fn fix_sshd(ctx: &Ctx, settings: &[(&str, String)]) -> Result<Plan, String> 
     if !sshd_installed(ctx) {
         return Err("the OpenSSH server is not installed".into());
     }
-    // Turning root logins off (anything but yes) first makes sure another admin can log in.
-    if settings.iter().any(|(k, v)| k.eq_ignore_ascii_case("PermitRootLogin") && !v.eq_ignore_ascii_case("yes")) {
-        admins::guard(ctx)?;
+    // sshd -t loads the host keys, which some distributions (Arch) make when the server first starts
+    if let Ok(s) = ctx.sshd()
+        && let Some(keys) = s.values.get("hostkey").filter(|k| !k.is_empty())
+        && !keys.split(',').any(|k| ctx.exists(k))
+    {
+        return Err("the SSH server has no host keys yet, so its configuration can't be checked: start it once (it makes them), then change its settings".into());
+    }
+    // Limiting root logins first makes sure that somebody can still log in and become root.
+    if let Some((_, v)) = settings.iter().find(|(k, _)| k.eq_ignore_ascii_case("PermitRootLogin")) {
+        admins::root_guard(ctx, v)?;
     }
     let (path, content, mode) = sshd_managed_content(ctx, settings)?;
+    let mut plan = sshd_write_plan(ctx, Step::Write { path, content, mode });
+    // Each setting must then be the effective one: an earlier file or a Match block could still
+    // win.
+    for (k, v) in settings {
+        let mut argv = sshd_test(ctx);
+        if v.eq_ignore_ascii_case("prohibit-password") {
+            // most releases still print the old name of this value (servconf.c), some the new one
+            argv.splice(0..0, owned(&["sh", "-c", "\"$@\" | sed s/without-password/prohibit-password/", "sh"]));
+        }
+        plan.steps.push(Step::Verify { argv, expect: format!("{} {v}", k.to_ascii_lowercase()) });
+    }
+    Ok(plan)
+}
+
+/// Write (or remove) the managed file, check it with `sshd -t` and have sshd read it.
+fn sshd_write_plan(ctx: &Ctx, write: Step) -> Plan {
     let sshd = ctx.bin("sshd");
     let mut plan = Plan::default();
     // sshd -t and -T need the privilege separation directory (see sshd_effective).
     if !ctx.exists("/run/sshd") {
         plan.steps.push(Step::Mkdir { path: "/run/sshd".into(), mode: 0o755 });
     }
-    plan.steps.push(Step::Write { path, content, mode });
-    plan.steps.push(Step::Check { argv: vec![sshd.clone(), "-t".into()] });
-    // Each setting must then be the effective one: an earlier file or a Match block could still
-    // win.
-    for (k, v) in settings {
-        plan.steps.push(Step::Verify { argv: sshd_test(ctx), expect: format!("{} {v}", k.to_ascii_lowercase()) });
-    }
+    plan.steps.push(write);
+    plan.steps.push(Step::Check { argv: vec![sshd, "-t".into()] });
     let unit = ssh_unit(ctx);
     plan.after.push(vec!["systemctl".into(), ssh_apply_verb(ctx, &unit).into(), unit]);
     plan.notes.push("open SSH sessions stay connected through the reload; open a second session and log in before closing this one".into());
-    Ok(plan)
+    plan
+}
+
+/// Take a keyword out of the managed settings again: another file's value or sshd's default applies.
+pub fn unset_sshd(ctx: &Ctx, key: &str) -> Result<Plan, String> {
+    let main = ctx.file("/etc/ssh/sshd_config").ok_or("can't read /etc/ssh/sshd_config")?;
+    let without = |t: &str| t.lines().filter(|l| !l.split_whitespace().next().is_some_and(|k| k.eq_ignore_ascii_case(key))).map(|l| format!("{l}\n")).collect::<String>();
+    let has = |t: &str| t.lines().any(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty());
+    let write = if sshd_uses_dropins(&main) {
+        let text = without(&ctx.file(SSHD_DROPIN).ok_or("the panel's own file doesn't set it")?);
+        if has(&text) { Step::Write { path: SSHD_DROPIN.into(), content: text, mode: 0o600 } } else { Step::Remove { path: SSHD_DROPIN.into() } }
+    } else {
+        let (block, rest) = split_block(&main);
+        let body = without(&block);
+        let content = if has(&body) { format!("{BLOCK_BEGIN} (managed by ctrlpanel; keep it at the top: sshd uses the first value it reads)\n{body}{BLOCK_END}\n{rest}") } else { rest };
+        Step::Write { path: "/etc/ssh/sshd_config".into(), content, mode: ctx.root.stat("/etc/ssh/sshd_config").map_or(0o600, |m| m.mode) }
+    };
+    Ok(sshd_write_plan(ctx, write))
+}
+
+/// The file whose value for `key` sshd uses: the first that has it, before any Match block; None for
+/// a default. The managed block at the top of sshd_config counts as the drop-in it stands for.
+pub fn sshd_set_in(ctx: &Ctx, key: &str) -> Option<String> {
+    fn first(ctx: &Ctx, path: &str, key: &str, depth: usize) -> Option<String> {
+        for l in ctx.file(path)?.lines() {
+            let Some((k, v)) = sshd_setting(l) else { continue };
+            if k == "match" {
+                return None;
+            } else if k == "include" && depth < 5 {
+                if let Some(f) = sshd_includes(ctx, &v).iter().find_map(|f| first(ctx, f, key, depth + 1)) {
+                    return Some(f);
+                }
+            } else if k == key {
+                return Some(path.to_string());
+            }
+        }
+        None
+    }
+    let key = key.to_ascii_lowercase();
+    if ctx.file("/etc/ssh/sshd_config").is_some_and(|m| split_block(&m).0.lines().filter_map(sshd_setting).any(|(k, _)| k == key)) {
+        return Some(SSHD_DROPIN.into());
+    }
+    first(ctx, "/etc/ssh/sshd_config", &key, 0)
+}
+
+/// Refuse to take passwords away from SSH unless somebody who can become root has a key that works.
+pub(crate) fn keys_guard(ctx: &Ctx) -> Result<(), String> {
+    admins::keys_guard(ctx)
 }
 
 /// The groups sudo or doas lets become root, read from sudoers (with sudoers.d) and doas.conf.
@@ -2416,7 +2481,7 @@ fn detect_login_defs(ctx: &Ctx, key: &str, want: Want) -> Finding {
 
 /// Set the key on the first line that has it and take out any later one, which would win, or
 /// append it; the file keeps its mode.
-fn fix_login_defs(ctx: &Ctx, key: &str, set: &str) -> Result<Plan, String> {
+pub(crate) fn fix_login_defs(ctx: &Ctx, key: &str, set: &str) -> Result<Plan, String> {
     let text = ctx.file("/etc/login.defs").ok_or("/etc/login.defs not found")?;
     let mut done = false;
     let mut out: Vec<String> = text

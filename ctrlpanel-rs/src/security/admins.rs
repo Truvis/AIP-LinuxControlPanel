@@ -58,12 +58,17 @@ fn aged(f: &[&str], today: u64) -> Option<String> {
 
 /// The accounts that have a login shell and haven't expired, root left out.
 fn accounts(ctx: &Ctx) -> Vec<Account> {
+    logins(ctx).into_iter().filter(|a| a.uid != 0).collect()
+}
+
+/// The accounts that have a login shell and haven't expired.
+fn logins(ctx: &Ctx) -> Vec<Account> {
     let shadow = ctx.file("/etc/shadow").unwrap_or_default();
     let group = ctx.file("/etc/group").unwrap_or_default();
     let today = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400);
     let mut v = Vec::new();
     for (name, uid, gid, _, home, shell) in crate::sys::users::parse_passwd(&ctx.file("/etc/passwd").unwrap_or_default()) {
-        if uid == 0 || shell.ends_with("nologin") || shell.ends_with("false") {
+        if shell.ends_with("nologin") || shell.ends_with("false") {
             continue;
         }
         let entry: Vec<&str> = shadow.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f[0] == name).unwrap_or_default();
@@ -356,6 +361,11 @@ fn pam_may_refuse(ctx: &Ctx) -> Option<String> {
 /// Whether the SSH server lets the account in with a key of its own or its password, wherever it
 /// comes from. Err: what isn't certain about it.
 fn lets_in(ctx: &Ctx, a: &Account) -> Result<(), String> {
+    lets_in_with(ctx, a, true)
+}
+
+/// The same; without `passwords`, only with a key.
+fn lets_in_with(ctx: &Ctx, a: &Account, passwords: bool) -> Result<(), String> {
     let s = ctx.sshd().as_ref().map_err(|e| format!("the SSH server's settings can't be read ({e})"))?;
     let get = |k: &str| s.values.get(k).map_or("", String::as_str);
     let off = |k: &str| get(k).eq_ignore_ascii_case("no");
@@ -375,7 +385,7 @@ fn lets_in(ctx: &Ctx, a: &Account) -> Result<(), String> {
     if set("forcecommand") {
         return Err("ForceCommand gives it no shell".into());
     }
-    let (mut by_key, mut by_password) = (!off("pubkeyauthentication"), get("passwordauthentication").eq_ignore_ascii_case("yes"));
+    let (mut by_key, mut by_password) = (!off("pubkeyauthentication"), passwords && get("passwordauthentication").eq_ignore_ascii_case("yes"));
     for m in super::sshd_matched(ctx).iter().filter(|m| about(m, a)) {
         match m.key.as_str() {
             "pubkeyauthentication" => by_key &= !m.value.eq_ignore_ascii_case("no"),
@@ -468,6 +478,47 @@ fn has_key<'a>(ctx: &Ctx, a: &Account, get: &dyn Fn(&str) -> &'a str, lax: bool)
         }
     }
     Err(why.unwrap_or_else(|| "it has no key".into()))
+}
+
+/// Refuse to limit root's SSH logins to `new` (a value of PermitRootLogin) unless somebody is certain
+/// to get in and be root afterwards. Allowing more than now needs nobody; where root may still come in
+/// with a key, a key of its own that works will do.
+pub(super) fn root_guard(ctx: &Ctx, new: &str) -> Result<(), String> {
+    let rank = |v: &str| match v.to_ascii_lowercase().as_str() {
+        "yes" => 3,
+        "prohibit-password" | "without-password" => 2,
+        "forced-commands-only" => 1,
+        _ => 0,
+    };
+    let now = ctx.sshd().as_ref().ok().and_then(|s| s.values.get("permitrootlogin")).map_or(3, |v| rank(v));
+    if rank(new) > now || rank(new) == 3 {
+        return Ok(());
+    }
+    if rank(new) == 2 && logins(ctx).iter().any(|a| a.uid == 0 && lets_in_with(ctx, a, false).is_ok()) {
+        return Ok(());
+    }
+    guard(ctx)
+}
+
+/// Refuse to take passwords away from SSH unless somebody is certain to get in with a key and to be
+/// root then: root itself where it may log in, or an account that sudo or doas lets become root.
+pub(super) fn keys_guard(ctx: &Ctx) -> Result<(), String> {
+    let rules = Rules::read(ctx);
+    let root_may = ctx.sshd().as_ref().is_ok_and(|s| s.values.get("permitrootlogin").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "yes" | "prohibit-password" | "without-password")));
+    let mut why = Vec::new();
+    for a in logins(ctx) {
+        let may = if a.uid == 0 { root_may } else { !matches!(rules.root(&a), Root::No) };
+        if may {
+            match lets_in_with(ctx, &a, false) {
+                Ok(()) => return Ok(()),
+                Err(w) => why.push(format!("{}: {w}", a.name)),
+            }
+        }
+    }
+    Err(format!(
+        "refusing to turn off password logins: nobody who can become root is certain to get in with a key, so this could lock you out{}. Add your key first (Users › SSH keys, n) and log in with it once",
+        if why.is_empty() { String::new() } else { format!(" ({})", why.iter().take(3).map(|w| crate::util::sanitize(w)).collect::<Vec<_>>().join("; ")) }
+    ))
 }
 
 /// Refuse to turn off root SSH logins unless another account is certain to log in and become root.

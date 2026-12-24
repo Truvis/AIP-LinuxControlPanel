@@ -44,7 +44,8 @@ pub fn cancel() {
 /// Whether the job of this thread was given up on.
 pub fn cancelled() -> bool {
     let n = MINE.with(Cell::get);
-    n != 0 && WAITED.load(Ordering::SeqCst) != n
+    // on the command line it is a signal that says so
+    if n == 0 { crate::engine::stopped() } else { WAITED.load(Ordering::SeqCst) != n }
 }
 
 /// Say what the job of this thread is doing.

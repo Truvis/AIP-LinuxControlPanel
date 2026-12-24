@@ -127,6 +127,25 @@ in Processes (each tab), Network \(fc Processes and an app's Processes tab, or t
 process's popup, saves the same file to the reports folder (mode 0600).
 .SS Tuning
 .TP
+.BR settings " [" \-\-all "] [" \-\-json ]
+Settings of the system's own services that otherwise live in a dozen files: the SSH server, passwords
+and lockouts, the journal, lid and power key, sleep, DNS and time, crash dumps, time\-outs,
+automatic updates and the system\-wide encryption policy; each with its value now and what sets it.
+.B \-\-all
+lists also those this system doesn't have, with why.
+.TP
+.BI "settings show " NAME " \fR[\fP\-\-json\fR]\fP"
+One setting: what it does, what each value means, the default, the file that sets it, the manual.
+.TP
+.BI "settings set " "NAME VALUE"
+Change one, for example
+.BR "settings set logind.HandleLidSwitch ignore" ;
+in a drop\-in of the panel's own where the program reads those. How people log in over SSH, and the
+encryption policy, have to be confirmed within 180 seconds, or the change is undone.
+.TP
+.BI "settings default " NAME
+Take the panel's value back: another file's, or the default, applies.
+.TP
 .BR tune " [" \-\-json ]
 Kernel settings with the value now, the documented default and what boot sets; a disk's
 settings have a row per disk.
@@ -1695,6 +1714,59 @@ Keep
 .I DAYS
 days (HISTORY in sysstat's configuration file).
 .TP
+.BR "investigate timeline" " [\fIFROM\fP [\fITO\fP]] [" csv "] [" \-\-json ]
+What happened, on one line of time: logins and refused ones, sudo, accounts, packages, services,
+jobs, files created or changed in the places that matter, kernel events, clock changes and the
+panel's own changes; what deserves a look says why.
+.IR FROM " and " TO
+are a date (2026\-12\-24), a time (2026\-12\-24T10:00) or how long ago (90m, 6h, 3d); the last day
+by default.
+.B csv
+writes the columns Timesketch reads.
+.TP
+.B investigate bodyfile
+Every file's times in the format of mactime(1) of The Sleuth Kit.
+.TP
+.BR "investigate commands" " [" \-\-all "] [" \-\-json ]
+Commands in the shell and database histories that deserve a look (downloads run at once, cleared
+histories, read password hashes), or all of them. Passwords are left out.
+.TP
+.BR "investigate files" " [" \-\-json ]
+Files that deserve a look by where they are: programs in temporary directories, programs of no
+package, hidden files among the system's programs, running programs whose file was deleted.
+.TP
+.BI "investigate file " PATH " \fR[\fP\-\-json\fR]\fP"
+One file in depth: content, checksums, all its times, rights, package, who uses it, what starts
+it, and the telling text inside. Its access time stays as it is.
+.TP
+.BR "investigate sweep " \fIFILE\fP "|\-|" \fIINDICATOR\fP... " [" \-\-json ]
+Look on this machine for the checksums, addresses, domains, paths and file names of a report, also
+written as hxxp://evil[.]example; from a file, standard input or the command line (a path to look
+for:
+.BR "sweep path /tmp/x" ).
+Nothing is sent anywhere.
+.TP
+.BR "investigate collect" " [\fIDIR\fP] [" case " \fIID\fP] [" by " \fINAME\fP] [" why " \fITEXT\fP] [" "files off" "] [" "secrets on" "] [" \-\-json ]
+Copy the evidence into one archive, in the order in which it disappears (RFC 3227): processes and
+connections, the kernel's state, temporary files, then logs, configuration and start\-up entries;
+with a checksum of each member and a log of every step. The archive goes to
+.I DIR
+(default /var/lib/ctrlpanel/evidence), readable by root only. Without
+.B secrets on
+password hashes, private host keys and the programs' environments are left out.
+.TP
+.BR "investigate list" " [\fIDIR\fP] [" \-\-json ]
+The evidence archives there.
+.TP
+.BI "investigate verify " ARCHIVE " \fR[\fP\-\-json\fR]\fP"
+Check an archive, member by member, against its manifest and the checksum beside it.
+.TP
+.BR guide " [\fISECTION\fP [\fIPAGE\fP]]"
+What each page of the panel is for, what to look for, what to do and what to mind, with
+references; without
+.IR SECTION ,
+the list of the pages.
+.TP
 .BR scan " [" deep "] [" \-\-json ]
 The rootkit scan: cross-views that a kernel or eBPF rootkit filtering one view shows up in.
 Mounts over
@@ -1914,6 +1986,7 @@ Tuning,
 Containers,
 .B !
 Troubleshoot,
+Investigate,
 .B ,
 Settings, then a section for each app found on the machine.
 .PP
@@ -2443,12 +2516,14 @@ packages), \fBc\fP what was checked, \fBo\fP turn \fB/etc/ld.so.preload\fP off, 
 Enter or \fBx\fP preview and run, \fBJ\fP/\fBK\fP scroll details.
 .TP
 .BR Tuning " (" + )
-Tabs: Settings, Suggestions, Profiles.
+Tabs: Settings, Suggestions, Profiles, System settings.
 .br
 Settings: Enter or \fBe\fP change (a disk setting per disk; Keep after reboot writes sysctl.d,
 tmpfiles.d or a udev rule), \fBi\fP details, \fBc\fP changed only, \fBb\fP TCP buffers for a link;
 Suggestions: Enter preview, \fBa\fP apply all, \fBi\fP why; Profiles: Enter apply, \fBn\fP save
-current, \fBe\fP edit, \fBx\fP delete, \fBi\fP values.
+current, \fBe\fP edit, \fBx\fP delete, \fBi\fP values; System settings: Enter change, \fBi\fP
+details, \fBx\fP remove the panel's value, \fBc\fP changed only, \fBa\fP also what isn't here, \fBr\fP
+read again.
 .TP
 .BR Containers " (" * )
 Enter settings, \fBs\fP start, \fBx\fP stop, \fBr\fP restart, \fBl\fP logs, \fBp\fP restart policy,
@@ -2460,6 +2535,16 @@ Tabs: Health, Right now (USE), History.
 Enter go to the view that narrows it down, \fBi\fP why, \fBr\fP check again; History: \fB[\fP
 \fB]\fP older and newer day, Enter a sample, \fBe\fP recording on or off, \fBn\fP every N minutes,
 \fBd\fP days kept, \fBr\fP read again, \fBi\fP install sysstat when it is missing.
+.TP
+.BR Investigate " (" @ )
+Tabs: Start here, Timeline, Commands, Files, Indicators, Evidence.
+.br
+Start here: Enter goes to a step's page; Timeline: \fBa l c p m\fP everything, logins, changes,
+programs, machine, \fBo\fP only what deserves a look, \fBt\fP the ten minutes around the event
+(and back), \fBw\fP window, \fBE\fP export (CSV, JSON, body file); Commands: \fBo\fP every
+command, Enter with those around it; Files: Enter examines the file, \fBf\fP one you name;
+Indicators: \fBn\fP new search; Evidence: \fBn\fP collect, Enter check and show, \fBf\fP check
+another archive; \fBr\fP read again.
 .TP
 .BR Settings " (" , )
 Tabs: Settings, Report, About.
@@ -2669,7 +2754,9 @@ a layer that fails;
 .B shares
 a risk, or a mounted share that doesn't answer;
 .B controls aide check
-a file added, removed or changed.
+a file added, removed or changed;
+.B investigate
+an alert among the commands, the files or the indicators found, or an archive that was changed.
 .SH SIGNALS
 While a change is applied or rolled back, a hang\-up (the SSH session dropping) or SIGTERM
 lets it finish and be recorded, then ends the program; Ctrl\-C (SIGINT) stops it before the

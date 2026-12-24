@@ -35,6 +35,10 @@ mod refs;
 mod guide;
 // what a background job is doing, and whether it was given up on
 mod progress;
+// `ctrlpanel investigate` and `ctrlpanel guide`
+mod investigate;
+// `ctrlpanel settings`
+mod settings_cmd;
 // The terminal panel: a shell in a pseudo-terminal at the bottom of the screen.
 mod term;
 // Editing a file in the user's editor, the way sudoedit does it.
@@ -107,6 +111,13 @@ USAGE
                                               default)
   ctrlpanel profile load FILE [firewall]      bring this machine to a profile as one change; firewall:
                                               its firewall rules, as a change that waits to be kept
+  ctrlpanel settings [--all] [--json]         settings of the system's services: SSH server, passwords and
+                                              lockouts, journal, lid and power key, sleep, DNS, time, crash
+                                              dumps, time-outs, automatic updates, encryption policy (--all:
+                                              also those this system doesn't have)
+  ctrlpanel settings show NAME [--json]       one: what it does, its values, what sets it, the manual
+  ctrlpanel settings set NAME VALUE           change one (NAME: logind.HandleLidSwitch)
+  ctrlpanel settings default NAME             take the panel's value back
   ctrlpanel tune [--json]                     kernel settings: the value now, the default, what boot sets
   ctrlpanel tune suggest [--json]             suggestions for this machine, with the evidence and the advice
   ctrlpanel tune check [--json]               values here the panel doesn't offer or describe (a distribution's own)
@@ -148,6 +159,30 @@ USAGE
                                               /etc/default/sysstat on Debian and Ubuntu)
   ctrlpanel troubleshoot history every MIN    a sample every MIN minutes: 1 2 5 10 15 20 30 60
   ctrlpanel troubleshoot history keep DAYS    keep DAYS days (sysstat's HISTORY)
+  ctrlpanel investigate timeline [FROM [TO]] [csv] [--json]
+                                              what happened, from logins, sudo, accounts, packages, services,
+                                              jobs, files and the kernel, on one line of time; FROM and TO:
+                                              2026-12-24, 2026-12-24T10:00, or how long ago (90m, 6h, 3d;
+                                              default 1d); csv: for Timesketch or a spreadsheet
+  ctrlpanel investigate bodyfile              every file's times for mactime (The Sleuth Kit)
+  ctrlpanel investigate commands [--all] [--json]
+                                              commands in the shell histories that deserve a look, or all
+  ctrlpanel investigate files [--json]        files that deserve a look by where they are
+  ctrlpanel investigate file PATH [--json]    one file in depth: content, checksums, all its times, package,
+                                              who uses it, what starts it, telling text inside
+  ctrlpanel investigate sweep FILE|-|INDICATOR... [--json]
+                                              look for the checksums, addresses, domains, paths and file
+                                              names of a report (also hxxp://evil[.]example); nothing is
+                                              sent anywhere (a path to look for: sweep path /tmp/x)
+  ctrlpanel investigate collect [DIR] [case ID] [by NAME] [why TEXT] [files off] [secrets on] [--json]
+                                              copy the evidence into one archive, what disappears first
+                                              first, with checksums and a log of every step (default DIR:
+                                              /var/lib/ctrlpanel/evidence)
+  ctrlpanel investigate list [DIR] [--json]   the evidence archives there
+  ctrlpanel investigate verify ARCHIVE [--json]
+                                              check an archive against its manifest
+  ctrlpanel guide [SECTION [PAGE]]            what each page of the panel is for, what to look for, what to
+                                              do and what to mind, with references
   ctrlpanel controls [--json]                 security controls: auditd, AppArmor, SELinux, fail2ban and
                                               AIDE, each installed or not, its state and its rules
   ctrlpanel controls install TOOL             install one: auditd, apparmor, fail2ban, aide
@@ -636,6 +671,7 @@ EXIT STATUS
   net diagnose                a layer that fails
   shares                      a risk, or a mounted share that doesn't answer
   controls aide check         a file added, removed or changed
+  investigate                 commands, files, file, sweep: an alert; verify: an archive that was changed
 
 Changes are recorded in /var/lib/ctrlpanel/changes and the journal (journalctl -t ctrlpanel).
 One change runs at a time. A change cut off part-way (killed, power lost) is listed as interrupted
@@ -701,6 +737,8 @@ fn is_option(a: &str) -> bool {
 fn takes(opt: &str, words: &[&str]) -> bool {
     match (opt, words) {
         ("--json", ["audit" | "history" | "cleanup" | "temps" | "scan" | "system" | "preload" | "pv" | "vg" | "lv" | "container" | "disk" | "mac" | "tune" | "startup" | "apps" | "net" | "fstab" | "fw" | "flatpak" | "autofs" | "raid" | "btrfs" | "backups" | "shares" | "netdisk" | "ldap" | "controls" | "autostart" | "modules" | "troubleshoot" | "smart"])
+        | ("--json" | "--all", ["settings"]) | ("--json", ["settings", "show", _])
+        | ("--json", ["investigate", "timeline" | "commands" | "files" | "file" | "sweep" | "collect" | "list" | "verify", ..])
         | ("--json", ["startup" | "apps" | "net" | "fstab" | "fw" | "flatpak" | "autofs" | "raid" | "btrfs" | "backups" | "shares" | "netdisk" | "controls" | "preload" | "modules" | "disk", "list"])
         | ("--json", ["scan", "deep"] | ["tune", "suggest" | "check" | "profiles"] | ["proc", _] | ["ldap", "show"] | ["autostart", "status"])
         | ("--json", ["mac", "summary" | "port" | "fcontext" | "permissive" | "module" | "lsm"])
@@ -715,6 +753,7 @@ fn takes(opt: &str, words: &[&str]) -> bool {
         | ("--failed", ["fix"])
         | ("--markdown", ["checks"])
         | ("--now", ["startup", "enable" | "disable", ..] | ["modules", "add", ..] | ["fstab", "add", ..])
+        | ("--all", ["investigate", "commands"])
         | ("--all", ["startup" | "modules"] | ["startup" | "modules", "list"] | ["modules", "idle"])
         | ("--boot", ["modules", "add", ..] | ["disk", "mount", ..])
         | ("--wake", ["smart"])
@@ -844,10 +883,13 @@ fn main() -> ExitCode {
             }
         },
         Some("tune") => tune_cmd(&d, rest, &o),
+        Some("settings") => settings_cmd::settings_cmd(&d, rest, &o),
         Some("profile") => profile_cmd(&d, rest, &o),
         Some("startup") => startup_cmd(&d, rest, &o),
         Some("preload") => preload_cmd(rest, &o),
         Some("troubleshoot") => troubleshoot_cmd(&d, rest, &o),
+        Some("investigate") => investigate::investigate_cmd(&d, rest, &o),
+        Some("guide") => investigate::guide_cmd(rest),
         Some("temps") => temps_cmd(&o),
         Some("smart") => smart_cmd(rest, &o),
         Some("controls") => controls_cmd(&d, rest, &o),

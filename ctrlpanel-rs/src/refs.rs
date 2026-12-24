@@ -62,12 +62,14 @@ pub const HOSTS: &[&str] = &[
     "rfc-editor.org",
     "csrc.nist.gov",
     "nvlpubs.nist.gov",
+    "pages.nist.gov",
     "cisa.gov",
     "cisecurity.org",
     "kspp.github.io",
     "fasterdata.es.net",
     // projects the panel configures
     "openssh.com",
+    "man.openbsd.org",
     "nginx.org",
     "httpd.apache.org",
     "docs.haproxy.org",
@@ -114,6 +116,7 @@ const NIST: &[(&str, &str)] = &[
     ("800-52", "https://csrc.nist.gov/pubs/sp/800/52/r2/final"),
     ("800-53", "https://csrc.nist.gov/pubs/sp/800/53/r5/upd1/final"),
     ("800-61", "https://csrc.nist.gov/pubs/sp/800/61/r3/final"),
+    ("800-63B", "https://pages.nist.gov/800-63-4/sp800-63b.html"),
     ("800-86", "https://csrc.nist.gov/pubs/sp/800/86/final"),
     ("800-92", "https://csrc.nist.gov/pubs/sp/800/92/final"),
     ("800-123", "https://csrc.nist.gov/pubs/sp/800/123/final"),
@@ -566,6 +569,8 @@ pub struct Overlay {
     /// What was written last: the same addresses in the same places aren't written again unless the
     /// frame around them was redrawn.
     last: String,
+    /// The size it was written for: after a resize the whole screen is drawn anew.
+    area: ratatui::layout::Rect,
 }
 
 impl Overlay {
@@ -587,16 +592,12 @@ impl Overlay {
             }
             out.push_str("\x1b]8;;\x1b\\\x1b[0m");
         }
-        if out == self.last {
+        if out == self.last && buf.area == self.area {
             return String::new();
         }
         self.last.clone_from(&out);
+        self.area = buf.area;
         if out.is_empty() { out } else { format!("\x1b7{out}\x1b8") }
-    }
-
-    /// The screen was drawn from scratch: write them again.
-    pub fn forget(&mut self) {
-        self.last.clear();
     }
 }
 
@@ -727,8 +728,9 @@ mod tests {
         assert!(s.contains("\x1b[1;7H\x1b]8;;https://docs.kernel.org/a\x1b\\") && s.starts_with("\x1b7") && s.ends_with("\x1b8"), "{s:?}");
         assert!(!s.contains("evil"));
         assert!(o.frame(&b, &[]).is_empty(), "the same frame isn't written twice");
-        o.forget();
-        assert!(!o.frame(&b, &[]).is_empty());
+        let mut wider = Buffer::empty(Rect::new(0, 0, 61, 3));
+        wider.set_string(2, 0, "see https://docs.kernel.org/a. and", fg(CYAN));
+        assert!(!o.frame(&wider, &[]).is_empty(), "a resized screen is drawn anew");
     }
 
     /// Every reference the panel's own texts make, one per line, for checking that each still answers

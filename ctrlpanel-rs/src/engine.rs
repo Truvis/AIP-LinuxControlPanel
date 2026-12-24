@@ -692,6 +692,18 @@ impl Drop for Signals {
     }
 }
 
+/// Run `f`, which writes something and looks at [`stopped`] between its steps: Ctrl-C, a hang-up and a
+/// termination wait until it has tidied up after itself.
+pub fn held<T>(f: impl FnOnce() -> T) -> T {
+    let _held = Signals::hold();
+    f()
+}
+
+/// Whether a signal asked what runs under [`held`] to stop.
+pub fn stopped() -> bool {
+    RECEIVED.load(Ordering::SeqCst) != 0
+}
+
 /// Start time (clock ticks after boot) of a running process, if it exists.
 ///
 /// It is field 22 (starttime) of /proc/PID/stat, see proc_pid_stat(5). A PID is reused once

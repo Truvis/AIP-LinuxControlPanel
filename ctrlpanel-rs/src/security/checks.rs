@@ -94,7 +94,7 @@ pub fn systemd_conf_value(ctx: &Ctx, name: &str, section: &str, key: &str) -> Op
 
 /// Our drop-in for a systemd config file, merged with what it already holds.
 /// The keys it already held are kept; `sets` replaces or adds keys. One section only.
-fn systemd_dropin(ctx: &Ctx, path: &str, section: &str, sets: &[(&str, &str)]) -> String {
+pub fn systemd_dropin(ctx: &Ctx, path: &str, section: &str, sets: &[(&str, &str)]) -> String {
     let mut kv: Vec<(String, String)> = ctx
         .file(path)
         .unwrap_or_default()
@@ -109,11 +109,23 @@ fn systemd_dropin(ctx: &Ctx, path: &str, section: &str, sets: &[(&str, &str)]) -
             None => kv.push((k.to_string(), v.to_string())),
         }
     }
-    let mut s = format!("# Managed by ctrlpanel (hardening fixes).\n[{section}]\n");
+    let mut s = format!("# Managed by ctrlpanel (hardening fixes and system settings).\n[{section}]\n");
     for (k, v) in kv {
         s.push_str(&format!("{k}={v}\n"));
     }
     s
+}
+
+/// ctrlpanel's drop-in for /etc/systemd/NAME.conf in which `key` is set so that it counts: systemd
+/// reads drop-ins in the order of their names, whatever directory they are in, and the last one wins.
+/// Ubuntu's journald.conf.d/syslog.conf comes after 60-ctrlpanel.conf: a value for a key that it sets
+/// goes into a file that comes last.
+pub fn own_dropin(ctx: &Ctx, name: &str, section: &str, key: &str) -> String {
+    let dir = format!("/etc/systemd/{name}.conf.d");
+    let (usual, last) = (format!("{dir}/60-ctrlpanel.conf"), format!("{dir}/zz-ctrlpanel.conf"));
+    let winner = systemd_conf_value(ctx, &format!("systemd/{name}.conf"), section, key).map(|(_, f)| f).unwrap_or_default();
+    let file = winner.rsplit('/').next().unwrap_or("");
+    if winner.contains(".conf.d/") && file > "60-ctrlpanel.conf" { last } else { usual }
 }
 
 /// The usual spellings of true in systemd configuration files.
@@ -346,8 +358,6 @@ pub fn audit_rules_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String
 
 // ------------------------------------------------------------------------------- journald
 
-/// ctrlpanel's journald drop-in.
-const JOURNALD_DROPIN: &str = "/etc/systemd/journald.conf.d/60-ctrlpanel.conf";
 
 /// Storage=persistent: the journal survives a reboot. Explicit values are judged as they are.
 /// When Storage= isn't set, the default depends on the systemd release (journald.conf(5) of
@@ -384,8 +394,9 @@ pub fn journald_compress_detect(ctx: &Ctx, _: &Check) -> Finding {
 
 /// Set a key in ctrlpanel's journald drop-in, then restart journald so it takes effect.
 fn journald_fix(ctx: &Ctx, key: &str, value: &str) -> Result<Plan, String> {
-    let content = systemd_dropin(ctx, JOURNALD_DROPIN, "Journal", &[(key, value)]);
-    let mut plan = Plan::default().step(Step::Write { path: JOURNALD_DROPIN.into(), content, mode: 0o644 });
+    let path = own_dropin(ctx, "journald", "Journal", key);
+    let content = systemd_dropin(ctx, &path, "Journal", &[(key, value)]);
+    let mut plan = Plan::default().step(Step::Write { path, content, mode: 0o644 });
     plan.after.push(owned(&["systemctl", "restart", "systemd-journald.service"]));
     Ok(plan)
 }
@@ -495,8 +506,6 @@ pub fn sudo_log_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
 
 /// ctrlpanel's pam_limits file for the core dump limit.
 const LIMITS_FILE: &str = "/etc/security/limits.d/60-ctrlpanel.conf";
-/// ctrlpanel's systemd-coredump drop-in.
-const COREDUMP_DROPIN: &str = "/etc/systemd/coredump.conf.d/60-ctrlpanel.conf";
 
 /// The limits file with `* hard core 0` (or `* - core 0`, which sets soft and hard), if any.
 fn limits_core_zero(ctx: &Ctx) -> Option<String> {
@@ -550,8 +559,9 @@ pub fn coredump_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
         plan.notes.push("the core limit applies to sessions started after this change".into());
     }
     if coredump_in_use(ctx) {
-        let content = systemd_dropin(ctx, COREDUMP_DROPIN, "Coredump", &[("Storage", "none"), ("ProcessSizeMax", "0")]);
-        plan.steps.push(Step::Write { path: COREDUMP_DROPIN.into(), content, mode: 0o644 });
+        let path = own_dropin(ctx, "coredump", "Coredump", "Storage");
+        let content = systemd_dropin(ctx, &path, "Coredump", &[("Storage", "none"), ("ProcessSizeMax", "0")]);
+        plan.steps.push(Step::Write { path, content, mode: 0o644 });
     }
     if plan.steps.is_empty() { Err("nothing to change".into()) } else { Ok(plan) }
 }
@@ -1104,7 +1114,17 @@ pub fn timesync_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
 
 /// ctrlpanel's apt configuration for unattended upgrades. apt reads apt.conf.d in name order and
 /// later files win, so 52 comes after 20auto-upgrades and 50unattended-upgrades.
-const AUTO_UPGRADES_FILE: &str = "/etc/apt/apt.conf.d/52ctrlpanel-auto-upgrades";
+pub const AUTO_UPGRADES_FILE: &str = "/etc/apt/apt.conf.d/52ctrlpanel-auto-upgrades";
+
+/// ctrlpanel's apt configuration with these keys set, or with None taken out, and the others kept.
+pub fn apt_set(text: &str, sets: &[(&str, Option<&str>)]) -> String {
+    let mut out: Vec<String> = text.lines().filter(|l| !sets.iter().any(|(k, _)| l.trim_start().strip_prefix(k).is_some_and(|r| r.starts_with(' ')))).map(str::to_string).collect();
+    if out.is_empty() {
+        out.push("// Managed by ctrlpanel: automatic updates.".into());
+    }
+    out.extend(sets.iter().filter_map(|(k, v)| v.map(|v| format!("{k} \"{v}\";"))));
+    out.join("\n") + "\n"
+}
 
 /// A value from apt's merged configuration (`apt-config dump`), so every file counts.
 fn apt_periodic(ctx: &Ctx, key: &str) -> Option<String> {
@@ -1172,7 +1192,7 @@ pub fn auto_updates_detect(ctx: &Ctx, _: &Check) -> Finding {
 }
 
 /// The drop-in the dnf5 automatic fix writes.
-const DNF5_AUTOMATIC_DROPIN: &str = "/etc/dnf/automatic.conf.d/50-ctrlpanel.conf";
+pub const DNF5_AUTOMATIC_DROPIN: &str = "/etc/dnf/automatic.conf.d/50-ctrlpanel.conf";
 
 /// Debian: install unattended-upgrades and switch it on. RHEL: install dnf-automatic and enable
 /// the timer that installs; on dnf5, the automatic plugin with a drop-in that applies security
@@ -1184,9 +1204,9 @@ pub fn auto_updates_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, Strin
             if !ctx.installed().contains("unattended-upgrades") {
                 plan.steps.push(Step::run_undo(&["apt-get", "-y", "install", "unattended-upgrades"], &["apt-get", "-y", "remove", "unattended-upgrades"]));
             }
-            let content = "// Managed by ctrlpanel: refresh package lists and install security updates daily.\n\
-                           APT::Periodic::Enable \"1\";\nAPT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n";
-            plan.steps.push(Step::Write { path: AUTO_UPGRADES_FILE.into(), content: content.into(), mode: 0o644 });
+            // what System settings keeps in the same file (restarts, clean-up) stays
+            let content = apt_set(&ctx.file(AUTO_UPGRADES_FILE).unwrap_or_default(), &["Enable", "Update-Package-Lists", "Unattended-Upgrade"].map(|k| format!("APT::Periodic::{k}")).iter().map(|k| (k.as_str(), Some("1"))).collect::<Vec<_>>());
+            plan.steps.push(Step::Write { path: AUTO_UPGRADES_FILE.into(), content, mode: 0o644 });
             if let Some((load, file, active)) = apt_upgrade_timer(ctx) {
                 // each step only for what isn't so yet: its undo then restores what was
                 if load == "masked" {
