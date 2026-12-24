@@ -602,6 +602,99 @@ pub fn unit_action_plan(verb: &str, unit: &str, active: bool) -> Result<crate::e
     Ok(plan)
 }
 
+/// [`unit_action_plan`] for the unit as it is now; for one that is stopped or restarted, with what that
+/// does to the units that need it. `cmd` runs systemctl.
+pub fn unit_action_now(cmd: &dyn Fn(&[&str]) -> Output, verb: &str, unit: &str) -> Result<crate::engine::Plan, String> {
+    let mut plan = unit_action_plan(verb, unit, unit_now(cmd, unit).active)?;
+    match verb {
+        "stop" => plan.notes.extend(need_notes(needed(cmd, unit).as_ref(), Taken::Stopped)),
+        "restart" => plan.notes.extend(need_notes(needed(cmd, unit).as_ref(), Taken::Restarted)),
+        _ => {}
+    }
+    Ok(plan)
+}
+
+/// What needs a unit, as far as systemd has it loaded: whatever runs, and whatever the machine boots
+/// into. A unit that is neither isn't among them until it is started.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Needed {
+    /// The units that require it (Requires=, Requisite=, BindsTo=).
+    pub require: Vec<String>,
+    /// Those that only ask for it (Wants=). Targets are left out: being wanted by one is what
+    /// "enabled" means.
+    pub want: Vec<String>,
+    /// The sockets, timers and paths that start it.
+    pub start: Vec<String>,
+}
+
+/// Ask systemd what needs `unit` (systemctl(1), show; the properties are the reverse of those in
+/// systemd.unit(5)). None: it didn't say.
+pub fn needed(cmd: &dyn Fn(&[&str]) -> Output, unit: &str) -> Option<Needed> {
+    let o = cmd(&["systemctl", "show", "--property=RequiredBy,RequisiteOf,BoundBy,WantedBy,TriggeredBy", "--", unit]);
+    if !o.ok() || !o.out.contains("RequiredBy=") {
+        return None;
+    }
+    let of = |keys: &[&str]| {
+        let mut v: Vec<String> = o.out.lines().filter_map(|l| l.split_once('=')).filter(|(k, _)| keys.contains(k)).flat_map(|(_, v)| v.split_whitespace()).filter(|u| *u != unit).map(sanitize).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let (require, start) = (of(&["RequiredBy", "RequisiteOf", "BoundBy"]), of(&["TriggeredBy"]));
+    let want = of(&["WantedBy"]).into_iter().filter(|u| !u.ends_with(".target") && !require.contains(u) && !start.contains(u)).collect();
+    Some(Needed { require, want, start })
+}
+
+/// What is taken from the units that need one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taken {
+    /// It is stopped now.
+    Stopped,
+    /// It is stopped for a moment.
+    Restarted,
+    /// It no longer starts at boot by itself.
+    Disabled,
+    /// It can't start at all.
+    Masked,
+}
+
+/// What `t` means for the units that need one, for the notes of a plan: those that require it first.
+/// Empty when nothing needs it.
+pub fn need_notes(needed: Option<&Needed>, t: Taken) -> Vec<String> {
+    let Some(n) = needed else { return vec!["which units need it isn't known: systemctl didn't say".into()] };
+    let list = |v: &[String]| {
+        let more = v.len().saturating_sub(8);
+        format!("{}{}", v[..v.len() - more].join(", "), if more > 0 { format!(" and {more} more") } else { String::new() })
+    };
+    let mut notes = Vec::new();
+    let mut say = |who: &[String], what: &str| {
+        if !who.is_empty() {
+            notes.push(format!("{} {what}", list(who)));
+        }
+    };
+    let one = |v: &[String], a: &'static str, b: &'static str| if v.len() == 1 { a } else { b };
+    match t {
+        Taken::Stopped => say(&n.require, one(&n.require, "requires it: it is stopped with it if it runs, and starts this again when it starts", "require it: those that run are stopped with it, and each starts this again when it starts")),
+        Taken::Restarted => say(&n.require, one(&n.require, "requires it: it is restarted with it if it runs", "require it: those that run are restarted with it")),
+        Taken::Masked => say(&n.require, one(&n.require, "requires it, and can't start any more while it is masked", "require it, and can't start any more while it is masked")),
+        Taken::Disabled => {}
+    }
+    match t {
+        Taken::Disabled => {
+            let all = [n.require.as_slice(), &n.want].concat();
+            say(&all, one(&all, "needs it: it still starts whenever that one does, at boot too (mask it to prevent that)", "need it: it still starts whenever one of them does, at boot too (mask it to prevent that)"));
+        }
+        Taken::Stopped | Taken::Masked => say(&n.want, one(&n.want, "asks for it as well, and does without", "ask for it as well, and do without")),
+        Taken::Restarted => {}
+    }
+    match t {
+        Taken::Stopped | Taken::Disabled => say(&n.start, one(&n.start, "starts it when its time or a connection comes: stop and disable that as well to keep it from running", "start it when their time or a connection comes: stop and disable those as well to keep it from running")),
+        Taken::Masked => say(&n.start, one(&n.start, "starts it, which fails from now on", "start it, which fails from now on")),
+        Taken::Restarted => {}
+    }
+    notes
+}
+
 /// Whether a unit starts at boot, and whether it runs: what a plan has to know so that its undo puts back
 /// what was, no more and no less.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -723,6 +816,35 @@ mod tests {
         }
         let none = |_: &[&str]| Output { code: 127, out: String::new(), err: "systemctl: command not found".into() };
         assert!(unit_here(&none, "cpnone.service").is_ok(), "no systemd to ask: not refused on a guess");
+    }
+
+    /// What needs a unit is named in the plan that takes it away, those that require it first: the guide
+    /// says so, and nothing looked.
+    #[test]
+    fn a_plan_names_what_needs_the_unit() {
+        let show = |out: &'static str, code: i32| {
+            move |a: &[&str]| match a.join(" ") {
+                s if s.contains("RequiredBy") => Output { code, out: out.into(), err: String::new() },
+                _ => Output { code: 0, out: "UnitFileState=enabled\nActiveState=active\n".into(), err: String::new() },
+            }
+        };
+        let db = show("RequiredBy=app.service shop.service\nRequisiteOf=\nBoundBy=app.service\nWantedBy=multi-user.target report.service\nTriggeredBy=db.socket\n", 0);
+        let n = needed(&db, "db.service").unwrap();
+        assert_eq!(n, Needed { require: vec!["app.service".into(), "shop.service".into()], want: vec!["report.service".into()], start: vec!["db.socket".into()] });
+        let p = unit_action_now(&db, "stop", "db.service").unwrap();
+        assert!(p.notes[0].starts_with("app.service, shop.service require it: those that run are stopped with it"), "{:?}", p.notes);
+        assert!(p.notes.iter().any(|n| n.starts_with("db.socket starts it")) && p.notes.iter().any(|n| n.starts_with("report.service asks for it")));
+        assert!(unit_action_now(&db, "restart", "db.service").unwrap().notes[0].contains("restarted with it"));
+        assert!(need_notes(Some(&n), Taken::Masked)[0].contains("can't start any more while it is masked"));
+        // disabling keeps nothing from starting it
+        assert!(need_notes(Some(&n), Taken::Disabled)[0].starts_with("app.service, shop.service, report.service need it: it still starts"));
+        // nothing needs it: nothing to say; systemctl silent: that is said
+        let alone = show("RequiredBy=\nRequisiteOf=\nBoundBy=\nWantedBy=multi-user.target\nTriggeredBy=\n", 0);
+        assert!(unit_action_now(&alone, "stop", "x.service").unwrap().notes.is_empty());
+        assert!(unit_action_now(&show("", 1), "stop", "x.service").unwrap().notes[0].contains("isn't known"));
+        // however many
+        let many = Needed { require: (0..30).map(|i| format!("u{i}.service")).collect(), ..Default::default() };
+        assert!(need_notes(Some(&many), Taken::Stopped)[0].contains("u7.service and 22 more require it"));
     }
 
     /// A JSON entry, and one whose message is an array of bytes with an escape character in it.

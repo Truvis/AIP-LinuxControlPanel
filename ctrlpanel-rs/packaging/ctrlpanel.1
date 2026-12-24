@@ -223,10 +223,10 @@ also starts it now.
 .BI "startup disable" " UNIT" "\fR [" \-\-now "\fR]"
 Stop starting a unit at boot;
 .B \-\-now
-also stops it now.
+also stops it now. The preview names the units that need it.
 .TP
 .BR "startup mask" | unmask " \fIUNIT\fP"
-Block a unit from starting at all, or lift the block.
+Block a unit from starting at all, or lift the block. The preview names the units that need it.
 .TP
 .BR "startup on" | off " \fIID\fP"
 Turn an item from
@@ -1241,7 +1241,8 @@ Lift a fail2ban ban; a rollback bans the address again.
 .TP
 .BR "service start" | stop | restart " \fIUNIT\fP"
 Start, stop or restart a unit now; starting is undone by stopping and the reverse. Stopping
-the SSH server or a core service carries a warning in the preview.
+the SSH server or a core service carries a warning in the preview, which also names the units that
+need the one stopped or restarted.
 .TP
 \fBservice limits\fP \fIUNIT\fP [\fBmemory\fP \fISIZE\fP] [\fBcpu\fP \fIPERCENT\fP] [\fBtasks\fP \fIN\fP] [\fBnice\fP \fIN\fP] [\fBnofile\fP \fIN\fP]
 Resource limits of a service as ctrlpanel's drop-in

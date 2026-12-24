@@ -166,8 +166,8 @@ left alone and named), `flatpak-unused` (runtimes no app uses), `thumbnails`,
 | `startup` | What starts at boot, at login and on a schedule, with the id of each item | `--all` (every unit file), `--json` | no |
 | `startup boot` | Boot time, slowest units, critical chain, boot loader, kernel command line | `--json` | no |
 | `startup enable UNIT` | Start the unit at boot | `--now` (also start it now), `--yes`, `--dry-run` | yes |
-| `startup disable UNIT` | Stop starting it at boot | `--now` (also stop it now), `--yes`, `--dry-run` | yes |
-| `startup mask UNIT` / `unmask UNIT` | Block a unit from starting at all, or lift the block | `--yes`, `--dry-run` | yes |
+| `startup disable UNIT` | Stop starting it at boot; the preview names the units that need it | `--now` (also stop it now), `--yes`, `--dry-run` | yes |
+| `startup mask UNIT` / `unmask UNIT` | Block a unit from starting at all, or lift the block; the preview names the units that need it | `--yes`, `--dry-run` | yes |
 | `startup on ID` / `off ID` | Turn a listed item on or off (autostart app, rc.local, boot module, generator, login, sshrc or motd script, udev rule, ld.so.preload, network or cloud-init hook, lingering, cron or anacron line, at job) | `--yes`, `--dry-run` | yes |
 | `startup target` | Print the default target (exit 1 with the reason when there is no systemctl) | | no |
 | `startup target graphical` / `multi-user` | Boot into the desktop or the console (`desktop`, `console`, `text` and the `.target` names work too) | `--yes`, `--dry-run` | yes |
@@ -343,7 +343,7 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `fw bans` | The addresses fail2ban has banned, by jail | `--json` | yes |
 | `fw unban JAIL ADDRESS` | Lift a fail2ban ban (a rollback bans it again) | `--yes`, `--dry-run` | yes |
 | `service limits UNIT [memory SIZE] [cpu PERCENT] [tasks N] [nice N] [nofile N]` | Resource limits as ctrlpanel's drop-in, starting from the ones already set; `none` removes one; they apply at the next start | `--yes`, `--dry-run` | yes |
-| `service start\|stop\|restart UNIT` | Start, stop or restart a unit now; start and stop roll back as the opposite, and are refused when the unit runs, or doesn't, already; a warning when it is the SSH server or a core service | `--yes`, `--dry-run` | yes |
+| `service start\|stop\|restart UNIT` | Start, stop or restart a unit now; start and stop roll back as the opposite, and are refused when the unit runs, or doesn't, already; a warning when it is the SSH server or a core service, and the units that need it when it is stopped or restarted | `--yes`, `--dry-run` | yes |
 
 ### Loader and kernel modules
 

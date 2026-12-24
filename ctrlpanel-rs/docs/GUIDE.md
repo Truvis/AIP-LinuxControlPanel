@@ -106,7 +106,7 @@ Every unit that starts at boot, how long it took, and whether it runs now.
 
 **Do.** `e` `d` start at boot or not; `E` `D` also start or stop it now; `m` `M` mask it, so that nothing can start it, and unmask it; `a` shows every unit.
 
-**Careful.** Disabling something others need can keep the machine from booting fully. The preview says what depends on it.
+**Careful.** What requires a unit is stopped together with it, and can't start while it is masked. The preview names the units that need this one, as far as systemd has them loaded. Disabling one that others need doesn't keep it from starting: they still start it.
 
 **More.** systemd-analyze(1), systemctl(1), T1543.002, T1037
 
