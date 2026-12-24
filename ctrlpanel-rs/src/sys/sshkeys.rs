@@ -234,6 +234,17 @@ pub fn path_for(home: &str) -> String {
     format!("{}/.ssh/authorized_keys", home.trim_end_matches('/'))
 }
 
+/// The text of the authorized_keys file at `path`, None when there is none. One that can't be read (a
+/// user's own file, a comment that isn't UTF-8) is an error: taken for a missing file, adding a key
+/// would write a new one with that key alone.
+pub fn read(path: &str) -> Result<Option<String>, String> {
+    match crate::util::read_text(path) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(crate::util::unreadable(path, &e)),
+    }
+}
+
 /// The plan that adds `line` to `user`'s authorized_keys (`existing` is the file's text, None
 /// when it doesn't exist): ~/.ssh made 0700 if missing, the file written 0600, both owned by
 /// the account.
@@ -310,6 +321,24 @@ pub fn fix_plan(user: &str, uid: u32, gid: u32, home: &str) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keys that can't be read are an error, not an account without keys: to a user, every other
+    /// account looked as if nobody could log in to it with a key, and adding a key to a file with a
+    /// Latin-1 comment wrote a new file without the old keys.
+    #[test]
+    fn unreadable_keys_are_not_no_keys() {
+        let dir = std::env::temp_dir().join(format!("cp-authkeys-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        assert_eq!(read(dir.join("missing").to_str().unwrap()), Ok(None));
+        std::fs::write(dir.join("keys"), "x\n").unwrap();
+        assert_eq!(read(dir.join("keys").to_str().unwrap()), Ok(Some("x\n".into())));
+        std::fs::write(dir.join("latin1"), b"ssh-ed25519 AAAA Jos\xe9\n").unwrap();
+        assert!(read(dir.join("latin1").to_str().unwrap()).is_err());
+        // a directory in its place can't be read by root either
+        let e = read(dir.join("d").to_str().unwrap()).unwrap_err();
+        assert!(e.contains("can't be read"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     // a real ed25519 public key, generated for this test (its private half was thrown away);
     // the fingerprint was computed apart, with Python's hashlib, the way ssh-keygen -l does

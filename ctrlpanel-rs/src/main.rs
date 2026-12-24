@@ -1314,7 +1314,10 @@ fn profile_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     }
     match rest.first().map(String::as_str) {
         Some("list") => {
-            let l = sysprofile::list(sysprofile::DIR);
+            let l = match sysprofile::list(sysprofile::DIR) {
+                Ok(l) => l,
+                Err(e) => return fail(e),
+            };
             if l.is_empty() {
                 println!("no profiles in {}; save one with: ctrlpanel profile export NAME", sysprofile::DIR);
             }
@@ -5329,7 +5332,7 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
             let user = arg(1);
             let line = rest.get(2..).unwrap_or(&[]).join(" ");
             sys::sshkeys::owner(&user).ok_or_else(|| format!("no account named {}", util::sanitize(&user))).and_then(|(uid, gid, home)| {
-                let existing = util::read_text(&sys::sshkeys::path_for(&home)).ok();
+                let existing = sys::sshkeys::read(&sys::sshkeys::path_for(&home))?;
                 sys::sshkeys::add_plan(&user, uid, gid, &home, existing.as_deref(), line.trim())
             })
         }
@@ -5387,7 +5390,10 @@ fn admin_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
         ("sshkey", Some(user)) => {
             let Some((_, _, home)) = sys::sshkeys::owner(user) else { return fail(format!("no account named {}", util::sanitize(user))) };
             let path = sys::sshkeys::path_for(&home);
-            let text = util::read(&path);
+            let text = match sys::sshkeys::read(&path) {
+                Ok(t) => t.unwrap_or_default(),
+                Err(e) => return fail(e),
+            };
             let keys = sys::sshkeys::keys(&text);
             // on stderr, as --json is a list of keys: a line that isn't understood may still let someone in
             for (n, l) in sys::sshkeys::unrecognised(&text) {

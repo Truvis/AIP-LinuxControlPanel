@@ -220,15 +220,21 @@ pub fn read_any(path: &str) -> Result<SysProfile, String> {
     Ok(p)
 }
 
-/// The profiles saved in `dir`: path, name, host, when.
-pub fn list(dir: &str) -> Vec<(String, SysProfile)> {
-    let mut v: Vec<(String, SysProfile)> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| {
+/// The profiles saved in `dir`: path, name, host, when. None when there is no such directory yet; one
+/// that can't be read is an error (it is root's, so a user isn't told that nothing is saved).
+pub fn list(dir: &str) -> Result<Vec<(String, SysProfile)>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(crate::util::unreadable(dir, &e)),
+    };
+    let mut v: Vec<(String, SysProfile)> = entries.flatten().filter_map(|e| {
         let p = e.path();
         let path = p.to_str()?.to_string();
         path.ends_with(".json").then(|| read(&path).ok().map(|x| (path, x))).flatten()
     }).collect();
     v.sort_by(|a, b| a.0.cmp(&b.0));
-    v
+    Ok(v)
 }
 
 /// Add one sub-plan to the combined one: its steps (on the writes before it), follow-ups, notes
@@ -348,6 +354,22 @@ pub fn firewall_plan(ctx: &Ctx, p: &SysProfile) -> Result<Plan, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A directory of profiles that can't be read says so: "none saved" is only for one that isn't
+    /// there or is empty. A user got the latter, as the directory is root's (0750).
+    #[test]
+    fn an_unreadable_directory_is_not_an_empty_one() {
+        let dir = std::env::temp_dir().join(format!("cp-profiles-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(list(dir.to_str().unwrap()).unwrap().is_empty());
+        assert!(list(dir.join("missing").to_str().unwrap()).unwrap().is_empty());
+        // a file in its place can't be listed by root either
+        let file = dir.join("file");
+        std::fs::write(&file, "").unwrap();
+        let e = list(file.to_str().unwrap()).unwrap_err();
+        assert!(e.contains("can't be read"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// As root, only a profile root alone can change is trusted: a group- or world-writable file
     /// or directory, or one another user owns, is refused.

@@ -2984,9 +2984,12 @@ impl App {
 
     /// Load a system profile: which file, and what of it.
     fn open_profile_load(&mut self) {
-        let saved: Vec<String> = crate::sysprofile::list(crate::sysprofile::DIR).into_iter().map(|(p, _)| p).collect();
+        let (saved, none): (Vec<String>, String) = match crate::sysprofile::list(crate::sysprofile::DIR) {
+            Ok(l) => (l.into_iter().map(|(p, _)| p).collect(), format!("none saved in {} yet", crate::sysprofile::DIR)),
+            Err(e) => (Vec::new(), e),
+        };
         let file = if saved.is_empty() {
-            Field::new("Profile file", "", &format!("the path of a profile (.json); none saved in {} yet", crate::sysprofile::DIR))
+            Field::new("Profile file", "", &format!("the path of a profile (.json); {none}"))
         } else {
             let refs: Vec<&str> = saved.iter().map(String::as_str).collect();
             Field::choice("Profile file", refs[0], &refs, &format!("saved in {}; another file: ctrlpanel profile load FILE", crate::sysprofile::DIR))

@@ -476,7 +476,7 @@ impl View for Users {
                 let p = self.pair.clone().ok_or("the key pair is no longer selected")?;
                 let user = get(0).trim().to_string();
                 let (uid, gid, home) = sshkeys::owner(&user).ok_or_else(|| format!("no account named {user:?}"))?;
-                let existing = crate::util::read_text(&sshkeys::path_for(&home)).ok();
+                let existing = sshkeys::read(&sshkeys::path_for(&home))?;
                 sshkeys::add_plan(&user, uid, gid, &home, existing.as_deref(), &p.public_line)
             }
             "pair-export" => {
@@ -499,7 +499,7 @@ impl View for Users {
                 use crate::sys::sshkeys;
                 let user = get(0).trim().to_string();
                 let (uid, gid, home) = sshkeys::owner(&user).ok_or_else(|| format!("no account named {user:?}"))?;
-                let existing = crate::util::read_text(&sshkeys::path_for(&home)).ok();
+                let existing = sshkeys::read(&sshkeys::path_for(&home))?;
                 sshkeys::add_plan(&user, uid, gid, &home, existing.as_deref(), get(1).trim())
             }
             _ => return Ok(Act::None),

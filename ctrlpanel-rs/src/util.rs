@@ -437,6 +437,11 @@ pub fn read_text(path: &str) -> std::io::Result<String> {
     String::from_utf8(crate::fsys::read_file(Path::new(path))?).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not UTF-8 text"))
 }
 
+/// Why `path` can't be read, for people: that it takes root where that is why.
+pub fn unreadable(path: &str, e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::PermissionDenied { format!("{path} can't be read: root needed") } else { format!("{path} can't be read: {e}") }
+}
+
 /// [`read`] without the leading and trailing whitespace (most /proc and /sys values end with
 /// a newline).
 pub fn read_trim(path: &str) -> String {
