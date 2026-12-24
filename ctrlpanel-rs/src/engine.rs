@@ -1975,7 +1975,7 @@ fn run_after(argv: &[String]) -> crate::util::Output {
 fn run_with_start_limit_retry(argv: &[String], timeout: Duration) -> crate::util::Output {
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let o = crate::util::run_timeout(&refs, timeout);
-    match start_limit_reset(argv, &o) {
+    match start_limit_reset(argv, &o, &|property, unit| run_owned(&owned(&["systemctl", "show", "-p", property, "--value", "--", unit])).out) {
         Some(reset) => {
             let _ = run_owned(&reset);
             crate::util::run_timeout(&refs, timeout)
@@ -2116,16 +2116,24 @@ fn run_step(argv: &[String], timeout: Duration) -> crate::util::Output {
     }
 }
 
-/// The `systemctl reset-failed` to run before retrying `argv`, if it failed on the start limit.
-fn start_limit_reset(argv: &[String], o: &crate::util::Output) -> Option<Vec<String>> {
+/// The `systemctl reset-failed` to run before retrying `argv`, if it failed on the start limit. What
+/// systemctl says of that changes ("Job for ssh.service failed." alone, systemd 255), so systemd is asked
+/// (`ask`: a property of a unit). A socket that starts the service hits a limit of its own with it,
+/// and unless that is reset too the service can't start again: Ubuntu's ssh.socket.
+fn start_limit_reset(argv: &[String], o: &crate::util::Output, ask: &dyn Fn(&str, &str) -> String) -> Option<Vec<String>> {
     if o.ok() {
         return None;
     }
+    let mut reset = start_reset(argv)?;
+    let units = reset[3..].to_vec();
+    let sockets: Vec<String> = units.iter().flat_map(|u| ask("TriggeredBy", u).split_whitespace().map(str::to_string).collect::<Vec<_>>()).collect();
     let text = format!("{}\n{}", o.err, o.out);
-    if !text.contains("attempted too often") && !text.contains("start-limit-hit") {
+    let said = text.contains("attempted too often") || text.contains("start-limit-hit");
+    if !said && !units.iter().chain(&sockets).any(|u| ask("Result", u).contains("start-limit-hit")) {
         return None;
     }
-    start_reset(argv)
+    reset.extend(sockets);
+    Some(reset)
 }
 
 /// A systemctl command that does two things, so a failure can leave the first one done:
@@ -2687,12 +2695,16 @@ mod tests {
     fn start_limit_hits_are_retried_after_reset_failed() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
         let hit = crate::util::Output { code: 1, out: String::new(), err: "Job for ssh.service failed because start of the service was attempted too often.".into() };
-        assert_eq!(start_limit_reset(&a(&["systemctl", "start", "ssh.service"]), &hit), Some(a(&["systemctl", "reset-failed", "--", "ssh.service"])));
-        assert_eq!(start_limit_reset(&a(&["/usr/bin/systemctl", "enable", "--now", "ssh.socket"]), &hit), Some(a(&["systemctl", "reset-failed", "--", "ssh.socket"])));
-        assert_eq!(start_limit_reset(&a(&["systemctl", "stop", "ssh.service"]), &hit), None, "only starts");
+        assert_eq!(start_limit_reset(&a(&["systemctl", "start", "ssh.service"]), &hit, &|_, _| String::new()), Some(a(&["systemctl", "reset-failed", "--", "ssh.service"])));
+        assert_eq!(start_limit_reset(&a(&["/usr/bin/systemctl", "enable", "--now", "ssh.socket"]), &hit, &|_, _| String::new()), Some(a(&["systemctl", "reset-failed", "--", "ssh.socket"])));
+        assert_eq!(start_limit_reset(&a(&["systemctl", "stop", "ssh.service"]), &hit, &|_, _| String::new()), None, "only starts");
         let other = crate::util::Output { code: 1, out: String::new(), err: "Unit x.service not found.".into() };
-        assert_eq!(start_limit_reset(&a(&["systemctl", "start", "x.service"]), &other), None);
-        assert_eq!(start_limit_reset(&a(&["docker", "start", "web"]), &hit), None);
+        assert_eq!(start_limit_reset(&a(&["systemctl", "start", "x.service"]), &other, &|_, _| String::new()), None);
+        assert_eq!(start_limit_reset(&a(&["docker", "start", "web"]), &hit, &|_, _| String::new()), None);
+        // Ubuntu 24.04 names no reason, and its ssh.socket is stopped by the limit as well
+        let mute = crate::util::Output { code: 1, out: String::new(), err: "Job for ssh.service failed.\n".into() };
+        let ubuntu = |p: &str, u: &str| match (p, u) { ("TriggeredBy", "ssh.service") => "ssh.socket\n", ("Result", "ssh.socket") => "service-start-limit-hit\n", ("Result", _) => "exit-code\n", _ => "" }.to_string();
+        assert_eq!(start_limit_reset(&a(&["systemctl", "restart", "ssh.service"]), &mute, &ubuntu), Some(a(&["systemctl", "reset-failed", "--", "ssh.service", "ssh.socket"])));
         assert!(two_part_systemctl(&a(&["systemctl", "enable", "--now", "autofs"])) && two_part_systemctl(&a(&["/usr/bin/systemctl", "disable", "--now", "x.timer"])));
         assert!(!two_part_systemctl(&a(&["systemctl", "enable", "autofs"])) && !two_part_systemctl(&a(&["systemctl", "start", "autofs"])) && !two_part_systemctl(&a(&["echo", "enable", "--now"])));
         let note = crate::util::Output { code: 1, out: String::new(), err: "Created symlink '/etc/systemd/system/multi-user.target.wants/autofs.service' → '/usr/lib/systemd/system/autofs.service'.\nJob for autofs.service failed because the control process exited with error code.\n".into() };

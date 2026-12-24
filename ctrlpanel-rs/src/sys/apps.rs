@@ -1297,8 +1297,9 @@ fn guard(app: &App, plan: &mut Plan, path: &str, new: &str, existed: bool) {
     // restored file on its next connection
     let reload: Vec<String> = app.units.iter().filter(|u| u.running()).map(|u| {
         let (verb, name) = (if u.apply_verb(true) == "reload" { "reload-or-restart" } else { "restart" }, sq(&u.name));
-        // (refused after five starts in ten seconds, systemd's limit, until that is reset)
-        format!("{{ systemctl {verb} {name} || {{ systemctl reset-failed {name}; systemctl {verb} {name}; }}; }}")
+        // (refused after five starts in ten seconds, systemd's limit, until that is reset; for a
+        // socket that starts it too)
+        format!("{{ systemctl {verb} {name} || {{ systemctl reset-failed {name} $(systemctl show -p TriggeredBy --value {name}); systemctl {verb} {name}; }}; }}")
     }).collect();
     // undo only while the file still holds exactly this change; hashing stdin keeps the file
     // name out of sha256sum's output, so cut gets the bare hash
