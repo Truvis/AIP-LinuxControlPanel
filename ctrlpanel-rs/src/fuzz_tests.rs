@@ -600,6 +600,29 @@ fn audit_readers_never_panic() {
     }
 }
 
+/// The script reader on nothing but shell structure, opened, closed and left open in any order, with
+/// characters of several bytes in every place: root reads files with it that any user may write.
+#[test]
+fn scripts_never_panic() {
+    use crate::security::script;
+    const PARTS: &[&str] = &[
+        "if", "then", "elif", "else", "fi", "for x in", "for ((", "select", "while", "until", "do", "done", "case", "case x in", "esac", ";;", ";;&", ";&", "function f", "f()", "f ()", "{", "}", "(", ")", "((", "))", "[[", "]]", "[", "]", "!", "time", "coproc",
+        "$", "$(", "$((", "${", "${x:-", "${x//a/b}", "${#", "${!x}", "}", "$'", "$'\\x4", "$'\\u00e9'", "$\"", "`", "\\`", "\"", "'", "\\", "\\\n", "\n", "\r\n", "\t", " ", " ", " ", ";", "&", "&&", "|", "||", "|&", "#", "#!", "a=(", "a+=(", "a[1]=", "x=$y", "declare -A",
+        "<", ">", ">>", "2>&1", ">&", "&>", "<&3", "3<>", "{fd}>", "<(", ">(", "<<E", "<<-'E'", "<<\"E\"", "<<<", "E", "\nE\n", "\tE\n", "/tmp/a", "./x", "cd /tmp", "eval", "exec", "source", ".", "sh -c", "bash", "alias a=", "trap", "return", "$@", "$1", "$?",
+        "\u{e9}", "\u{65e5}\u{672c}", "\u{1f642}", "\u{a0}", "\u{202e}", "\0", "\u{1b}[31m", "", "a", "=", ",", "*", "?", "~", "-", "/",
+    ];
+    for seed in 1..=6000 * scale() {
+        let mut r = Rng(seed.wrapping_mul(0xD6E8_FEB8_6659_FD93) | 1);
+        eprintln!("seed {seed}");
+        let n = r.below(60);
+        let text: String = (0..n).map(|_| format!("{}{}", r.pick(PARTS), r.pick(&["", "", " ", "\n"]))).collect();
+        let lines = text.lines().count() + 1;
+        for s in script::judge(&text, seed % 2 == 0) {
+            assert!((1..=lines).contains(&s.line), "a line that isn't there, {}: {text:?}", s.line);
+        }
+    }
+}
+
 /// A vendor's signing key comes from its server: damaged or made up, binary or armored, it is
 /// refused or written as the keys that were checked, and never anything else.
 #[test]

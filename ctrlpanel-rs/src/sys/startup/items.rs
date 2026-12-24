@@ -321,7 +321,7 @@ pub fn key_bool(v: &str) -> Option<bool> {
 /// The item for one autostart file, if it is a desktop entry. A file that is a symbolic link
 /// is listed but locked.
 fn desktop_item(root: &Root, path: &str, scope: &str) -> Option<Item> {
-    let d = parse_desktop(&root.read_string(path)?)?;
+    let d = parse_desktop(&root.read_start(path)?)?;
     let file = path.rsplit('/').next().unwrap_or(path).to_string();
     let mut it = Item::new(format!("desktop:{path}"), ItemKind::Desktop, if d.name.is_empty() { file } else { d.name.clone() }, !d.hidden && !d.gnome_off);
     it.state = match (d.hidden, d.gnome_off) {
@@ -395,7 +395,7 @@ const RC_UNITS: [&str; 3] = [RC_UNIT, "/usr/lib/systemd/system/rc-local.service"
 /// unit (systemd 260 and later), /etc/rc.local, or /etc/rc.d/rc.local where only that exists.
 pub fn rc_script(root: &Root) -> String {
     for u in RC_UNITS {
-        let text = root.read_string(u).unwrap_or_default();
+        let text = root.read_start(u).unwrap_or_default();
         let found = text.lines().map(str::trim).find_map(|l| l.strip_prefix("ConditionFileIsExecutable=")).map(str::trim);
         if let Some(path) = found.filter(|p| p.starts_with('/') && !p.contains("..")) {
             return path.to_string();
@@ -829,7 +829,7 @@ fn cron_files(root: &Root) -> Vec<(String, bool, String)> {
 /// edits to the file.
 fn cron_items(root: &Root, family: Family, v: &mut Vec<Item>) {
     for (path, system, owner) in cron_files(root) {
-        let Some(text) = root.read_string(&path) else { continue };
+        let Some(text) = root.read_start(&path) else { continue };
         let link = is_symlink(root, &path);
         // Debian's cron skips /etc/cron.d files with a dot in their name (cron(8), unless -l)
         let dotted = family == Family::Debian && path.starts_with("/etc/cron.d/") && path.rsplit('/').next().is_some_and(|n| n.contains('.'));
