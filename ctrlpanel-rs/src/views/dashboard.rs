@@ -186,7 +186,8 @@ impl Dashboard {
         self.load = proc::loadavg();
         self.psi = proc::pressure();
         let now = Instant::now();
-        let counters = crate::sys::net::counters();
+        // each byte once: the network cards', not the bridges', bonds' and VLANs' on them again
+        let counters = crate::meters::physical(crate::sys::net::counters());
         if let Some((t, prev)) = &self.net_prev {
             // counters only grow, but an interface that went away and came back starts over:
             // saturating_sub turns that into 0 instead of a huge number
@@ -216,8 +217,10 @@ impl Dashboard {
                 })
                 .collect();
             rates.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)).then(a.0.cmp(&b.0)));
-            push(&mut self.rd_hist, rates.iter().map(|r| r.1).sum());
-            push(&mut self.wr_hist, rates.iter().map(|r| r.2).sum());
+            // the totals count each byte once, as the header's do; the list below has every device
+            let own = crate::meters::bottom(&disks);
+            push(&mut self.rd_hist, rates.iter().filter(|r| own.contains_key(&r.0)).map(|r| r.1).sum());
+            push(&mut self.wr_hist, rates.iter().filter(|r| own.contains_key(&r.0)).map(|r| r.2).sum());
             self.disk_rates = rates;
         }
         self.disk_prev = Some((now, disks));

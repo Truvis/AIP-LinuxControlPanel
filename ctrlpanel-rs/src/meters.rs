@@ -47,16 +47,26 @@ pub struct Meters {
 /// The interfaces whose traffic counts: the ones with a device under them (network cards), so a
 /// bridge, a bond or a veth doesn't count the same bytes again; all but lo where none has one
 /// (a container's veth).
-fn physical(counters: HashMap<String, (u64, u64)>) -> HashMap<String, (u64, u64)> {
-    let has_device = |n: &str| std::path::Path::new(&format!("/sys/class/net/{n}/device")).exists();
+pub fn physical(counters: HashMap<String, (u64, u64)>) -> HashMap<String, (u64, u64)> {
+    physical_of(counters, &|n| std::path::Path::new(&format!("/sys/class/net/{n}/device")).exists())
+}
+
+/// [`physical`], with `has_device` for /sys/class/net/NAME/device.
+fn physical_of(counters: HashMap<String, (u64, u64)>, has_device: &dyn Fn(&str) -> bool) -> HashMap<String, (u64, u64)> {
     if counters.keys().any(|n| has_device(n)) { counters.into_iter().filter(|(n, _)| has_device(n)).collect() } else { counters }
 }
 
 /// The disks whose I/O counts: the bottom layer, so a device mapper or md device built on a disk
 /// (LVM, LUKS, RAID) doesn't count the same bytes as the disk under it.
-fn bottom(disks: &HashMap<String, diskio::DiskCounters>) -> HashMap<String, (u64, u64)> {
+pub fn bottom(disks: &HashMap<String, diskio::DiskCounters>) -> HashMap<String, (u64, u64)> {
     let stacked = |n: &str| std::fs::read_dir(format!("/sys/block/{n}/slaves")).map(|mut d| d.next().is_some()).unwrap_or(false);
-    disks.iter().filter(|(k, _)| !stacked(k)).map(|(k, c)| (k.clone(), (c.read, c.written))).collect()
+    disks.iter().filter(|(k, _)| own_io(k, &stacked)).map(|(k, c)| (k.clone(), (c.read, c.written))).collect()
+}
+
+/// Whether a device's I/O is its own: not a loop device's (its file is on another disk), nor that of
+/// disks made of memory (zram's swap, ram).
+fn own_io(name: &str, stacked: &dyn Fn(&str) -> bool) -> bool {
+    !["loop", "zram", "ram"].iter().any(|p| name.starts_with(p)) && !stacked(name)
 }
 
 /// The growth of a set of counters over `dt` seconds, per second; a counter that started over
@@ -243,6 +253,19 @@ pub fn draw(f: &mut Frame, area: Rect, m: &Meters) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Traffic and I/O are counted where they happen: not again for the bridge, bond or VLAN on a network
+    /// card, or for the volume, array or loop file on a disk, and not for swap compressed in memory.
+    #[test]
+    fn counted_once() {
+        let c = |names: &[&str]| -> HashMap<String, (u64, u64)> { names.iter().map(|n| (n.to_string(), (1, 1))).collect() };
+        let keys = |m: HashMap<String, (u64, u64)>| { let mut v: Vec<String> = m.into_keys().collect(); v.sort(); v };
+        assert_eq!(keys(physical_of(c(&["eth0", "eth1", "bond0", "bond0.5", "docker0", "veth1"]), &|n| n.starts_with("eth"))), ["eth0", "eth1"]);
+        assert_eq!(keys(physical_of(c(&["eth0"]), &|_| false)), ["eth0"], "a container's veth");
+        assert!(["sda", "nvme0n1", "vda", "nbd0"].iter().all(|n| own_io(n, &|_| false)));
+        assert!(!own_io("dm-0", &|n| n == "dm-0") && !own_io("md0", &|n| n == "md0"));
+        assert!(!own_io("loop3", &|_| false) && !own_io("zram0", &|_| false) && !own_io("ram0", &|_| false));
+    }
 
     /// Rates, bars and levels.
     #[test]
