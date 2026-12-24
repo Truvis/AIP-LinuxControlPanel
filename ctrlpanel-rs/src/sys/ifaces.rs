@@ -1919,7 +1919,11 @@ fn note_session(plan: &mut Plan, i: &Iface, session: Option<&str>) {
 pub fn set_plan(ctx: &Ctx, net: &Net, i: &Iface, new: &Cfg, session: Option<&str>) -> Result<Plan, String> {
     check_block(net, i)?;
     bridge::not_a_port(i)?;
-    let old = i.cfg.clone().ok_or_else(|| format!("{}'s current settings can't be read ({}); edit its configuration (e) instead", i.name, i.notes.join("; ")))?;
+    let old = i.cfg.clone().ok_or_else(|| match (i.owner, i.notes.as_slice()) {
+        (Owner::None, _) => format!("nothing configures {} yet: add a configuration (a, or ctrlpanel net add {} ...)", i.name, i.name),
+        (_, []) => format!("{}'s current settings can't be read: edit its configuration (e, or ctrlpanel net edit {}) instead", i.name, i.name),
+        (_, why) => format!("{}'s current settings can't be read ({}): edit its configuration (e, or ctrlpanel net edit {}) instead", i.name, why.join("; "), i.name),
+    })?;
     if &old == new {
         return Err("nothing changes".into());
     }

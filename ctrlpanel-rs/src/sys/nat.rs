@@ -31,6 +31,7 @@
 
 use serde::Serialize;
 
+use crate::distro::Family;
 use crate::engine::{owned, Plan, Step};
 use crate::security::Ctx;
 use crate::sys::firewall::{self, Manager};
@@ -82,6 +83,16 @@ impl Nat {
     /// The comment on its rules.
     fn tag(&self) -> String {
         format!("{}{}", firewall::TAG, self.text())
+    }
+}
+
+/// What saves iptables rules for the next boot on this family, where nothing does.
+pub fn saver_hint(family: Family) -> &'static str {
+    match family {
+        Family::Debian => "the iptables-persistent package does",
+        Family::Rhel => "the iptables-services package does, with iptables.service enabled",
+        Family::Arch => "iptables.service does once it is enabled: it loads /etc/iptables/iptables.rules",
+        Family::Other => "iptables-save and a service that loads its output at boot do",
     }
 }
 
@@ -523,7 +534,7 @@ pub fn plan(ctx: &Ctx, fw: &firewall::State, st: &State, new: &[Nat], systemd: b
                     p.notes.push("saved, so it is loaded again at boot".into());
                 }
                 Some(_) => p.notes.push(format!("not saved for the next boot: saving would also make the rules of {} permanent", foreign.join(", "))),
-                None => p.notes.push("nothing saves iptables rules here (iptables-persistent or iptables-services does): it lasts until the next reboot".into()),
+                None => p.notes.push(format!("nothing saves iptables rules here ({}): it lasts until the next reboot", saver_hint(ctx.family))),
             }
             // the sysctl file, when forwarding is turned on with it
             let touched = firewall::touched(ctx, &p.steps);
@@ -629,6 +640,16 @@ pub fn plan(ctx: &Ctx, fw: &firewall::State, st: &State, new: &[Nat], systemd: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What would save iptables rules is named as this distribution has it: Arch has neither of the two
+    /// packages the note named.
+    #[test]
+    fn what_saves_iptables_rules() {
+        assert!(saver_hint(Family::Debian).contains("iptables-persistent"));
+        assert!(saver_hint(Family::Rhel).contains("iptables-services"));
+        let arch = saver_hint(Family::Arch);
+        assert!(arch.contains("iptables.service") && !arch.contains("iptables-persistent"), "{arch}");
+    }
     use crate::distro::Family;
     use crate::fsys::Root;
 

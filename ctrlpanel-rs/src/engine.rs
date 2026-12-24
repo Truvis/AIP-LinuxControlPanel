@@ -194,6 +194,15 @@ pub enum Step {
     },
 }
 
+/// What a check that is a script of ctrlpanel's own looks for, in words: `sh -c SCRIPT NAME`, where NAME
+/// (the script's $0) is more than one word.
+fn check_name(argv: &[String]) -> Option<&str> {
+    match argv {
+        [sh, c, _, name] if sh == "sh" && c == "-c" && name.contains(' ') => Some(name),
+        _ => None,
+    }
+}
+
 impl Step {
     /// A command with no inverse. It makes the plan only partly reversible (the preview says so);
     /// reloads that should also run after a rollback belong in [`Plan::after`] instead.
@@ -248,6 +257,7 @@ impl Step {
             Step::Chmod { path, mode } => format!("chmod {mode:04o} {path}"),
             Step::Chown { path, uid, gid } => format!("chown {uid}:{gid} {path}"),
             Step::Sysctl { key, value } => format!("sysctl {key}={value}"),
+            Step::Check { argv } if check_name(argv).is_some() => format!("check: {}", check_name(argv).unwrap_or("")),
             Step::Run { argv, .. } | Step::Check { argv } | Step::Guard { argv } => argv.join(" "),
             Step::Verify { argv, expect } => format!("{} reports \"{expect}\"", argv.join(" ")),
             Step::Mkdir { path, .. } => format!("mkdir {path}"),
@@ -833,7 +843,7 @@ impl Engine {
                         out.push(pl(Pk::Ctx, format!("  undo: {}", shell_quote(u))));
                     }
                 }
-                Step::Check { argv } => out.push(pl(Pk::Cmd, format!("$ {}   (must succeed or everything is rolled back)", shell_quote(argv)))),
+                Step::Check { argv } => out.push(pl(Pk::Cmd, format!("{}   (must succeed or everything is rolled back)", check_name(argv).map_or_else(|| format!("$ {}", shell_quote(argv)), |n| format!("check: {n}"))))),
                 Step::Guard { argv } => out.push(pl(Pk::Cmd, format!("$ {}   (safety net)", shell_quote(argv)))),
                 Step::Verify { argv, expect } => {
                     out.push(pl(Pk::Cmd, format!("$ {}   (must report \"{expect}\" or everything is rolled back)", shell_quote(argv))))
@@ -2952,5 +2962,17 @@ mod tests {
         assert!(lines.iter().all(|l| !l.text.contains('\x1b') && !l.text.contains('\t')), "{lines:?}");
         assert!(lines.iter().any(|l| l.text == "+ KEY    new"));
         let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// A check that is a script with a name of its own (its $0) is shown by that name: fstab's was 300
+    /// characters of awk before the reason it failed for.
+    #[test]
+    fn a_check_script_with_a_name_shows_the_name() {
+        let named = Step::check(&["sh", "-c", "awk 'three lines of it'", "findmnt --verify finds no new error"]);
+        let one = |s: &Step| -> String { Engine::new(crate::fsys::Root::default(), true).preview(&Plan::new("t", "t").step(s.clone())).iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n") };
+        assert_eq!(one(&named), "check: findmnt --verify finds no new error   (must succeed or everything is rolled back)");
+        assert_eq!(named.describe(), "check: findmnt --verify finds no new error");
+        // $0 as scripts are given it otherwise
+        assert!(one(&Step::check(&["sh", "-c", "test -e \"$1\"", "sh", "/x"])).starts_with("$ sh -c 'test -e"));
     }
 }

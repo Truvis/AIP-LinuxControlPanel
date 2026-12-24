@@ -1056,6 +1056,10 @@ fn apply(engine: &Engine, plan: &Plan, o: &Opts) -> ExitCode {
             for w in &rec.warnings {
                 println!("{} {w}", paint("warning:", "33;1"));
             }
+            // the panel offers to restart what reads the file; here it is said, --yes or not
+            for u in &plan.restart {
+                println!("{} {u} runs with what it read before: ctrlpanel service restart {u}", paint("note:", "33"));
+            }
             // a command that needs the terminal (passwd, smbpasswd): run it now, as the panel does
             if let Some((cmd, args)) = plan.then_run.split_first() {
                 let ok = std::process::Command::new(cmd).args(args).status().is_ok_and(|s| s.success());
@@ -5924,7 +5928,7 @@ fn system_cmd(rest: &[String], o: &Opts) -> ExitCode {
         Some("hostname") => need("NAME").and_then(|v| systemd::hostname_plan(&util::read_trim("/proc/sys/kernel/hostname"), &v)),
         Some("timezone") => need("ZONE").and_then(|v| systemd::timezone_plan(&systemd::time_settings().timezone, &v, &systemd::timezones())),
         Some("ntp") => match value {
-            Some(v @ ("on" | "off")) => systemd::ntp_plan(&systemd::time_settings().ntp, v == "on"),
+            Some(v @ ("on" | "off")) => systemd::ntp_plan(&systemd::time_settings(), v == "on"),
             _ => Err("usage: ctrlpanel system ntp on|off".into()),
         },
         Some("locale") => need("LANG").and_then(|v| sys::locale::plan(&sys::locale::current(), &v, "")),

@@ -214,11 +214,18 @@ pub fn plan(path: &str, content: &str, existed: bool) -> Plan {
     let users = units_reading(path, &UNIT_DIRS, |d| std::fs::read_dir(d).ok().map(|it| it.flatten().map(|e| e.path().to_string_lossy().into_owned()).collect()).unwrap_or_default(), |f| std::fs::read_to_string(f).ok());
     p.restart = running(&users);
     if !p.restart.is_empty() {
-        p.notes.push(format!("{} use{} this file and {} running: once it is saved you are asked whether to restart {}", p.restart.join(", "), if p.restart.len() == 1 { "s" } else { "" }, if p.restart.len() == 1 { "is" } else { "are" }, if p.restart.len() == 1 { "it" } else { "them" }));
+        p.notes.push(running_note(&p.restart));
     } else if !users.is_empty() {
         p.notes.push(format!("{} use{} this file but {} not running: the change applies when {} start{}", users.join(", "), if users.len() == 1 { "s" } else { "" }, if users.len() == 1 { "is" } else { "are" }, if users.len() == 1 { "it" } else { "they" }, if users.len() == 1 { "s" } else { "" }));
     }
     p
+}
+
+/// The note for the running units that read the file. The panel asks whether to restart them once it is
+/// saved; the command line says how, so neither is promised here.
+fn running_note(units: &[String]) -> String {
+    let one = units.len() == 1;
+    format!("{} use{} this file and {} running: the change applies when {}", units.join(", "), if one { "s" } else { "" }, if one { "is" } else { "are" }, if one { "it restarts" } else { "they restart" })
 }
 
 /// Where unit files live, the administrator's first (systemd.unit(5), "Unit File Load Path").
@@ -292,6 +299,15 @@ pub fn running(units: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the panel asks whether to restart what reads the file: the note, which the command line shows
+    /// too, says when the change applies instead.
+    #[test]
+    fn the_note_promises_no_question() {
+        let n = running_note(&["cron.service".to_string()]);
+        assert!(n.starts_with("cron.service uses this file and is running") && n.contains("when it restarts") && !n.contains("asked"), "{n}");
+        assert!(running_note(&["a.service".to_string(), "b.service".into()]).contains("when they restart"));
+    }
 
     /// The right check and follow-up for each kind of file; a missing checker is left out.
     #[test]

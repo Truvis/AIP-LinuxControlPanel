@@ -484,11 +484,13 @@ pub struct TimeSettings {
     pub ntp: String,
     /// Whether the clock is synchronized now (yes or no).
     pub synced: String,
+    /// Whether there is a service to turn on (yes or no).
+    pub can_ntp: String,
 }
 
 /// Read them with `timedatectl show`, which prints key=value.
 pub fn time_settings() -> TimeSettings {
-    let o = run(&["timedatectl", "show", "-p", "Timezone", "-p", "NTP", "-p", "NTPSynchronized"]);
+    let o = run(&["timedatectl", "show", "-p", "Timezone", "-p", "NTP", "-p", "NTPSynchronized", "-p", "CanNTP"]);
     let get = |k: &str| {
         o.out
             .lines()
@@ -503,7 +505,7 @@ pub fn time_settings() -> TimeSettings {
     if timezone == "unknown" {
         timezone = localtime_zone().unwrap_or(timezone);
     }
-    TimeSettings { timezone, ntp: get("NTP"), synced: get("NTPSynchronized") }
+    TimeSettings { timezone, ntp: get("NTP"), synced: get("NTPSynchronized"), can_ntp: get("CanNTP") }
 }
 
 /// The zone /etc/localtime holds: the name it links to under zoneinfo, or, for a copied file,
@@ -559,11 +561,14 @@ pub fn timezone_plan(old: &str, new: &str, known: &[String]) -> Result<crate::en
 }
 
 /// The plan that turns network time synchronization on or off, undone by the opposite; refused where it
-/// is that already (`now`: timedatectl's NTP, yes or no).
-pub fn ntp_plan(now: &str, on: bool) -> Result<crate::engine::Plan, String> {
+/// is that already.
+pub fn ntp_plan(t: &TimeSettings, on: bool) -> Result<crate::engine::Plan, String> {
     use crate::engine::{Plan, Step};
-    if now == if on { "yes" } else { "no" } {
+    if t.ntp == if on { "yes" } else { "no" } {
         return Err(format!("network time synchronization is {} already", if on { "on" } else { "off" }));
+    }
+    if on && t.can_ntp == "no" {
+        return Err("no time service is installed that could be turned on: install chrony, or systemd-timesyncd on Debian and Ubuntu".into());
     }
     let (to, back) = if on { ("true", "false") } else { ("false", "true") };
     Ok(Plan::new(format!("Turn NTP time synchronization {}", if on { "on" } else { "off" }), "dashboard").step(Step::run_undo(&["timedatectl", "set-ntp", to], &["timedatectl", "set-ntp", back])))
@@ -776,9 +781,13 @@ mod tests {
         assert_eq!(undo(&unit_action_plan("start", "cron.service", false).unwrap().steps[0]), "systemctl stop cron.service");
         assert_eq!(undo(&unit_action_plan("stop", "cron.service", true).unwrap().steps[0]), "systemctl start cron.service");
         assert!(unit_action_plan("restart", "cron.service", true).is_ok() && unit_action_plan("restart", "cron.service", false).is_ok());
-        assert!(ntp_plan("yes", true).unwrap_err().contains("on already") && ntp_plan("no", false).unwrap_err().contains("off already"));
-        assert_eq!(undo(&ntp_plan("no", true).unwrap().steps[0]), "timedatectl set-ntp false");
-        assert_eq!(undo(&ntp_plan("yes", false).unwrap().steps[0]), "timedatectl set-ntp true");
+        let ntp = |now: &str, can: &str| TimeSettings { ntp: now.into(), can_ntp: can.into(), ..TimeSettings::default() };
+        assert!(ntp_plan(&ntp("yes", "yes"), true).unwrap_err().contains("on already") && ntp_plan(&ntp("no", "yes"), false).unwrap_err().contains("off already"));
+        assert_eq!(undo(&ntp_plan(&ntp("no", "yes"), true).unwrap().steps[0]), "timedatectl set-ntp false");
+        assert_eq!(undo(&ntp_plan(&ntp("yes", "yes"), false).unwrap().steps[0]), "timedatectl set-ntp true");
+        // nothing to turn on: timedatectl says "NTP not supported", which names nothing to install
+        assert!(ntp_plan(&ntp("no", "no"), true).unwrap_err().contains("chrony"));
+        assert!(ntp_plan(&ntp("no", "unknown"), true).is_ok(), "an older timedatectl doesn't say");
         for (enabled, active, start, stop) in [
             (false, false, "systemctl disable --now x.service", "true"),
             (true, false, "systemctl stop x.service", "systemctl enable x.service"),

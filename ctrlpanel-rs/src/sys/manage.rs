@@ -415,7 +415,7 @@ fn fstab_write(ctx: &Ctx, plan: &mut Plan, content: String) {
         let script = format!(
             r#"n=$(findmnt --verify 2>&1 >/dev/null | awk -F', ' '/parse error/ {{ split($1, a, " "); split($2, b, " "); n = a[1] + b[1] }} END {{ print n + 0 }}'); [ "$n" -le {base} ] || {{ findmnt --verify 2>/dev/null | awk '/^[^ ]/ {{ t = $0 }} /\[E\]/ {{ sub(/^ *\[E\] */, ""); print t ": " $0 }}' >&2; exit 1; }}"#
         );
-        plan.steps.push(Step::Check { argv: vec!["sh".into(), "-c".into(), script] });
+        plan.steps.push(Step::Check { argv: vec!["sh".into(), "-c".into(), script, "findmnt --verify finds no new error in /etc/fstab".into()] });
     }
     if ctx.have("systemctl") {
         plan.after.push(owned(&["systemctl", "daemon-reload"]));

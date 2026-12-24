@@ -228,6 +228,9 @@ fn networkd_and_netplan_interfaces() {
     let tnx = net.get("tnx0").unwrap();
     assert_eq!(tnx.owner, Owner::None);
     assert!(set_plan(&ctx, &net, tnx, &Cfg::default(), None).is_err());
+    // one nothing configures has no settings to read: say what to do instead, on the command line too
+    let e = set_plan(&ctx, &net, &Iface { name: "eth9".into(), ..Default::default() }, &Cfg { dhcp: true, ..Default::default() }, None).unwrap_err();
+    assert!(e.contains("nothing configures eth9 yet") && e.contains("ctrlpanel net add eth9"), "{e}");
     let rm = remove_plan(&ctx, &net, nd, None).unwrap();
     assert!(rm.steps.iter().any(|s| matches!(s, Step::Remove { path } if path == "/etc/systemd/network/50-tnd0.network")));
 }
