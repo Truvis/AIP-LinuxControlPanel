@@ -1904,6 +1904,21 @@ fn wait_online(ctx: &Ctx, name: &str, min: &str) -> Option<Vec<String>> {
         .map(|p| vec![p.to_string(), format!("--interface={name}:{min}"), "--timeout=45".into()])
 }
 
+/// IPv6 is switched on for an interface where it is off now (addr_gen_mode 1: no link-local address): a
+/// command before the wait for it that has the kernel make that address. For an interface that stays up
+/// it makes none by itself when systemd-networkd sets the mode back; that waits for the address, the
+/// interface is never "configured", and the change was undone (Ubuntu 24.04, systemd 255, netplan beside
+/// NetworkManager). Another mode written and the right one again starts it.
+fn link_local_again(ctx: &Ctx, name: &str, plan: &mut Plan) {
+    const SCRIPT: &str = "n=0; while [ \"$(cat \"$1\")\" = 1 ] && [ $n -lt 40 ]; do sleep 0.5; n=$((n + 1)); done; sleep 1; m=$(cat \"$1\"); \
+                          [ \"$m\" = 1 ] || grep -q \"^fe80.* $2\\$\" /proc/net/if_inet6 || { echo 1 > \"$1\"; echo \"$m\" > \"$1\"; }; true";
+    let mode = format!("/proc/sys/net/ipv6/conf/{name}/addr_gen_mode");
+    if ctx.file(&mode).is_some_and(|m| m.trim() == "1") {
+        let at = plan.after.iter().position(|a| a[0].ends_with("wait-online")).unwrap_or(plan.after.len());
+        plan.after.insert(at, owned(&["sh", "-c", SCRIPT, "sh", &mode, name]));
+    }
+}
+
 /// `&[&str]` to owned strings.
 fn owned(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
@@ -1959,6 +1974,9 @@ pub fn set_plan(ctx: &Ctx, net: &Net, i: &Iface, new: &Cfg, session: Option<&str
             }
         }
         Owner::None => return Err(format!("nothing configures {} yet: add a configuration (a)", i.name)),
+    }
+    if matches!(i.owner, Owner::Netplan | Owner::Networkd) && matches!(new.v6.as_str(), "auto" | "static") {
+        link_local_again(ctx, &i.name, &mut plan);
     }
     if new.dhcp && !old.dhcp {
         plan.notes.push(format!("{} gets its address from DHCP: if no DHCP server answers, it has no IPv4 address", i.name));

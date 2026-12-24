@@ -31,6 +31,32 @@ fn script(plan: &Plan) -> String {
     plan.steps.iter().find_map(|s| if let Step::Guard { argv } = s { argv.last().cloned() } else { None }).unwrap_or_default()
 }
 
+/// Switching IPv6 on where it was off has the kernel make the link-local address before the wait for the
+/// interface; anywhere else nothing is added. The script, run by sh on a file in /proc's place: the mode is
+/// written twice where the address is missing, and it ends well where the mode stays off.
+#[test]
+fn ipv6_switched_on_again_gets_its_link_local_address() {
+    let add = |mode: &str| {
+        let root = tree(&format!("ll-{}", mode.trim()), &[("/proc/sys/net/ipv6/conf/eth0/addr_gen_mode", mode)]);
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+        let mut p = Plan::new("t", "t");
+        p.after = vec![owned(&["netplan", "apply"]), owned(&["/lib/systemd/systemd-networkd-wait-online", "--interface=eth0:routable"])];
+        link_local_again(&ctx, "eth0", &mut p);
+        (root, p.after)
+    };
+    let (root, after) = add("1\n");
+    assert!(after.len() == 3 && after[1][0] == "sh" && after[1][5] == "eth0", "{after:?}");
+    let f = root.p("/proc/sys/net/ipv6/conf/eth0/addr_gen_mode");
+    std::fs::write(&f, "0\n").unwrap();
+    let mut argv = after[1].clone();
+    argv[4] = f.to_string_lossy().into_owned();
+    argv[5] = "no-such-interface".into();
+    assert!(crate::util::run_owned(&argv).ok());
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "0\n", "the mode it had");
+    assert_eq!(add("0\n").1.len(), 2, "on already");
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
 /// The form's values: addresses with prefixes, IPv4 and IPv6 DNS, MTU bounds, and the
 /// combinations that make no sense; plus the off-link gateway check.
 #[test]
