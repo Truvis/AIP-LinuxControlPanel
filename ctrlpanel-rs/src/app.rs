@@ -4568,7 +4568,8 @@ pub(crate) fn sentence(s: &str) -> String {
 fn detail(title: String, lines: Vec<Line<'static>>, actions: Vec<(String, KeyCode)>, file: Option<String>) -> Dialog {
     let text: String = lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>() + "\n").collect();
     // a title that is a path is the file shown: its directory is where relative includes start
-    let own = file.clone().or_else(|| title.starts_with('/').then(|| title.clone()));
+    // (and not what happened to one: "/tmp/x created")
+    let own = file.clone().or_else(|| (title.starts_with('/') && (!title.contains(' ') || std::path::Path::new(&title).exists())).then(|| title.clone()));
     let base = own.as_deref().and_then(|p| p.rsplit_once('/')).map(|(d, _)| if d.is_empty() { "/".to_string() } else { d.to_string() });
     let mut links = crate::sys::links::find(&text, base.as_deref(), own.as_deref());
     links.extend(crate::refs::find(&text, own.is_none()));

@@ -104,3 +104,15 @@ fn a_form_s_values_keep_their_columns() {
     assert_eq!(super::wrap_hint("  a b c", 10), ["  a b c"]);
     assert_eq!(super::wrap_hint("   a-very-long-value  its meaning", 24), ["   a-very-long-value its", "     meaning"]);
 }
+
+/// What happened to a file isn't the file: its box has the references of its text. A file's own
+/// content has only the addresses in it.
+#[test]
+fn an_event_about_a_file_has_its_references() {
+    let links = |title: &str, text: &'static str| match super::detail(title.into(), vec![Line::from(text)], Vec::new(), None) {
+        Dialog::Detail { links, .. } => links.into_iter().map(|l| l.path).filter(|p| p.starts_with("https://")).collect::<Vec<_>>(),
+        _ => unreachable!(),
+    };
+    assert_eq!(links("/tmp/x created or replaced", "a program in a temporary directory (T1059, T1105)"), ["https://attack.mitre.org/techniques/T1059/", "https://attack.mitre.org/techniques/T1105/"]);
+    assert!(links("/etc/x.conf", "# see x(5), T1059").is_empty());
+}

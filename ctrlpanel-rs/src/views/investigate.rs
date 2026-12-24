@@ -196,7 +196,7 @@ impl Investigate {
 
     /// One event in full.
     fn event(&self, e: &Event) -> Act {
-        let mut l = vec![kv("When", format!("{}  ({} UTC)", crate::util::fmt_stamp(e.at), crate::util::iso_utc(e.at.max(0) as u64)), FG), kv("What", e.what.clone(), color(e.level)), kv("Kind", e.source.label(), FG)];
+        let mut l = vec![kv("When", format!("{}  ({})", crate::util::fmt_stamp(e.at), crate::util::iso_utc(e.at.max(0) as u64)), FG), kv("What", e.what.clone(), color(e.level)), kv("Kind", e.source.label(), FG)];
         if !e.who.is_empty() {
             l.push(kv("Account", e.who.clone(), FG));
         }
@@ -366,6 +366,21 @@ impl View for Investigate {
         }
         if new {
             self.rebuild();
+        }
+    }
+
+    fn tick(&mut self, sh: &Shared) {
+        // an archive made a moment ago is listed, and selected, without asking for it
+        if matches!(self.sub, START | EVIDENCE) {
+            let now = evidence::archives(&Ctx::system(sh.distro.family), evidence::DIR);
+            if now != self.over.archives {
+                let newest = now.first().filter(|n| !self.over.archives.contains(n)).map(|n| n.0.clone());
+                self.over.archives = now;
+                self.rebuild();
+                if let Some(k) = newest.filter(|_| self.sub == EVIDENCE) {
+                    self.table.select_key(&k);
+                }
+            }
         }
     }
 

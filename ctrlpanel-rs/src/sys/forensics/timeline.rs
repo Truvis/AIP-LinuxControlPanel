@@ -336,9 +336,9 @@ pub fn message(at: i64, program: &str, msg: &str, from: &str) -> Option<Event> {
                 let e = Event::new(at, Source::Login, &who, format!("SSH login with {how} from {host}{key}"), from);
                 return Some(if who == "root" { e.flag(Level::Review, "root logged in over the network: usually nobody should have to (T1078.003)") } else { e });
             }
-            if msg.starts_with("Failed ") {
+            if let Some(rest) = msg.strip_prefix("Failed ") {
                 let who = after("invalid user ").map(word).unwrap_or_else(|| field(" for "));
-                return ev(Source::Login, &who, format!("SSH login refused ({}) from {}{}", word(&msg[7..]), field(" from "), if msg.contains("invalid user") { ", no such account" } else { "" }));
+                return ev(Source::Login, &who, format!("SSH login refused ({}) from {}{}", word(rest), field(" from "), if msg.contains("invalid user") { ", no such account" } else { "" }));
             }
             if msg.contains("maximum authentication attempts exceeded") {
                 return ev(Source::Login, &field(" for "), format!("SSH: too many attempts from {}", field(" from ")));

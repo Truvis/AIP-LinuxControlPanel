@@ -223,7 +223,7 @@ fn sql_without_secrets(l: &str) -> String {
     for k in ["IDENTIFIED BY", "PASSWORD", "AUTH ", "REQUIREPASS", "MASTERAUTH"] {
         if let Some(i) = up.find(k) {
             // upper-casing ASCII keeps every byte in its place
-            return format!("{} (left out)", &l[..i + k.len()].trim_end());
+            return format!("{} (left out)", l[..i + k.len()].trim_end());
         }
     }
     l

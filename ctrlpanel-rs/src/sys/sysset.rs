@@ -526,12 +526,12 @@ pub fn plan(ctx: &Ctx, row: &Row, value: Option<&str>) -> Result<Plan, String> {
     if new.is_none() && !row.ours && !matches!(i.place, Place::LoginDefs | Place::Faillock | Place::Pwquality | Place::Crypto) {
         return Err(if row.from.is_empty() { format!("{} is at its default already", i.name) } else { format!("{} is set by {}, which isn't the panel's: choose a value here (it wins over that file), or edit the file", i.name, row.from) });
     }
-    if new.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(now) && !row.from.is_empty()) {
-        return Err(format!("{} is {now} already ({})", i.name, row.from));
+    if new.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(now)) {
+        return Err(format!("{} is {now} already ({})", i.name, if row.from.is_empty() { "the default" } else { &row.from }));
     }
     let title = match &new {
-        Some(v) => format!("Set {} to {v}", i.name),
-        None => format!("Set {} back to the default", i.name),
+        Some(v) => format!("Set \"{}\" to {v}", i.name),
+        None => format!("Take back \"{}\"", i.name),
     };
     let mut p = Plan::new(title.clone(), format!("settings:{}", row.id));
     // the file written, its new text and whether it was there: what the safety timer puts back

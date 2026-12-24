@@ -722,7 +722,7 @@ mod tests {
         let full = Link { path: "https://docs.kernel.org/admin-guide/x.html".into(), note: String::new() };
         let on = on_screen(&b, &[]);
         assert_eq!(on, [(6, 0, 25, "https://docs.kernel.org/a".to_string())], "a cut address isn't guessed");
-        assert_eq!(on_screen(&b, &[full.clone()])[1], (2, 2, 32, full.path.clone()));
+        assert_eq!(on_screen(&b, std::slice::from_ref(&full))[1], (2, 2, 32, full.path.clone()));
         let mut o = Overlay::default();
         let s = o.frame(&b, &[]);
         assert!(s.contains("\x1b[1;7H\x1b]8;;https://docs.kernel.org/a\x1b\\") && s.starts_with("\x1b7") && s.ends_with("\x1b8"), "{s:?}");

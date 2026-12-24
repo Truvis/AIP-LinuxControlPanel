@@ -51,17 +51,17 @@ impl Md5 {
             let block = std::mem::take(&mut self.rest);
             self.block(&block);
         }
-        let mut blocks = data.chunks_exact(64);
-        for b in &mut blocks {
+        let (blocks, rest) = data.as_chunks::<64>();
+        for b in blocks {
             self.block(b);
         }
-        self.rest.extend_from_slice(blocks.remainder());
+        self.rest.extend_from_slice(rest);
     }
 
     /// One block of 64 bytes (RFC 1321, 3.4).
     fn block(&mut self, b: &[u8]) {
         const S: [[u32; 4]; 4] = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
-        let m: Vec<u32> = b.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+        let m: Vec<u32> = b.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
         let [mut a, mut b, mut c, mut d] = self.state;
         for i in 0..64usize {
             let (f, g) = match i / 16 {

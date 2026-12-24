@@ -190,7 +190,7 @@ fn in_line<'a>(l: &str, texts: &'a [Indicator], nets: bool) -> Vec<&'a Indicator
         low.match_indices(v).any(|(i, _)| {
             let edge = |c: Option<char>| c.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'));
             // evil.example is in x.evil.example, not in notevil.example or evil.example.org
-            edge(low[..i].chars().next_back()) && edge(low[i + v.len()..].chars().next()) && !low[i + v.len()..].starts_with('.').then(|| low[i + v.len() + 1..].starts_with(|c: char| c.is_ascii_alphanumeric())).unwrap_or(false)
+            edge(low[..i].chars().next_back()) && edge(low[i + v.len()..].chars().next()) && !low[i + v.len()..].strip_prefix('.').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_alphanumeric()))
         })
     };
     texts
