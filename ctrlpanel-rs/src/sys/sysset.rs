@@ -535,7 +535,7 @@ pub fn plan(ctx: &Ctx, row: &Row, value: Option<&str>) -> Result<Plan, String> {
     };
     let mut p = Plan::new(title.clone(), format!("settings:{}", row.id));
     // the file written, its new text and whether it was there: what the safety timer puts back
-    let mut touched: Option<(String, String, bool)> = None;
+    let mut touched: Option<super::keep::Touched> = None;
     let mut write = |p: &mut Plan, path: &str, content: Option<String>| {
         let existed = ctx.exists(path);
         match content {
@@ -545,7 +545,7 @@ pub fn plan(ctx: &Ctx, row: &Row, value: Option<&str>) -> Result<Plan, String> {
                     p.steps.push(Step::Mkdir { path: dir.into(), mode: 0o755 });
                 }
                 p.steps.push(Step::Write { path: path.into(), content: c.clone(), mode: 0o644 });
-                touched = Some((path.into(), c, existed));
+                touched = Some(super::keep::Touched { path: path.into(), new: Some(c), existed });
             }
             None => p.steps.push(Step::Remove { path: path.into() }),
         }
@@ -562,9 +562,11 @@ pub fn plan(ctx: &Ctx, row: &Row, value: Option<&str>) -> Result<Plan, String> {
                 }
                 None => crate::security::unset_sshd(ctx, i.key)?,
             };
-            if let Some(Step::Write { path, content, .. }) = made.steps.iter().find(|s| matches!(s, Step::Write { .. })) {
-                touched = Some((path.clone(), content.clone(), ctx.exists(path)));
-            }
+            touched = made.steps.iter().find_map(|s| match s {
+                Step::Write { path, content, .. } => Some(super::keep::Touched { path: path.clone(), new: Some(content.clone()), existed: ctx.exists(path) }),
+                Step::Remove { path } => Some(super::keep::Touched { path: path.clone(), new: None, existed: true }),
+                _ => None,
+            });
             (p.steps, p.after, p.notes) = (made.steps, made.after, made.notes);
         }
         Place::Systemd(name, section) => {
@@ -626,12 +628,12 @@ pub fn plan(ctx: &Ctx, row: &Row, value: Option<&str>) -> Result<Plan, String> {
     }
     if risky(i) {
         let systemd = crate::util::systemd_timer();
-        if let (Place::Crypto, _) = (i.place, &touched) {
+        if i.place == Place::Crypto {
             super::keep::commands(&mut p, "crypto-policy", &[format!("update-crypto-policies --set {}", super::keep::word(now))], &title, systemd);
-        } else if let Some((path, content, existed)) = touched {
+        } else if let Some(touched) = touched {
             let unit = crate::security::ssh_unit(ctx);
             let verb = crate::security::ssh_apply_verb(ctx, &unit);
-            super::keep::files(&mut p, i.key, &[super::keep::Touched { path, new: Some(content), existed }], &[format!("systemctl {verb} {}", super::keep::word(&unit))], &title, systemd);
+            super::keep::files(&mut p, i.key, &[touched], &[format!("systemctl {verb} {}", super::keep::word(&unit))], &title, systemd);
         }
         p.notes.push("log in from a second terminal before you keep it: not kept within 180 seconds, it is undone".into());
     }
@@ -739,6 +741,10 @@ mod tests {
         assert!(text(&p).contains("sshd_config.d/01-ctrlpanel-hardening.conf") && text(&p).contains("\nPasswordAuthentication no\n"), "{}", text(&p));
         assert!(p.keep.is_some(), "it has to be confirmed");
         assert!(plan(&c, &row(&c, "sshd.MaxAuthTries"), Some("4")).unwrap().keep.is_none());
+        // taken back, another file's value counts again: that can lock somebody out as well
+        c.root.write_atomic(crate::security::SSHD_DROPIN, b"PasswordAuthentication yes\n", 0o600, None).unwrap();
+        let p = plan(&c, &row(&c, "sshd.PasswordAuthentication"), None).unwrap();
+        assert!(p.keep.is_some() && p.steps.iter().any(|s| matches!(s, Step::Remove { .. })), "{:?}", p.steps);
         let _ = std::fs::remove_dir_all(&c.root.0);
     }
 

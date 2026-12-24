@@ -132,10 +132,10 @@ for sec in "123456789-=+":
     hdr = None
     # the first data row: the line under the table header (a line starting with a column name)
     for y, line in enumerate(scr.display):
-        if re.search(r"│ ?[A-Z][A-Z /%]{2,} {2,}[A-Z]", line[23:]) and y + 1 < ROWS:
+        if re.search(r"│ ?[A-Z][A-Z /%]{2,} {2,}[A-Z]", line[26:]) and y + 1 < ROWS:
             hdr = y
             break
-    if hdr is None or not scr.display[hdr + 1][23:].strip("│ "):
+    if hdr is None or not scr.display[hdr + 1][26:].strip("│ "):
         check(f"{sec} {name}: no rows to try here (empty list)", True)
         continue
     # the key bar at the bottom names the selected row (▸ NAME) before its actions

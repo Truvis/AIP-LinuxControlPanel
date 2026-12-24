@@ -127,7 +127,7 @@ def sidebar():
     """The sidebar's rows: (row, text, selected) for the sections and their sub-tabs."""
     out = []
     for y in range(4, ROWS - 8):
-        t = screen.display[y][:22]
+        t = screen.display[y][:25]
         if not t.startswith("│") or not t.strip("│ "):
             continue
         sel = screen.buffer[y][3].bg not in ("default", "1a1b26")
@@ -268,7 +268,7 @@ def visit(k, tab=None):
 
 def marked():
     """The table's highlighted row (▌ just inside its border; the top bar's meters draw ▌ too)."""
-    return "\n".join(l[22:] for l in lines()[4:-6] if "│▌" in l)
+    return "\n".join(l[25:] for l in lines()[4:-6] if "│▌" in l)
 
 
 def steady(t=1.5):
@@ -286,7 +286,7 @@ def steady(t=1.5):
 def selected():
     """Which row a key acts on: the highlighted row, or where there is no table (the Dashboard's
     tiles, a page of text), all the view shows."""
-    return marked() or "\n".join(l[22:] for l in lines()[4:-6])
+    return marked() or "\n".join(l[25:] for l in lines()[4:-6])
 
 
 # where the popups are read: the first NROWS rows, a row a page down, the last row, then one

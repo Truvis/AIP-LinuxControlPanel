@@ -207,7 +207,7 @@ for sec in SECTIONS:
     # section); an app's section has a tab row on top.
     subs = []
     for y in range(ROWS):
-        side = text(y)[:22]
+        side = text(y)[:25]
         for mark in ("├ ", "└ "):
             i = side.find(mark)
             if i >= 0:

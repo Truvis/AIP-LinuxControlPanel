@@ -442,6 +442,8 @@ pub fn collect(ctx: &Ctx, o: &Order, say: &dyn Fn(&str)) -> Result<Done, String>
     }
     std::fs::rename(&path, &done).map_err(write)?;
     let path = done;
+    // on the disk before anybody is told that it is safe to go on
+    hash::open_quietly(&path).and_then(|f| f.sync_all()).map_err(write)?;
     say("working out the archive's checksum");
     let sums = hash::file_sums(&path, u64::MAX).map_err(write)?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -635,7 +637,7 @@ pub fn verify(path: &str) -> Result<Checked, String> {
     let e = |e: io::Error| format!("{path}: {}", crate::util::plain_io(&e.to_string()));
     let sums = hash::file_sums(p, u64::MAX).map_err(e)?;
     let mut c = Checked { sha256: sums.sha256, ..Default::default() };
-    c.beside = std::fs::read_to_string(format!("{path}.sha256")).ok().map(|t| t.split_whitespace().next() == Some(c.sha256.as_str()));
+    c.beside = crate::fsys::read_file(Path::new(&format!("{path}.sha256"))).ok().map(|t| String::from_utf8_lossy(&t).split_whitespace().next() == Some(c.sha256.as_str()));
     let mut file = hash::open_quietly(p).map_err(e)?;
     let mut magic = [0u8; 2];
     file.read_exact(&mut magic).map_err(e)?;

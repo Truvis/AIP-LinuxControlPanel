@@ -55,7 +55,7 @@ def where():
     section by the sidebar's selection background, the sub-tab by its ▸."""
     side = []
     for y in range(4, ROWS - 8):
-        t = screen.display[y][:22]
+        t = screen.display[y][:25]
         if t.startswith("│") and t.strip("│ "):
             side.append((t.strip("│ ").rstrip(), screen.buffer[y][3].bg not in ("default", "1a1b26")))
     for i, (t, sel) in enumerate(side):
