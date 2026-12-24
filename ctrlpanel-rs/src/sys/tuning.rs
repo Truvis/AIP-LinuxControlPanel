@@ -1164,7 +1164,8 @@ pub const BUILTIN: &[Builtin] = &[
         &[
             ("kernel.kptr_restrict", "2"),
             ("kernel.dmesg_restrict", "1"),
-            ("kernel.perf_event_paranoid", "2"),
+            // at least 2: Debian and Ubuntu ship 3 and 4, which is stricter
+            ("kernel.perf_event_paranoid", ">2"),
             ("kernel.yama.ptrace_scope", "2"),
             ("kernel.randomize_va_space", "2"),
             ("fs.suid_dumpable", "0"),
@@ -1884,6 +1885,13 @@ pub fn raised(now: &str, want: &str) -> Option<String> {
     (a.len() == b.len() && !a.is_empty()).then(|| a.iter().zip(&b).map(|(x, y)| (*x).max(*y).to_string()).collect::<Vec<_>>().join(" "))
 }
 
+/// The values the kernel keeps until the next reboot, refusing any other (EPERM, which would undo the
+/// whole plan): the strictest ones, so a profile leaves them. (bpf_unpriv_handler in
+/// kernel/bpf/syscall.c, yama_dointvec_minmax in security/yama/yama_lsm.c.)
+fn kept_until_reboot(id: &str, now: &str) -> Option<String> {
+    matches!((id, norm(now).as_str()), ("kernel.unprivileged_bpf_disabled", "1") | ("kernel.yama.ptrace_scope", "3")).then(|| format!("{id} is {}, which the kernel keeps until the next reboot: left as it is", norm(now)))
+}
+
 /// Several settings in one plan (one preview, one rollback): each is built on the writes of the
 /// ones before it, and writes to one file become one write. A per-disk setting is set on every
 /// disk. Settings already at their value are skipped; it fails only when nothing would change,
@@ -1908,6 +1916,10 @@ fn set_rows_plan(ctx: &Ctx, items: &[(&Row, String)], keep: bool, title: &str) -
             plan.notes.push(format!("{}: not on this system, skipped", row.label()));
             continue;
         };
+        if let Some(why) = kept_until_reboot(row.knob().id(), now).filter(|_| !meets(now, value)) {
+            plan.notes.push(why);
+            continue;
+        }
         // tuned's ">N": raise to N, never lower
         let value = match value.trim().strip_prefix('>') {
             Some(_) if meets(now, value) => {
@@ -2505,7 +2517,8 @@ mod tests {
             for (k, v) in *vals {
                 let i = knob_by_id(k).unwrap_or_else(|| panic!("{name}: {k}"));
                 let ch = KNOBS[i].choices;
-                for alt in v.split('|') {
+                // (">N", at least N, by its number)
+                for alt in v.strip_prefix('>').unwrap_or(v).split('|') {
                     assert!(ch.is_empty() || ch.contains(&alt), "{name}: {k} = {alt} isn't one of {ch:?}");
                     assert!(!alt.is_empty() && alt.chars().all(|c| c.is_ascii_alphanumeric() || " _-+.>".contains(c)), "{name}: {k} = {alt}");
                 }
@@ -2597,6 +2610,34 @@ mod tests {
         let e = set(11_711_212).unwrap_err();
         assert!(e.contains("11.2 GiB") && e.contains("7.9 GiB"), "{e}");
         assert!(set(6_000_000).unwrap().notes.iter().any(|n| n.contains("5.7 GiB") && n.contains("7.9 GiB")));
+    }
+
+    /// The hardening profile never lowers: Debian and Ubuntu ship perf_event_paranoid 3 and 4, which it
+    /// set to 2. A value the kernel keeps until the next reboot is left alone rather than fail the whole
+    /// profile (the panel's own fix sets unprivileged_bpf_disabled to 1, and writing 2 then is refused).
+    #[test]
+    fn hardening_only_hardens() {
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-tn-kspp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = Root(dir.clone());
+        for (k, v) in [("perf_event_paranoid", "4"), ("unprivileged_bpf_disabled", "1"), ("yama/ptrace_scope", "3"), ("dmesg_restrict", "0")] {
+            root.write_atomic(&format!("/proc/sys/kernel/{k}"), format!("{v}\n").as_bytes(), 0o644, None).unwrap();
+        }
+        let ctx = Ctx::fake(root.clone(), crate::distro::Family::Debian, &[]);
+        let all = profiles(&ctx);
+        let kspp = all.iter().find(|p| p.name == "hardened-kspp").unwrap();
+        let plan = apply_profile_plan(&ctx, &read(&ctx), kspp, true).unwrap();
+        let t = format!("{:?}", plan.steps);
+        assert!(t.contains("kernel.dmesg_restrict"), "{t}");
+        for k in ["perf_event_paranoid", "unprivileged_bpf_disabled", "ptrace_scope"] {
+            assert!(!t.contains(k), "{k}: {t}");
+        }
+        // lower than the profile's: raised
+        root.write_atomic("/proc/sys/kernel/perf_event_paranoid", b"1\n", 0o644, None).unwrap();
+        root.write_atomic("/proc/sys/kernel/unprivileged_bpf_disabled", b"0\n", 0o644, None).unwrap();
+        let t = format!("{:?}", apply_profile_plan(&ctx, &read(&ctx), kspp, true).unwrap().steps);
+        assert!(t.contains("kernel.perf_event_paranoid = 2") && t.contains("kernel.unprivileged_bpf_disabled = 2"), "{t}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A per-disk setting has a row per whole disk (loop and dm devices left out), its udev
