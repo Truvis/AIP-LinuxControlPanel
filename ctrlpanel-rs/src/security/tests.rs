@@ -1370,6 +1370,23 @@ fn the_walk_keeps_no_endless_lists() {
     let _ = std::fs::remove_dir_all(&root.0);
 }
 
+/// A file somebody made of nothing but a hole isn't read into memory by any check, and none passes
+/// for it; one of root's own is read whatever its size.
+#[test]
+fn a_huge_file_in_a_home_is_unknown() {
+    let root = tree("huge-home", &[("/etc/passwd", "root:x:0:0::/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\n"), ("/home/alice/.ssh/authorized_keys", ""), ("/etc/ssh/sshd_config", "PermitRootLogin no\n")]);
+    std::fs::File::options().write(true).open(root.p("/home/alice/.ssh/authorized_keys")).unwrap().set_len(200 << 20).unwrap();
+    if crate::util::is_root() {
+        std::os::unix::fs::chown(root.p("/home/alice/.ssh/authorized_keys"), Some(1000), Some(1000)).unwrap();
+    }
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+    let f = evaluate(&ctx, &check("ssh-keys-audit"));
+    assert!(f.status == Status::Error && f.detail.contains("/home/alice/.ssh/authorized_keys"), "{f:?}");
+    // a check that doesn't look at it says nothing of it
+    assert!(!evaluate(&ctx, &check("acct-uid0")).detail.contains("alice/.ssh"));
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
 /// Mount points of file systems the walk doesn't cover are left out by what the kernel says of
 /// them: asking a share whose server is down for anything never returns. The last mount on a
 /// place counts. A directory whose name isn't UTF-8 is read like any other.

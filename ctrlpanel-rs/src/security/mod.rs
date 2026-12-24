@@ -592,7 +592,14 @@ pub struct Ctx {
     /// Which package owns each file the package manager installed (path -> package), read on
     /// first use; None where there is no package database to read.
     owners: OnceCell<Option<HashMap<String, String>>>,
+    /// Files of regular accounts too large to be read (see [`Ctx::file`]), since they were last asked
+    /// for.
+    large: RefCell<BTreeSet<String>>,
 }
+
+/// The largest file read that a regular account put there. A file with a hole of 256 MB in it costs
+/// nobody anything, and a home has room for any number of them; the checks read each again.
+const THEIRS_LARGEST: u64 = 16 << 20;
 
 impl Ctx {
     /// The context for the running system: real files and commands.
@@ -627,6 +634,7 @@ impl Ctx {
             sshd: OnceCell::new(),
             scan: OnceCell::new(),
             owners: OnceCell::new(),
+            large: Default::default(),
         }
     }
 
@@ -692,10 +700,19 @@ impl Ctx {
         }
     }
 
-    /// A file's content as the fixes planned so far would leave it, else as it is on disk.
+    /// A file's content as the fixes planned so far would leave it, else as it is on disk. One of a
+    /// regular account's (its own, or a link in a folder of its) larger than [`THEIRS_LARGEST`] isn't
+    /// read, and the check that asked for it is no pass then ([`evaluate`]).
     pub fn file(&self, path: &str) -> Option<String> {
         if let Some(c) = self.overlay.borrow().get(path) {
             return Some(c.clone());
+        }
+        if let Some(m) = self.root.stat(path).filter(|m| m.len > THEIRS_LARGEST) {
+            let folder = path.rsplit_once('/').map_or("/", |(d, _)| if d.is_empty() { "/" } else { d });
+            if m.uid != 0 || self.root.stat(folder).is_some_and(|d| d.uid != 0) {
+                self.large.borrow_mut().insert(path.to_string());
+                return None;
+            }
         }
         self.root.read_string(path)
     }
@@ -845,7 +862,8 @@ pub fn evaluate(ctx: &Ctx, c: &Check) -> Finding {
     {
         return Finding::na(why);
     }
-    match c.kind {
+    ctx.large.borrow_mut().clear();
+    let mut f = match c.kind {
         Kind::Sysctl { keys, want, .. } => detect_sysctl(ctx, keys, want),
         Kind::Sshd { key, want, .. } => detect_sshd(ctx, key, want),
         Kind::SshdAlgos { key, weak } => detect_algos(ctx, key, weak),
@@ -855,7 +873,16 @@ pub fn evaluate(ctx: &Ctx, c: &Check) -> Finding {
         Kind::PkgAbsent { debian, rhel, arch } => detect_pkgs_absent(ctx, pkg_names(ctx.family, debian, rhel, arch)),
         Kind::LoginDefs { key, want, .. } => detect_login_defs(ctx, key, want),
         Kind::Custom { detect, .. } => detect(ctx, c),
+    };
+    let large = ctx.large.borrow();
+    if !large.is_empty() {
+        let what = format!("not read, larger than {} MB: {}{}", THEIRS_LARGEST >> 20, sanitize(&large.iter().take(3).cloned().collect::<Vec<_>>().join(", ")), if large.len() > 3 { format!(" and {} more", large.len() - 3) } else { String::new() });
+        if f.status == Status::Pass {
+            return Finding::error(format!("{what}; nothing found in the rest"));
+        }
+        f.items.push(what);
     }
+    f
 }
 
 /// Run every check of the catalog, in order; the findings line up with the checks.
