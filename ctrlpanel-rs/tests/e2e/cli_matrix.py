@@ -97,9 +97,9 @@ CASES = [
     (RO, ["investigate", "timeline", "1h"]), (RO, ["investigate", "timeline", "2h", "1h", "--json"]), (RO, ["investigate", "timeline", "30m", "csv"]),
     (RO, ["investigate", "commands"]), (RO, ["investigate", "commands", "--all", "--json"]), (RO, ["investigate", "files"]), (RO, ["investigate", "files", "--json"]),
     (RO, ["investigate", "file", "/usr/bin/env"]), (RO, ["investigate", "file", "/etc/passwd", "--json"]), (RO, ["investigate", "list"]), (RO, ["investigate", "list", "/tmp", "--json"]),
-    (RO, ["investigate", "sweep", "203.0.113[.]77"]), (RO, ["investigate", "sweep", "path", "/etc/passwd", "--json"]), (DRY, ["investigate", "collect", "/tmp", "case", "7", "--dry-run"]),
+    (RO, ["investigate", "sweep", "203.0.113[.]77"]), (RO, ["investigate", "sweep", "path", "/etc/cpmatrix.conf", "--json"]), (DRY, ["investigate", "collect", "/tmp", "case", "7", "--dry-run"]),
     (BAD, ["investigate"]), (BAD, ["investigate", "frob"]), (BAD, ["investigate", "file"]), (BAD, ["investigate", "file", "relative"]), (BAD, ["investigate", "file", "/cpmatrix"]),
-    (BAD, ["investigate", "timeline", "yesterdayish"]), (BAD, ["investigate", "timeline", "1h", "2h"]), (BAD, ["investigate", "timeline", "1h", "csv", "--json"]), (BAD, ["investigate", "sweep", "nothing here"]),
+    (BAD, ["investigate", "timeline", "yesterdayish"]), (BAD, ["investigate", "timeline", "1h", "2h"]), (BAD, ["investigate", "timeline", "1h", "csv", "--json"]), (BAD, ["investigate", "sweep", "nothing here"]), (BAD, ["investigate", "sweep", "path", "/etc/passwd"]),
     (BAD, ["investigate", "collect", "/cpmatrix"]), (BAD, ["investigate", "collect", "case"]), (BAD, ["investigate", "collect", "/tmp", "files", "maybe"]), (BAD, ["investigate", "verify", "/etc/passwd"]), (BAD, ["investigate", "bodyfile", "--json"]),
     (RO, ["guide"]), (RO, ["guide", "security", "auditd"]), (RO, ["guide", "Investigate"]), (BAD, ["guide", "cpmatrix"]), (BAD, ["guide", "security", "cpmatrix"]),
     # a negative number is an argument: a day back, a nice value
@@ -342,8 +342,12 @@ for kind, args in CASES:
         # 0 or 2; 1 with a reason as a user (no permission); or the default target, which can't be told
         # without systemctl
         good = code in (0, 2) or (nonroot and code == 1 and bool(err.strip())) or cant
+        # a sweep that found nothing but couldn't look everywhere says so: large directories here, and as a
+        # user everybody else's processes and files
+        if args[:2] == ["investigate", "sweep"] and code == 3:
+            good = "Left out:" in both or '"left_out"' in out
         # --json output must parse as JSON
-        if good and "--json" in args and code in (0, 2):
+        if good and "--json" in args and code in (0, 2, 3):
             try:
                 json.loads(out)
             except ValueError as e:
