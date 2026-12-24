@@ -23,16 +23,32 @@ terminal escape sequences before it is drawn.
 
 ## Quick start
 
-With the system's package manager (apt, dnf, yum or pacman), once the first release is published
-(until then this address answers 404; use the source line below):
+From a release: prebuilt, for x86-64 with glibc 2.17 or newer.
 
 ```bash
-curl -fsSL https://truvis.github.io/AIP-LinuxControlPanel/install.sh | sudo sh
+# Debian, Ubuntu, Proxmox VE
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/ctrlpanel_0.6.3-1_amd64.deb
+sudo apt install ./ctrlpanel_0.6.3-1_amd64.deb
 ```
 
-It adds ctrlpanel's signed repository and installs the prebuilt binary; updates then come with
-`apt upgrade`, `dnf upgrade` or `pacman -Syu`. Details, the steps by hand and removal:
-[docs/DEPLOY.md](docs/DEPLOY.md#package-repository-apt-dnf-pacman).
+```bash
+# RHEL, AlmaLinux, Rocky, Fedora
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/ctrlpanel-0.6.3-1.x86_64.rpm
+sudo dnf install ./ctrlpanel-0.6.3-1.x86_64.rpm
+```
+
+```bash
+# Arch, and any other distribution: the binary, installed with its man page and completions
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/ctrlpanel-x86_64-linux-gnu
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/ctrlpanel-rs-0.6.3.tar.gz
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/SHA256SUMS
+tar xzf ctrlpanel-rs-0.6.3.tar.gz
+sudo sh ctrlpanel-rs/packaging/install.sh --bin ./ctrlpanel-x86_64-linux-gnu
+```
+
+Then `sudo ctrlpanel`. A system without curl can download with `wget ADDRESS`. A newer version is installed the
+same way. Releases aren't signed; `SHA256SUMS`
+in each has the checksums. Verifying, fleets and removal: [docs/DEPLOY.md](docs/DEPLOY.md).
 
 From source, in one line: it works out the distribution, installs whatever is missing (git, curl, a C compiler,
 CA certificates, Rust 1.88 or newer through rustup), clones the repository, builds ctrlpanel and
@@ -48,7 +64,7 @@ Options go after `sh -s --` (`--user`, `--ref TAG`, `--dir DIR`, `--dry-run`); t
 [packaging/bootstrap.sh](packaging/bootstrap.sh); the manual steps are in
 [Install step by step](https://github.com/Truvis/AIP-LinuxControlPanel#install-step-by-step).
 
-**Upgrade** an installed ctrlpanel with the same line: it updates the clone in
+**Upgrade** a ctrlpanel built this way with the same line: it updates the clone in
 `~/AIP-LinuxControlPanel` to the newest `main`, rebuilds and replaces the binary, man page and
 completions (install.sh says "upgraded A -> B"; the change history stays):
 
@@ -225,12 +241,12 @@ asks you to rerun with sudo. `--dry-run` shows previews and changes nothing.
 
 ## Build and run
 
-From a git clone there is no `dist/` (it isn't committed and no release is published yet): build
-it as below, or follow the copy-paste
-[Quick start](#quick-start) line, or the steps in [Install step by step](https://github.com/Truvis/AIP-LinuxControlPanel#install-step-by-step).
+The published releases are in [Quick start](#quick-start), and the steps of a build one by one in
+[Install step by step](https://github.com/Truvis/AIP-LinuxControlPanel#install-step-by-step).
 
-In a release, `dist/` holds a prebuilt x86_64 binary that needs only glibc 2.17 or newer, a .deb, an .rpm,
-the source tarball for the Arch PKGBUILD, an SBOM and SHA256SUMS. From the unpacked release:
+`sh packaging/release.sh` makes a release of your own in `dist/` (a clone has none, it isn't committed): an
+x86_64 binary that needs only glibc 2.17 or newer, a .deb, an .rpm, the source tarball for the Arch PKGBUILD,
+an SBOM and SHA256SUMS. To install that build:
 
 ```bash
 (cd dist && sha256sum -c SHA256SUMS)

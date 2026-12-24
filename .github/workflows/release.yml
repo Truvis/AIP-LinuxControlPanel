@@ -137,19 +137,40 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=${TAG#v}
+          files=https://github.com/$GH_REPO/releases/download/$TAG
           cat > "$RUNNER_TEMP/notes.md" <<EOF
-          Install or update with your package manager (apt, dnf, yum or pacman):
+          Install or update, on x86-64 with glibc 2.17 or newer:
 
           \`\`\`
-          curl -fsSL https://truvis.github.io/AIP-LinuxControlPanel/install.sh | sudo sh
+          # Debian, Ubuntu, Proxmox VE
+          curl -fLO $files/ctrlpanel_$version-1_amd64.deb
+          sudo apt install ./ctrlpanel_$version-1_amd64.deb
           \`\`\`
 
-          Or take a file below: the binary (glibc 2.17 or newer, x86-64), the binary with its man page and
-          completions (\`ctrlpanel-$version-x86_64-linux-gnu.tar.gz\`), the .deb, the .rpm, the source, the
-          SBOM and \`SHA256SUMS\`. With a signing key set up, \`SHA256SUMS.asc\` signs the sums and
-          \`RPM-GPG-KEY-ctrlpanel\` is the key:
-          \`gpg --import RPM-GPG-KEY-ctrlpanel && gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum -c SHA256SUMS\`.
+          \`\`\`
+          # RHEL, AlmaLinux, Rocky, Fedora
+          curl -fLO $files/ctrlpanel-$version-1.x86_64.rpm
+          sudo dnf install ./ctrlpanel-$version-1.x86_64.rpm
+          \`\`\`
+
+          \`\`\`
+          # Arch, and any other distribution: the binary, installed with its man page and completions
+          curl -fLO $files/ctrlpanel-x86_64-linux-gnu
+          curl -fLO $files/ctrlpanel-rs-$version.tar.gz
+          curl -fLO $files/SHA256SUMS
+          tar xzf ctrlpanel-rs-$version.tar.gz
+          sudo sh ctrlpanel-rs/packaging/install.sh --bin ./ctrlpanel-x86_64-linux-gnu
+          \`\`\`
+
+          The files below also have the binary with its man page and completions in one archive
+          (\`ctrlpanel-$version-x86_64-linux-gnu.tar.gz\`), the SBOM and \`SHA256SUMS\`. With that file beside your
+          download, \`sha256sum --ignore-missing -c SHA256SUMS\` checks it.
           EOF
+          if [ -s dist/SHA256SUMS.asc ]; then
+            printf '\n%s\n' "This release is signed. First: \`gpg --import RPM-GPG-KEY-ctrlpanel && gpg --verify SHA256SUMS.asc SHA256SUMS\`." >> "$RUNNER_TEMP/notes.md"
+          else
+            printf '\n%s\n' "This release isn't signed." >> "$RUNNER_TEMP/notes.md"
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           elif gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
