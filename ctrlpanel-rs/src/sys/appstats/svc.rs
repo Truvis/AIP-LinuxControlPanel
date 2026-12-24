@@ -13,7 +13,7 @@
 //! | `lpstat -o`, `-p`, `-a` (LANG=C) | "PRINTER-ID user size date"; "printer NAME is idle./now printing ID./disabled since ..." then an indented reason; "NAME accepting requests since" / "not accepting" | lpstat(1) |
 //! | `cancel ID`, `lp -i ID -H hold\|resume`, `cupsdisable`/`cupsenable NAME` | | cancel(1), lp(1), cupsenable(8) |
 //! | `rabbitmqctl list_queues -p VHOST --formatter json name messages messages_ready messages_unacknowledged consumers memory state` | a JSON array of objects | rabbitmqctl(8) |
-//! | `rabbitmq-diagnostics -q alarms --formatter json`, `rabbitmqctl list_connections` | {"alarms": [...]}; name, user, peer_host, state, channels | rabbitmq-diagnostics(8) |
+//! | `rabbitmq-diagnostics -q alarms --formatter json`, `rabbitmqctl list_connections` | {"alarms": []}, or {"local": [...], "global": [...]} with one on; name, user, peer_host, state, channels | rabbitmq-diagnostics(8) |
 //!
 //! rabbitmqctl starts an Erlang VM each time (half a second, most of a core), so its answers
 //! are kept for 10 seconds (alarms and connections 30).
@@ -326,6 +326,25 @@ pub fn parse_queues(vhost: &str, t: &str) -> Vec<Queue> {
         .collect()
 }
 
+/// The alarms in `rabbitmq-diagnostics -q alarms --formatter json`. Without any it says `"alarms": []`;
+/// with some, that key isn't there, and they are under `local` (this node's) and `global` (the
+/// cluster's), as lines (alarms_command.ex). None when it is neither: no answer is no all-clear.
+pub fn parse_alarms(t: &str) -> Option<Vec<String>> {
+    let v: Value = serde_json::from_str(t).ok()?;
+    let lists: Vec<&Vec<Value>> = ["local", "global", "alarms"].iter().filter_map(|k| v.get(k)?.as_array()).collect();
+    if lists.is_empty() {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for a in lists.into_iter().flatten() {
+        let a = a.as_str().or_else(|| a.get("resource")?.as_str()).map(str::to_string).unwrap_or_else(|| a.to_string());
+        if !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    Some(out)
+}
+
 /// rabbitmqctl's answer, kept for `ttl` seconds in the session.
 fn ctl(s: &mut Session, now: f64, ttl: f64, argv: &[&str]) -> Result<String, String> {
     let key = format!("rmq:{}", argv.join(" "));
@@ -372,10 +391,10 @@ pub fn rabbitmq(s: &mut Session, x: &mut Sample) {
     let (deepest, dq) = qs.iter().map(|q| (q.ready, q.key())).fold((0.0, String::new()), |a, b| if b.0 > a.0 { b } else { a });
     x.checks.push(Check::new("backlog", deepest, format!("the longest queue{} holds {deepest:.0} ready messages", if dq.is_empty() { String::new() } else { format!(" ({dq})") }), "warn over 1000 ready messages in one queue (clears at 800): Zabbix's RabbitMQ template and awesome-prometheus-alerts", "Consumers aren't keeping up with publishers: add consumers or find what slows them. A backlog also costs memory, and can bring on the memory alarm.").warn(1000.0, 800.0));
     match ctl(s, x.at, 30.0, &["rabbitmq-diagnostics", "-q", "alarms", "--formatter", "json"]) {
-        Ok(a) => {
-            let alarms: Vec<String> = serde_json::from_str::<Value>(&a).ok().and_then(|v| v.get("alarms").and_then(Value::as_array).cloned()).unwrap_or_default().iter().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.get("resource").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| v.to_string()))).collect();
-            x.checks.push(Check::new("alarms", alarms.len() as f64, if alarms.is_empty() { "no resource alarms".into() } else { format!("resource alarms: {}", alarms.join(", ")) }, "any, critical: awesome-prometheus-alerts (Netdata warns); RabbitMQ blocks every publishing connection while a memory or disk alarm is on (the RabbitMQ memory and disk alarm guides)", "Publishers are stopped until memory falls under vm_memory_high_watermark or free disk rises over disk_free_limit; consumers keep draining.").crit(1.0, 1.0));
-        }
+        Ok(a) => match parse_alarms(&a) {
+            None => x.errors.push("rabbitmq-diagnostics alarms: an answer that can't be read: whether an alarm is on isn't known".into()),
+            Some(alarms) => x.checks.push(Check::new("alarms", alarms.len() as f64, if alarms.is_empty() { "no resource alarms".into() } else { format!("resource alarms: {}", alarms.join(", ")) }, "any, critical: awesome-prometheus-alerts (Netdata warns); RabbitMQ blocks every publishing connection while a memory or disk alarm is on (the RabbitMQ memory and disk alarm guides)", "Publishers are stopped until memory falls under vm_memory_high_watermark or free disk rises over disk_free_limit; consumers keep draining.").crit(1.0, 1.0)),
+        },
         Err(e) => x.errors.push(e),
     }
     if let Ok(c) = ctl(s, x.at, 30.0, &["rabbitmqctl", "list_connections", "-q", "--formatter", "json", "user", "peer_host", "peer_port", "state", "channels"]) {
@@ -466,5 +485,16 @@ mod tests {
         let mut q2 = q.clone();
         q2[0].vhost = "shop".into();
         assert_eq!(keys(&[q[0].clone(), q2[0].clone()]), vec!["lab.jobs".to_string(), "shop/lab.jobs".to_string()]);
+    }
+
+    /// `alarms --formatter json` (alarms_command.ex, the same from 3.8 to 4.2): the key is `alarms` only
+    /// when there are none; with one on they are under `local` and `global`, which read as none.
+    #[test]
+    fn alarms() {
+        let on = r#"{"global":["Memory alarm on node rabbit@a","Free disk space alarm on node rabbit@b"],"local":["Memory alarm on node rabbit@a"],"message":"Node rabbit@a reported alarms","result":"ok"}"#;
+        assert_eq!(parse_alarms(on), Some(vec!["Memory alarm on node rabbit@a".to_string(), "Free disk space alarm on node rabbit@b".to_string()]));
+        assert_eq!(parse_alarms(r#"{"alarms":[],"node":"rabbit@a","result":"ok"}"#), Some(vec![]));
+        assert_eq!(parse_alarms("Error: unable to perform an operation on node"), None, "not an answer: not an all-clear");
+        assert_eq!(parse_alarms(r#"{"result":"error"}"#), None);
     }
 }
