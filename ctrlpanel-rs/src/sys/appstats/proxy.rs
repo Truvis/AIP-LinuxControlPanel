@@ -83,7 +83,7 @@ pub fn haproxy(s: &mut Session, x: &mut Sample) {
 pub fn servers(rows: &[BTreeMap<String, String>], s: &Session, x: &mut Sample) {
     let g = |r: &BTreeMap<String, String>, k: &str| r.get(k).cloned().unwrap_or_default();
     let f = |r: &BTreeMap<String, String>, k: &str| r.get(k).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-    let (mut up, mut all) = (0, 0);
+    let (mut up, mut all, mut unknown) = (0, 0, 0);
     let mut srv = Vec::new();
     let mut fe = Vec::new();
     let (mut req_tot, mut e5) = (0.0, 0.0);
@@ -112,13 +112,19 @@ pub fn servers(rows: &[BTreeMap<String, String>], s: &Session, x: &mut Sample) {
                 }
             }
             "2" => {
-                all += 1;
+                // no `check` on its server line: HAProxy sends it traffic and can't say how it is
+                let unchecked = st == "no check";
+                if unchecked {
+                    unknown += 1;
+                } else {
+                    all += 1;
+                }
                 if st.starts_with("UP") {
                     up += 1;
                 }
                 let lvl = match st.as_str() {
                     s if s.starts_with("UP") => Level::Ok,
-                    s if s.starts_with("MAINT") || s.starts_with("DRAIN") || s == "NOLB" => Level::Note,
+                    s if unchecked || s.starts_with("MAINT") || s.starts_with("DRAIN") || s.starts_with("NOLB") => Level::Note,
                     _ => Level::Crit,
                 };
                 if lvl == Level::Crit {
@@ -139,8 +145,9 @@ pub fn servers(rows: &[BTreeMap<String, String>], s: &Session, x: &mut Sample) {
         let pct = de * 100.0 / dr;
         x.checks.push(Check::new("5xx", pct, format!("{pct:.1}% of {dr:.0} requests since the last read answered 5xx"), "warn at 2% (clears at 1), critical at 5% (clears at 2): Netdata's web_log defaults (Zabbix sets none for HAProxy)", "Server errors from the backends, or HAProxy's own (no server available, timeouts).").warn(2.0, 1.0).crit(5.0, 2.0));
     }
-    if all > 0 {
-        x.signal("servers", "Servers up", up as f64, format!("{up} of {all}"));
+    if all + unknown > 0 {
+        let rest = if unknown > 0 { format!("{unknown} not checked") } else { String::new() };
+        x.signal("servers", "Servers up", up as f64, [if all > 0 { format!("{up} of {all}") } else { String::new() }, rest].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", "));
     }
     x.list("servers", "Servers", &["BACKEND", "SERVER", "STATUS", "CHECK", "SESSIONS", "RATE", "TOTAL", "5XX", "QUEUE", "WEIGHT"], srv);
     x.list("frontends", "Frontends", &["FRONTEND", "STATUS", "SESSIONS", "REQ RATE", "REQUESTS", "5XX", "BAD REQ"], fe);
@@ -484,6 +491,21 @@ mod tests {
         super::super::judge(&mut s, &mut x);
         let lv: Vec<(&str, Level)> = x.insights.iter().map(|i| (i.id.as_str(), i.level)).collect();
         assert!(lv.contains(&("down:b/s1", Level::Crit)) && lv.contains(&("queue:b", Level::Warn)) && lv.contains(&("sessions:fe", Level::Warn)), "{lv:?}");
+    }
+
+    /// A server without `check` has the status "no check" (stats-proxy.c, srv_hlt_st) and takes traffic:
+    /// it isn't down. One leaving the balance while its check fails is "NOLB 1/2".
+    #[test]
+    fn haproxy_servers_without_checks() {
+        let t = "# pxname,svname,qcur,scur,slim,status,type,check_status\nb,s1,0,0,,no check,2,\nb,s2,0,3,,no check,2,\nb,s3,0,0,,NOLB 1/2,2,L7STS\nb,s4,0,0,,UP,2,L7OK\n";
+        let mut s = Session::default();
+        let mut x = Sample::default();
+        servers(&parse_stat(t), &s, &mut x);
+        super::super::judge(&mut s, &mut x);
+        assert!(x.insights.iter().all(|i| i.level < Level::Warn), "{:?}", x.insights);
+        assert_eq!(x.signals.iter().find(|g| g.key == "servers").unwrap().text, "1 of 2, 2 not checked");
+        let rows = &x.lists.iter().find(|l| l.id == "servers").unwrap().rows;
+        assert_eq!(rows.iter().map(|r| r.level).collect::<Vec<_>>(), [Level::Note, Level::Note, Level::Note, Level::Ok]);
     }
 
     #[test]
