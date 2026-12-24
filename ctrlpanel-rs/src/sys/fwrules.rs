@@ -95,6 +95,21 @@ pub struct FwRule {
 }
 
 impl FwRule {
+    /// What it does, for a table: its action, and where that is empty, what it is instead (a map whose
+    /// elements aren't known, an iptables extension nft has no words for, a rule that only matches).
+    pub fn verdict(&self) -> String {
+        if !self.action.is_empty() {
+            return self.action.clone();
+        }
+        if self.other.contains("vmap") {
+            return "map".into();
+        }
+        match self.other.split("xt ").nth(1).and_then(|r| r.split_whitespace().next()) {
+            Some(x) => format!("xt {x}"),
+            None => "no action".into(),
+        }
+    }
+
     /// The chain it jumps or goes to, if any.
     pub fn target_chain(&self) -> Option<&str> {
         self.action.strip_prefix("→ ")
@@ -184,6 +199,11 @@ fn ipt_rule(w: &[String]) -> FwRule {
     let mut other: Vec<String> = Vec::new();
     let mut not = false;
     let mut i = 0;
+    // an option without a value (--rsource, --physdev-is-bridged) has the next option after it, not one
+    // of its own; a number can be negative
+    fn value_of(w: Option<&String>) -> Option<&str> {
+        w.map(String::as_str).filter(|v| *v != "!" && !v.strip_prefix('-').is_some_and(|r| r.starts_with(|c: char| c == '-' || c.is_ascii_alphabetic())))
+    }
     let neg = |not: &mut bool, v: &str| -> String {
         let s = if *not { format!("!{v}") } else { v.to_string() };
         *not = false;
@@ -221,8 +241,9 @@ fn ipt_rule(w: &[String]) -> FwRule {
                 // the target's own options (--reject-with icmp-port-unreachable, --log-prefix)
                 let mut j = i + 2;
                 while j < w.len() && w[j].starts_with("--") && w[j] != "--comment" {
-                    other.push(format!("{} {}", w[j], w.get(j + 1).map(String::as_str).unwrap_or("")));
-                    j += 2;
+                    let value = value_of(w.get(j + 1));
+                    other.push([Some(w[j].as_str()), value].into_iter().flatten().collect::<Vec<_>>().join(" "));
+                    j += if value.is_some() { 2 } else { 1 };
                 }
                 i = j;
                 continue;
@@ -233,7 +254,15 @@ fn ipt_rule(w: &[String]) -> FwRule {
                     other.push(format!("-m {v}"));
                 }
             }
-            x if x.starts_with("--") => other.push(format!("{}{x} {v}", if not { "! " } else { "" })),
+            x if x.starts_with("--") => {
+                let value = value_of(w.get(i + 1));
+                other.push(format!("{}{}", if not { "! " } else { "" }, [Some(x), value].into_iter().flatten().collect::<Vec<_>>().join(" ")));
+                if value.is_none() {
+                    not = false;
+                    i += 1;
+                    continue;
+                }
+            }
             _ => {
                 i += 1;
                 continue;
@@ -272,6 +301,8 @@ fn nft_value(v: &Value) -> String {
 pub fn nft_rule(expr: &[Value]) -> FwRule {
     let mut r = FwRule::default();
     let mut other: Vec<String> = Vec::new();
+    // a statement other than a verdict, for a rule that has none
+    let mut does: Option<String> = None;
     for e in expr {
         if let Some(m) = e.get("match") {
             let left = m.get("left").unwrap_or(&Value::Null);
@@ -327,10 +358,54 @@ pub fn nft_rule(expr: &[Value]) -> FwRule {
             }
         } else if let Some(o) = e.as_object().and_then(|o| o.keys().next()) {
             other.push(o.clone());
+            if !matches!(o.as_str(), "vmap" | "limit" | "quota") {
+                does.get_or_insert_with(|| o.clone());
+            }
         }
     }
     r.other = other.join(" ");
+    // no verdict: something else it does (sets a mark, skips tracking), or it only counts. A map or an
+    // extension stays without: what becomes of the packet there isn't known (report::reach)
+    if r.action.is_empty() && !r.other.contains("vmap") && !r.other.contains("xt ") {
+        r.action = does.or_else(|| expr.iter().any(|e| e.get("counter").is_some()).then(|| "count".into())).unwrap_or_default();
+    }
     r
+}
+
+/// A rule with a verdict map (`iifname vmap { lo : accept, eth0 : jump world }`) as the rules it
+/// stands for, one for each element: what the map looks up equal to the element's key, then its verdict.
+/// The keys exclude each other, but for `*`, which is for what no other has: last. `elements` gives a
+/// named map's. The rule as it is, when they aren't known.
+fn unfold(expr: &[Value], elements: &dyn Fn(&str) -> Option<Vec<Value>>) -> Vec<Vec<Value>> {
+    let as_is = || vec![expr.to_vec()];
+    let Some((at, map)) = expr.iter().enumerate().find_map(|(i, e)| Some((i, e.get("vmap")?))) else { return as_is() };
+    let (key, data) = (map.get("key").unwrap_or(&Value::Null), map.get("data").unwrap_or(&Value::Null));
+    let found = match data.as_str() {
+        Some(name) => elements(name.trim_start_matches('@')),
+        None => data.get("set").and_then(Value::as_array).cloned(),
+    };
+    let Some(found) = found.filter(|f| !f.is_empty()) else { return as_is() };
+    fn matches(key: &Value, value: &Value, out: &mut Vec<Value>) {
+        // an element with a time limit or a counter of its own wraps its key
+        let value = value.get("elem").and_then(|e| e.get("val")).unwrap_or(value);
+        match (key.get("concat").and_then(Value::as_array), value.get("concat").and_then(Value::as_array)) {
+            (Some(k), Some(v)) => k.iter().zip(v).for_each(|(k, v)| matches(k, v, out)),
+            _ if value.as_str() == Some("*") => {}
+            _ => out.push(serde_json::json!({"match": {"op": "==", "left": key, "right": value}})),
+        }
+    }
+    let mut out: Vec<(bool, Vec<Value>)> = Vec::new();
+    for e in &found {
+        let (Some(k), Some(verdict)) = (e.get(0), e.get(1)) else { return as_is() };
+        let mut one = expr[..at].to_vec();
+        let before = one.len();
+        matches(key, k, &mut one);
+        let any = one.len() == before;
+        one.push(verdict.clone());
+        out.push((any, one));
+    }
+    out.sort_by_key(|(any, _)| *any);
+    out.into_iter().map(|(_, e)| e).collect()
 }
 
 /// `nft -j list ruleset`: the filter chains of every table (nat and mangle are left to the
@@ -345,6 +420,8 @@ pub fn parse_nft(json: &str) -> Vec<FwChain> {
         "inet" => "both".to_string(),
         f => f.to_string(),
     };
+    let table = |o: &Value| (s(o, "family"), s(o, "table"));
+    let there: std::collections::BTreeSet<((String, String), String)> = items.iter().filter_map(|i| i.get("chain")).map(|c| (table(c), s(c, "name"))).collect();
     let mut chains: Vec<FwChain> = Vec::new();
     for it in &items {
         if let Some(c) = it.get("chain") {
@@ -356,14 +433,23 @@ pub fn parse_nft(json: &str) -> Vec<FwChain> {
         } else if let Some(r) = it.get("rule") {
             let (f, t, ch) = (fam(&s(r, "family")), s(r, "table"), s(r, "chain"));
             let Some(c) = chains.iter_mut().find(|c| c.family == f && c.table == t && c.name == ch) else { continue };
-            let mut rule = nft_rule(&r.get("expr").and_then(Value::as_array).cloned().unwrap_or_default());
-            rule.family = f;
-            rule.table = t;
-            rule.chain = ch;
-            rule.handle = r.get("handle").and_then(Value::as_u64).unwrap_or(0);
-            rule.comment = r.get("comment").and_then(Value::as_str).unwrap_or(&rule.comment).to_string();
-            rule.pos = c.rules.len() + 1;
-            c.rules.push(rule);
+            let expr = r.get("expr").and_then(Value::as_array).cloned().unwrap_or_default();
+            let named = |name: &str| items.iter().filter_map(|i| i.get("map")).find(|m| table(m) == table(r) && s(m, "name") == name).and_then(|m| m.get("elem")?.as_array().cloned());
+            let mut rules: Vec<FwRule> = unfold(&expr, &named).iter().map(|e| nft_rule(e)).collect();
+            // a jump to a chain that isn't in the output: the map stays one rule, not known
+            if expr.iter().any(|e| e.get("vmap").is_some()) && rules.iter().filter_map(FwRule::target_chain).any(|t| !there.contains(&(table(r), t.to_string()))) {
+                rules = vec![nft_rule(&expr)];
+            }
+            let pos = c.rules.last().map_or(0, |l| l.pos) + 1;
+            for mut rule in rules {
+                rule.family.clone_from(&f);
+                rule.table.clone_from(&t);
+                rule.chain.clone_from(&ch);
+                rule.handle = r.get("handle").and_then(Value::as_u64).unwrap_or(0);
+                rule.comment = r.get("comment").and_then(Value::as_str).unwrap_or(&rule.comment).to_string();
+                rule.pos = pos;
+                c.rules.push(rule);
+            }
         }
     }
     chains
@@ -790,6 +876,54 @@ mod tests {
         assert_eq!((p[3].rule.chain.as_str(), p[3].iif.as_str(), p[3].depth), ("extra", "!lo", 1), "the jump's interface carries into its chain");
         assert_eq!(on_tab(&p, Some("eth0")).len(), 1);
         assert_eq!(policies(&c)[&Dir::In], ["drop input (IPv4 and IPv6)"]);
+    }
+
+    /// A verdict map (nftables' own server example has them) is as many rules as it has elements: the
+    /// view had one line with nothing on it, and none of the chains the map jumps to.
+    #[test]
+    fn verdict_maps_are_rules() {
+        let chain = |name: &str, base: &str| format!(r#"{{"chain": {{"family": "inet", "table": "f", "name": "{name}"{base}}}}}"#);
+        let rule = |chain: &str, expr: &str| format!(r#"{{"rule": {{"family": "inet", "table": "f", "chain": "{chain}", "handle": 9, "expr": [{expr}]}}}}"#);
+        let json = |rules: &[String]| format!(r#"{{"nftables": [{}, {}, {}, {}]}}"#, chain("world", ""), chain("in", r#", "type": "filter", "hook": "input", "prio": 0, "policy": "drop""#), r#"{"map": {"family": "inet", "name": "ports", "table": "f", "type": "inet_service", "map": "verdict", "elem": [[22, {"accept": null}], [{"elem": {"val": 443, "timeout": 60}}, {"drop": null}]]}}"#, rules.join(", "));
+        let state = r#"{"counter": {"packets": 9, "bytes": 90}}, {"vmap": {"key": {"ct": {"key": "state"}}, "data": {"set": [["invalid", {"drop": null}], ["established", {"accept": null}], ["related", {"accept": null}]]}}}"#;
+        let iface = r#"{"vmap": {"key": {"meta": {"key": "iifname"}}, "data": {"set": [["*", {"drop": null}], ["lo", {"accept": null}], ["eth0", {"jump": {"target": "world"}}]]}}}"#;
+        let both = r#"{"vmap": {"key": {"concat": [{"meta": {"key": "iifname"}}, {"payload": {"protocol": "tcp", "field": "dport"}}]}, "data": {"set": [[{"concat": ["wg0", 8080]}, {"accept": null}]]}}}"#;
+        let named = r#"{"vmap": {"key": {"payload": {"protocol": "tcp", "field": "dport"}}, "data": "@ports"}}"#;
+        let c = parse_nft(&json(&[rule("world", r#"{"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": {"set": [22, 443]}}}, {"accept": null}"#), rule("in", state), rule("in", iface), rule("in", both), rule("in", named)]));
+        let p = place(&c, &|_| None);
+        let shown: Vec<String> = p.iter().map(|x| format!("{}{} in:{} state:{} {}:{}", "  ".repeat(x.depth), x.rule.verdict(), x.iif, x.rule.state, x.rule.proto, x.rule.dport)).collect();
+        assert_eq!(shown, [
+            "drop in: state:invalid :", "accept in: state:established :", "accept in: state:related :",
+            // the element for everything else last: any other wins over it
+            "accept in:lo state: :", "→ world in:eth0 state: :", "  accept in:eth0 state: tcp:22,443", "drop in: state: :",
+            "accept in:wg0 state: tcp:8080",
+            "accept in: state: tcp:22", "drop in: state: tcp:443",
+        ], "{p:#?}");
+        // one rule of its chain, whatever the number of its elements
+        assert_eq!(p.iter().filter(|x| x.rule.chain == "in").map(|x| x.rule.pos).collect::<Vec<_>>(), [1, 1, 1, 2, 2, 2, 3, 4, 4]);
+        assert_eq!((p[0].rule.packets, on_tab(&p, Some("eth0")).len()), (9, 2));
+        // a map whose elements aren't in the output, and rules that only count or mark: never blank
+        for (expr, want) in [
+            (r#"{"vmap": {"key": {"meta": {"key": "iifname"}}, "data": "@gone"}}"#, "map"),
+            (r#"{"mangle": {"key": {"meta": {"key": "mark"}}, "value": 1}}, {"vmap": {"key": {"meta": {"key": "iifname"}}, "data": "@gone"}}"#, "map"),
+            (r#"{"counter": {"packets": 1, "bytes": 2}}"#, "count"),
+            (r#"{"mangle": {"key": {"meta": {"key": "mark"}}, "value": 1}}"#, "mangle"),
+            (r#"{"xt": {"type": "target", "name": "TCPMSS"}}"#, "xt TCPMSS"),
+            ("", "no action"),
+        ] {
+            let c = parse_nft(&json(&[rule("in", expr)]));
+            assert_eq!(c.iter().find(|c| c.name == "in").unwrap().rules[0].verdict(), want, "{expr}");
+        }
+    }
+
+    /// An iptables match whose last option takes no value took the -c after it for one, so such a rule
+    /// had no hits, ever.
+    #[test]
+    fn options_without_a_value() {
+        let c = parse_iptables("ipv4", "-P INPUT DROP -c 0 0\n-A INPUT -p tcp -m tcp --dport 22 -m recent --update --seconds 60 --hitcount 4 --name SSH --mask 255.255.255.255 --rsource -c 7 420 -j DROP\n-A INPUT -m physdev --physdev-is-bridged -c 3 30 -j LOG --log-tcp-options --log-prefix \"x \"\n");
+        let r = &c[0].rules;
+        assert_eq!((r[0].packets, r[0].bytes, r[0].action.as_str(), r[0].other.as_str()), (7, 420, "drop", "-m recent --update --seconds 60 --hitcount 4 --name SSH --mask 255.255.255.255 --rsource"));
+        assert_eq!((r[1].packets, r[1].action.as_str(), r[1].other.as_str()), (3, "log", "-m physdev --physdev-is-bridged --log-tcp-options --log-prefix x "));
     }
 
     /// wg-quick's PostUp lines and a saved rules file name the rules they make.

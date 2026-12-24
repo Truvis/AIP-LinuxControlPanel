@@ -3465,12 +3465,14 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                     };
                     let ports = if r.dport.is_empty() { String::new() } else { format!(" port {}", r.dport) };
                     let state = if r.state.is_empty() { String::new() } else { format!(" {}", r.state) };
+                    // what else it matches on (-m recent, a limit), or it reads as a wider rule than it is
+                    let other = if r.other.is_empty() { String::new() } else { format!("  {}", util::sanitize(r.other.trim())) };
                     let ip = match r.family.as_str() {
                         "ipv4" => "4",
                         "ipv6" => "6",
                         _ => "4+6",
                     };
-                    println!("  {}{:<16} {ip:<3} {} {} -> {}{ports}{ifs}{state}  [{}]  {} hits{}", "  ".repeat(p.depth), r.action, w(&r.proto), w(&r.src), w(&r.dst), p.owner, r.packets, if r.comment.is_empty() { String::new() } else { format!("  # {}", r.comment) });
+                    println!("  {}{:<16} {ip:<3} {} {} -> {}{ports}{ifs}{state}{other}  [{}]  {} hits{}", "  ".repeat(p.depth), r.verdict(), w(&r.proto), w(&r.src), w(&r.dst), p.owner, r.packets, if r.comment.is_empty() { String::new() } else { format!("  # {}", r.comment) });
                 }
                 if tab.is_none() {
                     for x in pol {

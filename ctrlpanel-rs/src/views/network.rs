@@ -180,7 +180,7 @@ fn rule_rows(s: &crate::sys::fwrules::Snapshot, tab: Option<String>, auto: bool)
                 ("", b) => format!("out {b}"),
                 (a, b) => format!("in {a} → out {b}"),
             };
-            let action = format!("{}{}{}", "  ".repeat(p.depth), if p.depth > 0 { "↳ " } else { "" }, r.action);
+            let action = format!("{}{}{}", "  ".repeat(p.depth), if p.depth > 0 { "↳ " } else { "" }, r.verdict());
             let note = [r.comment.as_str(), r.other.as_str()].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
             let colour = match r.action.as_str() {
                 "accept" => GREEN,
