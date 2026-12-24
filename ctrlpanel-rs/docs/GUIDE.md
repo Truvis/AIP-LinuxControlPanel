@@ -1236,7 +1236,7 @@ Files that deserve a look by where they are, and everything about one: content, 
 
 **Why.** "What is this, and should it be here?" takes ten commands by hand. Here it is one page, with what stands out at the top.
 
-**Look for.** No package, a birth date that doesn't fit the content's date, a program with a picture's name, a packed program, and an address you don't know inside.
+**Look for.** No package, content that isn't what the package installed, a diversion that put another program in its place, a birth date that doesn't fit the content's date, a program with a picture's name, a packed program, and an address you don't know inside.
 
 **Do.** Enter examines the file, `f` one that you name. The SHA-256 can be looked up elsewhere: the panel sends nothing anywhere.
 

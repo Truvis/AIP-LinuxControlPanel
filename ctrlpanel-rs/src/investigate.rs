@@ -47,26 +47,30 @@ fn shade(text: &str, l: Level) -> String {
     }
 }
 
-/// Lines made for a box, on standard output: headings and marked text keep their colour, and what is
-/// wider than the terminal or a page is broken as the box does.
+/// Lines made for a box, on standard output.
 fn show(lines: Vec<Line<'static>>) {
-    use ratatui::style::Modifier;
-    for l in crate::app::aligned(lines) {
-        for row in crate::ui::wrap_line(&l, 100) {
-            let text: String = row
-                .spans
-                .iter()
-                .map(|s| match s.style.fg {
-                    Some(c) if c == crate::ui::RED => paint(&s.content, "1;31"),
-                    Some(c) if c == crate::ui::YELLOW => paint(&s.content, "33"),
-                    Some(c) if c == crate::ui::GREEN => paint(&s.content, "32"),
-                    _ if s.style.add_modifier.contains(Modifier::BOLD) => paint(&s.content, "1"),
-                    _ => s.content.to_string(),
-                })
-                .collect();
-            println!("{}", text.trim_end());
-        }
+    for row in rows(lines) {
+        println!("{row}");
     }
+}
+
+/// The rows of such lines: headings and marked text keep their colour, and what is wider than the terminal
+/// or a page is broken as the box does. A box draws no control characters and a terminal acts on them, so
+/// whatever a file's name or its content brought along is taken out here at the latest.
+fn rows(lines: Vec<Line<'static>>) -> Vec<String> {
+    use ratatui::style::Modifier;
+    let shown = |s: &ratatui::text::Span| {
+        let text = sanitize(&s.content);
+        match s.style.fg {
+            Some(c) if c == crate::ui::RED => paint(&text, "1;31"),
+            Some(c) if c == crate::ui::YELLOW => paint(&text, "33"),
+            Some(c) if c == crate::ui::GREEN => paint(&text, "32"),
+            _ if s.style.add_modifier.contains(Modifier::BOLD) => paint(&text, "1"),
+            _ => text,
+        }
+    };
+    let broken = crate::app::aligned(lines).into_iter().flat_map(|l| crate::ui::wrap_line(&l, 100));
+    broken.map(|row| row.spans.iter().map(shown).collect::<String>().trim_end().to_string()).collect()
 }
 
 /// The addresses of what `text` names, under it.
@@ -344,4 +348,17 @@ fn collect_cmd(ctx: &Ctx, words: &[&str], o: &Opts) -> ExitCode {
         Err(e) => return fail(e),
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a hostile file name put into a line doesn't reach the terminal.
+    #[test]
+    fn nothing_to_act_on_is_printed() {
+        let l = vec![Line::from("a\x1b]0;OWNED\x07b\u{9b}2J.desktop"), Line::from(ratatui::text::Span::styled("c\x1b[2Jd", crate::ui::fg(crate::ui::RED)))];
+        let text = rows(l).join("");
+        assert!(!text.contains("\x1b]") && !text.contains("\x1b[2J") && !text.contains(['\x07', '\u{9b}']) && text.contains("OWNED"), "{text:?}");
+    }
 }

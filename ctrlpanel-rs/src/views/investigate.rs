@@ -266,7 +266,7 @@ pub fn facts_lines(f: &Facts) -> Vec<Line<'static>> {
     if let Some(e) = &f.elf {
         l.push(Line::from(""));
         l.push(heading("The program"));
-        l.push(kv("Loaded by", if e.interpreter.is_empty() { "nothing: statically linked".into() } else { e.interpreter.clone() }, FG));
+        l.push(kv("Loaded by", if !e.interpreter.is_empty() { e.interpreter.clone() } else if e.kind.contains("program") { "nothing: statically linked".into() } else { "the programs that use it".into() }, FG));
         l.push(kv("Libraries", if e.needed.is_empty() { "none".into() } else { e.needed.join(", ") }, FG));
         if !e.runpath.is_empty() {
             l.push(kv("Looks first in", e.runpath.join(", "), FG));
@@ -274,7 +274,7 @@ pub fn facts_lines(f: &Facts) -> Vec<Line<'static>> {
         if !e.build_id.is_empty() {
             l.push(kv("Build ID", e.build_id.clone(), FG));
         }
-        l.push(kv("Names inside", if e.stripped { "taken out (stripped), as distributions do" } else { "still there" }, FG));
+        l.push(kv("Names inside", if e.cut && e.stripped { "not known: the file is too long to be read to its end here" } else if e.stripped { "taken out (stripped), as distributions do" } else { "still there" }, FG));
         l.push(kv("Randomness", format!("{:.1} of 8 bits per byte{}", e.entropy, if e.entropy > 7.2 { ": compressed or encrypted for the most part" } else { "" }), FG));
         if !e.made_with.is_empty() {
             l.push(kv("Made with", e.made_with.join(", "), FG));
@@ -293,7 +293,7 @@ pub fn facts_lines(f: &Facts) -> Vec<Line<'static>> {
 /// Examine `path` in the background, then show it: from any page that shows files.
 pub fn examine(path: &str, sh: &Shared) -> Act {
     let (p, fam) = (path.to_string(), sh.distro.family);
-    Act::Lookup { title: format!("Examining {path}"), note: "reading the file and who uses it; nothing changes, its access time stays", job: Box::new(move || { let f = file::examine(&Ctx::system(fam), &p)?; Ok((format!("Examined: {}", crate::util::ellipsize(&p, 60)), facts_lines(&f))) }) }
+    Act::Lookup { title: format!("Examining {path}"), note: "reading the file and who uses it; nothing changes, and for root its access time stays", job: Box::new(move || { let f = file::examine(&Ctx::system(fam), &p)?; Ok((format!("Examined: {}", crate::util::ellipsize(&p, 60)), facts_lines(&f))) }) }
 }
 
 /// What an archive check found, for a box.

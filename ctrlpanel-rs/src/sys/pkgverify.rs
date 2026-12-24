@@ -155,15 +155,15 @@ pub fn owner_db(ctx: &Ctx) -> Option<std::collections::HashMap<String, String>> 
     ["/usr/bin/ls", "/bin/ls"].iter().any(|p| m.contains_key(*p)).then_some(m)
 }
 
-/// The path, and the same without /usr where Debian's database may still name it so.
+/// The path, and the same without /usr or with it: on a merged /usr both name one file, and the database
+/// has the one its package was built with (Debian 12 /bin/ls, Ubuntu 24.04 /usr/bin/ls).
 pub fn aliases(p: &str) -> Vec<String> {
-    let mut v = vec![p.to_string()];
-    if let Some(r) = p.strip_prefix("/usr")
-        && ["/bin/", "/sbin/", "/lib/", "/lib64/", "/lib32/"].iter().any(|d| r.starts_with(d))
-    {
-        v.push(r.to_string());
-    }
-    v
+    let merged = |p: &str| ["/bin/", "/sbin/", "/lib/", "/lib64/", "/lib32/"].iter().any(|d| p.starts_with(d));
+    let other = match p.strip_prefix("/usr") {
+        Some(r) => merged(r).then(|| r.to_string()),
+        None => merged(p).then(|| format!("/usr{p}")),
+    };
+    [p.to_string()].into_iter().chain(other).collect()
 }
 
 /// `dpkg -S` output: path -> packages ("pkg1, pkg2: path"; diversion lines skipped).
@@ -373,6 +373,8 @@ mod tests {
         assert_eq!(m["/bin/ls"], vec!["coreutils"]);
         assert_eq!(m["/lib/x86_64-linux-gnu/libc.so.6"], vec!["libc6"]);
         assert_eq!(aliases("/usr/bin/ls"), vec!["/usr/bin/ls", "/bin/ls"]);
+        assert_eq!(aliases("/lib64/ld-linux-x86-64.so.2"), vec!["/lib64/ld-linux-x86-64.so.2", "/usr/lib64/ld-linux-x86-64.so.2"]);
+        assert_eq!(aliases("/etc/bin/x"), vec!["/etc/bin/x"]);
         assert_eq!(aliases("/usr/share/x"), vec!["/usr/share/x"]);
     }
 
