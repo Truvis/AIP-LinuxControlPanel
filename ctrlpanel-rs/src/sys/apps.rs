@@ -634,6 +634,17 @@ fn twin(p: &str) -> Option<String> {
     }
 }
 
+/// The path with the links in its directory followed, as the package database has it: Fedora 42 made
+/// /usr/sbin a link to bin, and rpm then says /usr/bin/nginx for /usr/sbin/nginx. (The file itself may
+/// be a link a package owns.)
+fn real_path(ctx: &Ctx, p: &str) -> Option<String> {
+    let (dir, name) = p.rsplit_once('/')?;
+    let root = std::fs::canonicalize(&ctx.root.0).ok()?;
+    let real = std::fs::canonicalize(ctx.root.p(if dir.is_empty() { "/" } else { dir })).ok()?;
+    let dir = real.strip_prefix(&root).ok()?.to_str()?;
+    Some(if dir.is_empty() { format!("/{name}") } else { format!("/{dir}/{name}") })
+}
+
 /// Which package owns each program.
 pub fn owners(ctx: &Ctx, paths: &[String]) -> BTreeMap<String, String> {
     let mut asked: Vec<String> = Vec::new();
@@ -641,6 +652,7 @@ pub fn owners(ctx: &Ctx, paths: &[String]) -> BTreeMap<String, String> {
     for p in paths {
         asked.push(p.clone());
         asked.extend(twin(p));
+        asked.extend(real_path(ctx, p));
     }
     asked.sort();
     asked.dedup();
@@ -688,8 +700,8 @@ pub fn owners(ctx: &Ctx, paths: &[String]) -> BTreeMap<String, String> {
         }
         Family::Other => {}
     }
-    // each path's owner, found under its own spelling or its twin's
-    paths.iter().filter_map(|p| found.get(p).or_else(|| twin(p).and_then(|t| found.get(&t))).map(|o| (p.clone(), o.clone()))).collect()
+    // each path's owner, found under its own spelling, its twin's or its real one
+    paths.iter().filter_map(|p| found.get(p).or_else(|| twin(p).and_then(|t| found.get(&t))).or_else(|| real_path(ctx, p).and_then(|t| found.get(&t))).map(|o| (p.clone(), o.clone()))).collect()
 }
 
 /// (package, file) for every file of the packages that own these paths. `[...]` repeats for each
@@ -1619,6 +1631,12 @@ mod tests {
         assert_eq!((o["/usr/sbin/nginx"].as_str(), o["/usr/bin/both"].as_str()), ("nginx-core", "one"));
         let o = dir_owners(&ctx, &set(&["/etc/nginx", "/etc/ssh", "/etc/not-there"]));
         assert_eq!(o.into_iter().collect::<Vec<_>>(), [("/etc/nginx".to_string(), set(&["nginx-filesystem"])), ("/etc/ssh".to_string(), set(&["openssh"]))]);
+        // Fedora 42 and later: /usr/sbin is a link to bin, and rpm answers with the real path
+        let merged = tree("rpm-merged", &[("/usr/bin/nginx", "x")]);
+        std::os::unix::fs::symlink("bin", merged.p("/usr/sbin")).unwrap();
+        let ctx = Ctx::fake(merged.clone(), Family::Rhel, &[(&format!("{FILES}/sbin/nginx /usr/bin/nginx /usr/sbin/nginx"), 0, "nginx-core\t/etc/nginx/nginx.conf\nnginx-core\t/usr/bin/nginx\n")]);
+        assert_eq!(owners(&ctx, &["/usr/sbin/nginx".to_string()]).get("/usr/sbin/nginx").map(String::as_str), Some("nginx-core"));
+        let _ = std::fs::remove_dir_all(&merged.0);
         // RHEL 9 and Fedora: the program (and the configuration) is nginx-core's; a shell isn't
         let owner = BTreeMap::from([("/usr/sbin/nginx".to_string(), "nginx-core".to_string()), ("/bin/sh".to_string(), "bash".to_string())]);
         let u = |exec: &str| Unit { exec: exec.into(), ..Default::default() };

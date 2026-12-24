@@ -150,9 +150,10 @@ check "the preview lists what the dry run installs" grep -q 'installs 1 package(
 check "pkg install" installed bc
 back
 check "rollback removes it" not_installed bc
-"$CP" pkg install openssl --yes >/tmp/m12 2>&1
+# (bash: every image has it; only previewed, as there may be an update for it)
+"$CP" pkg install bash --dry-run >/tmp/m12 2>&1
 check "installing what is installed upgrades it or is refused, with no undo that removes it" sh -c "grep -q 'installed already' /tmp/m12 && ! grep -q 'undo:' /tmp/m12"
-check "  and once nothing is newer it is refused" sh -c "! '$CP' pkg install openssl --yes 2>&1 | grep -q '^applied'"
+check "  and no preview offers to remove it" sh -c "! '$CP' pkg install bash --dry-run 2>&1 | grep -q 'remove.* bash'"
 check "a name that is an option is refused" sh -c "! '$CP' pkg install -- -y --yes"
 
 if ! { command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q 'Status: active'; }; then
