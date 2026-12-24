@@ -97,7 +97,10 @@ const ORDINARY: &[&str] = &["example.com", "example.org", "example.net", "attack
 pub fn parse(text: &str) -> Vec<Indicator> {
     let mut out = BTreeSet::new();
     for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
-        for w in line.split(|c: char| c.is_whitespace() || ",;\"'<>|`()".contains(c)) {
+        // invisible characters, which a web page or a PDF leaves in what is copied from it, go; control
+        // characters end a word, so that none is ever printed
+        let line: String = line.chars().filter(|c| !matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')).collect();
+        for w in line.split(|c: char| c.is_whitespace() || c.is_control() || ",;\"'<>|`()".contains(c)) {
             // what reports put into addresses so that nobody clicks them
             let w = w.replace("[.]", ".").replace("(.)", ".").replace("[dot]", ".").replace("[:]", ":").replace("[://]", "://").replace("[/]", "/").replace("\\.", ".");
             let w = w.trim_matches(|c: char| "[]{}*=".contains(c)).trim_end_matches(['.', ':', '!', '?']);
@@ -417,6 +420,14 @@ mod tests {
 
     fn ind(t: &str) -> Vec<(Kind, String)> {
         parse(t).into_iter().map(|i| (i.kind, i.value)).collect()
+    }
+
+    #[test]
+    fn what_a_copied_report_brings_along_stays_out() {
+        let v = parse("ev\u{200b}il-host.net and /etc/x.d/job\u{1b}[31mred\u{7}");
+        let v: Vec<&str> = v.iter().map(|i| i.value.as_str()).collect();
+        assert!(v.contains(&"evil-host.net") && v.contains(&"/etc/x.d/job"), "{v:?}");
+        assert!(v.iter().all(|x| !x.chars().any(char::is_control)));
     }
 
     #[test]

@@ -660,3 +660,94 @@ fn key_files_never_panic() {
     }
     assert!(taken > 0, "some of them still hold the key alone");
 }
+
+/// The readers of Investigate, of the references and of System settings. They read what somebody hostile
+/// may have made: a program with a broken header, login records cut in half, a shell history of bytes,
+/// an archive changed by hand, a web page. Real ones with bytes changed, and text of the fragments.
+#[test]
+fn evidence_never_panics() {
+    use crate::sys::forensics::{elf, evidence, file, history, indicators, timeline};
+    let dir = std::env::temp_dir().join(format!("ctrlpanel-fuzz-ev-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // a real program, small enough to be read whole each time
+    let prog = ["/usr/bin/true", "/bin/true", "/usr/bin/env"].iter().filter_map(|p| std::fs::read(p).ok()).find(|b| b.starts_with(b"\x7fELF")).unwrap_or_else(|| b"\x7fELF\x02\x01\x01".to_vec());
+    // a real archive, as another tar writes one
+    std::fs::write(dir.join("case.txt"), "Case 1\n").unwrap();
+    std::fs::create_dir_all(dir.join("top/files")).unwrap();
+    std::fs::write(dir.join("top/files/a"), vec![b'a'; 700]).unwrap();
+    std::fs::write(dir.join("top/manifest.sha256"), format!("{}  files/a\n", "0".repeat(64))).unwrap();
+    let tar = std::process::Command::new("tar").args(["-cf", "-", "-C"]).arg(&dir).arg("top").output().map(|o| o.stdout).unwrap_or_default();
+    let changed = |r: &mut Rng, b: &[u8]| {
+        let mut v = b.to_vec();
+        for _ in 0..1 + r.below(12) {
+            if v.is_empty() {
+                break;
+            }
+            // the header is where the offsets and the counts are
+            let at = if r.below(3) > 0 { r.below(v.len().min(1024)) } else { r.below(v.len()) };
+            v[at] = [0, 1, 0x7f, 0x80, 0xff, r.below(256) as u8][r.below(6)];
+        }
+        if r.below(4) == 0 {
+            v.truncate(r.below(v.len() + 1));
+        }
+        v
+    };
+    for seed in 1..=600 * scale() {
+        let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        eprintln!("seed {seed}");
+        let t = text(&mut r, 60);
+        let k = text(&mut r, 3);
+        let bytes: Vec<u8> = (0..r.below(900)).map(|_| r.below(256) as u8).collect();
+        let p = changed(&mut r, &prog);
+        let _ = elf::parse(&p);
+        let _ = elf::parse(&bytes);
+        for b in [&p[..], &bytes, t.as_bytes()] {
+            let _ = file::magic(b);
+            let _ = file::telling(b);
+        }
+        for f in ["wtmp", "btmp"] {
+            // records of the size utmp's have, with anything in them
+            let rec: Vec<u8> = (0..384 * (1 + r.below(3)) - r.below(5)).map(|_| if r.below(3) == 0 { r.below(256) as u8 } else { 0 }).collect();
+            let _ = timeline::wtmp_events(&rec, f);
+            let _ = timeline::btmp_events(&rec, f, 0, i64::MAX, &["root".into()]);
+        }
+        let _ = timeline::moment(&k, 1_798_137_971);
+        let _ = timeline::moment(&t, i64::MIN);
+        let _ = timeline::stamp(r.next() as i64);
+        let _ = timeline::syslog_events(&t, "x", 1_798_137_971);
+        let _ = timeline::wtmpdb_events(&t, 1_798_137_971);
+        let _ = timeline::journal_event(&t);
+        let _ = timeline::journal_event(&format!("{{\"__REALTIME_TIMESTAMP\":\"{k}\",\"MESSAGE\":{},\"SYSLOG_IDENTIFIER\":\"sshd\"}}", serde_json::to_string(&t).unwrap()));
+        for f in [Family::Debian, Family::Rhel, Family::Arch] {
+            let _ = timeline::package_events(f, &t, "x", 1_798_137_971);
+        }
+        for prog in ["sshd", "sudo", "su", "useradd", "kernel", "CRON", "systemd"] {
+            let _ = timeline::message(r.next() as i64, prog, &t, "x");
+        }
+        for kind in ["bash", "zsh", "fish", "mysql", "x"] {
+            for (_, _, c) in history::parse(kind, &t) {
+                let _ = history::judge(&c);
+            }
+        }
+        for i in indicators::parse(&t) {
+            assert!(!i.value.is_empty() && !i.value.chars().any(char::is_control), "{i:?}");
+        }
+        let a = dir.join("x.tar");
+        std::fs::write(&a, changed(&mut r, &tar)).unwrap();
+        // whatever was changed, it is never called whole: its manifest names another checksum
+        assert!(!evidence::verify(&a.to_string_lossy()).is_ok_and(|c| c.whole()));
+        // references lead only to the sites on the list, whatever the text says
+        for l in crate::refs::find(&t, true) {
+            assert!(crate::refs::trusted(&l.path), "{}", l.path);
+        }
+        let _ = crate::refs::page_lines(&format!("<html><h1>{t}</h1><pre>{k}</pre><a href=\"{k}\">{t}"), &k);
+        for i in crate::sys::sysset::ITEMS {
+            // what is accepted goes into a file as one line of it, and into a command as one word
+            if let Ok(v) = crate::sys::sysset::accept(i, &t).or_else(|_| crate::sys::sysset::accept(i, &k)) {
+                assert!(!v.is_empty() && !v.contains(['\n', '\r', '\0', '"', '\\', '\'', '$', '`', ';']), "{}: {v:?}", i.key);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

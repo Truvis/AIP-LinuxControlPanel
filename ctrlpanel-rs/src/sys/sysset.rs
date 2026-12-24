@@ -472,6 +472,7 @@ pub fn accept(i: &Item, v: &str) -> Result<String, String> {
         return Err(format!("{}: a value", i.name));
     }
     let words = || v.split([' ', ',']).filter(|w| !w.is_empty());
+    let some = words().next().is_some();
     let bad = |what: &str| Err(format!("{}: {what}, not {}", i.name, crate::util::sanitize(v)));
     match i.takes {
         Takes::One(list) => match list.iter().find(|(x, _)| x.eq_ignore_ascii_case(v)) {
@@ -502,16 +503,16 @@ pub fn accept(i: &Item, v: &str) -> Result<String, String> {
                 w.parse::<std::net::IpAddr>().is_ok() || w.parse::<std::net::SocketAddr>().is_ok()
             };
             let named = |w: &str| w.split_once('#').is_none_or(|(_, n)| host_name(n));
-            if words().all(|w| ok(w) && named(w)) { Ok(words().collect::<Vec<_>>().join(" ")) } else { bad("IP addresses, with spaces between them") }
+            if some && words().all(|w| ok(w) && named(w)) { Ok(words().collect::<Vec<_>>().join(" ")) } else { bad("IP addresses, with spaces between them") }
         }
-        Takes::Hosts => if words().all(|w| w.parse::<std::net::IpAddr>().is_ok() || host_name(w)) { Ok(words().collect::<Vec<_>>().join(" ")) } else { bad("names or addresses of servers, with spaces between them") },
+        Takes::Hosts => if some && words().all(|w| w.parse::<std::net::IpAddr>().is_ok() || host_name(w)) { Ok(words().collect::<Vec<_>>().join(" ")) } else { bad("names or addresses of servers, with spaces between them") },
         Takes::Clock => match v.split_once(':').map(|(h, m)| (h.len() == 2 && m.len() == 2, h.parse::<u8>(), m.parse::<u8>())) {
             Some((true, Ok(0..=23), Ok(0..=59))) => Ok(v.to_string()),
             _ if v == "now" => Ok(v.to_string()),
             _ => bad("a time such as 02:00, or now"),
         },
         Takes::Octal => if v.len() <= 4 && v.len() >= 3 && v.chars().all(|c| ('0'..='7').contains(&c)) { Ok(v.to_string()) } else { bad("octal digits such as 027") },
-        Takes::File => if v == "none" || v.starts_with('/') && !v.contains(char::is_whitespace) { Ok(v.to_string()) } else { bad("a file's whole path, or none") },
+        Takes::File => if v == "none" || v.starts_with('/') && v.len() > 1 && v.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+@:".contains(c)) { Ok(v.to_string()) } else { bad("a file's whole path, or none") },
     }
 }
 
@@ -709,11 +710,11 @@ mod tests {
             ("MaxAuthTries", &["4"], &["0", "x", "4;reboot", "-1"]),
             ("DefaultTimeoutStopSec", &["90s", "1min 30s", "2h", "infinity", "45"], &["soon", "5 parsecs", "s"]),
             ("SystemMaxUse", &["500M", "2G", "1048576"], &["2GB", "big", "10%"]),
-            ("DNS", &["9.9.9.9", "9.9.9.9#dns.quad9.net 2620:fe::fe", "[2620:fe::fe]:853#dns.quad9.net", "10.0.0.1, 10.0.0.2"], &["dns.quad9.net", "9.9.9", "9.9.9.9#-x", "1.1.1.1;x"]),
+            ("DNS", &["9.9.9.9", "9.9.9.9#dns.quad9.net 2620:fe::fe", "[2620:fe::fe]:853#dns.quad9.net", "10.0.0.1, 10.0.0.2"], &[",", "dns.quad9.net", "9.9.9", "9.9.9.9#-x", "1.1.1.1;x"]),
             ("NTP", &["0.pool.ntp.org 192.0.2.1"], &["-x", "a_b", "x..y"]),
             ("Automatic-Reboot-Time", &["02:00", "now"], &["2:00", "25:00", "noon"]),
             ("UMASK", &["027", "0077"], &["99", "27", "888"]),
-            ("Banner", &["none", "/etc/issue.net"], &["issue", "/etc/my file"]),
+            ("Banner", &["none", "/etc/issue.net"], &["issue", "/etc/my file", "/", "/etc/a\"b", "/etc/`x`"]),
         ] {
             for g in good {
                 assert!(accept(item(k), g).is_ok(), "{k} takes {g}");
