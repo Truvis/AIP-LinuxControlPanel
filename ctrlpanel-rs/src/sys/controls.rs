@@ -1235,6 +1235,7 @@ pub fn unban_plan(jail: &str, ip: &str) -> Result<Plan, String> {
     if !valid_jail(jail) || ip.parse::<std::net::IpAddr>().is_err() {
         return Err(format!("{} in {} isn't an address in a jail", sanitize(ip), sanitize(jail)));
     }
+    crate::sys::diag::ban_is_there(jail, ip, &crate::util::run(&["fail2ban-client", "status", jail]))?;
     Ok(Plan::new(format!("Unban {ip} in fail2ban's {jail} jail"), "controls").step(Step::run_undo(&["fail2ban-client", "set", jail, "unbanip", ip], &["fail2ban-client", "set", jail, "banip", ip])))
 }
 

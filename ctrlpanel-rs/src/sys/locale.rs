@@ -9,7 +9,7 @@
 //! | What | Read with | Change with (undo) | Reference |
 //! |---|---|---|---|
 //! | locale | `localectl status` (System Locale: LANG=...) | `localectl set-locale LANG=X` (the old one) | localectl(1) |
-//! | console keymap | `localectl status` (VC Keymap:) | `localectl set-keymap X` (the old one) | localectl(1) |
+//! | console keymap | `localectl status` (VC Keymap:) | `localectl --no-convert set-keymap X` (the old one) | localectl(1) |
 //! | time sync | `chronyc tracking`, `chronyc sources`; else `timedatectl timesync-status` | the config file (chrony.conf, timesyncd.conf) | chronyc(1), timedatectl(1) |
 
 use crate::engine::{Plan, Step};
@@ -17,7 +17,8 @@ use crate::util::{run, sanitize, which};
 
 /// `localectl status` as (LANG, console keymap).
 pub fn parse_status(out: &str) -> (String, String) {
-    let field = |k: &str| out.lines().find_map(|l| l.trim().strip_prefix(k)).map(|v| v.trim().to_string()).unwrap_or_default();
+    // what isn't set is "(unset)", or "n/a" before systemd 250: words of localectl's, not a value
+    let field = |k: &str| out.lines().find_map(|l| l.trim().strip_prefix(k)).map(|v| v.trim().to_string()).filter(|v| v != "(unset)" && v != "n/a").unwrap_or_default();
     let lang = field("System Locale:").split_whitespace().find_map(|w| w.strip_prefix("LANG=")).unwrap_or("").to_string();
     (lang, field("VC Keymap:"))
 }
@@ -52,8 +53,9 @@ pub fn plan(cur: &(String, String), lang: &str, keymap: &str) -> Result<Plan, St
         if !valid(keymap) {
             return Err("Keymap: a name such as us, de or fr".into());
         }
-        let old = if cur.1.is_empty() { "us".to_string() } else { cur.1.clone() };
-        p.steps.push(Step::run_undo(&["localectl", "set-keymap", keymap], &["localectl", "set-keymap", &old]));
+        // without --no-convert localectl changes the X11 layout as well, to its nearest match, and the
+        // undo can't bring back what that was (localectl(1)); an empty name sets none, as before
+        p.steps.push(Step::run_undo(&["localectl", "--no-convert", "set-keymap", keymap], &["localectl", "--no-convert", "set-keymap", &cur.1]));
         p.notes.push("the console keyboard; a desktop has its own setting".into());
     }
     if p.steps.is_empty() {
@@ -112,8 +114,17 @@ mod tests {
         let st = "   System Locale: LANG=en_US.UTF-8\n                  LC_TIME=en_GB.UTF-8\n       VC Keymap: us\n      X11 Layout: us\n";
         let cur = parse_status(st);
         assert_eq!(cur, ("en_US.UTF-8".to_string(), "us".to_string()));
+        // --no-convert: without it localectl sets the desktop's (X11) layout too, which the undo can't
+        // bring back (localectl(1))
         let p = plan(&cur, "", "de").unwrap();
-        assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "localectl set-keymap de" && u.join(" ") == "localectl set-keymap us"));
+        assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "localectl --no-convert set-keymap de" && u.join(" ") == "localectl --no-convert set-keymap us"));
+        // none set: localectl's word for that isn't a keymap, and the rollback failed on it
+        for (none, sys) in [("(unset)", "(unset)"), ("n/a", "n/a")] {
+            let cur = parse_status(&format!("System Locale: {sys}\n    VC Keymap: {none}\n   X11 Layout: {none}\n"));
+            assert_eq!(cur, (String::new(), String::new()));
+            let p = plan(&cur, "", "de").unwrap();
+            assert!(matches!(&p.steps[0], Step::Run { undo: Some(u), .. } if u == &["localectl", "--no-convert", "set-keymap", ""]), "{:?}", p.steps);
+        }
         assert!(plan(&cur, "en_US.UTF-8", "us").is_err());
         assert!(plan(&cur, "", "de;rm").is_err());
     }

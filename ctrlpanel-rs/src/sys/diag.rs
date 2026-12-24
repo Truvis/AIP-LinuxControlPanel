@@ -99,11 +99,22 @@ pub fn bans() -> Vec<(String, Vec<String>)> {
     parse_jails(&run(&["fail2ban-client", "status"]).out).into_iter().map(|j| (j.clone(), parse_banned(&run(&["fail2ban-client", "status", &j]).out))).collect()
 }
 
+/// Err when `ip` isn't among the jail's bans (`fail2ban-client status JAIL`): lifting a ban that isn't
+/// there does nothing, but the rollback would ban the address. Ok where the answer can't be had.
+pub fn ban_is_there(jail: &str, ip: &str, status: &crate::util::Output) -> Result<(), String> {
+    let same = |b: &String| b == ip || b.parse::<std::net::IpAddr>().is_ok_and(|b| ip.parse() == Ok(b));
+    if status.ok() && status.out.contains("Banned IP list:") && !parse_banned(&status.out).iter().any(same) {
+        return Err(format!("{ip} isn't banned in {jail}"));
+    }
+    Ok(())
+}
+
 /// The plan that lifts the ban on `ip` in `jail`, undone by banning it again.
 pub fn unban_plan(jail: &str, ip: &str) -> Result<Plan, String> {
     if !valid_host(ip) || jail.is_empty() || !jail.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
         return Err("unexpected jail or address".into());
     }
+    ban_is_there(jail, ip, &run(&["fail2ban-client", "status", jail]))?;
     let mut p = Plan::new(format!("Unban {ip} in {jail}"), "users").step(Step::run_undo(&["fail2ban-client", "set", jail, "unbanip", ip], &["fail2ban-client", "set", jail, "banip", ip]));
     p.notes.push("its failed attempts count from zero again; more failures ban it again".into());
     Ok(p)
@@ -217,6 +228,12 @@ mod tests {
         assert!(matches!(&p.steps[0], Step::Run { argv, undo: Some(u) } if argv.join(" ") == "fail2ban-client set sshd unbanip 203.0.113.5" && u.join(" ") == "fail2ban-client set sshd banip 203.0.113.5"));
         assert!(valid_host("db.example.com") && valid_host("2001:db8::1") && !valid_host("-c 1") && !valid_host("a b"));
         // a closed local port reports the error, never hangs
+        // an address that isn't banned: the unban would do nothing, and its rollback ban it
+        let status = |code: i32, out: &str| crate::util::Output { code, out: out.into(), err: String::new() };
+        let banned = "Status for the jail: sshd\n`- Actions\n   `- Banned IP list:\t203.0.113.5 2001:db8::7\n";
+        assert!(ban_is_there("sshd", "203.0.113.5", &status(0, banned)).is_ok() && ban_is_there("sshd", "2001:db8:0::7", &status(0, banned)).is_ok());
+        assert!(ban_is_there("sshd", "203.0.113.50", &status(0, banned)).unwrap_err().contains("isn't banned"));
+        assert!(ban_is_there("sshd", "203.0.113.5", &status(255, "")).is_ok(), "not known: fail2ban says so when it runs");
         let out = tool("TCP port", "127.0.0.1:1");
         assert!(out[0].starts_with("127.0.0.1:1:"), "{out:?}");
     }
