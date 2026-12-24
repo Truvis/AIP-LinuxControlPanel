@@ -2002,10 +2002,18 @@ fn run_with_start_limit_retry(argv: &[String], timeout: Duration) -> crate::util
     match start_limit_reset(argv, &o, &|property, unit| run_owned(&owned(&["systemctl", "show", "-p", property, "--value", "--", unit])).out) {
         Some(reset) => {
             let _ = run_owned(&reset);
-            crate::util::run_timeout(&refs, timeout)
+            let again = start_again(argv);
+            crate::util::run_timeout(&again.iter().map(String::as_str).collect::<Vec<_>>(), timeout)
         }
         None => o,
     }
+}
+
+/// The command to repeat after systemd refused a start. The unit is stopped by then: `try-restart` and
+/// `try-reload-or-restart` would find it so, do nothing and say that all is well, with sshd down. That
+/// they tried to start it means that it ran before.
+fn start_again(argv: &[String]) -> Vec<String> {
+    argv.iter().map(|a| if matches!(a.as_str(), "try-restart" | "condrestart" | "try-reload-or-restart" | "reload-or-try-restart") { "restart".to_string() } else { a.clone() }).collect()
 }
 
 /// A package manager asked the mirror for a file it no longer has: its metadata was out of date
@@ -2614,6 +2622,15 @@ mod tests {
 
     /// While another holds the lock, an apply fails cleanly with nothing done; a dry run doesn't
     /// need the lock.
+    /// A unit that systemd refused to start again is stopped: what is repeated has to start it.
+    #[test]
+    fn a_refused_restart_is_repeated_as_one() {
+        for v in ["try-restart", "try-reload-or-restart", "restart"] {
+            assert_eq!(start_again(&owned(&["systemctl", v, "ssh.service"])), owned(&["systemctl", "restart", "ssh.service"]));
+        }
+        assert_eq!(start_again(&owned(&["systemctl", "enable", "--now", "x.service"])), owned(&["systemctl", "enable", "--now", "x.service"]));
+    }
+
     #[test]
     fn one_change_at_a_time() {
         let root = temp_root("lock");

@@ -167,8 +167,8 @@ for y, line in enumerate(scr.display):
     if "PID" in line and "USER" in line:
         open_row(y + 1)
         break
-btn = find("TERM  x")
-check("Processes popup: has the row's actions (TERM, KILL, HUP)", btn is not None and find("KILL  K") is not None)
+btn = find("x  TERM")
+check("Processes popup: has the row's actions (TERM, KILL, HUP)", btn is not None and find("K  KILL") is not None)
 if btn:
     seq = status()
     click(btn[0] + 2, btn[1], 1.5)

@@ -14,9 +14,15 @@ CP=${1:?usage: e2e-settings.sh CTRLPANEL}
 pass=0; fail=0
 ok() { pass=$((pass + 1)); echo "ok    $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL  $1"; [ -s /tmp/set.out ] && sed 's/^/      /' /tmp/set.out | tail -12; }
-etc() { (cd /etc && find . -xdev \( -type f -exec sha256sum {} + \) -o -type l -printf '%p -> %l\n' -o -type d -printf '%p/\n' | grep -v 'resolv.conf\|adjtime\|\.updated\|ld.so.cache' | sort); }
+etc() { (cd /etc && find . -xdev \( -type f -exec sha256sum {} + \) -o -type l -printf '%p -> %l\n' -o -type d -printf '%p/\n' | grep -v 'resolv.conf\|ssh_host_\|\./\(passwd\|shadow\|group\|gshadow\|subuid\|subgid\)-\{0,1\}$\|adjtime\|\.updated\|ld.so.cache' | sort); }
 value() { "$CP" settings show "$1" --json 2>/dev/null </dev/null | sed -n 's/^  "value": "\(.*\)",\{0,1\}$/\1/p'; }
 
+# the services these settings belong to, each as systemd says it is: a change and its rollback, twice a
+# second, meet systemd's start limit (five in ten seconds), and a server that isn't started again after
+# that is a lockout which no configuration check notices
+up() { for u in ssh sshd ssh.socket sshd.socket systemd-journald systemd-logind systemd-resolved systemd-timesyncd; do printf '%s=%s ' "$u" "$(systemctl is-active "$u" 2>/dev/null)"; done; }
+ran=$(up)
+etc > /tmp/set.before
 # host keys (a server that never ran has none, and sshd -t then refuses any configuration), a key for
 # root, so that password logins may be turned off, and an admin, so that root logins may
 [ -f /etc/ssh/sshd_config ] && ssh-keygen -A >/dev/null
@@ -30,7 +36,6 @@ if [ -f /etc/ssh/sshd_config ] && ! id setadm >/dev/null 2>&1; then
     echo 'setadm ALL=(ALL:ALL) ALL' > /etc/sudoers.d/setadm; chmod 440 /etc/sudoers.d/setadm
 fi
 since=$(date '+%Y-%m-%d %H:%M:%S')
-etc > /tmp/set.before
 
 "$CP" settings --all > /tmp/set.out 2>&1 && ok "the list: $(grep -c '^  ' /tmp/set.out) settings, $(grep -c 'not here' /tmp/set.out) not on this system" || bad "the list"
 "$CP" settings --all --json > /tmp/set.json 2>/tmp/set.out && python3 -c 'import json; json.load(open("/tmp/set.json"))' 2>>/tmp/set.out && ok "as JSON" || bad "as JSON"
@@ -67,15 +72,17 @@ while read -r name new <&3; do
     case $name in
         sshd.*)
             sshd=$(command -v sshd || echo /usr/sbin/sshd)
-            "$sshd" -T 2>/dev/null | sed 's/without-password/prohibit-password/' | grep -qix "$key $new" || { bad "sshd -T doesn't report $key $new"; continue; } ;;
+            "$sshd" -T 2>/dev/null | sed 's/without-password/prohibit-password/' | grep -ix "$key $new" >/dev/null || { bad "sshd -T doesn't report $key $new"; continue; } ;;
         apt.*) apt-config dump | grep -q "::$key \"$new\";" || { bad "apt-config doesn't report $key $new"; continue; } ;;
         crypto.*) [ "$(update-crypto-policies --show)" = "$new" ] || { bad "the policy is $(update-crypto-policies --show)"; continue; } ;;
         system.DefaultTimeoutStopSec) systemctl show -p DefaultTimeoutStopUSec | grep -q "=$new" || { bad "systemd has $(systemctl show -p DefaultTimeoutStopUSec)"; continue; } ;;
         system.DefaultTimeoutStartSec) systemctl show -p DefaultTimeoutStartUSec | grep -q '=2min' || { bad "systemd has $(systemctl show -p DefaultTimeoutStartUSec)"; continue; } ;;
         logind.IdleActionSec) sleep 0.3; busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager IdleActionUSec 2>/dev/null | grep -q ' 1200000000$' || { systemctl is-active --quiet systemd-logind && { bad "logind has $(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager IdleActionUSec 2>&1)"; continue; }; } ;;
     esac
+    [ "$(up)" = "$ran" ] || { bad "$name $new: a service isn't as it was: $(up)"; ran=$(up); }
     if "$CP" rollback latest --yes > /tmp/set.out 2>&1 </dev/null && [ "$(value "$name")" = "$old" ]; then
         ok "$name: $old -> $new -> $old"
+        [ "$(up)" = "$ran" ] || { bad "$name rolled back: a service isn't as it was: $(up)"; ran=$(up); }
     else
         bad "$name: rolled back to $(value "$name"), not $old"
     fi
@@ -162,11 +169,31 @@ if [ -n "$(value sshd.PermitRootLogin)" ]; then
     echo no | "$CP" settings set sshd.PasswordAuthentication $new --yes > /tmp/set.out 2>&1 && bad "a refused change ended well" || { [ "$(value sshd.PasswordAuthentication)" = "$old" ] && ok "not kept: undone" || bad "not kept, and still there"; }
 fi
 
+# where sshd's socket listens, sshd is restarted for a change, not reloaded: eight changes in a few
+# seconds meet systemd's start limit, and the server has to answer all the same
+if systemctl cat ssh.socket >/dev/null 2>&1 && [ -n "$(value sshd.MaxAuthTries)" ]; then
+    was=$(systemctl is-enabled ssh.socket 2>/dev/null) act=$(systemctl is-active ssh.socket) sact=$(systemctl is-active ssh.service)
+    systemctl stop ssh.service 2>/dev/null; systemctl start ssh.socket ssh.service; sleep 11
+    for i in 2 3 4 5; do "$CP" settings set sshd.MaxAuthTries $i --yes; "$CP" rollback latest --yes; done > /tmp/set.out 2>&1 </dev/null
+    python3 -c 'import socket,sys; sys.exit(not socket.create_connection(("127.0.0.1", 22), 5).recv(40).startswith(b"SSH-"))' 2>>/tmp/set.out && ok "eight quick changes with the socket listening: SSH still answers" || bad "eight quick changes with the socket listening: SSH is down"
+    systemctl reset-failed ssh.service ssh.socket 2>/dev/null
+    [ "$sact" = active ] && systemctl start ssh.service || systemctl stop ssh.service 2>/dev/null
+    [ "$act" = active ] && systemctl start ssh.socket || systemctl stop ssh.socket
+    [ "$sact" = active ] && [ "$(systemctl is-active ssh.service)" != active ] && systemctl start ssh.service
+    sleep 1
+fi
+
 # nothing a program calls unknown, no unit left failed, and /etc as before
 if command -v journalctl >/dev/null; then
     journalctl --since "$since" --no-pager -q 2>/dev/null | grep -iE 'logind|journald|resolved|timesyncd|systemd\[1\]|coredump' | grep -iE 'unknown (key|lvalue|section)|failed to parse' > /tmp/set.out
     [ -s /tmp/set.out ] && bad "a program didn't understand something" || ok "no program complained about a value"
 fi
+[ "$(up)" = "$ran" ] && ok "every service runs as before: $ran" || bad "a service isn't as it was: $(up), before: $ran"
+if [ -f /etc/ssh/sshd_config ] && id setadm >/dev/null 2>&1; then
+    userdel -r setadm 2>/dev/null; rm -f /etc/sudoers.d/setadm
+fi
+if [ -f /tmp/set.key.pub ] && cmp -s /tmp/set.key.pub /root/.ssh/authorized_keys; then rm -f /root/.ssh/authorized_keys; fi
+rm -f /tmp/set.key /tmp/set.key.pub
 etc > /tmp/set.after
 diff /tmp/set.before /tmp/set.after > /tmp/set.out && ok "/etc is as it was" || bad "/etc is as it was"
 echo "$pass passed, $fail failed"

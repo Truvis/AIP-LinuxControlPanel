@@ -639,9 +639,10 @@ pub fn plan(ctx: &Ctx, row: &Row, value: Option<&str>) -> Result<Plan, String> {
         if i.place == Place::Crypto {
             super::keep::commands(&mut p, "crypto-policy", &[format!("update-crypto-policies --set {}", super::keep::word(now))], &title, systemd);
         } else if let Some(touched) = touched {
+            // the counter of quick restarts is cleared first: refused, the server would stay stopped
             let unit = crate::security::ssh_unit(ctx);
             let verb = crate::security::ssh_apply_verb(ctx, &unit);
-            super::keep::files(&mut p, i.key, &[touched], &[format!("systemctl {verb} {}", super::keep::word(&unit))], &title, systemd);
+            super::keep::files(&mut p, i.key, &[touched], &[format!("systemctl reset-failed {u} 2>/dev/null; systemctl {verb} {u}", u = super::keep::word(&unit))], &title, systemd);
         }
         p.notes.push("log in from a second terminal before you keep it: not kept within 180 seconds, it is undone".into());
     }
