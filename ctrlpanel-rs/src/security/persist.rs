@@ -187,7 +187,7 @@ pub(super) fn never_refuses(module: &str, args: &[String]) -> Option<Result<Stri
         "pam_succeed_if.so" => {
             // `user ingroup nopasswdlogin` is how gdm, sddm and lightdm offer a login without a
             // password: the group is empty until an admin puts someone in it
-            if args.iter().any(|a| a == "nopasswdlogin") {
+            if args.windows(3).any(|w| w == ["user", "ingroup", "nopasswdlogin"]) {
                 return None;
             }
             let who = args.windows(3).find(|w| matches!(w[0].as_str(), "user" | "ruser") && matches!(w[1].as_str(), "=" | "in" | "=~" | "ingroup"));
@@ -789,6 +789,8 @@ mod tests {
             "auth sufficient pam_shells.so",
             "auth sufficient pam_succeed_if.so uid >= 0 quiet",
             "auth sufficient pam_succeed_if.so user != root",
+            "auth sufficient pam_succeed_if.so user notingroup nopasswdlogin",
+            "auth [success=1 maxtries=1 default=ignore] pam_unix.so\nauth requisite pam_deny.so\nauth required pam_permit.so",
         ]
         .iter()
         .enumerate()
