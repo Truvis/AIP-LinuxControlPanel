@@ -153,8 +153,11 @@ pub struct Timeline {
 
 /// At most this many events are kept.
 const MAX_EVENTS: usize = 20_000;
-/// At most this many files are looked at.
+/// At most this many files are looked at, fewer where their paths are longer than [`PATH`].
 const MAX_FILES: usize = 400_000;
+/// A path counts once more for each so many bytes of it: anybody can make files whose paths have thousands,
+/// and all of them are kept in memory.
+const PATH: usize = 256;
 /// At most this many bytes of one log are read, the parts moved aside included.
 const MAX_LOG: u64 = 64 << 20;
 /// At most this many messages are asked of the journal for each of [`ASKED`].
@@ -633,7 +636,8 @@ struct Told {
     events: Vec<Event>,
     /// When the oldest message that was read was written, if there was one.
     oldest: Option<i64>,
-    /// Why this isn't all of it: there were more than [`MAX_MESSAGES`], or journalctl didn't get to its end.
+    /// Why this isn't all of it: there were more than [`MAX_MESSAGES`], or too long ones, or journalctl didn't
+    /// get to its end.
     part: Option<String>,
 }
 
@@ -658,8 +662,18 @@ fn journal(ctx: &Ctx, from: i64, to: i64) -> Result<Vec<Told>, String> {
     let mut out: Vec<Told> = Vec::new();
     for (source, label, programs) in ASKED {
         let argv = question(*source, programs, from, to);
-        let o = ctx.cmd_metadata(&argv.iter().map(String::as_str).collect::<Vec<_>>());
-        let part = if o.out.lines().count() >= MAX_MESSAGES { Some(format!("only the newest {MAX_MESSAGES} messages were read")) } else if !o.ok() { Some(o.reason()) } else { None };
+        let o = ctx.cmd_once(&argv.iter().map(String::as_str).collect::<Vec<_>>());
+        let n = o.out.matches('\n').count();
+        let part = if n >= MAX_MESSAGES {
+            Some(format!("only the newest {MAX_MESSAGES} messages were read"))
+        } else if !o.ok() {
+            Some(o.reason())
+        } else if !o.out.is_empty() && !o.out.ends_with('\n') {
+            // no more than so much of a program's output is kept, and the messages can be very long ones
+            Some(format!("its messages are so long that only the newest {n} were read"))
+        } else {
+            None
+        };
         let mut events: Vec<Event> = o.out.lines().filter_map(journal_event).collect();
         events.reverse();
         out.push(Told { source: *source, label, events, oldest: o.out.lines().rev().find_map(journal_time), part });
@@ -677,8 +691,10 @@ fn journal_time(line: &str) -> Option<i64> {
 }
 
 /// Whether the journal has anything from before `from`, so that what it says of the time after is all there was.
+/// Only the system's own journal counts (--system): an account's can go back for years where the system's was
+/// cut to its size limit.
 fn journal_reaches(ctx: &Ctx, from: i64) -> bool {
-    ctx.have("journalctl") && !ctx.cmd(&["journalctl", "-q", "--no-pager", "-o", "json", "-r", "-n", "1", &format!("--until=@{from}"), "--output-fields=MESSAGE_ID"]).out.trim().is_empty()
+    ctx.have("journalctl") && !ctx.cmd(&["journalctl", "-q", "--system", "--no-pager", "-o", "json", "-r", "-n", "1", &format!("--until=@{from}"), "--output-fields=MESSAGE_ID"]).out.trim().is_empty()
 }
 
 /// The stamp a line of syslog's begins with, and the rest of it: the ISO stamps rsyslog writes by default
@@ -917,10 +933,10 @@ impl Place {
         self.open.is_some() || !self.todo.is_empty()
     }
 
-    /// Read `most` entries further; how many there were.
+    /// Read `most` entries further; how many there were, a long path counting for several.
     fn turn(&mut self, seen: &mut HashSet<(u64, u64)>, most: usize) -> usize {
-        let before = self.files.len();
-        while self.files.len() - before < most {
+        let mut n = 0;
+        while n < most {
             let Some((entries, dir, depth)) = &mut self.open else {
                 let Some((real, dir, depth)) = self.todo.pop_front() else { break };
                 // /bin is a link to /usr/bin on most systems, and a directory of two places is read once
@@ -941,9 +957,10 @@ impl Place {
             if m.is_dir() && *depth > 1 {
                 self.todo.push_back((e.path(), path.clone(), *depth - 1));
             }
+            n += 1 + path.len() / PATH;
             self.files.push(stat_of(path, &m));
         }
-        self.files.len() - before
+        n
     }
 }
 
@@ -969,7 +986,7 @@ fn places(root: &Root, most: usize) -> Vec<Place> {
     let mut left = most;
     while left > 0 && v.iter().any(Place::more) {
         for p in v.iter_mut().filter(|p| p.more()) {
-            left -= p.turn(&mut seen, TURN.min(left));
+            left = left.saturating_sub(p.turn(&mut seen, TURN.min(left)));
         }
     }
     v
@@ -978,7 +995,7 @@ fn places(root: &Root, most: usize) -> Vec<Place> {
 /// What to say of the places that weren't read to their end; None where all were.
 fn unfinished(v: &[Place]) -> Option<String> {
     let names: Vec<String> = v.iter().filter(|p| p.more()).map(|p| sanitize(&p.name)).collect();
-    (!names.is_empty()).then(|| format!("only {MAX_FILES} files were looked at, and these places weren't read to their end: {}", ellipsize(&names.join(", "), 300)))
+    (!names.is_empty()).then(|| format!("only {} files were looked at, and these places weren't read to their end: {}", v.iter().map(|p| p.files.len()).sum::<usize>(), ellipsize(&names.join(", "), 300)))
 }
 
 /// Every file of [`PLACES`] and of the homes, once; and whether there were more than [`MAX_FILES`].
@@ -1288,17 +1305,15 @@ fn told(g: &mut Gathered, ctx: &Ctx, now: i64) {
         }
     }
     let missing = |s: &Source| before.get(s).is_none_or(|(at, _)| *at > from);
-    // when the oldest file with logins and sudo begins
-    let mut logins = None;
+    // from when on a file has what is asked of each kind; units are in none
+    let mut begins: HashMap<Source, i64> = HashMap::new();
     for (sources, names) in FILES {
         if !sources.iter().any(missing) {
             continue;
         }
         let Some(path) = names.iter().map(|n| format!("/var/log/{n}")).find(|p| ctx.root.exists(p)) else { continue };
         let log = read_log(&ctx.root, &path, from, MAX_LOG, Written::Lines, |b| String::from_utf8_lossy(&b[..b.len().min(1 << 16)]).lines().find_map(|l| syslog_line(l, now)).map(|l| l.0));
-        if sources.contains(&Source::Login) {
-            logins = log.begins;
-        }
+        begins.extend(log.begins.iter().flat_map(|b| sources.iter().map(|s| (*s, *b))));
         g.log(&log, |b, p| {
             let mut v = syslog_events(&String::from_utf8_lossy(b), p, now);
             v.retain(|e| {
@@ -1311,9 +1326,11 @@ fn told(g: &mut Gathered, ctx: &Ctx, now: i64) {
             v
         });
     }
-    if !reaches && logins.is_none_or(|b| b > from) {
-        let first = [logins, oldest].into_iter().flatten().min();
-        g.note("logs", match first {
+    let short: Vec<&(Source, &str, &[&str])> = ASKED.iter().filter(|(s, ..)| !reaches && begins.get(s).is_none_or(|b| *b > from)).collect();
+    if !short.is_empty() {
+        let first = short.iter().filter_map(|(s, ..)| begins.get(s).copied()).chain(oldest).min();
+        let of = if short.len() < ASKED.len() { format!("logs of {}", short.iter().map(|(_, label, _)| *label).collect::<Vec<_>>().join(", ")) } else { "logs".into() };
+        g.note(&of, match first {
             Some(t) => format!("neither the journal nor a log file goes back further than {}", stamp(t)),
             None => "neither the journal nor a log file has anything from this time".into(),
         });
@@ -1651,11 +1668,16 @@ mod tests {
         let job = t.events.iter().find(|e| e.source == Source::Job).unwrap();
         assert_eq!((job.at, job.times), (day(3), 2), "the file's and the journal's, folded: {job:?}");
         assert!(said.contains("logs: Err") && said.contains(&stamp(day(4))), "nothing goes back to the start of the window, and that is said: {said}");
+        // a window the files cover: only units and the kernel, which no file here has, are said to begin later
+        let near = day(1);
+        let cron = told_by(Source::Job, near, &[(NOW - 1800, "CROND", "(root) CMD (/usr/local/bin/x)")]);
+        let (_, said) = line_of(&root, Family::Rhel, &[(&cron.0, 0, &cron.1)], near);
+        assert!(said.contains(&format!("logs of units, the kernel: Err(\"neither the journal nor a log file goes back further than {}", stamp(NOW - 1800))), "{said}");
         // with a journal that reaches back the files aren't asked again
-        let reach = format!("journalctl -q --no-pager -o json -r -n 1 --until=@{from} --output-fields=MESSAGE_ID");
+        let reach = format!("journalctl -q --system --no-pager -o json -r -n 1 --until=@{from} --output-fields=MESSAGE_ID");
         cmds.push((&reach, 0, "{\"__REALTIME_TIMESTAMP\":\"1\"}\n"));
         let (t, said) = line_of(&root, Family::Rhel, &cmds, from);
-        assert!(!t.events.iter().any(|e| e.who == "eve") && !said.contains("secure") && !said.contains("logs: "), "{said}");
+        assert!(!t.events.iter().any(|e| e.who == "eve") && !said.contains("secure") && !said.contains("logs"), "{said}");
         // without one they are all there is
         let (t, said) = line_of(&root, Family::Rhel, &[], from);
         assert!(t.events.iter().filter(|e| e.what.contains("/bin/ls")).count() == 1 && said.contains("journalctl isn't here"), "{said}");
@@ -1677,6 +1699,11 @@ mod tests {
         assert!(t.events.iter().any(|e| e.who == "eve"), "a flood of one kind leaves the others whole: {said}");
         assert!(said.contains(&format!("journal, sshd: Err(\"only the newest {MAX_MESSAGES} messages were read, from {} on", stamp(NOW - MAX_MESSAGES as i64))), "{said}");
         assert!(said.contains("journal, sudo and su: Err"), "a question without an answer: {said}");
+        // very long messages end the answer before the limit does: its last line is torn
+        let long = told_by(Source::Login, from, &many[..3]);
+        let (_, said) = line_of(&root, Family::Debian, &[(&long.0, 0, &long.1[..long.1.len() - 20])], from);
+        let _ = std::fs::remove_dir_all(&root.0);
+        assert!(said.contains(&format!("journal, sshd: Err(\"its messages are so long that only the newest 2 were read, from {} on", stamp(NOW - MAX_MESSAGES as i64 + 1))), "{said}");
     }
 
     /// Of a log the end is read, and its older parts as far back as the window goes; what wasn't is said.
@@ -1760,7 +1787,14 @@ mod tests {
         }
         assert!(files.len() == 2000 && !files.iter().any(|f| f.starts_with("/home/al/.config/")));
         let said = unfinished(&v).unwrap();
-        assert!(said.ends_with("weren't read to their end: /tmp"), "{said}");
+        assert!(said.starts_with("only 2000 files") && said.ends_with("weren't read to their end: /tmp"), "{said}");
+        // long paths take more memory, so fewer of them are read: these count for three each
+        let deep = format!("/var/tmp/{0}/{0}", "n".repeat(250));
+        for i in 0..9 {
+            put(&root, &format!("{deep}/{i}"), b"");
+        }
+        let mut p = Place::new(&root, "/var/tmp", std::iter::once((deep, 1)));
+        assert_eq!((p.turn(&mut HashSet::new(), 10), p.files.len(), p.more()), (12, 4, true));
         let (all, cut) = walk(&root);
         assert!(!cut && all.iter().any(|f| f.path.ends_with("/below")) && all.iter().filter(|f| f.path == "/etc/cron.d/evil").count() == 1);
         let (text, note) = bodyfile_of(&root);
