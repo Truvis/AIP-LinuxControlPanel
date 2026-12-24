@@ -133,7 +133,13 @@ results = []  # (where, control, how, reacted, what)
 
 def settle():
     """The screen before an action, and which of its rows change with no action at all: those don't
-    count as its reaction."""
+    count as its reaction. First what the last action set off is let finish: a list still being read
+    would look like rows that change by themselves."""
+    for _ in range(6):
+        a = snap()
+        pump(0.4)
+        if snap() == a:
+            break
     a = snap()
     pump(1.2)
     b = snap()
@@ -164,8 +170,11 @@ def try_control(where, label, keyname, x, y, restore):
     """The control by click, then (when it has a key) by keyboard; restore() puts the section
     and tab back when the action moved away from them."""
     home = settle()
-    # on the control itself: a key cap is as wide as its key, not as its label here
-    click(x + max(1, len(label.replace("hint ", "")) // 2), y, 0)
+    # on the control itself: a key cap is as wide as its key, not as its label here; on the last of the
+    # keys that share a cap ("l L m f s", the pages of a list), as the first is the page shown
+    cap = label.replace("hint ", "")
+    shared = " " in cap and all(len(w) == 1 for w in cap.split())
+    click(x + len(cap) if shared else x + max(1, len(cap) // 2), y, 0)
     until_changed(home)
     ok, what = reaction(home)
     report((where, label, "click", ok, what))

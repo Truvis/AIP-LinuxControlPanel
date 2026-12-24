@@ -758,6 +758,7 @@ impl Storage {
                 }
             }
             (KeyCode::Enter, Some((kind, i))) => self.share_detail(kind, i),
+            (KeyCode::Enter, None) => Act::info("nothing is shared or mounted here: n, s and m add one"),
             _ => return None,
         })
     }
@@ -997,7 +998,7 @@ impl Storage {
             KeyCode::Char('x') => match self.af_selected() {
                 (_, Some(e)) => Act::plan(autofs::remove_entry_plan(&ctx, &self.autofs, &e)),
                 (Some(p), None) => Act::plan(autofs::remove_point_plan(&ctx, &self.autofs, &p)),
-                _ => Act::None,
+                _ => Act::info("select a mount point or one of its shares to remove"),
             },
             KeyCode::Char('e') => match self.af_selected() {
                 (_, Some(e)) => Act::Edit { path: e.map, initial: None },
@@ -1006,6 +1007,7 @@ impl Storage {
                 _ => Act::Edit { path: autofs::MASTER.into(), initial: None },
             },
             KeyCode::Char('s') if self.autofs.installed => Act::plan(autofs::service_plan(&self.autofs)),
+            KeyCode::Char('n' | 'a' | 'd' | 's') => Act::info("autofs isn't installed: Enter installs it"),
             _ => return None,
         })
     }

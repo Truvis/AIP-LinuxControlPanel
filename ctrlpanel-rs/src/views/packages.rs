@@ -315,7 +315,7 @@ impl Packages {
                     Act::None
                 }
                 (_, Some(x)) => Act::info(format!("{} {} from {} ({}); x removes it", x.id, x.branch, x.origin, x.installation)),
-                _ => Act::None,
+                _ => Act::info("select a remote to see what it offers, or an app"),
             },
             KeyCode::Char('b') | KeyCode::Backspace if self.fp_browse.is_some() => {
                 self.fp_browse = None;
@@ -350,6 +350,7 @@ impl Packages {
             },
             KeyCode::Char('u') if have => Act::Confirm(flatpak::update_plan()),
             KeyCode::Char('c') if have => Act::Confirm(flatpak::unused_plan()),
+            KeyCode::Char('n' | 'i' | 'u' | 'c') => Act::info(if self.fp_data.is_some() { "flatpak isn't installed: Enter installs it" } else { "still reading what flatpak has here" }),
             _ => return None,
         })
     }

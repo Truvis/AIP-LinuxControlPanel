@@ -1969,22 +1969,16 @@ impl App {
                     self.handle(a);
                 }
             }
-            // Anything else goes to the view. An action it advertises that did nothing because its
-            // list is empty, or no row is selected, says so, rather than look like a dead key.
+            // Anything else goes to the view.
             _ => {
-                let v = &mut self.views[self.cur];
-                let advertised = v.hints().iter().flat_map(|(h, _)| h.split('/')).filter_map(hint_key).any(|c| c == k.code);
-                // an on/off toggle changes what is shown even with nothing selected; a button doesn't
-                let toggle = v.chips().iter().any(|c| c.key == k.code && !c.button);
-                let (empty, unselected) = v.table().map_or((false, false), |t| (t.len() == 0, t.selected().is_none()));
-                let a = v.key(k, &self.sh);
-                if matches!(a, Act::None) && advertised && !toggle && (empty || unselected) {
-                    self.set_status(if empty { "nothing to act on: the list is empty" } else { "select a row first" }, Level::Info);
+                let (a, row, idle) = view_key(self.views[self.cur].as_mut(), k, &self.sh);
+                if let Some(why) = idle {
+                    self.set_status(why, Level::Info);
                 }
                 // Enter (or a double click) on a row the view has nothing of its own to open for: a
                 // popup with the row's columns and every action for it
                 // (a message alone, "nothing to free" say, is shown as well)
-                if k.code == KeyCode::Enter && matches!(a, Act::None | Act::Status(..)) && !empty && !unselected {
+                if k.code == KeyCode::Enter && matches!(a, Act::None | Act::Status(..)) && row {
                     self.handle(a);
                     self.open_row_popup();
                     return;
@@ -4857,6 +4851,19 @@ fn stack_area(area: Rect, depth: usize) -> Rect {
     Rect { x: area.x + dx, y: area.y + dy, width: area.width - dx, height: area.height - dy }
 }
 
+/// A key for section `v`: what it does, whether a row was selected, and what to say when an action the
+/// section advertises did nothing because its list is empty or no row is selected (it would look like a
+/// dead key).
+fn view_key(v: &mut dyn View, k: KeyEvent, sh: &Shared) -> (Act, bool, Option<&'static str>) {
+    let advertised = v.hints().iter().flat_map(|(h, _)| h.split(['/', ' '])).filter_map(hint_key).any(|c| c == k.code) || v.chips().iter().any(|c| c.button && c.key == k.code);
+    // an on/off toggle changes what is shown even with nothing selected; a button doesn't
+    let toggle = v.chips().iter().any(|c| c.key == k.code && !c.button);
+    let (empty, unselected) = v.table().map_or((false, false), |t| (t.len() == 0, t.selected().is_none()));
+    let a = v.key(k, sh);
+    let idle = matches!(a, Act::None) && advertised && !toggle && (empty || unselected);
+    (a, !empty && !unselected, idle.then_some(if empty { "nothing to act on: the list is empty" } else { "select a row first" }))
+}
+
 /// The key a hint names, for a click on it: a single character, or Enter, Esc, Tab, space or
 /// Backspace; for alternatives ("n/Esc") the first. Arrows, ranges and chords give none.
 fn hint_key(k: &str) -> Option<KeyCode> {
@@ -5130,6 +5137,77 @@ mod tests {
         assert_eq!(t.len(), 6);
         assert_eq!(t.last().map(String::as_str), Some("close"));
         assert!(rows.iter().all(|r| r.iter().map(BarItem::width).sum::<usize>() < 56 || r.len() == 1));
+    }
+
+    /// Every key a section offers does something you can see, also while its list is empty or hasn't
+    /// been read: it opens something, changes the screen, or says why not. A toolbar button that
+    /// isn't in the key bar, and the keys of Flatpak and Automount where neither is installed, did
+    /// nothing.
+    #[test]
+    fn every_key_on_offer_reacts_with_nothing_selected() {
+        let mut distro = crate::distro::detect();
+        distro.family = crate::distro::Family::Other;
+        let sh = Shared { distro, is_root: true, dry_run: true, summary: Default::default(), notice: None };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 45)).unwrap();
+        let mut look = |v: &mut Box<dyn View>| {
+            term.draw(|f| v.draw(f, f.area(), &sh)).unwrap();
+            let chips: Vec<String> = v.chips().iter().map(|c| format!("{} {}", c.label, c.on)).collect();
+            // a spinner turns by itself
+            let screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).filter(|s| !"⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".contains(*s)).collect();
+            (screen, chips, v.tab())
+        };
+        let (mut dead, mut tried) = (Vec::new(), 0);
+        let count = crate::views::all(&sh).len();
+        for n in 0..count {
+            let fresh = |i: usize, page: Option<KeyCode>| {
+                let mut v = crate::views::all(&sh).swap_remove(n);
+                if !v.tabs().is_empty() {
+                    v.set_tab(i, &sh);
+                }
+                if let Some(k) = page {
+                    v.key(k.into(), &sh);
+                }
+                v
+            };
+            for i in 0..fresh(0, None).tabs().len().max(1) {
+                let v = fresh(i, None);
+                let pages: Vec<KeyCode> = v.chips().iter().filter(|c| c.tab > 0).map(|c| c.key).collect();
+                for page in std::iter::once(None).chain(pages.into_iter().map(Some)) {
+                    let v = fresh(i, page);
+                    let mut keys: Vec<(KeyCode, String)> = v.chips().iter().filter(|c| c.tab == 0).map(|c| (c.key, c.label.clone())).collect();
+                    for (h, what) in v.hints() {
+                        for k in h.split([' ', '/']) {
+                            match k {
+                                "Enter" => keys.push((KeyCode::Enter, what.into())),
+                                "space" => keys.push((KeyCode::Char(' '), what.into())),
+                                k if k.chars().count() == 1 && !"↑↓←→".contains(k) => keys.push((KeyCode::Char(k.chars().next().unwrap()), what.into())),
+                                _ => {}
+                            }
+                        }
+                    }
+                    for (k, what) in keys {
+                        let mut v = fresh(i, page);
+                        let before = look(&mut v);
+                        // these send packets, or are the shell's own keys
+                        let tab = v.tabs().get(i).copied().unwrap_or("");
+                        if ["Diagnose", "Path", "Compare"].contains(&tab) || [KeyCode::Char('R'), KeyCode::Char('T'), KeyCode::Char('W')].contains(&k) {
+                            continue;
+                        }
+                        let shown = v.chips().iter().any(|c| c.tab > 0 && c.on && c.key == k);
+                        let (a, _, idle) = view_key(v.as_mut(), k.into(), &sh);
+                        tried += 1;
+                        // the key of the page shown changes nothing, which is what its cap says
+                        if matches!(a, Act::None) && idle.is_none() && !shown && look(&mut v) == before {
+                            dead.push(format!("{} › {} {page:?}: {k:?}, {what}", v.name(), v.tabs().get(i).unwrap_or(&"")));
+                        }
+                    }
+                }
+            }
+        }
+        dead.sort();
+        dead.dedup();
+        assert!(dead.is_empty(), "these keys do nothing you can see:\n  {}", dead.join("\n  "));
+        assert!(tried > 200, "only {tried} keys tried");
     }
 
     /// Keys that share a cap ("l L m f s", the auditd lists) are clicked one by one: the whole cap was
