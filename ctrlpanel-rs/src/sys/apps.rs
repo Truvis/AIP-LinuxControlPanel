@@ -1239,15 +1239,20 @@ fn slug(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().trim_matches('-').chars().take(40).collect()
 }
 
+/// sshd's privilege separation directory.
+const SSHD_DIR: &str = "/run/sshd";
+
+/// The step that makes `dir` for sshd's check when it is missing: sshd -t refuses to run without it, and
+/// systemd creates it only while sshd runs (socket-activated sshd is idle most of the time).
+fn run_dir(app: &App, dir: &str) -> Option<Step> {
+    (app.id == "sshd" && !std::path::Path::new(dir).exists()).then(|| Step::Mkdir { path: dir.into(), mode: 0o755 })
+}
+
 /// The steps every configuration change ends with: the app's own check of the configuration
 /// (a failure undoes the change before anything reloads), then reloading or restarting its
 /// running units and making sure they stay up (a failure undoes the change and reloads again).
 fn finish(app: &App, plan: &mut Plan) {
-    // sshd -t refuses to run without its privilege separation directory, which systemd
-    // creates only while sshd runs (socket-activated sshd is idle most of the time)
-    if app.id == "sshd" && !std::path::Path::new("/run/sshd").exists() {
-        plan.steps.push(Step::Mkdir { path: "/run/sshd".into(), mode: 0o755 });
-    }
+    plan.steps.extend(run_dir(app, SSHD_DIR));
     // the services that read what the plan changes (all of them where it runs a tool instead)
     let paths: Vec<String> = plan.steps.iter().filter_map(|s| if let Step::Write { path, .. } | Step::Remove { path } | Step::Unlink { path } | Step::Symlink { path, .. } = s { Some(path.clone()) } else { None }).collect();
     let mut units: Vec<&Unit> = Vec::new();
@@ -1484,7 +1489,7 @@ pub fn service_plan(app: &App, verb: &str) -> Plan {
     // check the configuration first: reloading or restarting on a broken file can take the
     // service down
     if verb == "reload" || verb == "restart" {
-        plan.steps.splice(0..0, app.checks().into_iter().map(|argv| Step::Check { argv }));
+        plan.steps.splice(0..0, run_dir(app, SSHD_DIR).into_iter().chain(app.checks().into_iter().map(|argv| Step::Check { argv })));
     }
     plan
 }
@@ -1494,6 +1499,20 @@ pub fn service_plan(app: &App, verb: &str) -> Plan {
 mod tests {
     use super::*;
     use crate::fsys::Root;
+
+    /// The check a reload starts with gets the directory it needs, as the one after an edit does:
+    /// with ssh.socket listening and sshd idle there is no /run/sshd, and sshd -t failed on that
+    /// ("Missing privilege separation directory") with nothing wrong in the configuration.
+    #[test]
+    fn a_reload_makes_what_its_check_needs() {
+        let named = |id: &'static str| App { id: id.into(), title: id.into(), package: String::new(), version: String::new(), units: vec![], profile: Some(id), confs: vec![], dirs: vec![] };
+        let app = named("sshd");
+        assert!(matches!(run_dir(&app, "/run/ctrlpanel-test-no-such-dir"), Some(Step::Mkdir { mode: 0o755, .. })));
+        assert!(run_dir(&app, "/run").is_none(), "it exists");
+        assert!(run_dir(&named("nginx"), "/run/ctrlpanel-test-no-such-dir").is_none());
+        let first = service_plan(&app, "reload").steps.into_iter().next();
+        assert_eq!(matches!(first, Some(Step::Mkdir { .. })), !std::path::Path::new("/run/sshd").exists(), "{first:?}");
+    }
 
     /// A throwaway root holding these files; the tag and the process id keep parallel tests and
     /// separate runs apart.
@@ -1624,7 +1643,8 @@ mod tests {
             (u.active, u.sub, u.can_reload, u.socket) = ("active".into(), "running".into(), true, true);
         }
         assert_eq!(up.after_change()[0], ["systemctl", "restart", "ssh.service"]);
-        assert_eq!(service_plan(&up, "reload").steps.iter().map(Step::describe).collect::<Vec<_>>(), ["sshd -t", "systemctl restart ssh.service"], "checked first, then restarted");
+        // (where this runs without an sshd, its directory is made before the check)
+        assert_eq!(service_plan(&up, "reload").steps.iter().filter(|s| !matches!(s, Step::Mkdir { .. })).map(Step::describe).collect::<Vec<_>>(), ["sshd -t", "systemctl restart ssh.service"], "checked first, then restarted");
         for u in up.units.iter_mut() {
             u.socket = false;
         }
