@@ -293,7 +293,7 @@ _ctrlpanel() {
             local -a ids=(${(f)"$(_ctrlpanel_run apps | awk '{ print $1 }')"})
             _wanted apps expl 'app' compadd -a ids && ret=0
           elif (( CURRENT == 4 )) && [[ $words[2] == act ]]; then
-            _values 'action' kill-query kill cancel terminate drain maint ready flush deliver hold release delete flush-cache unban kick && ret=0
+            _values 'action' kill-query kill cancel terminate drain maint ready flush deliver hold release delete freeze thaw flush-cache reload sick auto unban kick close-share stop start purge && ret=0
           elif (( CURRENT == 4 )) && [[ $words[2] == setup ]]; then
             _values 'set-up' status-page control && ret=0
           elif (( CURRENT == 4 )) && [[ $words[2] == edit ]]; then

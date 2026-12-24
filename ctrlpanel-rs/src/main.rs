@@ -214,7 +214,8 @@ USAGE
                                               sessions, servers or queue (exit 2 on a critical finding)
   ctrlpanel apps act APP ACTION [ROW]         an app's action on a row of `apps stats`: kill-query, kill,
                                               cancel, terminate, drain, maint, ready, flush, deliver,
-                                              hold, release, delete, flush-cache, reload, unban, kick
+                                              hold, release, delete, freeze, thaw, flush-cache, reload,
+                                              sick, auto, unban, kick, close-share, stop, start, purge
   ctrlpanel apps setup APP status-page|control
                                               turn on what `apps stats` offers: nginx's or Apache's
                                               status page (local only), Unbound's control socket

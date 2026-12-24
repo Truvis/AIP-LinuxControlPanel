@@ -35,7 +35,7 @@ clean-up tasks work without it.
 
 | Command | What it does | Options | Root |
 |---|---|---|---|
-| `audit` | Run the 146 hardening checks; exit 2 if any fails | `--json`, `--fail-only` | no (checks that read root-only files report ERROR) |
+| `audit` | Run the 191 hardening checks; exit 2 if any fails | `--json`, `--fail-only` | no (checks that read root-only files report ERROR) |
 | `fix ID...` | Preview, confirm, apply the fixes for the given checks | `--yes`, `--dry-run` | yes, previews too |
 | `fix --failed` | The same for every failing check that is safe to fix in bulk; one that can't be fixed on this system (no separate /home, a PAM stack to edit by hand) is left out and named in the preview instead of stopping the rest | `--yes`, `--dry-run` | yes |
 | `checks` | Every check with its risk and references | `--markdown` | no |
@@ -54,8 +54,8 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 
 | Command | What it does | Options | Root |
 |---|---|---|---|
-| `profile list` | The profiles saved in `/etc/ctrlpanel/system-profiles` | | no |
-| `profile show FILE` | What a profile holds (its JSON) | | no |
+| `profile list` | The profiles saved in `/etc/ctrlpanel/system-profiles` (a directory only root can read) | | yes |
+| `profile show FILE` | What a profile holds (its JSON) | | for those saved |
 | `profile export NAME [AREA...]` | Save areas of this machine's configuration (tuning, checks, modules, holds, limits, firewall; all by default) as `/etc/ctrlpanel/system-profiles/NAME.json`; also Settings > System profile | `--yes`, `--dry-run` | yes |
 | `profile load FILE [firewall]` | Bring this machine to the profile as one change (tuning set, failing checks fixed, modules blocked, holds, limits); `firewall` loads its firewall rules as a change that waits to be kept | `--yes`, `--dry-run` | yes |
 
@@ -188,7 +188,7 @@ guest ids like `pve-lxc:101` or `docker:web`; both are printed by the listing co
 | `apps edit APP FILE` | Edit a configuration file (or a new one in the app's directories) in `$SUDO_EDITOR`/`$VISUAL`/`$EDITOR` as the sudo user on a private copy, then preview, write, check, reload; any failure undoes it; sshd changes need confirmation within 180 s | `--yes`, `--dry-run` | yes |
 | `apps reload APP` | Check, then reload (or restart) the running units | `--yes`, `--dry-run` | yes |
 | `apps stats APP [SECONDS]` | What the app is doing, from its own interfaces (stub_status and access logs, mod_status, the HAProxy socket, GLOBAL STATUS, pg_stat views, Redis INFO, Memcached stats, postqueue, doveadm, unbound-control, rndc, fail2ban-client, Squid's cache manager, PHP-FPM's status page over FastCGI, exim -bp, varnishstat and varnishadm, smbstatus, lpstat, rabbitmqctl; a Prometheus /metrics page for other apps) read twice SECONDS apart (default 2) for rates; CPU, memory, disk I/O, connections; findings against its limits with whose threshold each is; its sessions, servers, queue or top paths. Exit 2 on a critical finding | `--json` | no |
-| `apps act APP ACTION [ROW]` | An action on a row of `apps stats`: kill-query, kill (MariaDB); cancel, terminate (PostgreSQL); drain, maint, ready (HAProxy); flush, deliver, hold, release, delete (Postfix; ALL refused); flush-cache (Unbound, BIND); unban (fail2ban); kick (Dovecot); flush, deliver, freeze, thaw, delete (Exim); sick, auto, flush-cache (Varnish); kick, close-share (Samba); cancel, hold, release, stop, start (CUPS); purge (RabbitMQ) | `--yes`, `--dry-run` | yes |
+| `apps act APP ACTION [ROW]` | An action on a row of `apps stats`: kill-query, kill (MariaDB); cancel, terminate (PostgreSQL); drain, maint, ready (HAProxy); flush, deliver, hold, release, delete (Postfix; ALL refused); flush-cache, reload (Unbound, BIND); unban (fail2ban); kick (Dovecot); flush, deliver, freeze, thaw, delete (Exim); sick, auto, flush-cache (Varnish); kick, close-share (Samba); cancel, hold, release, stop, start (CUPS); purge (RabbitMQ) | `--yes`, `--dry-run` | yes |
 | `apps setup APP status-page\|control` | Turn on what `apps stats` offers: nginx's or Apache's status page (local only), Unbound's control socket, PHP-FPM's status page (pm.status_path, answered only on the pool's socket); checked, reloaded, undone if either fails | `--yes`, `--dry-run` | yes |
 
 ### Network interfaces
@@ -373,7 +373,7 @@ account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc
 | `autostart me on\|off` | For your own account: `off` creates ~/.config/ctrlpanel/no-autostart, `on` removes it | | no |
 | `autostart allowed [USER]` | Exit 0 if the panel opens for USER (default: you); what the hook asks | | no |
 | `temps` | Every temperature sensor: hwmon and thermal zones, batteries, NVIDIA GPUs (nvidia-smi), the BMC (ipmitool, as root) and, as root with smartctl, the drives with no hwmon sensor. Its level (good, warm, hot, critical) and each limit with where it comes from: the driver's own (coretemp Tcontrol and TjMax, NVMe over-temperature threshold and CCTEMP, a drive's SCT limits, thermal trip points, a battery's charging limit, a GPU's slowdown and shutdown temperatures, the BMC's upper thresholds), or `~` for ctrlpanel's rule of thumb where the hardware gives none; then what would read more (drivetemp, the motherboard's sensor chip) | `--json` | no |
-| `smart [DRIVE]` | SMART health of every drive (as root, smartmontools 7.0+): the drive's verdict, temperature, power-on time, bad sectors, wear, last self-test, worst first; with a DRIVE (sda, nvme0) everything about it: every attribute, the NVMe health log, the self-test log, what each finding means. A spun-down drive isn't woken without `--wake`. Exit 2 when a drive is failing | `--wake`, `--json` | no |
+| `smart [DRIVE]` | SMART health of every drive (as root, smartmontools 7.0+): the drive's verdict, temperature, power-on time, bad sectors, wear, last self-test, worst first; with a DRIVE (sda, nvme0) everything about it: every attribute, the NVMe health log, the self-test log, what each finding means. A spun-down drive isn't woken without `--wake`. Exit 2 when a drive is failing | `--wake`, `--json` | yes |
 | `smart test DRIVE short\|long` | Start a self-test; the drive runs it on its own (a rollback aborts it) | `--yes`, `--dry-run` | yes |
 | `smart abort DRIVE` | Stop the self-test running on a drive | `--yes`, `--dry-run` | yes |
 | `smart on DRIVE` | Turn SMART on, with attribute autosave (ATA and SCSI) | `--yes`, `--dry-run` | yes |
@@ -587,12 +587,15 @@ The commands ctrlpanel runs get `LC_ALL=C.UTF-8`, `SYSTEMD_COLORS=0`, `PAGER=cat
 | `/var/lib/ctrlpanel/changes/ID/N.orig` | the original of each file the change replaced (can hold secrets) |
 | `/var/lib/ctrlpanel/changes.log` | one JSON line per applied, kept, failed or rolled back change |
 | `/var/lib/ctrlpanel/lock` | held while a change is applied or rolled back; a second ctrlpanel waits 15 seconds, then refuses |
-| `ctrlpanel-fw-revert-*`, `ctrlpanel-startup-revert-*` | transient systemd timers that undo a firewall change or a stopped SSH server or network service unless it is kept |
+| `ctrlpanel-fw-revert-*`, `ctrlpanel-startup-revert-*`, `ctrlpanel-keep-*` | transient systemd timers that undo a firewall change, a stopped SSH server or network service, or a change to an interface, to NAT or to sshd's or PAM's configuration, unless it is kept |
 | `/var/lib/ctrlpanel-net/` | the network monitor's samples (a file per day), its alert log and egress profile; `geoip/` the GeoIP databases `net geoip update` downloads; `rdap/` WHOIS answers kept for a while; `captures/` what the Capture tab saves (0700) |
 | `/etc/ctrlpanel/net-alerts.conf` | the network monitor's alert rules and settings (days kept, the textfile directory) |
 | `/etc/systemd/system/ctrlpanel-netmon.timer`, `.service` | `net monitor on`: one sample a minute (`/etc/cron.d/ctrlpanel-netmon` where there is no systemd) |
 | `/etc/systemd/system/ctrlpanel-metrics.socket`, `ctrlpanel-metrics@.service` | `net monitor prometheus on`: a socket that answers each scrape |
+| `~/.config/ctrlpanel/config` | the panel's own settings (theme, animations, the section to open at), written by Settings |
+| `~/.config/ctrlpanel/netdiag-history.jsonl` | the results of the network tests (`net history`), the newest 500, mode 0600 |
 | `/etc/ctrlpanel/autostart.conf` | `autostart on`: who gets the panel on an SSH login. The hooks that read it: `/etc/profile.d/zz-ctrlpanel-autostart.sh`, `/etc/fish/conf.d/zz-ctrlpanel-autostart.fish` and a marked block in `/etc/zsh/zprofile` on Debian and Ubuntu |
+| `~/.config/ctrlpanel/no-autostart` | `autostart me off`: the panel doesn't open for this person |
 | `/etc/ctrlpanel/profiles/`, `/etc/ctrlpanel/system-profiles/` | saved tuning and system profiles |
 
 Removing ctrlpanel stops and disables the monitor's timer and the metrics socket, and deletes the

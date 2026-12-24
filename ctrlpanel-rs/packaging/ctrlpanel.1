@@ -328,6 +328,8 @@ and
 .B delete
 (Postfix, a queue id; ALL is refused),
 .B flush\-cache
+and
+.B reload
 (Unbound, BIND),
 .B unban
 (fail2ban, "JAIL ADDRESS"),
@@ -2160,8 +2162,8 @@ Tabs: Services, Timers, Sockets.
 .br
 \fBs\fP start, \fBx\fP stop, \fBr\fP restart, \fBe\fP enable, \fBd\fP disable, \fBl\fP the unit's
 newest journal entries, \fBu\fP edit the unit file, \fBo\fP an override drop-in, \fBL\fP resource
-limits (memory, CPU quota, tasks, nice, open files, as a drop-in), \fBf\fP failed only, Enter
-details.
+limits (memory, CPU quota, tasks, nice, open files, as a drop-in; services only), \fBf\fP failed only
+(services and sockets), Enter details.
 .TP
 .BR Startup " (" 4 )
 Tabs: At boot, Apps & scripts, Scheduled, VMs & containers, Boot.
@@ -2481,6 +2483,11 @@ everywhere: \fBc\fP check, \fBr\fP reload.
 .I ~/.config/ctrlpanel/config
 The panel's own settings (theme, animations, the section to open at), written by Settings.
 .TP
+.I ~/.config/ctrlpanel/netdiag\-history.jsonl
+The results of the network tests
+.RB ( "net history" ),
+the newest 500, mode 0600.
+.TP
 .I /etc/ctrlpanel/profiles/NAME.conf
 A saved tuning profile: lines of
 .IR "setting = value" .
@@ -2502,9 +2509,10 @@ One JSON line per applied, kept (confirmed), failed or rolled back change.
 Held while a change is applied or rolled back: one change runs at a time, and a second
 ctrlpanel waits up to 15 seconds, then refuses.
 .TP
-.I ctrlpanel\-fw\-revert\-*.timer, ctrlpanel\-startup\-revert\-*.timer
-Transient systemd timers that undo a firewall change, or a stopped SSH server or network
-service, unless it is confirmed within 180 seconds.
+.I ctrlpanel\-fw\-revert\-*.timer, ctrlpanel\-startup\-revert\-*.timer, ctrlpanel\-keep\-*.timer
+Transient systemd timers that undo a firewall change, a stopped SSH server or network service, or a
+change to an interface, to NAT or to the configuration of sshd or PAM, unless it is confirmed within
+180 seconds.
 .TP
 .I /var/lib/ctrlpanel\-net/
 The network monitor's samples (a file per day), its alert log and egress profile;
@@ -2542,6 +2550,11 @@ The hooks that read it are
 .I /etc/fish/conf.d/zz\-ctrlpanel\-autostart.fish
 and, on Debian and Ubuntu, a marked block in
 .IR /etc/zsh/zprofile .
+.TP
+.I ~/.config/ctrlpanel/no\-autostart
+Written by
+.BR "autostart me off" :
+the panel doesn't open for this person.
 .PP
 Removing ctrlpanel stops and disables the monitor's timer and the metrics socket, and deletes the
 cron line.

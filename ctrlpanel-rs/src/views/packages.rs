@@ -34,6 +34,8 @@ pub const FLATPAK: usize = 6;
 
 /// The Packages section.
 pub struct Packages {
+    /// dpkg installs packages here: an interrupted install can be finished (F).
+    dpkg: bool,
     /// Which sub-view is shown (an index into SUBS).
     sub: usize,
     /// The table of the current sub-view.
@@ -393,6 +395,7 @@ impl View for Packages {
 
     /// Take in finished lists and searches; the update counts also go to the summary.
     fn poll(&mut self, sh: &Shared) {
+        self.dpkg = sh.distro.family == crate::distro::Family::Debian;
         if let Some(r) = self.updates.poll() {
             self.lists_at = packages::lists_refreshed(sh.distro.family);
             if let Ok(v) = &r {
@@ -746,7 +749,13 @@ impl View for Packages {
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            0 => vec![("r", "refresh"), ("U", "upgrade"), ("S", "security only"), ("D", "full upgrade"), ("f", "find"), ("l", "install a file")],
+            0 => {
+                let mut v = vec![("r", "refresh"), ("U", "upgrade"), ("S", "security only"), ("D", "full upgrade"), ("f", "find"), ("l", "install a file")];
+                if self.dpkg {
+                    v.push(("F", "finish an interrupted install"));
+                }
+                v
+            }
             1 => vec![("h", "hold / release"), ("x", "remove"), ("f", "find"), ("l", "install a file")],
             SOURCES => vec![("t", "on / off"), ("e", "edit its file"), ("r", "refresh")],
             CATALOG => vec![("t", "on / off (add / remove)"), ("V", "release series"), ("i", "about it"), ("K", "refresh its key"), ("r", "refresh")],
@@ -776,7 +785,7 @@ impl View for Packages {
 impl Default for Packages {
     /// Nothing loaded yet; the lists start empty.
     fn default() -> Self {
-        Packages { sub: 0, table: TableView::default(), updates: Loader::default(), lists_at: None, installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new(), repos: Vec::new(), cat: Vec::new(), cat_keys: Vec::new(), cat_family: crate::distro::Family::Other, cat_series: Vec::new(), series_for: None, holds: Vec::new(), holds_loader: Loader::default(), rec: Vec::new(), fp: Loader::default(), fp_data: None, fp_avail: Loader::default(), fp_browse: None }
+        Packages { dpkg: false, sub: 0, table: TableView::default(), updates: Loader::default(), lists_at: None, installed: Loader::default(), data_updates: Ok(vec![]), data_installed: Ok(vec![]), counts: None, found: Loader::default(), data_found: Ok(vec![]), term: String::new(), repos: Vec::new(), cat: Vec::new(), cat_keys: Vec::new(), cat_family: crate::distro::Family::Other, cat_series: Vec::new(), series_for: None, holds: Vec::new(), holds_loader: Loader::default(), rec: Vec::new(), fp: Loader::default(), fp_data: None, fp_avail: Loader::default(), fp_browse: None }
     }
 }
 
@@ -832,4 +841,23 @@ fn catalog_detail(k: &crate::sys::repocat::Known, st: &crate::sys::repocat::Stat
     v.push(Line::from(""));
     v.push(Line::from(format!("Source: {}", k.source)));
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// F (finish an interrupted dpkg) is offered on Updates where it works: the key was documented and
+    /// did its work, and neither the key bar nor ? named it.
+    #[test]
+    fn the_repair_key_is_offered_on_debian() {
+        for (family, offered) in [(crate::distro::Family::Debian, true), (crate::distro::Family::Rhel, false)] {
+            let mut distro = crate::distro::detect();
+            distro.family = family;
+            let sh = Shared { distro, is_root: false, dry_run: true, summary: Default::default(), notice: None };
+            let mut v = Packages::default();
+            v.poll(&sh);
+            assert_eq!(v.hints().iter().any(|(k, _)| *k == "F"), offered, "{family:?}");
+        }
+    }
 }

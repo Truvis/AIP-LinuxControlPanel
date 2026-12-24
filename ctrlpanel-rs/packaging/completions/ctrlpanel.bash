@@ -289,7 +289,7 @@ _ctrlpanel() {
                     # command ends in an absolute path gets through as well and offers its state word.
                     mapfile -t cand < <(_ctrlpanel_run apps show "${args[2]}" | awk '$NF ~ /^\// && $1 != "listening:" { print $2 }')
                 elif ((n == 3)) && [[ $sub == act ]]; then
-                    cand=(kill-query kill cancel terminate drain maint ready flush deliver hold release delete flush-cache unban kick)
+                    cand=(kill-query kill cancel terminate drain maint ready flush deliver hold release delete freeze thaw flush-cache reload sick auto unban kick close-share stop start purge)
                 elif ((n == 3)) && [[ $sub == setup ]]; then
                     cand=(status-page control)
                 fi

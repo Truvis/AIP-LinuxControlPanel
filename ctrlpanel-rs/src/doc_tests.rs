@@ -154,6 +154,7 @@ fn readmes_count_what_there_is() {
     let settings = crate::sys::tuning::KNOBS.len();
     let tasks = crate::cleanup::TASKS.len();
     let both = [format!("| 0 | Security | {checks} hardening checks"), format!("| + | Tuning | {settings} kernel settings"), format!("run any of {tasks} tasks")];
+    assert!(OPTIONS.contains(&format!("| Run the {checks} hardening checks;")), "docs/OPTIONS.md, `audit`: {checks} hardening checks");
     let mut missing: Vec<String> = both.iter().chain(&[format!("\n{checks} checks.\n")]).filter(|p| !README.contains(p.as_str())).map(|p| format!("ctrlpanel-rs/README.md: {p}")).collect();
     let top = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md")).unwrap_or_default();
     if top.contains("\n# AIP Linux Control Panel\n") {
@@ -285,6 +286,40 @@ fn commands_take_the_options_their_row_lists() {
         }
     }
     assert!(wrong.is_empty(), "docs/OPTIONS.md and the program differ:\n  {}", wrong.join("\n  "));
+}
+
+/// Every action an app offers (`ctrlpanel apps act`) is named wherever they are listed: the help, the
+/// man page, docs/OPTIONS.md and the completions. Exim's freeze and thaw, Varnish's sick and auto and
+/// others were in some of them only.
+#[test]
+fn every_action_of_an_app_is_listed() {
+    let part = |text: &'static str, from: &str, to: &str| text.split(from).nth(1).and_then(|t| t.split(to).next()).unwrap_or("");
+    let places = [
+        ("--help", part(crate::HELP, "  ctrlpanel apps act APP", "  ctrlpanel apps setup")),
+        ("the man page", part(MAN, ".BI \"apps act\"", ".TP")),
+        ("docs/OPTIONS.md", part(OPTIONS, "| `apps act APP", "\n")),
+        ("the bash completion", BASH.lines().find(|l| l.contains("cand=(kill-query")).unwrap_or("")),
+        ("the zsh completion", ZSH.lines().find(|l| l.contains("_values 'action' kill-query")).unwrap_or("")),
+        ("the fish completion", FISH.lines().find(|l| l.contains("-a 'kill-query")).unwrap_or("")),
+    ];
+    let actions: std::collections::BTreeSet<&str> = crate::sys::apps::PROFILES.iter().flat_map(|p| crate::sys::appstats::actions(p.id)).map(|a| a.0).collect();
+    assert!(actions.len() > 20, "{actions:?}");
+    let missing: Vec<String> = places.iter().flat_map(|(place, text)| {
+        let text = text.replace("\\-", "-");
+        actions.iter().filter(move |a| !has_word(&text, a)).map(move |a| format!("{place}: {a}"))
+    }).collect();
+    assert!(missing.is_empty(), "not listed: {missing:#?}");
+}
+
+/// The files and timers the panel makes are in both lists of them.
+#[test]
+fn the_files_tables_have_what_the_panel_writes() {
+    let man = MAN.split("\n.SH FILES\n").nth(1).unwrap_or("").replace("\\-", "-");
+    let table = OPTIONS.split("\n## Files and the audit trail\n").nth(1).unwrap_or("");
+    for f in ["ctrlpanel-fw-revert-*", "ctrlpanel-startup-revert-*", "ctrlpanel-keep-*", "~/.config/ctrlpanel/config", "~/.config/ctrlpanel/netdiag-history.jsonl", "~/.config/ctrlpanel/no-autostart"] {
+        assert!(man.contains(f), "the man page's FILES: {f}");
+        assert!(table.contains(f), "docs/OPTIONS.md, Files: {f}");
+    }
 }
 
 /// tests/e2e/e2e-dryrun.sh, which checks that --dry-run changes nothing, runs every command whose

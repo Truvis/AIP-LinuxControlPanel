@@ -92,7 +92,7 @@ pub const TASKS: [Task; 15] = [
     Task { id: "dpkg-configs", title: "Settings of removed packages", why: "Packages removed without --purge leave their configuration files behind (dpkg state rc); purging removes those files and the package record. The files are saved first, so a rollback puts them back. A package whose own purge script could remove more (PostgreSQL's deletes its databases) is left alone and named.", risk: "reinstalling such a package starts from its default settings" },
     Task { id: "flatpak-unused", title: "Unused Flatpak runtimes", why: "Runtimes and extensions no installed Flatpak app uses any more (flatpak uninstall --unused); Flatpak installs them again when an app needs them.", risk: "" },
     Task { id: "thumbnails", title: "Thumbnail caches", why: "Image previews file managers keep in each user's ~/.cache/thumbnails (freedesktop thumbnail spec); they are made again when needed. Removed as each user, so only their own files go.", risk: "" },
-    Task { id: "dev-caches", title: "Developer caches", why: "Downloaded packages pip, npm and cargo keep in each user's home (~/.cache/pip, ~/.npm/_cacache, ~/.cargo/registry/cache); downloaded again when needed. Removed as each user.", risk: "the next install or build downloads again (slower, needs the network)" },
+    Task { id: "dev-caches", title: "Developer caches", why: "What pip, npm, yarn, Go and cargo keep in each user's home (~/.cache/pip, ~/.npm/_cacache, ~/.cache/yarn, ~/.cache/go-build, ~/.cargo/registry/cache); downloaded or built again when needed. Removed as each user.", risk: "the next install or build downloads again (slower, needs the network)" },
     Task { id: "trash", title: "Trash bins", why: "Files users moved to the trash in a file manager (~/.local/share/Trash, freedesktop trash spec). Emptied as each user.", risk: "this is user data: deleted for good, with no rollback; ask the users first" },
 ];
 
@@ -479,7 +479,7 @@ pub fn homes() -> Vec<(String, String)> {
 fn user_dirs(id: &str) -> &'static [&'static str] {
     match id {
         "thumbnails" => &[".cache/thumbnails"],
-        "dev-caches" => &[".cache/pip", ".npm/_cacache", ".cargo/registry/cache", ".cargo/registry/src"],
+        "dev-caches" => &[".cache/pip", ".npm/_cacache", ".cache/yarn", ".cache/go-build", ".cargo/registry/cache", ".cargo/registry/src"],
         "trash" => &[".local/share/Trash/files", ".local/share/Trash/info"],
         _ => &[],
     }
@@ -905,7 +905,11 @@ mod tests {
             assert!(task(id).is_some(), "{id}");
         }
         assert!(user_dirs("trash").iter().all(|d| d.starts_with(".local/share/Trash/")));
-        assert!(user_dirs("dev-caches").contains(&".cache/pip"));
+        // what docs/OPTIONS.md says it empties: pip, npm, yarn, Go build, Cargo registry
+        for d in [".cache/pip", ".npm/_cacache", ".cache/yarn", ".cache/go-build", ".cargo/registry/cache"] {
+            assert!(user_dirs("dev-caches").contains(&d), "{d}");
+            assert!(task("dev-caches").unwrap().why.contains(&format!("~/{d}")), "{d}");
+        }
         assert!(task("trash").unwrap().risk.contains("user data"));
         assert!(homes().iter().any(|(u, h)| u == "root" && h == "/root"));
     }
