@@ -27,6 +27,9 @@ pub struct Sums {
     pub bytes: u64,
 }
 
+/// The constants of MD5: the integer parts of 2^32 times the sine of 1 to 64 (RFC 1321, 3.4).
+static SINES: std::sync::LazyLock<[u32; 64]> = std::sync::LazyLock::new(|| std::array::from_fn(|i| (((i + 1) as f64).sin().abs() * 4_294_967_296.0) as u32));
+
 /// MD5 as it is read: the state, what doesn't fill a block yet, and the length so far.
 pub struct Md5 {
     state: [u32; 4],
@@ -64,7 +67,9 @@ impl Md5 {
     /// One block of 64 bytes (RFC 1321, 3.4).
     fn block(&mut self, b: &[u8]) {
         const S: [[u32; 4]; 4] = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
-        let m: Vec<u32> = b.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+        let words = b.as_chunks::<4>().0;
+        let m: [u32; 16] = std::array::from_fn(|i| u32::from_le_bytes(words[i]));
+        let sines: &[u32; 64] = &SINES;
         let [mut a, mut b, mut c, mut d] = self.state;
         for i in 0..64usize {
             let (f, g) = match i / 16 {
@@ -73,9 +78,7 @@ impl Md5 {
                 2 => (b ^ c ^ d, (3 * i + 5) % 16),
                 _ => (c ^ (b | !d), (7 * i) % 16),
             };
-            // the constants are the integer parts of 2^32 times the sine of 1 to 64
-            let k = (((i + 1) as f64).sin().abs() * 4_294_967_296.0) as u32;
-            let t = a.wrapping_add(f).wrapping_add(k).wrapping_add(m[g]);
+            let t = a.wrapping_add(f).wrapping_add(sines[i]).wrapping_add(m[g]);
             (a, d, c, b) = (d, c, b, b.wrapping_add(t.rotate_left(S[i / 16][i % 4])));
         }
         for (s, v) in self.state.iter_mut().zip([a, b, c, d]) {

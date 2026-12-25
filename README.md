@@ -1028,7 +1028,8 @@ ctrlpanel checks --markdown                      # the full check catalog with r
 ```
 
 Exit status: `0` done; `1` refused, failed, cancelled or rolled back; `2` the audit found failing
-checks, or `preload`/`modules` found an alert. Every option is in
+checks, or `preload`, `modules` or `investigate` found an alert; `3` `investigate sweep` found none, but couldn't
+look at everything. Every option, and what 2 means for each command, is in
 [`docs/OPTIONS.md`](ctrlpanel-rs/docs/OPTIONS.md) and `man ctrlpanel`.
 
 ### Keys

@@ -14,7 +14,7 @@
 //! verify a package, which reads every file of it: its database says what the checksum should be. A
 //! finding is a reason to look, with the technique it fits; what is ordinary is said to be ordinary.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -603,7 +603,7 @@ fn by_pacman(ctx: &Ctx, names: &[String]) -> Result<Option<Record>, String> {
     let list = ctx.cmd(&["gzip", "-dc", "--", &format!("{dir}/mtree")]);
     let (kept, line) = in_mtree(&list.out, &is_it);
     let word = |k: &str| line.iter().chain(&kept).find_map(|w| w.strip_prefix(k)?.strip_prefix('='));
-    let sum = word("sha256digest").or_else(|| word("md5digest"));
+    let sum = sum_in_mtree(&kept, &line);
     let files = ctx.root.read_string(&format!("{dir}/files")).unwrap_or_default();
     let config = files.lines().skip_while(|l| *l != "%BACKUP%").skip(1).filter_map(|l| l.split('\t').next()).any(|f| is_it(&format!("/{f}")));
     let at = ctx.root.p(&names[0]);
@@ -653,6 +653,47 @@ fn program_s_package(ctx: &Ctx, was: &str, id: (u64, u64)) -> (String, bool, boo
         None => "there is no package database to ask".into(),
     };
     (package, false, same)
+}
+
+/// The checksum in what [`in_mtree`] gives, the file's own word before what /set says.
+fn sum_in_mtree<'l>(kept: &[&'l str], line: &[&'l str]) -> Option<&'l str> {
+    ["sha256digest=", "md5digest="].iter().find_map(|k| line.iter().chain(kept).find_map(|w| w.strip_prefix(k)))
+}
+
+/// The checksums the packages have on record for these files, (package, path) of each: none where nothing
+/// is noted, several where packages share a file (32 and 64 bits). It is for all running programs at once:
+/// a question to a package manager for each would take minutes, so rpm is asked once, and what dpkg and
+/// pacman keep is read.
+pub(super) fn recorded(ctx: &Ctx, files: &[(String, String)]) -> Vec<Vec<String>> {
+    let names: Vec<Vec<String>> = files.iter().map(|(_, p)| names_of(&ctx.root, p)).collect();
+    let packages: BTreeSet<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+    match ctx.family {
+        _ if files.is_empty() => Vec::new(),
+        Family::Debian => {
+            // PKG.md5sums, or PKG:ARCH.md5sums
+            let lists = ctx.list("/var/lib/dpkg/info");
+            let of = |pkg: &str| lists.iter().filter_map(|l| l.strip_suffix(".md5sums")).filter(|l| l.split(':').next() == Some(pkg)).map(str::to_string).collect::<Vec<_>>();
+            files.iter().zip(&names).map(|((pkg, _), names)| of(pkg).iter().filter_map(|p| recorded_by_dpkg(ctx, p, names).sum).collect()).collect()
+        }
+        Family::Rhel => {
+            let o = ctx.cmd(&["rpm", "-q", "--qf", "[%{FILENAMES}\t%{FILEDIGESTS}\n]", "--"].into_iter().chain(packages).collect::<Vec<_>>());
+            let base = |f: &str| f.rsplit('/').next().unwrap_or("").to_string();
+            let mut by: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
+            for (f, sum) in o.out.lines().filter_map(|l| l.split_once('\t')).filter(|(_, sum)| !sum.is_empty()) {
+                by.entry(base(f)).or_default().push((f, sum));
+            }
+            names.iter().map(|n| { let is_it = same_file(&ctx.root, n); by.get(&base(&n[0])).into_iter().flatten().filter(|(f, _)| is_it(f)).map(|(_, s)| s.to_string()).collect() }).collect()
+        }
+        Family::Arch => {
+            let dirs = ctx.list("/var/lib/pacman/local");
+            // NAME-VERSION-RELEASE
+            let list = |pkg: &str| dirs.iter().find(|d| d.rsplitn(3, '-').nth(2) == Some(pkg)).map(|d| ctx.cmd(&["gzip", "-dc", "--", &format!("/var/lib/pacman/local/{d}/mtree")]).out).unwrap_or_default();
+            let lists: HashMap<&str, String> = packages.into_iter().map(|p| (p, list(p))).collect();
+            let sum = |(pkg, names): (&str, &Vec<String>)| { let (kept, line) = in_mtree(&lists[pkg], &same_file(&ctx.root, names)); sum_in_mtree(&kept, &line).filter(|_| !line.is_empty()).map(str::to_string) };
+            files.iter().zip(&names).map(|((pkg, _), names)| sum((pkg.as_str(), names)).into_iter().collect()).collect()
+        }
+        Family::Other => vec![Vec::new(); files.len()],
+    }
 }
 
 /// Everything about `path`.

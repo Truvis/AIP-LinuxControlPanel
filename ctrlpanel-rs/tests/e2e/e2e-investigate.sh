@@ -127,8 +127,13 @@ L=$(printf 'inv\nline'); N=$(printf 'inv\351name'); Z=00000000000000000000000000
 mkdir -p "/tmp/inv1/2/3/4/5/6/7" "/tmp/$(printf 'inv\n%s  findings' $Z)"
 for f in "/tmp/$L" "/tmp/$N" /tmp/inv1/2/3/4/5/6/7/implant /tmp/inv-loot.key "/tmp/$(printf 'inv\n%s  findings' $Z)/timeline-30-days.csv"; do echo inert > "$f"; done
 printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nnot a key\n-----END OPENSSH PRIVATE KEY-----\n' > /root/.ssh/inv-deploy; echo 'db:5432:*:al:S3cretPass' > /home/svcadm/.pgpass
-cp /bin/bash /usr/local/bin/held-inv; (sleep 7200 | setsid /usr/local/bin/held-inv -c 'read -r x' held --password=S3cretArg) >/dev/null 2>&1 &
+cp /bin/bash /usr/local/bin/held-inv; (sleep 7200 | setsid /usr/local/bin/held-inv -c 'read -r x' held --password=S3cretArg --token 'S3cretArg two' --port 1) >/dev/null 2>&1 &
 sleep 0.5; held=$(pidof held-inv)
+# a unit that is described by its command, a password file of the panel's own, and what came in through a service
+systemd-run -q --unit inv-run /bin/sh -c 'sleep 7200 # --password=S3cretArg --host=x' 2>/dev/null
+mkdir -p /etc/ctrlpanel/cifs /var/lib/inv-svc/.ssh; printf 'username=al\npassword=S3cretPass\n' > /etc/ctrlpanel/cifs/inv-share
+useradd -r -d /var/lib/inv-svc -s /usr/sbin/nologin invsvc 2>/dev/null; echo id > /var/lib/inv-svc/.bash_history; echo x > /var/lib/inv-svc/.ssh/authorized_keys
+printf '#!/bin/sh\n# PRIVATE KEY-----\n' > /tmp/inv-mention.sh
 touch -a -d '2024-02-02 00:00:00' /home/svcadm/.bash_history /usr/local/bin/held-inv
 old=$(date -d '2024-02-02 00:00:00' +%s); b=$(date +%s)
 inv collect $X/ev case INV-7 by tester why "a test" --json; e=$(($(date +%s) - b)); at="$(stat -c %X /home/svcadm/.bash_history) $(stat -c %X /usr/local/bin/held-inv)"
@@ -147,7 +152,9 @@ t "the names that are no text, and those of two lines" sh -c "cd $X/un/*/files/t
 t "the deep directory, and what is only named like a key" sh -c "grep -q /tmp/inv1/2/3/4/5/6/7/implant $X/list && grep -q /tmp/inv-loot.key $X/list"
 t "no link leads out of a home" sh -c "! grep -q files/home/invlink/.ssh/ $X/list && ! grep -q files/home/invlink/.config/ $X/list && grep -q '^/home/invlink/.ssh.*/etc' $X/un/*/files/symbolic-links.tsv && grep -q '^/home/invlink/.config' $X/un/*/files/symbolic-links.tsv"
 t "no private key and no password file, and each is listed" sh -c "! grep -Eq 'inv-deploy|[.]pgpass|/etc/security/opasswd' $X/list && grep -q '^/root/.ssh/inv-deploy.*private key' $X/un/*/not-collected.tsv && grep -q '^/home/svcadm/.pgpass.*secrets on' $X/un/*/not-collected.tsv"
-t "no password from a command line" sh -c "! grep -rq S3cretArg $X/un/*/volatile $X/un/*/findings && grep -q -- '--password=' $X/un/*/volatile/processes/ps.txt"
+t "nor the panel's own password file" sh -c "! grep -q cifs/inv-share $X/list && grep -q '^/etc/ctrlpanel/cifs/inv-share.*secrets on' $X/un/*/not-collected.tsv"
+t "a script that only mentions a key is there, and a service's history and keys" sh -c "grep -q /tmp/inv-mention.sh $X/list && grep -q /inv-svc/.bash_history $X/list && grep -q /inv-svc/.ssh/authorized_keys $X/list"
+t "no password from a command line, and what stands behind it" sh -c "! grep -rq S3cretArg $X/un/*/volatile $X/un/*/findings && grep -q -- '--password=(left out) --token (left out) --port 1' $X/un/*/volatile/processes/processes.tsv"
 t "the running program of no package, whole" sh -c "cmp $X/un/*/volatile/programs/$held-held-inv /usr/local/bin/held-inv && grep -q 'held-inv.*copied whole' $X/un/*/volatile/programs/programs.tsv"
 t "and of a package's program, that it isn't copied" grep -q 'not copied: a file of the package' $X/un/*/volatile/programs/programs.tsv
 t "the access times are what they were, also in the body file" sh -c "test '$at' = '$old $old' && grep -q '|/home/svcadm/.bash_history|.*|$old|' $X/un/*/findings/bodyfile.txt"
@@ -198,7 +205,7 @@ for s in "SIGINT start" "SIGTERM start" "SIGINT files" "SIGTERM files"; do pytho
 t "the history wasn't touched" cmp /home/svcadm/.bash_history $X/hist.before
 
 echo "== cleaning up"
-kill "$pid" "$held" 2>/dev/null; userdel -r svcadm 2>/dev/null; userdel -r invlink 2>/dev/null; rm -rf /tmp/inv* /var/tmp/inv* /root/.ssh/inv-deploy /usr/local/bin/held-inv /tmp/.kworkerd /etc/cron.d/apt-compat2 /usr/local/bin/helper-inv /var/tmp/holiday.jpg $X/un $X/ev
+kill "$pid" "$held" 2>/dev/null; systemctl stop inv-run 2>/dev/null; userdel -r svcadm 2>/dev/null; userdel -r invlink 2>/dev/null; userdel invsvc 2>/dev/null; rm -rf /var/lib/inv-svc /etc/ctrlpanel/cifs/inv-share /tmp/inv* /var/tmp/inv* /root/.ssh/inv-deploy /usr/local/bin/held-inv /tmp/.kworkerd /etc/cron.d/apt-compat2 /usr/local/bin/helper-inv /var/tmp/holiday.jpg $X/un $X/ev
 if [ -n "$k0" ]; then printf '%s\n' "$k0" > /root/.ssh/authorized_keys; else rm -f /root/.ssh/authorized_keys; fi
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

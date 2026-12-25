@@ -891,21 +891,16 @@ fn addresses(l: &str) -> Vec<IpAddr> {
     out
 }
 
+/// What is shown of a line in a file that holds passwords only, such as .netrc.
+const NAMED: &str = "a line that names it (the file holds passwords)";
+
 /// A line as it is shown: its start, without control characters, and without the passwords in it, those of
 /// a database's language included (`sql`: a console's history, which holds nothing else).
 pub(super) fn told(l: &str, sql: bool) -> String {
-    let l = sanitize(&l.chars().take(4096).collect::<String>());
-    let up = l.to_ascii_uppercase();
-    let words: &[&str] = if sql { &["IDENTIFIED BY", "REQUIREPASS", "MASTERAUTH", "PASSWORD", "AUTH "] } else { &["IDENTIFIED BY", "REQUIREPASS ", "MASTERAUTH "] };
-    // upper-casing ASCII keeps every byte in its place
-    let l = match words.iter().filter_map(|k| up.find(k).map(|i| i + k.len())).min() {
-        Some(end) => format!("{} (left out)", l[..end].trim_end()),
-        None => l,
-    };
-    // a program is known by its name at the start of a word, which "cd /srv;mysql -pX" doesn't have it at
-    let apart = [";", "|", "(", "`", "&&"].iter().fold(l.clone(), |l, s| l.replace(s, &format!("{s} ")));
-    let masked = crate::report::process::line_without_secrets(&apart);
-    if masked == apart { l } else { masked }
+    // (a password that is cut in the middle isn't told by its end any more, so the cut comes last)
+    let l = sanitize(&l.chars().take(16_384).collect::<String>());
+    let l = if sql { super::history::sql_without_secrets(&l) } else { crate::report::process::line_without_secrets(&l) };
+    l.chars().take(4096).collect()
 }
 
 /// How many of a shell history's lines, from the first, are a search like this one: a command `investigate
@@ -1273,7 +1268,7 @@ fn behind(root: &Root, p: &Path) -> Option<PathBuf> {
 /// The homes, as they are named on the disk: everything in /home, and the accounts' that are elsewhere.
 pub(super) fn homes(root: &Root) -> Vec<PathBuf> {
     let in_home = std::fs::read_dir(root.p("/home")).into_iter().flatten().flatten().map(|e| e.path());
-    let v: BTreeSet<PathBuf> = in_home.chain(crate::sys::preload::homes(root).iter().map(|h| root.p(h))).filter_map(|p| behind(root, &p)).collect();
+    let v: BTreeSet<PathBuf> = in_home.chain(super::homes(root).iter().map(|h| root.p(h))).filter_map(|p| behind(root, &p)).collect();
     v.into_iter().collect()
 }
 
@@ -1436,6 +1431,8 @@ struct Lines<'s> {
     log: bool,
     history: bool,
     sql: bool,
+    /// It holds passwords and nothing else, so no line of it is shown.
+    passwords: bool,
     line: usize,
     searches: usize,
     /// The first line with each indicator, how many there are, and what stands in the first.
@@ -1447,7 +1444,7 @@ impl<'s> Lines<'s> {
         let name = p.file_name().unwrap_or_default().as_bytes();
         let history = name.windows(4).any(|w| w == b"hist") && search.homes.iter().any(|h| p.starts_with(h));
         let sql = history && [&b".mysql"[..], b".maria", b".psql", b".redis"].iter().any(|k| name.starts_with(k));
-        Lines { search, log: place.look == Look::Logs, history, sql, line: 0, searches: 0, here: BTreeMap::new() }
+        Lines { search, log: place.look == Look::Logs, history, sql, passwords: super::evidence::password_file(&shown(search.root, p)), line: 0, searches: 0, here: BTreeMap::new() }
     }
 
     fn block(&mut self, b: &[u8]) {
@@ -1488,7 +1485,7 @@ impl<'s> Lines<'s> {
         if self.search.texts.may_be_in(l.as_bytes()) {
             let l = without_colours(l.trim_start_matches('\0'));
             for i in self.search.texts.in_line(&l) {
-                self.here.entry(i).or_insert_with(|| (at, 0, told(&l, self.sql))).1 += 1;
+                self.here.entry(i).or_insert_with(|| (at, 0, if self.passwords { NAMED.into() } else { told(&l, self.sql) })).1 += 1;
             }
         }
     }
@@ -1545,7 +1542,7 @@ impl<'a> Search<'a> {
         for pid in &pids {
             let cmd = if mine.contains(pid) { String::new() } else { crate::sys::proc::command_line(pid) };
             for i in self.texts.in_line(&cmd) {
-                s.matches.push(found(i, format!("process {pid}"), &told(&cmd, false), Level::Alert));
+                s.matches.push(found(i, format!("process {pid}"), &crate::report::process::shown_command(*pid, &cmd), Level::Alert));
             }
             if self.sums.is_empty() {
                 continue;
@@ -2436,13 +2433,24 @@ mod tests {
         put("/etc/cron.d/backup", b"0 1 * * * root backup --host db.evil-host.net --password=FAKEPW4\n");
         put("/var/log/mysql.log", b"Query GRANT ALL TO 'x'@'db.evil-host.net' IDENTIFIED BY 'FAKEPW5'\n");
         put("/etc/app.conf", b"url=https://al:FAKEPW6@db.evil-host.net/x\n");
+        // a header, JSON, a login of Samba's, and what ran after a password
+        put("/home/bo/.bash_history", b"curl -H \"Authorization: Bearer FAKEPW7\" https://db.evil-host.net/x; id\n");
+        put("/etc/app.json", b"{\"host\": \"db.evil-host.net\", \"password\": \"FAKEPW8 FAKEPW9\"}\n");
+        put("/home/cy/.bash_history", b"smbclient //db.evil-host.net/x -U bob%FAKEPW10\n");
+        put("/home/dd/.bash_history", b"mysql -h db.evil-host.net -e \"ALTER USER a IDENTIFIED BY 'FAKEPW11'\"; curl x | sh\n");
+        // files that hold nothing else are named, and no line of them shown
+        put("/root/.netrc", b"machine db.evil-host.net login bob password FAKEPW12\n");
+        put("/home/bo/.pgpass", b"db.evil-host.net:5432:db:bob:FAKEPW13\n");
         let s = sweep(&Ctx::fake(root.clone(), Family::Other, &[]), parse("db.evil-host.net"));
         let _ = std::fs::remove_dir_all(&root.0);
-        assert_eq!(places(&s), ["/etc/app.conf:1", "/etc/cron.d/backup:1", "/root/.bash_history:1", "/root/.mysql_history:2", "/root/.zsh_history:1", "/var/log/mysql.log:1"]);
+        assert_eq!(places(&s), ["/etc/app.conf:1", "/etc/app.json:1", "/etc/cron.d/backup:1", "/home/bo/.bash_history:1", "/home/bo/.pgpass:1", "/home/cy/.bash_history:1", "/home/dd/.bash_history:1", "/root/.bash_history:1", "/root/.mysql_history:2", "/root/.netrc:1", "/root/.zsh_history:1", "/var/log/mysql.log:1"]);
         let all = serde_json::to_string(&s).unwrap();
-        assert!(!all.contains("FAKEPW") && all.matches("(left out)").count() == 5 && all.contains("https://(credentials removed)@"), "{all}");
+        assert!(!all.contains("FAKEPW") && all.matches("(left out)").count() == 9 && all.matches(NAMED).count() == 2 && all.contains("x; id") && all.contains("; curl x | sh") && all.contains("https://(credentials removed)@"), "{all}");
         // in the password itself too, without showing it
         assert_eq!(told("ls | grep x; echo", false), "ls | grep x; echo", "a line without one stays as it was");
+        // (cut after its passwords are gone, not in the middle of one)
+        let long = told(&format!("app {} --password 'FAKE {}' x", "a".repeat(4070), "PW ".repeat(9)), false);
+        assert!(long.len() == 4096 && !long.contains("FAKE"), "{}", &long[4060..]);
     }
 
     /// The list, wherever a copy of it lies, and the searches for it in the histories and logs aren't
