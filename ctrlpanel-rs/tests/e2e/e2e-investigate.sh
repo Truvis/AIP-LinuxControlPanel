@@ -80,6 +80,10 @@ for n in 377 376; do cp /usr/bin/getent "/var/tmp/$(printf 'inv\'$n)"; done; chm
 inv files --json; t "two names that aren't text are two files" j 'all([x for x in d["files"] if x["path"]=="/var/tmp/inv"+c] for c in ("\\xff","\\xfe"))'
 inv file '/var/tmp/inv\xff' --json; t "each is examined by the name in the list" j 'd["path"]=="/var/tmp/inv\\xff" and d["size"]>1000'
 "$CP" investigate file "/var/tmp/$(printf 'inv\377')" > $O 2>&1; t "typed as it is, it is refused in a sentence" sh -c "test $? -eq 1 && grep -q 'xff' $O && ! grep -q panicked $O"
+# a name that reads another way than it is, by the way the list writes it; and a directory that a group shares
+cp /usr/bin/getent "/var/tmp/$(printf 'inv\342\200\256gpj.sh')"
+inv file '/var/tmp/inv\xe2\x80\xaegpj.sh' --json; t "a name made to deceive is said to be one" j 'd["size"]>1000 and [n for n in d["notes"] if "T1036.006" in n["why"]]'
+mkdir -p /srv; chmod g+s /srv; inv file /srv --json; t "a directory that hands its group on is no alert" j 'not [n for n in d["notes"] if n["level"]=="alert"]'; chmod g-s /srv
 # one account's files don't crowd out the others
 su svcadm -s /bin/sh -c 'mkdir /tmp/inv-many && cd /tmp/inv-many && i=0; while [ $i -lt 230 ]; do : > f$i; i=$((i + 1)); done; chmod 755 f*'
 inv files --json; t "230 files of one account: 200 rows, and the others are still there" j 'len([x for x in d["files"] if "/inv-many/" in x["path"]])<=200 and [x for x in d["files"] if x["path"]=="/tmp/.kworkerd"] and "svcadm" in str(d["left_out"])'
@@ -112,11 +116,24 @@ t "a library directory is searched, by checksum and by name" j 'len([m for m in 
 t "and the places are named" j '"/usr/lib," in str(d["looked"]) and "/var/lib" in str(d["looked"])'
 mkdir -p /inv-disk; printf '<?php // t.inv-host.net\n' > /inv-disk/i.php; ln -s /inv-disk /srv/inv; printf '# \0\n* * * * * root true s.inv-host.net\n' > /etc/cron.d/inv-zero
 inv sweep 't.inv-host.net' 's.inv-host.net' --json; t "behind a link, and in a file with a zero byte" j '[m for m in d["matches"] if m["place"]=="/inv-disk/i.php:1"] and [m for m in d["matches"] if m["place"].startswith("/etc/cron.d/inv-zero")]'
+# a directory of programs behind a link has its text searched whatever else is in the list
+mkdir -p /usr/lib/inv-cgi; printf '#!/bin/sh\n# u.inv-host.net\n' > /usr/lib/inv-cgi/t.cgi; ln -s /usr/lib/inv-cgi /srv/inv-cgi
+inv sweep u.inv-host.net loader-inv.elf "$isum" --json; t "a linked directory of programs, with a name and a checksum in the list" j '[m for m in d["matches"] if m["place"]=="/usr/lib/inv-cgi/t.cgi:2"]'
+# a report's sentences on a machine that has such files of its own
+printf '0 3 * * * root /usr/local/bin/backup.sh >> /var/log/inv-access.log # inv.run host.name\n' > /etc/cron.d/inv-prose
+printf 'Overview\nIt was saved as ~/bin/backup.sh and cleans "inv-access.log"; it calls "inv.run".\n{"host.name": "web01"}\nC2: 192.0.2.201\n' | "$CP" investigate sweep - --json > $O 2>$X/err
+t "words in quotes, a key of JSON and a path in a home give no alert" j 'not d["matches"] and len(d["indicators"])==2 and "inv-access.log" in str(d["not_looked_for"])'
+# links that take long to follow, as anybody can make them
+su svcadm -s /bin/sh -c 'mkdir /tmp/inv-links && cd /tmp/inv-links && python3 -c "
+import os
+pad = \"../inv-links/\" * 300
+for i in range(2535): os.symlink(\"/inv-none\" if i == 0 else pad + \"l%d\" % min(i - 1, 34), \"l%d\" % i)"'
+b=$(date +%s); inv sweep 192.0.2.201 --json; e=$(($(date +%s) - b)); t "2,535 slow links: $e s, and what wasn't followed is named" j "$e<60 and '/tmp: ' in str(d['left_out']) and 'past the 2000 followed there' in str(d['left_out'])"
 inv sweep path /usr/bin/getent /etc/passwd --json; t "a package's file is a find to review, with the package's name: exit status 0 or 3" j 'any(m["level"]=="review" and "the package" in m["what"] for m in d["matches"]) and not any(m["level"]=="alert" for m in d["matches"]) and "/etc/passwd" in str(d["not_looked_for"])'
 t "without an alert" sh -c "test $rc -eq 0 -o $rc -eq 3"
 python3 -c 'import hashlib; print("\n".join(hashlib.sha256(b"%d" % i).hexdigest() for i in range(66000)))' > $X/list; echo "$isum" >> $X/list
 "$CP" investigate sweep - < $X/list > $O 2>&1; t "a list of 4 MB through a pipe is read to its end" test $? -eq 2
-rm -rf /usr/lib/inv-mod /usr/share/inv-mod /srv/inv /inv-disk /etc/cron.d/inv-zero
+rm -rf /usr/lib/inv-mod /usr/share/inv-mod /srv/inv /inv-disk /etc/cron.d/inv-zero /usr/lib/inv-cgi /srv/inv-cgi /etc/cron.d/inv-prose /tmp/inv-links
 
 echo "== the evidence"
 mkdir -p $X/ev; cat /home/svcadm/.bash_history > $X/hist.before
