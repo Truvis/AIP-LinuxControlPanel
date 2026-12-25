@@ -181,6 +181,12 @@ if [ -n "$(value logind.HandleLidSwitch)" ]; then
     "$CP" settings set logind.HandleLidSwitch ignore --yes > /tmp/set.out 2>&1; one=$(latest)
     sed -i 's/ignore/lock/' $f
     if ! "$CP" rollback "$one" --yes > /tmp/set.out 2>&1 && [ ! -e $f ] && grep -q '^HandleLidSwitch=lock$' "/var/lib/ctrlpanel/changes/$one"/*.later && grep -q '! .*was edited since' /tmp/set.out; then ok "an edit that is lost is told, and kept"; else bad "an edit that is lost is told, and kept"; fi
+    # taken back since: the rollback of the change that set it has nothing left to do, and the other one stays
+    "$CP" settings set logind.HandleLidSwitch ignore --yes > /tmp/set.out 2>&1; one=$(latest)
+    "$CP" settings set logind.IdleActionSec 25min --yes >> /tmp/set.out 2>&1; two=$(latest)
+    "$CP" settings default logind.HandleLidSwitch --yes >> /tmp/set.out 2>&1; cp -p $f /tmp/set.logind
+    if "$CP" rollback "$one" --yes >> /tmp/set.out 2>&1 && cmp -s $f /tmp/set.logind && grep -q 'nothing of this change is left there' /tmp/set.out; then ok "a rollback with nothing left to do changes nothing"; else bad "a rollback with nothing left to do changes nothing"; fi
+    "$CP" rollback "$two" --yes > /tmp/set.out 2>&1; rm -f /tmp/set.logind
     # a setting somebody added to the file that is lost with it is kept as well, and one that was doubled isn't guessed
     "$CP" settings set logind.HandleLidSwitch ignore --yes > /tmp/set.out 2>&1; one=$(latest)
     printf 'IdleActionSec=25min\nHandleLidSwitch=ignore\n' >> $f
@@ -196,7 +202,18 @@ if id setadm >/dev/null 2>&1; then
     "$CP" sshkey add setadm "$(cat /tmp/set.key2.pub)" --yes > /tmp/set.out 2>&1; one=$("$CP" history --json | sed -n 's/^    "id": "\(.*\)",$/\1/p' | head -n1)
     sed -i "s|^ssh-ed25519 $blob|from=\"10.0.0.0/8\" &|" $f; grep -q "^from.*$blob" $f || bad "the key wasn't edited"
     if ! "$CP" rollback "$one" --yes > /tmp/set.out 2>&1 && ! grep -q "$blob" $f && cmp -s $f /tmp/set.auth && grep -q "$blob" "/var/lib/ctrlpanel/changes/$one"/*.later; then ok "a key that was edited since is gone after the rollback"; else bad "a key that was edited since is gone after the rollback"; fi
-    rm -f /tmp/set.key2* /tmp/set.auth
+    # two keys, each a change of its own: without the first, taken out before or by the rollback, the second still
+    # lets its owner in (the file went to root)
+    ssh-keygen -q -t ed25519 -N '' -C second@x -f /tmp/set.key3
+    for how in there gone; do
+        rm -rf /home/setadm/.ssh
+        "$CP" sshkey add setadm "$(cat /tmp/set.key2.pub)" --yes > /tmp/set.out 2>&1; one=$("$CP" history --json | sed -n 's/^    "id": "\(.*\)",$/\1/p' | head -n1)
+        "$CP" sshkey add setadm "$(cat /tmp/set.key3.pub)" --yes >> /tmp/set.out 2>&1
+        [ $how = there ] || sed -i '/ contractor@x$/d' $f
+        if "$CP" rollback "$one" --yes >> /tmp/set.out 2>&1 && cmp -s $f /tmp/set.key3.pub && [ "$(stat -c %U /home/setadm/.ssh $f | tr '\n' ' ')" = 'setadm setadm ' ]; then ok "the first of two keys rolled back ($how): the second stays its owner's"; else bad "the first of two keys rolled back ($how): the second stays its owner's"; fi
+    done
+    cp -p /tmp/set.auth $f; chown setadm: $f
+    rm -f /tmp/set.key2* /tmp/set.key3* /tmp/set.auth
 fi
 
 # ten restarts of the journal in a row and their rollbacks: systemd refuses the sixth within ten seconds, and
@@ -236,7 +253,21 @@ fi
 if [ -n "$(value login.UMASK)" ]; then
     cp -p /etc/profile /tmp/set.profile; echo 'umask 022' >> /etc/profile
     [ "$(value login.UMASK)" = 022 ] && ! "$CP" settings set login.UMASK 077 --yes > /tmp/set.out 2>&1 && grep -q '/etc/profile:[0-9]* sets' /tmp/set.out && ok "a umask at the end of /etc/profile is shown, and not written past" || bad "a umask at the end of /etc/profile is shown, and not written past"
+    # root's own there is no other for everybody else: it depends, and the setting reaches the others
+    cp -p /tmp/set.profile /etc/profile; printf 'if [ "$(id -u)" = 0 ]; then\n    umask 077\nfi\n' >> /etc/profile
+    was=$(su -l setadm -c umask </dev/null 2>/dev/null)
+    case $(value login.UMASK) in *' or 077') "$CP" settings show login.UMASK > /tmp/set.out 2>&1; grep -q 'it depends: /etc/profile:[0-9]* sets 077' /tmp/set.out && ok "root's own umask in /etc/profile is not everybody's" || bad "root's own umask in /etc/profile is not everybody's" ;; *) bad "root's own umask in /etc/profile: $(value login.UMASK)" ;; esac
+    "$CP" settings set login.UMASK 027 --yes > /tmp/set.out 2>&1 || bad "UMASK can't be set beside root's own"
+    if id setadm >/dev/null 2>&1 && grep -q pam_umask /etc/pam.d/common-session /etc/pam.d/postlogin 2>/dev/null; then
+        case $(su -l setadm -c umask </dev/null 2>/dev/null) in *27|*07) ok "and people get the one that is set (before: $was)" ;; *) bad "UMASK 027, and setadm has $(su -l setadm -c umask </dev/null 2>/dev/null)" ;; esac
+    fi
+    "$CP" rollback latest --yes > /tmp/set.out 2>&1
     cp -p /tmp/set.profile /etc/profile; rm -f /tmp/set.profile
+    # a script that made the panel write a file of its own, and is gone: that file goes with the setting
+    echo 'umask 027' > /etc/profile.d/50-set.sh; "$CP" settings set login.UMASK 022 --yes > /tmp/set.out 2>&1; rm -f /etc/profile.d/50-set.sh
+    "$CP" settings set login.UMASK 077 --yes >> /tmp/set.out 2>&1
+    [ "$(value login.UMASK)" = 077 ] && grep -qx 'umask 077' /etc/profile.d/60-ctrlpanel-umask.sh && ok "the panel's own umask file follows the setting" || bad "the panel's own umask file follows the setting"
+    "$CP" rollback latest --yes > /tmp/set.out 2>&1; "$CP" rollback latest --yes > /tmp/set.out 2>&1
 fi
 
 # a name after a server's address is a word that systemd before 246 (RHEL 8) skips, and no server was left
