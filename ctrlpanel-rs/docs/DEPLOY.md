@@ -1,6 +1,6 @@
 # Deploying ctrlpanel
 
-How to get ctrlpanel 0.6.3 onto one machine or a fleet, keep it current, feed its audit trail to
+How to get ctrlpanel 0.6.4 onto one machine or a fleet, keep it current, feed its audit trail to
 a SIEM, and take it off again. Every command, option and key is in [OPTIONS.md](OPTIONS.md).
 
 ![How ctrlpanel gets from a release to a host](deployment.svg)
@@ -24,22 +24,22 @@ From a [release](https://github.com/Truvis/AIP-LinuxControlPanel/releases), preb
 
 ```bash
 # Debian, Ubuntu, Proxmox VE
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/ctrlpanel_0.6.3-1_amd64.deb
-sudo apt install ./ctrlpanel_0.6.3-1_amd64.deb
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.4/ctrlpanel_0.6.4-1_amd64.deb
+sudo apt install ./ctrlpanel_0.6.4-1_amd64.deb
 ```
 
 ```bash
 # RHEL, AlmaLinux, Rocky, Fedora
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/ctrlpanel-0.6.3-1.x86_64.rpm
-sudo dnf install ./ctrlpanel-0.6.3-1.x86_64.rpm
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.4/ctrlpanel-0.6.4-1.x86_64.rpm
+sudo dnf install ./ctrlpanel-0.6.4-1.x86_64.rpm
 ```
 
 ```bash
 # Arch, and any other distribution: the binary, installed with its man page and completions
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/ctrlpanel-x86_64-linux-gnu
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/ctrlpanel-rs-0.6.3.tar.gz
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.3/SHA256SUMS
-tar xzf ctrlpanel-rs-0.6.3.tar.gz
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.4/ctrlpanel-x86_64-linux-gnu
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.4/ctrlpanel-rs-0.6.4.tar.gz
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.4/SHA256SUMS
+tar xzf ctrlpanel-rs-0.6.4.tar.gz
 sudo sh ctrlpanel-rs/packaging/install.sh --bin ./ctrlpanel-x86_64-linux-gnu
 ```
 
@@ -101,10 +101,10 @@ them in `dist/`:
 | File | What |
 |---|---|
 | `ctrlpanel-x86_64-linux-gnu` | the binary: every crate compiled in, needs only glibc 2.17 or newer, stripped, with a build id |
-| `ctrlpanel-0.6.3-x86_64-linux-gnu.tar.gz` | the binary with its man page, completions and licenses in one folder: what the Arch packages hold |
-| `ctrlpanel_0.6.3-1_amd64.deb` | Debian package (`/usr/bin`, man page, completions, docs) |
-| `ctrlpanel-0.6.3-1.x86_64.rpm` | RPM package, the same files |
-| `ctrlpanel-rs-0.6.3.tar.gz` | the source, for the Arch PKGBUILD or your own build |
+| `ctrlpanel-0.6.4-x86_64-linux-gnu.tar.gz` | the binary with its man page, completions and licenses in one folder: what the Arch packages hold |
+| `ctrlpanel_0.6.4-1_amd64.deb` | Debian package (`/usr/bin`, man page, completions, docs) |
+| `ctrlpanel-0.6.4-1.x86_64.rpm` | RPM package, the same files |
+| `ctrlpanel-rs-0.6.4.tar.gz` | the source, for the Arch PKGBUILD or your own build |
 | `ctrlpanel.cdx.json` | the SBOM (CycloneDX 1.6): the 82 crates the build compiles, procedural macros included |
 | `THIRD-PARTY-LICENSES.txt` | the licenses of those crates |
 | `SHA256SUMS` | checksums of all of the above |
@@ -267,11 +267,11 @@ manager; and `--remove`. Built with a throwaway RSA 4096 key that has a passphra
 ### .deb and .rpm
 
 ```bash
-sudo apt install ./ctrlpanel_0.6.3-1_amd64.deb
+sudo apt install ./ctrlpanel_0.6.4-1_amd64.deb
 sudo apt remove ctrlpanel        # keeps /var/lib/ctrlpanel (the change history and its backups)
 sudo apt purge ctrlpanel         # deletes it too
 
-sudo dnf install ./ctrlpanel-0.6.3-1.x86_64.rpm
+sudo dnf install ./ctrlpanel-0.6.4-1.x86_64.rpm
 sudo dnf remove ctrlpanel        # keeps /var/lib/ctrlpanel if it holds changes; delete it by hand
 ```
 
@@ -554,7 +554,7 @@ package repositories. By hand, sign the same way or with your own tools. Signing
 changes its bytes, so do it first and write SHA256SUMS again:
 
 ```bash
-rpmsign --addsign --define "_gpg_name KEY-FINGERPRINT" dist/ctrlpanel-0.6.3-1.x86_64.rpm
+rpmsign --addsign --define "_gpg_name KEY-FINGERPRINT" dist/ctrlpanel-0.6.4-1.x86_64.rpm
 gpg --armor --export KEY-FINGERPRINT > dist/RPM-GPG-KEY-ctrlpanel            # hosts import this
 (cd dist && rm -f SHA256SUMS SHA256SUMS.sigstore.json SHA256SUMS.minisig && sha256sum -- * > SHA256SUMS)
 cosign sign-blob --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS     # keyless (Sigstore)
@@ -646,7 +646,7 @@ command-line form, and that every script parses (`sh packaging/check-scripts.sh`
 too). Or tag a commit yourself and push the tag:
 
 ```bash
-git tag v0.6.3 && git push origin v0.6.3
+git tag v0.6.4 && git push origin v0.6.4
 ```
 
 **The AUR** needs an account of your own with an SSH key. Each run puts `PKGBUILD`, `.SRCINFO`
@@ -683,7 +683,7 @@ on every distribution (see [tests/e2e/README.md](../tests/e2e/README.md)).
 |---|---|
 | `doesn't run here: it needs glibc, and this system uses musl` | Alpine or another musl system: build from source |
 | `doesn't run here (... version 'GLIBC_2.39' not found ...)` | the binary was built against a newer glibc than this system has (a local build, or `CTRLPANEL_HOST_GLIBC=1`): use the release binary, or build here |
-| `package ctrlpanel-0.6.3-1.x86_64 does not verify: no signature` | RPM 6 with signatures enforced (Fedora 45): `sudo dnf install ./ctrlpanel-0.6.3-1.x86_64.rpm`, or import the publisher's key; `rpm -i --nosignature` only after checking SHA256SUMS |
+| `package ctrlpanel-0.6.4-1.x86_64 does not verify: no signature` | RPM 6 with signatures enforced (Fedora 45): `sudo dnf install ./ctrlpanel-0.6.4-1.x86_64.rpm`, or import the publisher's key; `rpm -i --nosignature` only after checking SHA256SUMS |
 | no man page after installing a package | the image skips documentation (Fedora's container images set `tsflags=nodocs` in `/etc/dnf/dnf.conf`); `ctrlpanel manpage \| man -l -` works anyway |
 | `ctrlpanel: ... isn't the key this script was published with` | the key on the site isn't the one the installer carries: a deployment half-way (try again in a minute), or someone changed it; don't work around it |
 | the release workflow's deploy says `Tag "vX.Y.Z" is not allowed to deploy to github-pages due to environment protection rules` | a run started by pushing a tag: the `github-pages` environment lets only `main` deploy. Add the tag pattern `v*` under Settings, Environments, github-pages, Deployment branches and tags, or release by merging the version bump to `main` instead |

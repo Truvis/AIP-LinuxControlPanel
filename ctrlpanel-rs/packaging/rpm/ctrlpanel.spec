@@ -3,7 +3,7 @@
 # of one version (build-rpm.sh passes PKG_RELEASE as pkg_release; 1 without it), followed by the
 # distribution's tag (the dist macro; build-rpm.sh empties it, as the package is for them all).
 Name:           ctrlpanel
-Version:        0.6.3
+Version:        0.6.4
 Release:        %{!?pkg_release:1}%{?pkg_release}%{?dist}
 Summary:        Linux control panel for the terminal
 License:        MIT
@@ -78,6 +78,24 @@ fi
 %dir %attr(0700,root,root) /var/lib/ctrlpanel
 
 %changelog
+* Fri Dec 25 2026 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.6.4-1
+- Release 0.6.4, with fixes that matter on a server you reach over SSH: update from any
+  earlier version. Several quick changes in a row could leave SSH, or the journal and with
+  it logins, stopped or hanging: systemd refuses to start a service too often in a short time.
+- Accounts: the last one that can become root can't be deleted, locked, or left without a
+  shell or its group; where that can't be told, the preview says so in red.
+- A rollback takes back what its change did and keeps what was edited since; where it can't,
+  it says so before, and keeps the later version. The journal's settings also count where a
+  later drop-in sets the same one.
+- New: Investigate, for the day something looks wrong. A time line from the logs, packages,
+  accounts and files, the shell histories compared with what intruders do, one file in depth,
+  a search for what a report names, and one evidence archive in the order of volatility.
+- New: 53 settings of the system's own services (SSH server, passwords and lockouts, journal,
+  power, DNS, time, crash dumps, updates, encryption policy), each with what it does and which
+  file decides it, with preview and rollback.
+- New: a guide for every page (? in the panel, ctrlpanel guide), and references that open from
+  every box. All boxes, buttons and keys follow one written standard.
+
 * Thu Dec 24 2026 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.6.3-1
 - Release 0.6.3, with security fixes: update from any earlier version. The safety timer of
   a firewall, SSH or network change starts over once the change is made: a slow one was
