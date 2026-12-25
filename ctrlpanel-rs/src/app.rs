@@ -4005,6 +4005,8 @@ impl App {
                         Pk::Add => GREEN,
                         Pk::Del => RED,
                         Pk::Cmd => CYAN,
+                        // what may lock everybody out
+                        Pk::Warn if l.text.starts_with("! CHECK FIRST") => RED,
                         Pk::Warn => YELLOW,
                         Pk::Ctx => DIM,
                         Pk::Info => FG,
