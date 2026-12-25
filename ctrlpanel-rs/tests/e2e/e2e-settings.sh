@@ -70,9 +70,10 @@ while read -r name new <&3; do
     # the program itself says so
     key=${name#*.}
     case $name in
-        # what a login shell of somebody gets, not what the file says
+        # what a login shell of somebody gets, not what the file says (Arch's su has a stack of its own, without
+        # pam_umask: only a console or SSH login gets it there)
         login.UMASK)
-            id setadm >/dev/null 2>&1 && grep -q pam_umask /etc/pam.d/common-session /etc/pam.d/postlogin /etc/pam.d/system-login 2>/dev/null && { got=$(su -l setadm -c umask </dev/null 2>/dev/null); case $got in *27|*07) ;; *) bad "UMASK $new, and setadm's shell has $got"; continue ;; esac; } ;;
+            id setadm >/dev/null 2>&1 && grep -q pam_umask /etc/pam.d/common-session /etc/pam.d/postlogin 2>/dev/null && { got=$(su -l setadm -c umask </dev/null 2>/dev/null); case $got in *27|*07) ;; *) bad "UMASK $new, and setadm's shell has $got"; continue ;; esac; } ;;
         resolved.DNS) systemctl is-active --quiet systemd-resolved && { resolvectl dns 2>/dev/null | grep -q "^Global: $new\$" || { bad "systemd-resolved has $(resolvectl dns 2>&1 | head -n1)"; continue; }; } ;;
         sshd.*)
             sshd=$(command -v sshd || echo /usr/sbin/sshd)
