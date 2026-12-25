@@ -7,7 +7,7 @@
 //! input, details and help; and changes applied in a background thread so the screen stays
 //! live during long package operations.
 //!
-//! Each pass of the event loop: leave if SIGTERM arrived or the terminal went away; add the
+//! Each pass of the event loop: leave if SIGTERM or SIGHUP arrived or the terminal went away; add the
 //! apps discovery found; let every view pick up the results of its background work; advance
 //! the dialogs that change on their own; tick once a second; draw; wait up to 80 ms for a key
 //! or mouse event; then run a queued editor session. Views never block the loop: slow work runs
@@ -972,13 +972,33 @@ pub struct App {
     meters: crate::meters::Meters,
 }
 
-/// SIGTERM (kill, a session ending) asks the panel to leave the way q does: the terminal is
-/// restored, and a change being applied finishes first.
+/// SIGTERM (kill, a session ending) and SIGHUP (the terminal or the SSH session went away) ask the
+/// panel to leave the way q does: the terminal is restored, a change being applied finishes first, and
+/// a file being written is taken away.
 static TERMINATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The SIGTERM handler: it only stores to an atomic, which is async-signal-safe.
+/// The handler of both: it only stores to an atomic, which is async-signal-safe.
 extern "C" fn on_term(_: libc::c_int) {
     TERMINATE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Let [`on_term`] handle SIGTERM and SIGHUP.
+fn leave_on_signals() {
+    for sig in [libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: sigaction with initialized structs; the handler only stores to an atomic.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            // Only a signal with its default action: if whoever started the panel ignores it (nohup) or
+            // handles it, that stays as it is.
+            if libc::sigaction(sig, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_DFL {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = on_term as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                sa.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut sa.sa_mask);
+                libc::sigaction(sig, &sa, std::ptr::null_mut());
+            }
+        }
+    }
 }
 
 /// Run the TUI until the person quits, the terminal goes away or SIGTERM arrives.
@@ -987,19 +1007,7 @@ extern "C" fn on_term(_: libc::c_int) {
 /// Run the panel until the person quits. Ok(true): they asked to restart it as root, which the
 /// caller does once the terminal is back to normal.
 pub fn run_tui(sh: Shared) -> io::Result<bool> {
-    // SAFETY: sigaction with initialized structs; the handler only stores to an atomic.
-    unsafe {
-        let mut old: libc::sigaction = std::mem::zeroed();
-        // Only when SIGTERM has its default action: if whoever started the panel ignores or handles
-        // it, that stays as it is.
-        if libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_DFL {
-            let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = on_term as extern "C" fn(libc::c_int) as libc::sighandler_t;
-            sa.sa_flags = libc::SA_RESTART;
-            libc::sigemptyset(&mut sa.sa_mask);
-            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-        }
-    }
+    leave_on_signals();
     // ratatui's restore doesn't turn mouse capture off; without this, a panic would leave the
     // terminal typing escape sequences for every mouse movement.
     let prev = std::panic::take_hook();
@@ -1106,12 +1114,12 @@ impl App {
         let hyperlinks = crate::refs::hyperlinks();
         let mut overlay = crate::refs::Overlay::default();
         while !self.quit {
-            // SIGTERM: leave as q does; `main_loop` then lets a change in flight finish.
+            // SIGTERM, SIGHUP: leave as q does; `main_loop` then lets a change in flight finish.
             if TERMINATE.load(std::sync::atomic::Ordering::SeqCst) {
                 return Ok(());
             }
-            // A terminal that hung up reads as end-of-file forever (a hang-up during a change
-            // is held off until the change is done, or the panel may run under nohup): leave.
+            // A terminal that hung up reads as end-of-file forever (the panel may run under nohup,
+            // which ignores the signal): leave.
             // SAFETY: isatty on a standard descriptor.
             if unsafe { libc::isatty(libc::STDOUT_FILENO) } != 1 {
                 return Err(io::Error::other("the terminal went away"));
@@ -5572,6 +5580,32 @@ mod tests {
         dead.dedup();
         assert!(dead.is_empty(), "these keys do nothing you can see:\n  {}", dead.join("\n  "));
         assert!(tried > 200, "only {tried} keys tried");
+    }
+
+    /// A hang-up (the SSH session dropped, the window closed) asks the panel to leave, as SIGTERM does: it
+    /// ended the panel on the spot, and half an archive stayed behind. One that is ignored stays so.
+    #[test]
+    fn a_hang_up_leaves_the_ordinary_way() {
+        for (sig, ignored) in [(libc::SIGHUP, false), (libc::SIGTERM, false), (libc::SIGHUP, true)] {
+            // SAFETY: the child calls only what is async-signal-safe (signal, sigaction, raise, _exit).
+            let status = unsafe {
+                match libc::fork() {
+                    0 => {
+                        libc::signal(sig, if ignored { libc::SIG_IGN } else { libc::SIG_DFL });
+                        leave_on_signals();
+                        libc::raise(sig);
+                        libc::_exit(if TERMINATE.load(std::sync::atomic::Ordering::SeqCst) { 7 } else { 8 })
+                    }
+                    pid => {
+                        let mut s = 0;
+                        assert_eq!(libc::waitpid(pid, &mut s, 0), pid);
+                        s
+                    }
+                }
+            };
+            assert!(libc::WIFEXITED(status), "signal {sig} ended it: {status}");
+            assert_eq!(libc::WEXITSTATUS(status), if ignored { 8 } else { 7 }, "signal {sig}, ignored: {ignored}");
+        }
     }
 
     /// Keys that share a cap ("l L m f s", the auditd lists) are clicked one by one: the whole cap was
