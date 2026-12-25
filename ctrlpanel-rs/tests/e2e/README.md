@@ -167,12 +167,13 @@ of that went into a release.
 
 | What | Result |
 |---|---|
-| `e2e.sh`, `e2e-manage`, `-sshkeys`, `-settings`, `-investigate`, `-checks`, `-persist`, `-hooks`, `-keep`, `settings_ui`, `investigate_ui` on nine distributions | 5,292 passed, none failed |
+| `e2e.sh`, `e2e-manage`, `-sshkeys`, `-settings`, `-investigate`, `-checks`, `-persist`, `-hooks`, `-keep`, `settings_ui`, `investigate_ui` on nine distributions | 5,292 passed, none failed; the first five again with the final build: 3,362 passed, none failed |
 | The last administrator: 301 sudoers files, about 1,600 answers each on Ubuntu 24.04, AlmaLinux 9 and Ubuntu 26.04 with sudo-rs, against what `sudo` lets the accounts do | no change that locks everybody out goes without a word; in odd cases a warning where 0.6.4 had none |
-| The same on stock servers with sudo-rs, 291 answers | the same as 0.6.4's |
+| The same in everyday setups on Ubuntu 24.04, AlmaLinux 9 and Ubuntu 26.04 with sudo-rs, 873 answers | the same as 0.6.4's |
 | sudo's log lines, random ones in the forms of sudo and sudo-rs, whole and split, 11,000 | none shows more than with 0.6.4; in 1,500 whole lines of sudo-rs 4 passwords are shown, where 0.6.4 showed 571 |
 | 7,985 files with private keys in several dozen notations, `investigate collect` | none is copied that 0.6.4 left out |
 | Rollbacks: random sequences of changes and edits by hand, one change rolled back, on Ubuntu, Fedora and Arch | nothing lost or back without a word; later settings stay in more cases than with 0.6.4 |
+| 119 ordinary changes in a row on the same three, rolled back from the newest to the oldest | every file as before, to the byte, and no false warning |
 
 What only real systems showed: sudo-rs passes over a whole line for one setting it doesn't know, and says so with file
 and line, which is what the panel goes by now; `sudo -l -U` names the wrong target user where `runas_default` is set for

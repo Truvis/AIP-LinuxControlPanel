@@ -3,7 +3,7 @@
 # of one version (build-rpm.sh passes PKG_RELEASE as pkg_release; 1 without it), followed by the
 # distribution's tag (the dist macro; build-rpm.sh empties it, as the package is for them all).
 Name:           ctrlpanel
-Version:        0.6.4
+Version:        0.6.5
 Release:        %{!?pkg_release:1}%{?pkg_release}%{?dist}
 Summary:        Linux control panel for the terminal
 License:        MIT
@@ -78,6 +78,19 @@ fi
 %dir %attr(0700,root,root) /var/lib/ctrlpanel
 
 %changelog
+* Fri Dec 25 2026 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.6.5-1
+- Release 0.6.5, with fixes only: update from 0.6.4, above all where sudo-rs is in use.
+- Accounts: the check that keeps the last administrator reads sudo's rules as the sudo here
+  reads them. It could stay silent with sudo-rs, with a rule that asks for a password beside
+  Defaults !authenticate, with rootpw, targetpw or runas_default for some, and where sudo
+  passes over a file or folder of rules for its owner or mode.
+- Investigate leaves out the passwords in what sudo-rs logs, in commands too long for one
+  message and of several lines, and in lists of Python and PHP code.
+- A rollback keeps later settings in more cases, and names a later change that had to do with
+  the same line.
+- Investigate finds sites in SQL, CSV and the keys of JSON maps, names with a colour in them,
+  and the homes of a Windows domain's accounts; a long cron line cuts the time line no more.
+
 * Fri Dec 25 2026 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.6.4-1
 - Release 0.6.4, with fixes that matter on a server you reach over SSH: update from any
   earlier version. Several quick changes in a row could leave SSH, or the journal and with

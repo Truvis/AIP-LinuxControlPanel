@@ -57,9 +57,9 @@ y = TOP + 16
 # The release's files, each with a line on what it is for. The version in these names must be
 # the current one: doc_tests checks every versioned name in this file.
 rel = [("dist/ctrlpanel-x86_64-linux-gnu", "the binary: x86_64, glibc 2.17+"),
-       ("ctrlpanel_0.6.4-1_amd64.deb", "Debian, Ubuntu, Proxmox VE"),
-       ("ctrlpanel-0.6.4-1.x86_64.rpm", "RHEL, AlmaLinux, Rocky, Fedora"),
-       ("ctrlpanel-rs-0.6.4.tar.gz", "the source, for the PKGBUILD"),
+       ("ctrlpanel_0.6.5-1_amd64.deb", "Debian, Ubuntu, Proxmox VE"),
+       ("ctrlpanel-0.6.5-1.x86_64.rpm", "RHEL, AlmaLinux, Rocky, Fedora"),
+       ("ctrlpanel-rs-0.6.5.tar.gz", "the source, for the PKGBUILD"),
        ("ctrlpanel.cdx.json", "SBOM: 82 crates in the build"),
        ("SHA256SUMS", "checksums of every file")]
 # the card's height: its heading, then 34 px per file (the name and its note)
@@ -114,8 +114,8 @@ step(C3, TOP, 3, "Install: pick one", "install")
 # one card per way to install: the title, who it is for, the command, a note
 rows = [
     ("install.sh", "any distribution", "sudo sh packaging/install.sh", "/usr/local, or --user; --uninstall, --purge"),
-    (".deb", "Debian, Ubuntu, Proxmox VE", "sudo apt install ./ctrlpanel_0.6.4-1_amd64.deb", "/usr; apt purge also deletes the history"),
-    (".rpm", "RHEL, AlmaLinux, Rocky, Fedora", "sudo dnf install ./ctrlpanel-0.6.4-1.x86_64.rpm", "/usr; dnf remove keeps the history"),
+    (".deb", "Debian, Ubuntu, Proxmox VE", "sudo apt install ./ctrlpanel_0.6.5-1_amd64.deb", "/usr; apt purge also deletes the history"),
+    (".rpm", "RHEL, AlmaLinux, Rocky, Fedora", "sudo dnf install ./ctrlpanel-0.6.5-1.x86_64.rpm", "/usr; dnf remove keeps the history"),
     ("PKGBUILD", "Arch, CachyOS", "cd packaging/arch && makepkg -si", "builds from source with your toolchain"),
     ("The binary alone", "containers, rescue systems", "scp, or pct push into an LXC", "it prints its own completions and man page"),
     ("A fleet", "many hosts", "ansible-playbook packaging/ansible/ctrlpanel.yml", "or cloud-init, a pct push loop, an SSH loop"),

@@ -1,6 +1,6 @@
 # ctrlpanel options reference
 
-Everything ctrlpanel 0.6.4 accepts: commands, options, the keys of the full-screen panel, the
+Everything ctrlpanel 0.6.5 accepts: commands, options, the keys of the full-screen panel, the
 environment it reads, the files it writes and its exit status. `ctrlpanel --help` is the short
 version and `man ctrlpanel` (or `ctrlpanel manpage | man -l -`) the long one. A unit test fails
 if this page, the man page or a completion script misses a command or option from `--help`, or this
