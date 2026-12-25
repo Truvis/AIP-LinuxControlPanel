@@ -167,11 +167,14 @@ pub fn selinux_on() -> bool {
 }
 
 /// Everything about `path` (not following a link at the end).
-pub fn info(path: &str) -> Result<Info, String> {
-    let m = std::fs::symlink_metadata(path).map_err(|e| format!("{path}: {e}"))?;
+pub fn info(at: impl AsRef<std::path::Path>) -> Result<Info, String> {
+    let at = at.as_ref();
+    let shown = at.to_string_lossy();
+    let path = shown.as_ref();
+    let m = std::fs::symlink_metadata(at).map_err(|e| format!("{path}: {e}"))?;
     let t = m.file_type();
     let kind = if t.is_symlink() {
-        format!("symbolic link -> {}", std::fs::read_link(path).map(|p| sanitize(&p.to_string_lossy())).unwrap_or_default())
+        format!("symbolic link -> {}", std::fs::read_link(at).map(|p| sanitize(&p.to_string_lossy())).unwrap_or_default())
     } else if t.is_dir() {
         "directory".into()
     } else if t.is_file() {
@@ -186,6 +189,11 @@ pub fn info(path: &str) -> Result<Info, String> {
         "character device".into()
     };
     let mut i = Info { path: path.to_string(), kind, mode: m.mode() & 0o7777, uid: m.uid(), gid: m.gid(), owner: name_of("/etc/passwd", m.uid()), group: name_of("/etc/group", m.gid()), size: m.len(), ..Info::default() };
+    if at.to_str().is_none() {
+        // the tools are asked by a name that is text
+        i.acl = vec!["not read, nor its other attributes: its name isn't text".into()];
+        return Ok(i);
+    }
     if crate::util::which("getfacl") {
         let o = crate::util::run(&["getfacl", "--absolute-names", "--skip-base", "--omit-header", "--", path]);
         i.acl = o.out.lines().map(str::trim).filter(|l| !l.is_empty()).map(sanitize).collect();

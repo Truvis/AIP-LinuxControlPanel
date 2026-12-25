@@ -303,6 +303,16 @@ fn verify_file(family: Family, pkg: &str, path: &str) -> String {
     }
 }
 
+/// Whose file the program is that runs from PATH and is the file `m`. The package is named only for the file that is
+/// there now: a container, or a mount that anybody can make for himself, has another one at the same name.
+fn package_rows(ctx: &Ctx, path: &str, m: &std::fs::Metadata) -> Vec<Vec<String>> {
+    use std::os::unix::fs::MetadataExt;
+    match crate::sys::forensics::evidence::package_of(ctx, path.as_bytes(), (m.dev(), m.ino())) {
+        Ok(pkg) => vec![vec!["Package".into(), pkg.clone()], vec!["Matches its package".into(), verify_file(ctx.family, &pkg, path)]],
+        Err(why) => vec![vec!["Package".into(), format!("none: {why}")]],
+    }
+}
+
 /// One mapped file or area of /proc/PID/maps: the permission sets of its regions, how many.
 #[derive(Default)]
 struct Mapped {
@@ -510,19 +520,12 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
         rows.push(vec!["Modified".into(), fmt_local(m.mtime())]);
         rows.push(vec!["Changed (inode)".into(), fmt_local(m.ctime())]);
     }
-    let owner = if deleted {
-        "deleted from disk since it started: the hash above is of the running copy".to_string()
-    } else if path.starts_with('/') {
-        crate::sys::apps::owners(&ctx, std::slice::from_ref(&path)).into_values().next().unwrap_or_else(|| "no package owns it (installed by hand, built here, or put there)".into())
+    if deleted {
+        rows.push(vec!["Package".into(), "deleted from disk since it started: the hash above is of the running copy".into()]);
+    } else if let (true, Ok(m)) = (path.starts_with('/'), std::fs::metadata(format!("/proc/{pid}/exe"))) {
+        rows.extend(package_rows(&ctx, &path, &m));
     } else {
-        "unknown".into()
-    };
-    let owned = !deleted && path.starts_with('/') && !owner.contains(' ');
-    if owned {
-        rows.push(vec!["Package".into(), owner.clone()]);
-        rows.push(vec!["Matches its package".into(), verify_file(d.family, &owner, &path)]);
-    } else {
-        rows.push(vec!["Package".into(), owner]);
+        rows.push(vec!["Package".into(), "unknown".into()]);
     }
     s.push_str(&table(&["", ""], &rows));
     s.push('\n');
@@ -711,6 +714,25 @@ mod tests {
         assert_eq!(env[3].1.as_deref(), Some("/tmp/x.so"));
         assert_eq!(env.len(), 4);
         assert_eq!(without_userinfo("http://proxy:3128/a@b"), "http://proxy:3128/a@b", "an @ in the path is not userinfo");
+    }
+
+    /// The package is named for the file that is at the program's name, not for one that only has the name.
+    #[test]
+    fn a_program_s_package() {
+        let root = crate::fsys::Root(std::env::temp_dir().join(format!("ctrlpanel-program-{}", std::process::id())));
+        root.write_atomic("/var/lib/dpkg/info/coreutils.list", b"/usr/bin/ls\n/usr/bin/tac\n/usr/bin/cat\n", 0o644, None).unwrap();
+        root.write_atomic("/var/lib/dpkg/diversions", b"/usr/bin/cat\n/usr/bin/cat.distrib\n:\n", 0o644, None).unwrap();
+        root.write_atomic("/usr/bin/tac", b"the package's", 0o755, None).unwrap();
+        root.write_atomic("/usr/bin/cat", b"another", 0o755, None).unwrap();
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+        let at = |p: &str| std::fs::metadata(root.p(p)).unwrap();
+        // (what is mounted over it, or a container's; a name that was diverted)
+        for (path, m, why) in [("/usr/bin/tac", at("/usr/bin/cat"), "another file system"), ("/usr/bin/cat", at("/usr/bin/cat"), "no package installed it")] {
+            let rows = package_rows(&ctx, path, &m);
+            assert!(rows.len() == 1 && rows[0][1].starts_with("none: ") && rows[0][1].contains(why), "{rows:?}");
+        }
+        assert_eq!(package_rows(&ctx, "/usr/bin/tac", &at("/usr/bin/tac"))[0], ["Package", "coreutils"]);
+        let _ = std::fs::remove_dir_all(&root.0);
     }
 
     /// Passwords and tokens on command lines are left out where an option, a name or the program says

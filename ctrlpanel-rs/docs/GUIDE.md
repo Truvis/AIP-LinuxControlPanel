@@ -1238,11 +1238,11 @@ Files that deserve a look by where they are, and everything about one: content, 
 
 **Why.** "What is this, and should it be here?" takes ten commands by hand. Here it is one page, with what stands out at the top.
 
-**Look for.** No package, content that isn't what the package installed, a diversion that put another program in its place, a birth date that doesn't fit the content's date, a program with a picture's name, a packed program, and an address you don't know inside.
+**Look for.** No package, content, rights or a link that aren't as the package installed them (dpkg has no record of rights, which is said), a diversion that put another program in its place, a birth date that doesn't fit the content's date, a program with a picture's name, a packed program, and an address you don't know inside.
 
-**Do.** Enter examines the file, `f` one that you name. The SHA-256 can be looked up elsewhere: the panel sends nothing anywhere.
+**Do.** Enter examines the file, `f` one that you name. A byte that isn't text is written as `\xff` in a name, and can be typed like that. The SHA-256 can be looked up elsewhere: the panel sends nothing anywhere.
 
-**Careful.** Looking a checksum up is harmless, uploading the file isn't: it can hold your data, and it tells its author that it was found.
+**Careful.** An account other than root's has 200 rows at most, so that nobody can push the others out of the list; what was left out stands above it. Looking a checksum up is harmless, uploading the file isn't: it can hold your data, and it tells its author that it was found.
 
 **More.** stat(1), elf(5), T1036.005, T1070.006, T1027.002, T1105
 
@@ -1252,11 +1252,11 @@ A search for known things: checksums, addresses, domains, paths and file names f
 
 **Why.** When one machine is hit, this answers which of the others are, in a minute each.
 
-**Look for.** Red: this machine has it, runs it or talks to it. Yellow: a log or a file name mentions it, which can be a failed attempt.
+**Look for.** Red: this machine has it, runs it or talks to it. Yellow: a log or a file name mentions it, which can be a failed attempt; or it is here and a package installed it, which is named. A package can be the intruder's too: ask who installed it, and from where.
 
 **Do.** `n` takes pasted text or a file and picks the indicators out of it, also written as `hxxp://evil[.]example` or `203.0.113[.]9:8080`. Enter shows where one was found, passwords in the line left out.
 
-**Careful.** Nothing found doesn't mean clean: addresses and files change from victim to victim. What stays the same is behaviour, which the other pages look for. Each directory is searched up to a share of its own, so that a full `/tmp` hides nothing but itself; what was left out stands first in the line above the list. Names that every system has (`/etc/passwd`, `sshd.service`) and files of installed packages aren't looked for: whether one of those was replaced is what Files and Kernel › Rootkit scan tell. Compressed logs aren't read.
+**Careful.** Nothing found doesn't mean clean: addresses and files change from victim to victim. What stays the same is behaviour, which the other pages look for. Each directory is searched up to a share of its own, so that a full `/tmp` hides nothing but itself; what was left out stands first in the line above the list, and the places that were searched in it. What every system has (`/etc/passwd`) and what only looks like an indicator in a sentence (`sshd.service`, `subprocess.run`) isn't looked for, and is named with the reason: on a line of its own it is. Whether a package's file was replaced is what Files and Kernel › Rootkit scan tell. Compressed logs and texts inside programs and archives aren't read, nor texts longer than 32 MiB outside `/var/log`.
 
 **More.** SP 800-150, T1071, T1105, https://www.cisa.gov/stopransomware
 

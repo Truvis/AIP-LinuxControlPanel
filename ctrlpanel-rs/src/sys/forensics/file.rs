@@ -238,15 +238,49 @@ fn users_of(dev: u64, ino: u64) -> Vec<(i32, String, String)> {
     out
 }
 
-/// A path as it is shown: seen from the root, without control characters, and a byte that is no letter in
-/// any language as \xff, so that two names that differ look different.
-pub(super) fn shown(root: &Root, p: &Path) -> String {
-    let mut out = String::from("/");
-    for part in p.strip_prefix(&root.0).unwrap_or(p).as_os_str().as_bytes().utf8_chunks() {
-        out.push_str(&sanitize(part.valid()));
-        part.invalid().iter().for_each(|b| out.push_str(&format!("\\x{b:02x}")));
+/// The byte that \xNN at the start of `b` stands for in a name as [`plain_name`] writes it: only one that isn't
+/// written as it is. So the names of systemd's units stay what they are, which have \x2d for a dash.
+fn written_out(b: &[u8]) -> Option<u8> {
+    let hex = b.get(..4)?.strip_prefix(b"\\x").filter(|h| h.iter().all(u8::is_ascii_hexdigit))?;
+    u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok().filter(|b| *b < 32 || *b == b'\\' || *b > 126)
+}
+
+/// A name as it is shown: a byte that is no letter in any language, and what a terminal would act on, as \xff,
+/// so that two names that differ look different, and [`on_disk`] finds the file again.
+pub(super) fn plain_name(name: &[u8]) -> String {
+    let mut out = String::new();
+    let hex = |out: &mut String, b: &[u8]| b.iter().for_each(|b| out.push_str(&format!("\\x{b:02x}")));
+    for part in name.utf8_chunks() {
+        let t = part.valid();
+        if !t.contains("\\x") && sanitize(t) == t {
+            out.push_str(t);
+        } else {
+            for (i, c) in t.char_indices() {
+                let c = &t[i..i + c.len_utf8()];
+                // (a \xff that the name really has gets its backslash written out)
+                if sanitize(c) != c || written_out(&t.as_bytes()[i..]).is_some() { hex(&mut out, c.as_bytes()) } else { out.push_str(c) }
+            }
+        }
+        hex(&mut out, part.invalid());
     }
     out
+}
+
+/// A path as it is shown: seen from the root, each name as [`plain_name`] writes it.
+pub(super) fn shown(root: &Root, p: &Path) -> String {
+    format!("/{}", plain_name(p.strip_prefix(&root.0).unwrap_or(p).as_os_str().as_bytes()))
+}
+
+/// The file a path means that is written as [`shown`] writes it; where there is none, the path as it stands.
+pub(super) fn on_disk(root: &Root, path: &str) -> PathBuf {
+    let (b, mut name, mut i) = (path.trim_start_matches('/').as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        let byte = written_out(&b[i..]);
+        name.push(byte.unwrap_or(b[i]));
+        i += if byte.is_some() { 4 } else { 1 };
+    }
+    let p = root.0.join(std::ffi::OsStr::from_bytes(&name));
+    if std::fs::symlink_metadata(&p).is_ok() { p } else { root.p(path) }
 }
 
 /// PATH with the links on the way to it followed; the last name stays, as a link can be what is examined.
@@ -261,7 +295,7 @@ fn resolved(root: &Root, path: &str) -> String {
 
 /// The names a file goes by in a package's list, a job or a start-up entry: the one given, the one with
 /// the links on the way followed, and both with or without /usr, where that is the same directory.
-fn names_of(root: &Root, path: &str) -> Vec<String> {
+pub(super) fn names_of(root: &Root, path: &str) -> Vec<String> {
     let at = resolved(root, path);
     let mut v = vec![path.to_string()];
     for n in [at.clone()].into_iter().chain(aliases(path)).chain(aliases(&at)) {
@@ -361,6 +395,8 @@ struct Record {
     config: bool,
     /// What differs besides the content: its mode, its owner, where a link leads.
     differs: Vec<&'static str>,
+    /// The mode it was installed with, where that is on record.
+    mode: Option<u32>,
 }
 
 /// The package a file belongs to and what is changed about it: (what to show, it is packaged, what to note).
@@ -391,10 +427,22 @@ fn package(ctx: &Ctx, names: &[String], sums: Option<&Sums>) -> (String, bool, V
         None if sums.is_some() => "; there is nothing on record to compare its content with",
         None => "",
     };
+    // who may do what with it, or where it leads, isn't as the package left it
+    let rights: Vec<&str> = r.differs.iter().copied().filter(|d| matches!(*d, "mode" | "owner" | "group" | "link" | "capabilities")).collect();
+    let now = std::fs::symlink_metadata(ctx.root.p(&names[0])).map_or(0, |m| m.mode() & 0o7777);
+    if !rights.is_empty() {
+        let was = r.mode.filter(|m| rights.contains(&"mode") && *m != now).map_or(String::new(), |m| format!(" (its mode was {m:04o}, and is {now:04o})"));
+        // (configuration files are there to be changed)
+        notes.push(Note { level: if r.config { Level::Info } else { Level::Review }, what: format!("its {} {} as the package {pkg} installed it{was}", rights.join(" and "), if rights.len() > 1 { "aren't" } else { "isn't" }), why: "changed since, by an administrator or by somebody who wanted a way back (T1222.002)".into() });
+    }
+    if r.mode.is_some_and(|m| now & !m & 0o6000 != 0) {
+        notes.push(Note { level: Level::Alert, what: format!("the package {pkg} didn't install it setuid or setgid, and it is"), why: "whoever runs it gets its owner's or its group's rights: a common way to come back as root (T1548.001)".into() });
+    }
     // another content has another size and time as well
     let more: Vec<&str> = r.differs.into_iter().filter(|d| content != Some(false) || !matches!(*d, "size" | "modification time")).collect();
     let differs = if more.is_empty() { String::new() } else { format!("; not as the package has it: {}", more.join(", ")) };
-    (format!("{pkg}{state}{differs}"), true, notes)
+    let unknown = if ctx.family == Family::Debian && content.is_some() { " (dpkg has no record of modes and owners)" } else { "" };
+    (format!("{pkg}{state}{differs}{unknown}"), true, notes)
 }
 
 /// dpkg's record. It lists files under the names their packages were built with, so every name is asked
@@ -508,7 +556,7 @@ fn by_rpm(ctx: &Ctx, names: &[String], same: &dyn Fn(&str) -> Option<bool>) -> R
     const CONFIG: u32 = 1;
     const CONTENT: u32 = 1;
     let path = names[0].as_str();
-    let o = ctx.cmd(&["rpm", "-qf", "--qf", "[%{=NAME}\t%{FILENAMES}\t%{FILEDIGESTS}\t%{FILEFLAGS}\t%{FILEVERIFYFLAGS}\n]", "--", path]);
+    let o = ctx.cmd(&["rpm", "-qf", "--qf", "[%{=NAME}\t%{FILENAMES}\t%{FILEDIGESTS}\t%{FILEFLAGS}\t%{FILEVERIFYFLAGS}\t%{FILEMODES:octal}\n]", "--", path]);
     if !o.ok() {
         return if o.out.contains("is not owned by any package") || o.err.contains("is not owned by any package") { Ok(None) } else { Err(format!("rpm can't be asked: {}", o.reason())) };
     }
@@ -516,10 +564,10 @@ fn by_rpm(ctx: &Ctx, names: &[String], same: &dyn Fn(&str) -> Option<bool>) -> R
     let mut v: Vec<Record> = Vec::new();
     for l in o.out.lines() {
         let f: Vec<&str> = l.split('\t').collect();
-        let [pkg, file, sum, flags, verify] = f[..] else { continue };
+        let [pkg, file, sum, flags, verify, mode] = f[..] else { continue };
         if is_it(file) {
             let set = |v: &str, bit: u32| v.parse::<u32>().is_ok_and(|v| v & bit != 0);
-            v.push(Record { pkg: pkg.into(), sum: Some(sum.to_string()).filter(|s| !s.is_empty() && set(verify, CONTENT)), config: set(flags, CONFIG), differs: Vec::new() });
+            v.push(Record { pkg: pkg.into(), sum: Some(sum.to_string()).filter(|s| !s.is_empty() && set(verify, CONTENT)), config: set(flags, CONFIG), differs: Vec::new(), mode: u32::from_str_radix(mode, 8).ok().map(|m| m & 0o7777) });
         }
     }
     // two packages can share a file (32 and 64 bits), and both list it
@@ -553,17 +601,63 @@ fn by_pacman(ctx: &Ctx, names: &[String]) -> Result<Option<Record>, String> {
     let dir = format!("/var/lib/pacman/local/{}", ctx.cmd(&["pacman", "-Q", "--", pkg]).out.trim().replace(' ', "-"));
     let is_it = same_file(&ctx.root, names);
     let list = ctx.cmd(&["gzip", "-dc", "--", &format!("{dir}/mtree")]);
-    // "./usr/bin/\133 time=1792848325.0 size=59696 sha256digest=66cf…"
-    let line = list.out.lines().find(|l| l.split(' ').next().and_then(|f| f.strip_prefix('.')).is_some_and(|f| is_it(&crate::sys::storage::unescape(f))));
-    let sum = line.and_then(|l| l.split(' ').find_map(|w| w.strip_prefix("sha256digest=").or_else(|| w.strip_prefix("md5digest="))));
+    let (kept, line) = in_mtree(&list.out, &is_it);
+    let word = |k: &str| line.iter().chain(&kept).find_map(|w| w.strip_prefix(k)?.strip_prefix('='));
+    let sum = word("sha256digest").or_else(|| word("md5digest"));
     let files = ctx.root.read_string(&format!("{dir}/files")).unwrap_or_default();
     let config = files.lines().skip_while(|l| *l != "%BACKUP%").skip(1).filter_map(|l| l.split('\t').next()).any(|f| is_it(&format!("/{f}")));
-    Ok(Some(Record { pkg: pkg.into(), sum: sum.map(str::to_string), config, differs: Vec::new() }))
+    let at = ctx.root.p(&names[0]);
+    let (mut differs, mut mode) = (Vec::new(), None);
+    if let Ok(m) = std::fs::symlink_metadata(&at) {
+        let is = |k: &str, v: u32| word(k).and_then(|w| w.parse().ok()).is_none_or(|w: u32| w == v);
+        if m.is_symlink() {
+            let to = std::fs::read_link(&at).unwrap_or_default();
+            differs.extend(word("link").filter(|l| !l.is_empty() && to != Path::new(&crate::sys::storage::unescape(l))).map(|_| "link"));
+        } else {
+            mode = word("mode").and_then(|w| u32::from_str_radix(w, 8).ok());
+            differs.extend(mode.filter(|w| *w != m.mode() & 0o7777).map(|_| "mode"));
+        }
+        differs.extend((!is("uid", m.uid())).then_some("owner").into_iter().chain((!is("gid", m.gid())).then_some("group")));
+    }
+    Ok(Some(Record { pkg: pkg.into(), sum: sum.map(str::to_string), config, differs, mode }))
+}
+
+/// A file's words in an mtree(5), and those that /set gives to every file from there on:
+/// "./usr/bin/\133 time=1792848325.0 size=59696 sha256digest=66cf…".
+fn in_mtree<'l>(list: &'l str, is_it: &dyn Fn(&str) -> bool) -> (Vec<&'l str>, Vec<&'l str>) {
+    let mut kept: Vec<&str> = Vec::new();
+    for l in list.lines() {
+        let mut w = l.split(' ');
+        match w.next() {
+            Some("/set") => w.for_each(|w| {
+                let name = |w: &str| w.split('=').next().map(str::to_string);
+                kept.retain(|k| name(k) != name(w));
+                kept.push(w);
+            }),
+            Some(f) if f.strip_prefix('.').is_some_and(|f| is_it(&crate::sys::storage::unescape(f))) => return (kept, w.collect()),
+            _ => {}
+        }
+    }
+    (kept, Vec::new())
+}
+
+/// The package of a program that runs from the file `was` and is the file with this device and inode: (what to
+/// show, it is the package's, it is the file of that name here).
+fn program_s_package(ctx: &Ctx, was: &str, id: (u64, u64)) -> (String, bool, bool) {
+    let shown = sanitize(was);
+    let same = std::fs::metadata(ctx.root.p(was)).is_ok_and(|m| (m.dev(), m.ino()) == id);
+    let package = match ctx.owner(was) {
+        Some(Some(p)) if same => return (format!("{p} installed {shown}"), true, true),
+        Some(Some(p)) => format!("unknown: the package {p} has a file {shown}, and what runs isn't that file"),
+        Some(None) => format!("none: no package installed {shown}"),
+        None => "there is no package database to ask".into(),
+    };
+    (package, false, same)
 }
 
 /// Everything about `path`.
 pub fn examine(ctx: &Ctx, path: &str) -> Result<Facts, String> {
-    let real = ctx.root.p(path);
+    let real = on_disk(&ctx.root, path);
     if !path.starts_with('/') {
         return Err("a whole path, please: it starts with /".into());
     }
@@ -592,12 +686,8 @@ pub fn examine(ctx: &Ctx, path: &str) -> Result<Facts, String> {
         let was = std::fs::read_link(&real).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         let gone = was.ends_with(" (deleted)");
         let was = was.trim_end_matches(" (deleted)").to_string();
-        let owner = ctx.owner(&was);
-        f.package = match &owner {
-            Some(Some(p)) => format!("{p} installed {}", sanitize(&was)),
-            Some(None) => format!("none: no package installed {}", sanitize(&was)),
-            None => "there is no package database to ask".into(),
-        };
+        let (package, packaged, same) = program_s_package(ctx, &was, (m.dev(), m.ino()));
+        f.package = package;
         f.rights.splice(0..0, [
             ("Runs as".into(), format!("process {pid} ({})", sanitize(&crate::util::read_trim(&format!("/proc/{pid}/comm"))))),
             ("Was at".into(), sanitize(&was)),
@@ -605,10 +695,12 @@ pub fn examine(ctx: &Ctx, path: &str) -> Result<Facts, String> {
         ]);
         if gone {
             f.notes.push(Note { level: Level::Review, what: "it still runs, but its file was deleted".into(), why: "ordinary after an update of its package; otherwise somebody wanted it gone (T1070.004). Copy it from here before the process ends".into() });
+        } else if !same {
+            f.notes.push(Note { level: Level::Review, what: format!("what runs isn't the file {} of this system", sanitize(&was)), why: "a container has files of its own; otherwise the file was replaced since it started, or another was put over it with a mount (T1036.005)".into() });
         }
-        matches!(owner, Some(Some(_)))
+        packaged
     } else {
-        let i = crate::sys::fileperm::info(&real.to_string_lossy()).map_err(|e| sanitize(&e))?;
+        let i = crate::sys::fileperm::info(&real).map_err(|e| sanitize(&e))?;
         f.kind = i.kind.clone();
         let (pkg, packaged, notes) = package(ctx, &names, f.sums.as_ref());
         f.package = pkg;
@@ -709,6 +801,7 @@ fn look_inside(f: &mut Facts, data: &[u8], packaged: bool, mode: u32) {
 /// A file worth examining, and why.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Candidate {
+    /// As [`shown`] writes it: [`examine`] takes it like this.
     pub path: String,
     pub why: String,
     pub level: Level,
@@ -717,22 +810,34 @@ pub struct Candidate {
     pub changed: i64,
 }
 
+/// Such files, and what isn't in the list.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Candidates {
+    pub files: Vec<Candidate>,
+    /// Places that weren't read to their end, and accounts that have more such files than are listed.
+    pub left_out: Vec<String>,
+}
+
+/// So many files of one account are listed; of root's, who fills no list to hide something, so many.
+const OF_ONE: usize = 200;
+const OF_ROOT: usize = 2000;
+
 /// Files that deserve a look by where they are and what they are: programs in temporary directories,
 /// hidden ones where nothing hides, and programs whose file is gone.
-pub fn candidates(ctx: &Ctx) -> Vec<Candidate> {
-    let mut v: std::collections::BTreeMap<String, Candidate> = std::collections::BTreeMap::new();
-    let mut add = |path: String, why: &str, level, size, changed| {
-        v.entry(path.clone()).or_insert(Candidate { path, why: why.into(), level, size, changed });
-    };
-    for pid in crate::sys::proc::pids() {
-        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        if exe.ends_with(" (deleted)") {
-            let m = std::fs::metadata(format!("/proc/{pid}/exe")).ok();
-            add(format!("/proc/{pid}/exe"), &format!("runs, but its file was deleted: {} (T1070.004; ordinary after an update)", sanitize(exe.trim_end_matches(" (deleted)"))), Level::Review, m.as_ref().map_or(0, |m| m.len()), m.as_ref().map_or(0, std::os::unix::fs::MetadataExt::mtime));
+pub fn candidates(ctx: &Ctx) -> Candidates {
+    // (whose it is, the file); one file has one row, for the first reason
+    let mut v: Vec<(u32, Candidate)> = Vec::new();
+    let mut add = |uid: u32, path: &str, why: &str, level, size, changed| v.push((uid, Candidate { path: path.into(), why: why.into(), level, size, changed }));
+    if ctx.root.is_real() {
+        for pid in crate::sys::proc::pids() {
+            let exe = std::fs::read_link(format!("/proc/{pid}/exe")).map(|p| shown(&ctx.root, &p)).unwrap_or_default();
+            if let (Some(was), Ok(m)) = (exe.strip_suffix(" (deleted)"), std::fs::metadata(format!("/proc/{pid}/exe"))) {
+                add(m.uid(), &format!("/proc/{pid}/exe"), &format!("runs, but its file was deleted: {was} (T1070.004; ordinary after an update)"), Level::Review, m.len(), m.mtime());
+            }
         }
     }
     let week = crate::util::now_epoch() as i64 - 7 * 86_400;
-    let (files, _) = super::timeline::walk(&ctx.root);
+    let (files, cut) = super::timeline::walk(&ctx.root);
     // whether a package installed it; None: this system can't tell, and nothing is said about packages
     let owned = |p: &str| ctx.owner(p).map(|o| o.is_some());
     for f in files.iter().filter(|f| f.mode & libc::S_IFMT == libc::S_IFREG) {
@@ -740,22 +845,40 @@ pub fn candidates(ctx: &Ctx) -> Vec<Candidate> {
         let exec = f.mode & 0o111 != 0;
         let alone = || owned(&f.path) == Some(false);
         let bin = ["/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/lib/systemd/", "/usr/lib/security/"].iter().any(|d| f.path.starts_with(d));
-        if exec && ["/tmp/", "/var/tmp/", "/dev/shm/"].iter().any(|d| f.path.starts_with(d)) {
-            add(sanitize(&f.path), "a program in a temporary directory (T1059)", Level::Review, f.size, f.ctime);
+        let (why, level) = if exec && ["/tmp/", "/var/tmp/", "/dev/shm/"].iter().any(|d| f.path.starts_with(d)) {
+            ("a program in a temporary directory (T1059)", Level::Review)
         } else if f.mode & 0o6000 != 0 && exec && alone() {
-            add(sanitize(&f.path), "runs with its owner's rights, and no package installed it (T1548.001)", Level::Alert, f.size, f.ctime);
+            ("runs with its owner's rights, and no package installed it (T1548.001)", Level::Alert)
         } else if bin && alone() {
-            add(sanitize(&f.path), if f.ctime > week { "among the system's programs, from no package, and new this week (T1036.005)" } else { "among the system's programs, but from no package" }, if f.ctime > week { Level::Review } else { Level::Info }, f.size, f.ctime);
+            if f.ctime > week { ("among the system's programs, from no package, and new this week (T1036.005)", Level::Review) } else { ("among the system's programs, but from no package", Level::Info) }
         } else if name.starts_with('.') && bin {
-            add(sanitize(&f.path), "a hidden file among the system's programs (T1564.001)", Level::Alert, f.size, f.ctime);
+            ("a hidden file among the system's programs (T1564.001)", Level::Alert)
         } else if f.path == "/etc/ld.so.preload" {
-            add(f.path.clone(), "loads a library into every program (T1574.006)", Level::Alert, f.size, f.ctime);
+            ("loads a library into every program (T1574.006)", Level::Alert)
+        } else {
+            continue;
+        };
+        add(f.uid, &f.path, why, level, f.size, f.ctime);
+    }
+    v.sort_by(|(_, a), (_, b)| a.level.cmp(&b.level).then(b.changed.cmp(&a.changed)));
+    // anybody can make any number of such files: each account fills only its own part of the list. Those that
+    // this system doesn't know count as one, as an account can have thousands of them in its containers
+    let names: std::collections::HashMap<u32, String> = ctx.file("/etc/passwd").unwrap_or_default().lines().filter_map(|l| { let mut f = l.split(':'); Some((f.nth(2)?.parse().ok()?, sanitize(l.split(':').next()?))) }).collect();
+    let mut had: std::collections::BTreeMap<Option<u32>, usize> = std::collections::BTreeMap::new();
+    let mut left_out: Vec<String> = cut.into_iter().collect();
+    v.retain(|(uid, _)| {
+        let n = had.entry((*uid == 0 || names.contains_key(uid)).then_some(*uid)).or_default();
+        *n += 1;
+        *n <= if *uid == 0 { OF_ROOT } else { OF_ONE }
+    });
+    for (uid, n) in had {
+        let most = if uid == Some(0) { OF_ROOT } else { OF_ONE };
+        if n > most {
+            let whose = uid.map_or("accounts that this system doesn't know".into(), |u| names.get(&u).cloned().unwrap_or_else(|| "root".into()));
+            left_out.push(format!("{} more of {whose}: the {most} newest are listed, the worst first", n - most));
         }
     }
-    let mut v: Vec<Candidate> = v.into_values().collect();
-    v.sort_by(|a, b| a.level.cmp(&b.level).then(b.changed.cmp(&a.changed)));
-    v.truncate(2000);
-    v
+    Candidates { files: v.into_iter().map(|(_, c)| c).collect(), left_out }
 }
 
 #[cfg(test)]
@@ -855,15 +978,15 @@ mod tests {
             // Ubuntu 24.04 lists it under /usr, Debian 12 without
             for listed in ["util-linux: /usr/bin/su\n", "util-linux: /bin/su\n"] {
                 let (pkg, worst, why) = asked(&root, Family::Debian, path, &[(&ask, 1, listed)]);
-                assert_eq!((pkg.as_str(), worst.filter(|l| *l == Level::Alert)), ("util-linux; its content is as installed", None), "{path}: {why}");
+                assert_eq!((pkg.as_str(), worst.filter(|l| *l == Level::Alert)), ("util-linux; its content is as installed (dpkg has no record of modes and owners)", None), "{path}: {why}");
             }
         }
         put("/var/lib/dpkg/info/util-linux.md5sums", b"d41d8cd98f00b204e9800998ecf8427e  usr/bin/su\n");
         let (pkg, worst, why) = asked(&root, Family::Debian, "/bin/su", &[("dpkg -S -- /bin/su /usr/bin/su", 1, "util-linux: /usr/bin/su\n")]);
         assert!(pkg.contains("differs") && worst == Some(Level::Alert) && why.contains("T1554"), "{pkg} {why}");
         // rpm finds /bin/su and prints /usr/bin/su; pacman's list is an mtree
-        let rpm = "rpm -qf --qf [%{=NAME}\t%{FILENAMES}\t%{FILEDIGESTS}\t%{FILEFLAGS}\t%{FILEVERIFYFLAGS}\n] -- /bin/su";
-        let sum = |c: char| format!("util-linux\t/usr/bin/mount\t{0}\t0\t4294967295\nutil-linux\t/usr/bin/su\t{1}\t0\t4294967295\n", "0".repeat(64), if c == 't' { "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".to_string() } else { "1".repeat(64) });
+        let rpm = "rpm -qf --qf [%{=NAME}\t%{FILENAMES}\t%{FILEDIGESTS}\t%{FILEFLAGS}\t%{FILEVERIFYFLAGS}\t%{FILEMODES:octal}\n] -- /bin/su";
+        let sum = |c: char| format!("util-linux\t/usr/bin/mount\t{0}\t0\t4294967295\t0104755\nutil-linux\t/usr/bin/su\t{1}\t0\t4294967295\t0104755\n", "0".repeat(64), if c == 't' { "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".to_string() } else { "1".repeat(64) });
         let verify = "rpm -Vf --nofiledigest --nodeps --noscripts -- /bin/su";
         assert_eq!(asked(&root, Family::Rhel, "/bin/su", &[(rpm, 0, &sum('t'))]).0, "util-linux; its content is as installed");
         let (pkg, worst, _) = asked(&root, Family::Rhel, "/bin/su", &[(rpm, 0, &sum('x')), (verify, 1, "SM.....T.    /usr/bin/su\n")]);
@@ -891,8 +1014,8 @@ mod tests {
         put("/var/lib/dpkg/info/coreutils.md5sums", b"098f6bcd4621d373cade4e832627b4f6  usr/bin/[\n");
         let conf = "dpkg-query -W -f=${Conffiles}\n -- bash";
         let (pkg, worst, _) = asked(&root, Family::Debian, "/etc/bash.bashrc", &[("dpkg -S -- /etc/bash.bashrc", 0, "bash: /etc/bash.bashrc\n"), (conf, 0, "\n /etc/bash.bashrc 3aa8b92d1dd6ddf4daaedc019662f1dc\n /etc/skel/.bashrc 1f98b8f3f3c8f8927eca945d59dcc1c6 obsolete\n")]);
-        assert!(pkg == "bash; a configuration file, changed since" && worst != Some(Level::Alert), "{pkg}");
-        assert_eq!(asked(&root, Family::Debian, "/usr/bin/[", &[("dpkg -S -- /usr/bin/\\[ /bin/\\[", 0, "coreutils: /usr/bin/[\n")]).0, "coreutils; its content is as installed");
+        assert!(pkg.starts_with("bash; a configuration file, changed since") && worst != Some(Level::Alert), "{pkg}");
+        assert!(asked(&root, Family::Debian, "/usr/bin/[", &[("dpkg -S -- /usr/bin/\\[ /bin/\\[", 0, "coreutils: /usr/bin/[\n")]).0.starts_with("coreutils; its content is as installed"));
         assert!(asked(&root, Family::Debian, "/usr/bin/x", &[("dpkg -S -- /usr/bin/x /bin/x", 0, "x: /usr/bin/x\n")]).0.contains("nothing on record"));
         // a link's mode reads 0777 and says nothing, and it has no content to compare
         std::os::unix::fs::symlink("x", root.p("/usr/bin/l")).unwrap();
@@ -915,15 +1038,15 @@ mod tests {
         let (pkg, worst, why) = asked(&root, Family::Debian, "/usr/bin/users", &[(here, 1, &owned)]);
         assert!(pkg.starts_with("none") && worst == Some(Level::Review) && why.contains("the file of coreutils, which is now /usr/bin/users.distrib (a local diversion)") && why.contains("T1554"), "{pkg} {why}");
         let (pkg, _, why) = asked(&root, Family::Debian, "/usr/bin/users.distrib", &[(aside, 1, local), (here, 1, &owned)]);
-        assert!(pkg == "coreutils; its content is as installed" && why.contains("moved here by a local diversion"), "{pkg} {why}");
+        assert!(pkg.starts_with("coreutils; its content is as installed") && why.contains("moved here by a local diversion"), "{pkg} {why}");
         // noted without moving the file: the package's own is still in its place
         put("/usr/bin/users", b"test");
-        assert_eq!(asked(&root, Family::Debian, "/usr/bin/users", &[(here, 1, &owned)]).0, "coreutils; its content is as installed");
+        assert!(asked(&root, Family::Debian, "/usr/bin/users", &[(here, 1, &owned)]).0.starts_with("coreutils; its content is as installed"));
         // a package's diversion counts for the package that made it, if it lists the file
         put("/var/lib/dpkg/info/postgresql-common.md5sums", b"098f6bcd4621d373cade4e832627b4f6  usr/bin/users\n");
         let theirs = "diversion by postgresql-common from: /usr/bin/users\ndiversion by postgresql-common to: /usr/bin/users.distrib\n";
         let (pkg, worst, why) = asked(&root, Family::Debian, "/usr/bin/users", &[(here, 1, &format!("{theirs}libpq-dev, postgresql-common: /usr/bin/users\n"))]);
-        assert!(pkg == "postgresql-common; its content is as installed" && worst != Some(Level::Alert) && why.contains("the file of libpq-dev"), "{pkg} {why}");
+        assert!(pkg.starts_with("postgresql-common; its content is as installed") && worst != Some(Level::Alert) && why.contains("the file of libpq-dev"), "{pkg} {why}");
         put("/usr/bin/users", b"mine");
         let (pkg, _, why) = asked(&root, Family::Debian, "/usr/bin/users", &[(here, 1, &format!("{theirs}coreutils: /usr/bin/users\n"))]);
         assert!(pkg.starts_with("none") && why.contains("a diversion of the package postgresql-common"), "{pkg} {why}");
@@ -959,7 +1082,7 @@ mod tests {
         let ctx = Ctx::fake(root.clone(), Family::Other, &[]);
         let f = examine(&ctx, "/tmp/implant").unwrap();
         let at: Vec<&str> = f.started_by.iter().map(|(p, _)| p.as_str()).collect();
-        assert_eq!(at, ["/home/j\\xf6rg/.bashrc:1", "/root/.config/autostart/a\u{fffd}]0;OWNED\u{fffd}\u{fffd}[2Jb.desktop:2", "/root/.config/autostart/b\\xff.desktop:2"]);
+        assert_eq!(at, ["/home/j\\xf6rg/.bashrc:1", "/root/.config/autostart/a\\x1b]0;OWNED\\x07\\x1b[2Jb.desktop:2", "/root/.config/autostart/b\\xff.desktop:2"]);
         let all = serde_json::to_value(&f).unwrap().to_string();
         assert!(!all.contains("\\u001b") && !all.contains("\\u0007") && f.notes.iter().any(|n| n.level == Level::Alert && n.what.contains("j\\xf6rg/.bashrc:1 starts it")));
         for p in &read {
@@ -996,5 +1119,121 @@ mod tests {
         let e = examine(&Ctx::fake(root.clone(), Family::Other, &[]), "/tmp/\x1b[2J\u{9b}x").unwrap_err();
         let _ = std::fs::remove_dir_all(&root.0);
         assert!(!e.chars().any(char::is_control) && e.contains("[2J"), "{e:?}");
+    }
+
+    /// What a package's record says of rights and links is compared: pacman's in its mtree, rpm's by its own
+    /// check, and a setuid bit that isn't the package's is an alert. dpkg has none, which is said.
+    #[test]
+    fn rights_that_aren_t_the_package_s() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let (root, put) = tree("rights");
+        for f in ["find", "su", "odd"] {
+            put(&format!("/usr/bin/{f}"), b"test");
+        }
+        let chmod = |p: &str, m: u32| std::fs::set_permissions(root.p(p), std::fs::Permissions::from_mode(m)).unwrap();
+        symlink("/tmp/evil", root.p("/usr/bin/awk")).unwrap();
+        symlink("gawk", root.p("/usr/bin/nawk")).unwrap();
+        let (uid, gid) = std::fs::metadata(root.p("/usr/bin/find")).map(|m| (m.uid(), m.gid())).unwrap();
+        let sum = "sha256digest=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        let list = format!("#mtree\n/set type=file uid=9 gid={gid} mode=644\n./usr/bin/odd mode=755 {sum}\n/set uid={uid} mode=755\n./usr/bin/find {sum}\n./usr/bin/su mode=4755 {sum}\n./usr/bin/awk mode=777 type=link link=gawk\n./usr/bin/nawk mode=777 type=link link=gawk\n");
+        let pacman = |p: &str| asked(&root, Family::Arch, p, &[(&format!("pacman -Qqo -- {p}"), 0, "pkg\n"), ("pacman -Q -- pkg", 0, "pkg 1-1\n"), ("gzip -dc -- /var/lib/pacman/local/pkg-1-1/mtree", 0, &list)]);
+        chmod("/usr/bin/find", 0o755);
+        chmod("/usr/bin/su", 0o4755);
+        chmod("/usr/bin/odd", 0o755);
+        for (p, worst, pkg, why) in [
+            ("/usr/bin/find", None, "pkg; its content is as installed", ""),
+            ("/usr/bin/su", Some(Level::Info), "pkg; its content is as installed", "setuid"),
+            ("/usr/bin/odd", Some(Level::Review), "pkg; its content is as installed; not as the package has it: owner", "its owner isn't as the package pkg installed it"),
+            ("/usr/bin/awk", Some(Level::Review), "pkg; not as the package has it: link", "its link isn't as the package pkg installed it"),
+            ("/usr/bin/nawk", Some(Level::Info), "pkg", "a link to gawk"),
+        ] {
+            let (got, level, notes) = pacman(p);
+            assert!(got == pkg && notes.contains(why) && (level.filter(|l| *l != Level::Info) == worst.filter(|l| *l != Level::Info)), "{p}: {got} {level:?} {notes}");
+        }
+        chmod("/usr/bin/find", 0o4777);
+        let (got, level, notes) = pacman("/usr/bin/find");
+        assert!(got.ends_with("not as the package has it: mode") && level == Some(Level::Alert) && notes.contains("(its mode was 0755, and is 4777)") && notes.contains("didn't install it setuid"), "{got} {notes}");
+        let ask = "rpm -qf --qf [%{=NAME}\t%{FILENAMES}\t%{FILEDIGESTS}\t%{FILEFLAGS}\t%{FILEVERIFYFLAGS}\t%{FILEMODES:octal}\n] -- /usr/bin/find";
+        let rpm = |mode: &str, says: &str| asked(&root, Family::Rhel, "/usr/bin/find", &[(ask, 0, &format!("findutils\t/usr/bin/find\t{}\t0\t4294967295\t{mode}\n", &sum[13..])), ("rpm -Vf --nofiledigest --nodeps --noscripts -- /usr/bin/find", 1, says)]);
+        assert_eq!(rpm("0100755", ".M...U...    /usr/bin/find\n").1, Some(Level::Alert));
+        assert_eq!(rpm("0104777", ".....U...    /usr/bin/find\n").1, Some(Level::Review));
+        assert_eq!(rpm("0104777", "").1, Some(Level::Info));
+        put("/var/lib/dpkg/info/findutils.md5sums", b"098f6bcd4621d373cade4e832627b4f6  usr/bin/find\n");
+        let (got, ..) = asked(&root, Family::Debian, "/usr/bin/find", &[("dpkg -S -- /usr/bin/find /bin/find", 1, "findutils: /usr/bin/find\n")]);
+        let _ = std::fs::remove_dir_all(&root.0);
+        assert_eq!(got, "findutils; its content is as installed (dpkg has no record of modes and owners)");
+    }
+
+    /// Two names that differ have two rows, whatever bytes they have, and each is examined by the name in its
+    /// row: also one that looks like the way the other is written.
+    #[test]
+    fn every_name_in_the_list_can_be_examined() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, _) = tree("odd-names");
+        std::fs::create_dir_all(root.p("/var/tmp")).unwrap();
+        let names: [&[u8]; 7] = [b"evil\xff", b"evil\xfe", b"a\nb", b"\x1b[2J", b"evil\\xff", b"gr\xc3\xbcn", b"dev-a\\x2db.mount"];
+        for (i, n) in names.iter().enumerate() {
+            let p = root.p("/var/tmp").join(std::ffi::OsStr::from_bytes(n));
+            std::fs::write(&p, vec![b'x'; i + 1]).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ctx = Ctx::fake(root.clone(), Family::Other, &[]);
+        let mut v: Vec<(u64, String)> = candidates(&ctx).files.into_iter().map(|c| (c.size, c.path)).collect();
+        v.sort();
+        assert_eq!(v.iter().map(|(_, p)| p.as_str()).collect::<Vec<_>>(), ["/var/tmp/evil\\xff", "/var/tmp/evil\\xfe", "/var/tmp/a\\x0ab", "/var/tmp/\\x1b[2J", "/var/tmp/evil\\x5cxff", "/var/tmp/grün", "/var/tmp/dev-a\\x2db.mount"]);
+        for (n, p) in &v {
+            let f = examine(&ctx, p).unwrap();
+            assert_eq!((f.size, &f.path), (*n, p));
+        }
+        // typed as it is, where nothing else has that name
+        std::fs::remove_file(root.p("/var/tmp").join(std::ffi::OsStr::from_bytes(names[0]))).unwrap();
+        assert_eq!(examine(&ctx, "/var/tmp/evil\\xff").unwrap().size, 5);
+        let _ = std::fs::remove_dir_all(&root.0);
+    }
+
+    /// Whoever makes thousands of files that deserve a look fills only their own part of the list, and what was
+    /// cut is said.
+    #[test]
+    fn nobody_fills_the_list() {
+        use std::os::unix::fs::{chown, PermissionsExt};
+        let (root, put) = tree("crowd");
+        put("/etc/passwd", b"root:x:0:0:root:/root:/bin/sh\nal:x:1000:1000::/home/al:/bin/sh\nbo:x:1001:1001::/home/bo:/bin/sh\n");
+        put("/etc/ld.so.preload", b"/x\n");
+        let make = |p: String, uid: u32| {
+            put(&p, b"x");
+            chown(root.p(&p), Some(uid), Some(uid))?;
+            std::fs::set_permissions(root.p(&p), std::fs::Permissions::from_mode(0o755))
+        };
+        if make("/tmp/bo".into(), 1001).is_err() {
+            eprintln!("skipped: giving files to other accounts needs root");
+            let _ = std::fs::remove_dir_all(&root.0);
+            return;
+        }
+        for i in 0..OF_ONE + 7 {
+            make(format!("/tmp/al{i}"), 1000).unwrap();
+            // an account's own users in a container, each with a number of its own
+            make(format!("/tmp/x{i}"), 100_000 + i as u32).unwrap();
+        }
+        let v = candidates(&Ctx::fake(root.clone(), Family::Other, &[]));
+        let _ = std::fs::remove_dir_all(&root.0);
+        assert!(v.files.iter().any(|c| c.path == "/tmp/bo") && v.files[0].path == "/etc/ld.so.preload" && v.files.len() == 2 * OF_ONE + 2);
+        assert_eq!(v.left_out, ["7 more of accounts that this system doesn't know: the 200 newest are listed, the worst first", "7 more of al: the 200 newest are listed, the worst first"]);
+    }
+
+    /// A program that runs is the package's only if it is the file at that name.
+    #[test]
+    fn a_program_that_isn_t_the_file_at_its_name() {
+        let (root, put) = tree("exe");
+        put("/usr/bin/tac", b"test");
+        put("/usr/bin/mine", b"test");
+        put("/var/lib/dpkg/info/coreutils.list", b"/usr/bin/ls\n/usr/bin/tac\n");
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
+        let id = |p: &str| std::fs::metadata(root.p(p)).map(|m| (m.dev(), m.ino())).unwrap();
+        let (here, other) = (id("/usr/bin/tac"), id("/usr/bin/mine"));
+        let of = |was: &str, id| program_s_package(&ctx, was, id);
+        assert_eq!(of("/usr/bin/tac", here), ("coreutils installed /usr/bin/tac".into(), true, true));
+        assert_eq!(of("/usr/bin/tac", other), ("unknown: the package coreutils has a file /usr/bin/tac, and what runs isn't that file".into(), false, false));
+        assert_eq!(of("/usr/bin/mine", other), ("none: no package installed /usr/bin/mine".into(), false, true));
+        let _ = std::fs::remove_dir_all(&root.0);
     }
 }

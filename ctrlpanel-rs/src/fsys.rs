@@ -466,7 +466,7 @@ impl Drop for PrivateDir {
 }
 
 /// The most [`read_file`] reads.
-const READ_MAX: u64 = 256 << 20;
+pub(crate) const READ_MAX: u64 = 256 << 20;
 
 /// A regular file's bytes. A FIFO in a home directory would block a plain open or read until
 /// somebody writes to it, a device could have side effects or never end, and a file of any size

@@ -1748,21 +1748,26 @@ newest part is read, which is said.
 .TP
 .BR "investigate files" " [" \-\-json ]
 Files that deserve a look by where they are: programs in temporary directories, programs of no
-package, hidden files among the system's programs, running programs whose file was deleted.
+package, hidden files among the system's programs, running programs whose file was deleted. An
+account other than root's has 200 rows at most; what was left out is the last line, and the exit status
+is 3 when there was no alert in the rest.
 .TP
 .BI "investigate file " PATH " \fR[\fP\-\-json\fR]\fP"
 One file in depth: content, checksums, all its times, rights, package, who uses it, what starts
-it, and the telling text inside. Read as root, its access time stays as it is.
+it, and the telling text inside. Read as root, its access time stays as it is. A name that isn't text
+is written as the lists print it, such as \exff for a byte.
 .TP
 .BR "investigate sweep " \fIFILE\fP "|\-|" \fIINDICATOR\fP... " [" \-\-json ]
 Look on this machine for the checksums, addresses, domains, paths and file names of a report, also
 written as hxxp://evil[.]example or 203.0.113[.]9:8080; from a file, standard input or the command
-line (a path to look for:
+line (paths to look for, each as it stands:
 .BR "sweep path /tmp/x" ).
-What every system has, and what a package of this one installed, isn't looked for and is named.
-Each directory is searched up to a share of its own (60,000 names, 8 GiB; the homes together that of
-four): what was left out is the last line, and the exit status is 3 when there was no alert in the
-rest. Nothing is sent anywhere.
+What only looks like an indicator, and what every system has, isn't looked for and is named. A file
+that a package installed is a find to review, with the package's name.
+Each directory is searched up to a share of its own (60,000 names, 240,000 in /usr/lib and /usr/share,
+and 8 GiB; the homes together that of four); the answer names the places, and its last line what was
+left out. The exit status is 2 for an alert, 3 when there was none but something was left out, and 0
+when there was none: there can still be finds to review. Nothing is sent anywhere.
 .TP
 .BR "investigate collect" " [\fIDIR\fP] [" case " \fIID\fP] [" by " \fINAME\fP] [" why " \fITEXT\fP] [" "files off" "] [" "secrets on" "] [" \-\-json ]
 Copy the evidence into one archive, in the order in which it disappears (RFC 3227): processes and
@@ -2785,7 +2790,9 @@ an alert among the commands, the files or the indicators found, or an archive th
 .TP
 .B 3
 .B investigate sweep
-found nothing that is an alert, but couldn't look at everything: its last line says what was left out.
+or
+.B investigate files
+found nothing that is an alert, but didn't look at everything: the last line says what was left out.
 .SH SIGNALS
 While a change is applied or rolled back, a hang\-up (the SSH session dropping) or SIGTERM
 lets it finish and be recorded, then ends the program; Ctrl\-C (SIGINT) stops it before the

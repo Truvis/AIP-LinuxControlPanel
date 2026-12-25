@@ -16,7 +16,7 @@ use ratatui::text::{Line, Span};
 use crate::app::{Act, Field, Loader, Shared, View};
 use crate::security::Ctx;
 use crate::sys::forensics::evidence::{self, Order};
-use crate::sys::forensics::file::{self, Candidate, Facts};
+use crate::sys::forensics::file::{self, Candidates, Facts};
 use crate::sys::forensics::history::{self, Command};
 use crate::sys::forensics::indicators::{self, Sweep, Wanted};
 use crate::sys::forensics::timeline::{self, stamp, Event, Source, Timeline};
@@ -71,8 +71,8 @@ pub struct Investigate {
     commands_job: Loader<(Vec<Command>, Vec<(String, Level, String)>)>,
     commands_read: bool,
     all_commands: bool,
-    files: Vec<Candidate>,
-    files_job: Loader<Vec<Candidate>>,
+    files: Candidates,
+    files_job: Loader<Candidates>,
     files_read: bool,
     sweep: Sweep,
     sweep_job: Loader<Result<Sweep, String>>,
@@ -171,7 +171,7 @@ impl Investigate {
                 }));
                 v
             }
-            FILES => self.files.iter().map(|c| TRow::new(c.path.clone(), vec![c.path.clone(), fmt_bytes(c.size), stamp(c.changed), c.why.clone()]).color(0, color(c.level)).color(3, MUTED)).collect(),
+            FILES => self.files.files.iter().map(|c| TRow::new(c.path.clone(), vec![c.path.clone(), fmt_bytes(c.size), stamp(c.changed), c.why.clone()]).color(0, color(c.level)).color(3, MUTED)).collect(),
             INDICATORS => self.sweep.matches.iter().enumerate().map(|(i, m)| TRow::new(i.to_string(), vec![m.indicator.value.clone(), m.indicator.kind.label().into(), m.place.clone(), m.what.clone()]).color(0, color(m.level)).color(1, MUTED)).collect(),
             _ => self.over.archives.iter().map(|(p, n, t)| TRow::new(p.clone(), vec![p.rsplit('/').next().unwrap_or(p).to_string(), fmt_bytes(*n), stamp(*t), p.rsplit_once('/').map_or("", |(d, _)| d).to_string()]).color(3, MUTED)).collect(),
         };
@@ -396,6 +396,7 @@ impl View for Investigate {
         }
         match self.sub {
             INDICATORS => self.sweep_note.clone(),
+            FILES if !self.files.left_out.is_empty() => format!("This isn't the whole list. Left out: {}", self.files.left_out.join("; ")),
             TIME if self.line_read => {
                 let bad: Vec<String> = self.line.read.iter().filter_map(|(n, r)| r.as_ref().err().map(|e| format!("{n}: {e}"))).collect();
                 let cut = self.line.cut.then(|| "more than 20,000 events, so of some kinds only the newest: choose a shorter window (w)".to_string());
@@ -563,7 +564,7 @@ impl View for Investigate {
             (INDICATORS, KeyCode::Enter) => match self.index().and_then(|i| self.sweep.matches.get(i)) {
                 Some(m) => Act::Detail(m.indicator.value.clone(), vec![
                     kv("Indicator", m.indicator.value.clone(), color(m.level)), kv("Kind", m.indicator.kind.label(), FG), kv("Found in", m.place.clone(), FG), kv("Text", m.what.clone(), FG), Line::from(""),
-                    Line::from(match m.level { Level::Alert => "This machine has it, runs it or talks to it. Collect the evidence before you touch anything.", _ => "It is only mentioned here, in a log or by its name: that can be somebody else's attempt, or another file of the same name. Look at the lines around it." }),
+                    Line::from(match m.level { Level::Alert => "This machine has it, runs it or talks to it. Collect the evidence before you touch anything.", _ => "It is only mentioned here, in a log or by its name, or a package installed it: that can be somebody else's attempt, another file of the same name, or software that belongs here. Look at the lines around it, or at who installed the package." }),
                 ]),
                 None => Act::None,
             },

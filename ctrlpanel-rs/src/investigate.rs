@@ -33,6 +33,12 @@ fn found(alert: bool) -> ExitCode {
     if alert { ExitCode::from(2) } else { ExitCode::SUCCESS }
 }
 
+/// [`found`], and 3 where there is no alert, but a part was left out: a script that asks many machines has to
+/// know which of them gave half an answer.
+fn answered(alert: bool, part: bool) -> ExitCode {
+    if part && !alert { ExitCode::from(3) } else { found(alert) }
+}
+
 /// Print `v` as JSON.
 fn json(v: &impl serde::Serialize) {
     println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
@@ -141,15 +147,18 @@ pub fn investigate_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             if o.json {
                 json(&v);
             } else {
-                if v.is_empty() {
+                if v.files.is_empty() {
                     println!("no file stands out by its place");
                 }
-                for c in &v {
+                for c in &v.files {
                     println!("{}  {}  {:>10}  {}", shade(&format!("{:<6}", c.level.label()), c.level), stamp(c.changed), util::fmt_bytes(c.size), c.path);
                     println!("{:8}{}", "", paint(&c.why, "2"));
                 }
+                if !v.left_out.is_empty() {
+                    println!("this isn't the whole list. Left out: {}", v.left_out.join("; "));
+                }
             }
-            found(v.iter().any(|c| c.level == Level::Alert))
+            answered(v.files.iter().any(|c| c.level == Level::Alert), !v.left_out.is_empty())
         }
         ["file", path] => match file::examine(&ctx, path) {
             Ok(f) => {
@@ -168,28 +177,19 @@ pub fn investigate_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             // the list's own bytes, where it is a file or comes through a pipe: a file with the same isn't a
             // find
             let source = match *first {
-                "-" => {
-                    use std::io::Read;
-                    let mut b = Vec::new();
-                    if let Err(e) = std::io::stdin().lock().take(4 << 20).read_to_end(&mut b) {
-                        return fail(format!("standard input: {e}"));
-                    }
-                    b
-                }
+                "-" => match piped(&mut std::io::stdin().lock(), crate::fsys::READ_MAX) {
+                    Ok(b) => b,
+                    Err(e) => return fail(format!("standard input: {e}")),
+                },
                 // a path that is a file here holds the indicators; one to look for goes after `path`
                 p if words.len() == 2 && std::path::Path::new(p).is_file() => match crate::fsys::read_file(std::path::Path::new(p)) {
                     Ok(b) => b,
                     Err(e) => return fail(util::unreadable(&sanitize(p), &e)),
                 },
-                _ => Vec::new(),
+                _ => return sweep_cmd(&ctx, indicators::typed(&words[1..]), o),
             };
-            let mut want = match *first {
-                _ if !source.is_empty() => indicators::parse(&String::from_utf8_lossy(&source)),
-                "path" if words.len() > 2 => indicators::parse(&words[2..].join("\n")),
-                _ => indicators::parse(&words[1..].join("\n")),
-            };
-            want.source = source;
-            sweep_cmd(&ctx, want, o)
+            let want = indicators::parse(&String::from_utf8_lossy(&source));
+            sweep_cmd(&ctx, indicators::Wanted { source, ..want }, o)
         }
         ["collect", args @ ..] => collect_cmd(&ctx, args, o),
         ["list"] | ["list", _] => {
@@ -287,6 +287,15 @@ fn commands_cmd(ctx: &Ctx, o: &Opts) -> ExitCode {
     found(v.iter().any(|c| c.level == Level::Alert) || notes.iter().any(|n| n.1 == Level::Alert))
 }
 
+/// All of what comes through a pipe, up to `max` bytes, as much as a file may have. More is an error: a list
+/// that was cut would answer for what was never looked for.
+fn piped(r: &mut dyn std::io::Read, max: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut b = Vec::new();
+    r.take(max + 1).read_to_end(&mut b).map_err(|e| e.to_string())?;
+    if b.len() as u64 > max { Err(format!("larger than {}", util::fmt_bytes(max))) } else { Ok(b) }
+}
+
 /// Look for the indicators on this machine.
 fn sweep_cmd(ctx: &Ctx, want: indicators::Wanted, o: &Opts) -> ExitCode {
     if want.list.is_empty() && want.ordinary.is_empty() {
@@ -308,11 +317,7 @@ fn sweep_cmd(ctx: &Ctx, want: indicators::Wanted, o: &Opts) -> ExitCode {
         }
         s.answer().iter().for_each(|l| println!("{l}"));
     }
-    match s.matches.iter().any(|m| m.level == Level::Alert) {
-        // a script that asks many machines has to know which of them gave half an answer
-        false if !s.left_out.is_empty() => ExitCode::from(3),
-        alert => found(alert),
-    }
+    answered(s.matches.iter().any(|m| m.level == Level::Alert), !s.left_out.is_empty())
 }
 
 /// Collect the evidence into one archive.
@@ -382,5 +387,13 @@ mod tests {
         let l = vec![Line::from("a\x1b]0;OWNED\x07b\u{9b}2J.desktop"), Line::from(ratatui::text::Span::styled("c\x1b[2Jd", crate::ui::fg(crate::ui::RED)))];
         let text = rows(l).join("");
         assert!(!text.contains("\x1b]") && !text.contains("\x1b[2J") && !text.contains(['\x07', '\u{9b}']) && text.contains("OWNED"), "{text:?}");
+    }
+
+    /// A list through a pipe is read whole or not at all.
+    #[test]
+    fn a_list_isn_t_cut() {
+        let list = b"203.0.113.9\n".repeat(500);
+        assert_eq!(piped(&mut &list[..], list.len() as u64).as_ref(), Ok(&list));
+        assert!(piped(&mut &list[..], list.len() as u64 - 1).unwrap_err().starts_with("larger than"));
     }
 }
