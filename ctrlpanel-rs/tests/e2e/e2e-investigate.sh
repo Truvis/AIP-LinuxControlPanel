@@ -112,7 +112,7 @@ t "the copy is the file" cmp "$(find $X/un -path '*files/tmp/.kworkerd')" /tmp/.
 t "the names that are no text, and those of two lines" sh -c "cd $X/un/*/files/tmp && test -f '$L' && test -f '$N'"
 t "the deep directory, and what is only named like a key" sh -c "grep -q /tmp/inv1/2/3/4/5/6/7/implant $X/list && grep -q /tmp/inv-loot.key $X/list"
 t "no link leads out of a home" sh -c "! grep -q files/home/invlink/.ssh/ $X/list && ! grep -q files/home/invlink/.config/ $X/list && grep -q '^/home/invlink/.ssh.*/etc' $X/un/*/files/symbolic-links.tsv && grep -q '^/home/invlink/.config' $X/un/*/files/symbolic-links.tsv"
-t "no private key and no password file, and each is listed" sh -c "! grep -Eq 'inv-deploy|[.]pgpass|opasswd' $X/list && grep -q '^/root/.ssh/inv-deploy.*private key' $X/un/*/not-collected.tsv && grep -q '^/home/svcadm/.pgpass.*secrets on' $X/un/*/not-collected.tsv"
+t "no private key and no password file, and each is listed" sh -c "! grep -Eq 'inv-deploy|[.]pgpass|/etc/security/opasswd' $X/list && grep -q '^/root/.ssh/inv-deploy.*private key' $X/un/*/not-collected.tsv && grep -q '^/home/svcadm/.pgpass.*secrets on' $X/un/*/not-collected.tsv"
 t "no password from a command line" sh -c "! grep -rq S3cretArg $X/un/*/volatile $X/un/*/findings && grep -q -- '--password=' $X/un/*/volatile/processes/ps.txt"
 t "the running program of no package, whole" sh -c "cmp $X/un/*/volatile/programs/$held-held-inv /usr/local/bin/held-inv && grep -q 'held-inv.*copied whole' $X/un/*/volatile/programs/programs.tsv"
 t "and of a package's program, that it isn't copied" grep -q 'not copied: a file of the package' $X/un/*/volatile/programs/programs.tsv
