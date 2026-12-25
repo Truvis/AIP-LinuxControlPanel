@@ -437,7 +437,7 @@ pub(crate) fn start_of(text: &str) -> &str {
 /// Whether a word names one of the shells or, with nothing after it to run, an interpreter that
 /// takes its program from the pipe: `| python3` and `| python3 -` do, `| python3 -m json.tool`
 /// and `| perl -ne '...'` read data.
-fn takes_code(words: &[&str]) -> bool {
+pub(crate) fn takes_code(words: &[&str]) -> bool {
     let mut w = words.iter().skip_while(|w| w.starts_with('-') || w.contains('=') || STARTERS.iter().any(|(n, _)| *n == base(w)));
     let Some(name) = w.next().map(|w| base(w.trim_matches(['"', '\'', ')', ';', '&', '`']))) else { return false };
     let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
