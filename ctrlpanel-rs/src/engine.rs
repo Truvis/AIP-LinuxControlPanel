@@ -1941,7 +1941,7 @@ impl Engine {
 /// Whether the panel wrote `path` because it can hold a password: an SMB share's credentials, a crontab's
 /// variables for a job run now. The preview names such a file and never shows what is in it, before or
 /// after.
-fn secret_file(path: &str) -> bool {
+pub(crate) fn secret_file(path: &str) -> bool {
     path.starts_with("/etc/ctrlpanel/cifs/") || path.starts_with("/run/ctrlpanel-run-")
 }
 
@@ -1955,10 +1955,10 @@ pub(crate) fn hide_passwords(text: &str) -> String {
     text.split_inclusive(char::is_whitespace).map(|w| w.split(',').map(option).collect::<Vec<_>>().join(",")).collect()
 }
 
-/// Whether `text` is a private key (PEM or OpenSSH armour, or a PuTTY key file): the preview
-/// says one is written, never what it is.
+/// Whether `text` has the mark of a private key (PEM, OpenSSH or PGP armour, a PuTTY key file) or of a key
+/// that OpenVPN's two ends share: the preview says one is written, never what it is.
 pub fn is_private_key(text: &str) -> bool {
-    text.contains("PRIVATE KEY-----") || text.contains("PRIVATE KEY ----") || text.trim_start().starts_with("PuTTY-User-Key-File-")
+    ["PRIVATE KEY-----", "PRIVATE KEY ----", "PRIVATE KEY BLOCK-----", "BEGIN OpenVPN Static key", "BEGIN OpenVPN tls-crypt-v2"].iter().any(|m| text.contains(m)) || text.trim_start().starts_with("PuTTY-User-Key-File-")
 }
 
 /// Keep what a change left of `path` as `name` in its directory. Not a private key or a password: the

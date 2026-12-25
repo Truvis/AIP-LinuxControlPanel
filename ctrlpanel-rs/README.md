@@ -453,7 +453,8 @@ ctrlpanel startup order ID SPEC             startup order: Proxmox order=N[,up=S
 Put arguments that start with `-` after `--` (`ctrlpanel startup disable -- -.mount`); arguments
 with control characters are refused. Exit status: 0 done; 1 refused, failed, cancelled, rolled
 back, or a question the system can't answer (`startup target` without systemctl); 2 the audit
-found failing checks, or `preload`/`modules` found an alert. Output into a pipe that closes early (`ctrlpanel checks | head`) ends
+found failing checks, or `preload`, `modules` or `investigate` found an alert; 3 `investigate sweep` found none,
+but couldn't look at everything ([every command's own](docs/OPTIONS.md#exit-status-and-signals)). Output into a pipe that closes early (`ctrlpanel checks | head`) ends
 quietly, as with other tools.
 
 `audit --json` gives each check's id, status, evidence, references and whether it's fixable,
@@ -1355,24 +1356,26 @@ differently across versions.
 ## Investigating an incident
 
 The Investigate section (`@`) and `ctrlpanel investigate` are for the day something looks wrong. They read;
-the only thing they write is the evidence archive. Nothing is sent anywhere.
+the only things they write are the evidence archive and the time line's exports (`E`). Nothing is sent anywhere.
 
 | Page | Command | What it answers |
 |---|---|---|
 | Start here | | what to do, in the order that loses the least: collect, look, then act |
 | Timeline | `investigate timeline [FROM [TO]]` | what happened when: wtmp, btmp and wtmpdb, the journal and the logs, sudo and su, accounts, dpkg, rpm and pacman, services, cron jobs, coredumps, files created or changed where it matters (statx's birth time included), running programs, the panel's own changes; `t` shows the ten minutes around an event. `csv` has the columns [Timesketch](https://timesketch.org/guides/user/import-from-json-csv/) reads, `bodyfile` is for mactime |
-| Commands | `investigate commands` | what people typed (bash, zsh, fish, the database consoles), compared with what intruders do; passwords are left out |
+| Commands | `investigate commands` | what people typed (bash, zsh, fish, the database consoles), compared with what intruders do; the passwords it recognises are left out |
 | Files | `investigate files`, `file PATH` | which files deserve a look, and what one is: content by its magic number, MD5, SHA-1 and SHA-256, its four times and whether they were set back, its package and whether it differs, who runs or opens it, what starts it, how an ELF program was built or packed, addresses and commands inside |
-| Indicators | `investigate sweep FILE\|-\|...` | whether this machine has, runs or talks to what a report names; `hxxp://evil[.]example` and `203.0.113[.]9:8080` are understood, and what every system has isn't looked for. The last line says what was left out, and the exit status is then 3 |
-| Evidence | `investigate collect`, `list`, `verify` | one archive in the order of volatility ([RFC 3227](https://www.rfc-editor.org/rfc/rfc3227)): kernel tables, connections, processes, and those of their programs that were deleted, exist only in memory, run from a temporary directory or belong to no package (`programs.tsv` says it of each), then temporary files, logs, `/etc`, start-up entries, histories; `case.txt` with who, why, the clock and its error, `collection.log` with every step in UTC, `manifest.sha256`, and `not-collected.tsv` with what was left out and why |
+| Indicators | `investigate sweep FILE\|-\|...` | whether this machine has, runs or talks to what a report names; `hxxp://evil[.]example` and `203.0.113[.]9:8080` are understood, and what every system has isn't looked for. The last line says what was left out, and the exit status is then 3, or 2 where something was found as well |
+| Evidence | `investigate collect`, `list`, `verify` | one archive in the order of volatility ([RFC 3227](https://www.rfc-editor.org/rfc/rfc3227)): kernel tables, connections, processes, and those of their programs that were deleted, exist only in memory, run from a temporary directory, belong to no package or aren't what their package installed (`programs.tsv` says it of each), then temporary files, logs, `/etc`, start-up entries, histories; `case.txt` with who, why, the clock and its error, `collection.log` with every step in UTC, `manifest.sha256`, and `not-collected.tsv` with what was left out and why |
 
 The files that are read or copied keep their access times (`O_NOATIME`); the programs that are asked (ss,
 journalctl, the package manager) and what those read don't. Links in the machine are listed, not followed
-and not made again in the archive. Unless `secrets on`, known password files, files with a private key,
-the programs' environments and passwords on command lines stay out, and each file left out is listed;
-shell histories and logs are copied as they are. Every place has a share of its own (1 GiB of `/tmp`, 256
-MiB of a home), so nobody can crowd the rest out by filling one, and no file is copied that would leave
-less than 512 MiB where the archive goes: what doesn't fit is listed too, and the archive is whole all
+and not made again in the archive. Unless `secrets on`, known password files, files that look like they
+hold a private key or password hashes (in their first MiB), the programs' environments and the passwords on
+command lines that an option, a name or the program tells stay out, and each file left out is listed; shell
+histories, logs and settings such as `/etc/fstab` are copied as they are. Every place has a share of its own
+(1 GiB of `/tmp`, 256 MiB of a home, 64 MiB of a service account's), so nobody can crowd the rest out by
+filling one, and no file is copied that would leave less than 512 MiB where the archive goes (64 MiB for a
+program that would be gone with its process): what doesn't fit is listed too, and the archive is whole all
 the same. The commands exit 2 on an alert, so a script can ask twenty machines for the same checksum.
 What it isn't: a memory image, a disk image, or proof that a machine is clean. Whoever is root can lie to
 every program on it; collect, then look at the copy elsewhere.

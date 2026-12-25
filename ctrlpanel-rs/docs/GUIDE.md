@@ -1220,7 +1220,7 @@ Everything that happened, from a dozen sources, on one line of time: logins and 
 
 ### Commands
 
-What people typed, from the histories of bash, zsh, fish and the database consoles, compared with what intruders typically do. Passwords on command lines are left out.
+What people typed, from the histories of bash, zsh, fish and the database consoles, compared with what intruders typically do. The passwords it recognises on command lines are left out.
 
 **Why.** It is the nearest thing to looking over somebody's shoulder.
 
@@ -1254,7 +1254,7 @@ A search for known things: checksums, addresses, domains, paths and file names f
 
 **Look for.** Red: this machine has it, runs it or talks to it. Yellow: a log or a file name mentions it, which can be a failed attempt.
 
-**Do.** `n` takes pasted text or a file and picks the indicators out of it, also written as `hxxp://evil[.]example` or `203.0.113[.]9:8080`. Enter shows where one was found, passwords in the line left out.
+**Do.** `n` takes pasted text or a file and picks the indicators out of it, also written as `hxxp://evil[.]example` or `203.0.113[.]9:8080`. Enter shows where one was found, without the passwords it recognises in the line.
 
 **Careful.** Nothing found doesn't mean clean: addresses and files change from victim to victim. What stays the same is behaviour, which the other pages look for. Each directory is searched up to a share of its own, so that a full `/tmp` hides nothing but itself; what was left out stands first in the line above the list. Names that every system has (`/etc/passwd`, `sshd.service`) and files of installed packages aren't looked for: whether one of those was replaced is what Files and Kernel › Rootkit scan tell. Compressed logs aren't read.
 
@@ -1262,7 +1262,7 @@ A search for known things: checksums, addresses, domains, paths and file names f
 
 ### Evidence
 
-A copy of the evidence in one archive, taken in the order in which it disappears: processes and connections, the kernel's state, temporary files, then logs and configuration. With checksums of everything, a log of every step and a list of what was left out. Of the running programs it copies those that were deleted, exist only in memory, run from a temporary directory or belong to no package of this machine, as those in a container.
+A copy of the evidence in one archive, taken in the order in which it disappears: processes and connections, the kernel's state, temporary files, then logs and configuration. With checksums of everything, a log of every step and a list of what was left out. Of the running programs it copies those that were deleted, exist only in memory, run from a temporary directory, aren't what their package installed any more, or belong to no package of this machine, as those in a container.
 
 **Why.** It has to be there before anybody changes something, and it has to hold up later: what was taken, when, by whom, and that it is still the same.
 
@@ -1270,7 +1270,7 @@ A copy of the evidence in one archive, taken in the order in which it disappears
 
 **Do.** `n` collects, after asking for the case, the reason and where to. Write the SHA-256 it shows down elsewhere. Enter checks an archive member by member, `f` one from somewhere else.
 
-**Careful.** Better write to another disk than to the machine itself. The archive holds personal data, histories and logs in which somebody may have typed a password, and with "Secrets" also password files and private keys: treat it so. It is no memory image and no disk image; for a court, take those as well, with a write blocker.
+**Careful.** Better write to another disk than to the machine itself. The archive holds personal data, and histories, logs and settings in which somebody may have typed a password, and with "Secrets" also password files and private keys: treat it so. It is no memory image and no disk image; for a court, take those as well, with a write blocker.
 
 **More.** RFC 3227, SP 800-86, sha256sum(1), https://github.com/Truvis/AIP-LinuxControlPanel
 

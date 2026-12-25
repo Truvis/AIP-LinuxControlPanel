@@ -14,7 +14,7 @@
 //! verify a package, which reads every file of it: its database says what the checksum should be. A
 //! finding is a reason to look, with the technique it fits; what is ordinary is said to be ordinary.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -553,12 +553,56 @@ fn by_pacman(ctx: &Ctx, names: &[String]) -> Result<Option<Record>, String> {
     let dir = format!("/var/lib/pacman/local/{}", ctx.cmd(&["pacman", "-Q", "--", pkg]).out.trim().replace(' ', "-"));
     let is_it = same_file(&ctx.root, names);
     let list = ctx.cmd(&["gzip", "-dc", "--", &format!("{dir}/mtree")]);
-    // "./usr/bin/\133 time=1792848325.0 size=59696 sha256digest=66cf…"
-    let line = list.out.lines().find(|l| l.split(' ').next().and_then(|f| f.strip_prefix('.')).is_some_and(|f| is_it(&crate::sys::storage::unescape(f))));
-    let sum = line.and_then(|l| l.split(' ').find_map(|w| w.strip_prefix("sha256digest=").or_else(|| w.strip_prefix("md5digest="))));
+    let line = in_mtree(&list.out, &is_it);
+    let sum = line.and_then(sum_in_mtree);
     let files = ctx.root.read_string(&format!("{dir}/files")).unwrap_or_default();
     let config = files.lines().skip_while(|l| *l != "%BACKUP%").skip(1).filter_map(|l| l.split('\t').next()).any(|f| is_it(&format!("/{f}")));
     Ok(Some(Record { pkg: pkg.into(), sum: sum.map(str::to_string), config, differs: Vec::new() }))
+}
+
+/// The line of a file in pacman's list: "./usr/bin/\133 time=1792848325.0 size=59696 sha256digest=66cf…"
+fn in_mtree<'a>(list: &'a str, is_it: &dyn Fn(&str) -> bool) -> Option<&'a str> {
+    list.lines().find(|l| l.split(' ').next().and_then(|f| f.strip_prefix('.')).is_some_and(|f| is_it(&crate::sys::storage::unescape(f))))
+}
+
+/// The checksum in such a line.
+fn sum_in_mtree(line: &str) -> Option<&str> {
+    line.split(' ').find_map(|w| w.strip_prefix("sha256digest=").or_else(|| w.strip_prefix("md5digest=")))
+}
+
+/// The checksums the packages have on record for these files, (package, path) of each: none where nothing
+/// is noted, several where packages share a file (32 and 64 bits). It is for all running programs at once:
+/// a question to a package manager for each would take minutes, so rpm is asked once, and what dpkg and
+/// pacman keep is read.
+pub(super) fn recorded(ctx: &Ctx, files: &[(String, String)]) -> Vec<Vec<String>> {
+    let names: Vec<Vec<String>> = files.iter().map(|(_, p)| names_of(&ctx.root, p)).collect();
+    let packages: BTreeSet<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+    match ctx.family {
+        _ if files.is_empty() => Vec::new(),
+        Family::Debian => {
+            // PKG.md5sums, or PKG:ARCH.md5sums
+            let lists = ctx.list("/var/lib/dpkg/info");
+            let of = |pkg: &str| lists.iter().filter_map(|l| l.strip_suffix(".md5sums")).filter(|l| l.split(':').next() == Some(pkg)).map(str::to_string).collect::<Vec<_>>();
+            files.iter().zip(&names).map(|((pkg, _), names)| of(pkg).iter().filter_map(|p| recorded_by_dpkg(ctx, p, names).sum).collect()).collect()
+        }
+        Family::Rhel => {
+            let o = ctx.cmd(&["rpm", "-q", "--qf", "[%{FILENAMES}\t%{FILEDIGESTS}\n]", "--"].into_iter().chain(packages).collect::<Vec<_>>());
+            let base = |f: &str| f.rsplit('/').next().unwrap_or("").to_string();
+            let mut by: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
+            for (f, sum) in o.out.lines().filter_map(|l| l.split_once('\t')).filter(|(_, sum)| !sum.is_empty()) {
+                by.entry(base(f)).or_default().push((f, sum));
+            }
+            names.iter().map(|n| { let is_it = same_file(&ctx.root, n); by.get(&base(&n[0])).into_iter().flatten().filter(|(f, _)| is_it(f)).map(|(_, s)| s.to_string()).collect() }).collect()
+        }
+        Family::Arch => {
+            let dirs = ctx.list("/var/lib/pacman/local");
+            // NAME-VERSION-RELEASE
+            let list = |pkg: &str| dirs.iter().find(|d| d.rsplitn(3, '-').nth(2) == Some(pkg)).map(|d| ctx.cmd(&["gzip", "-dc", "--", &format!("/var/lib/pacman/local/{d}/mtree")]).out).unwrap_or_default();
+            let lists: HashMap<&str, String> = packages.into_iter().map(|p| (p, list(p))).collect();
+            files.iter().zip(&names).map(|((pkg, _), names)| in_mtree(&lists[pkg.as_str()], &same_file(&ctx.root, names)).and_then(sum_in_mtree).map(str::to_string).into_iter().collect()).collect()
+        }
+        Family::Other => vec![Vec::new(); files.len()],
+    }
 }
 
 /// Everything about `path`.

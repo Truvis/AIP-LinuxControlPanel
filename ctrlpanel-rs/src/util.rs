@@ -148,7 +148,7 @@ const QUIET: Duration = Duration::from_secs(2);
 
 /// The most of one pipe that is kept, as much as [`crate::fsys::read_file`] reads: some of what
 /// programs print comes from the network or from other accounts, who choose how much.
-const OUTPUT_MAX: usize = 256 << 20;
+pub(crate) const OUTPUT_MAX: usize = 256 << 20;
 
 /// One of a program's output pipes, read on a thread of its own.
 struct Pipe {

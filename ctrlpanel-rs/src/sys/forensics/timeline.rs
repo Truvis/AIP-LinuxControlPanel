@@ -969,7 +969,7 @@ impl Place {
 /// somebody filled on purpose) runs out by itself and leaves the others whole.
 fn places(root: &Root, most: usize) -> Vec<Place> {
     let mut v: Vec<Place> = Vec::new();
-    let homes = crate::sys::preload::homes(root);
+    let homes = super::homes(root);
     // a component that is a link would show another place's files under this home's name
     let real = |h: &str, d: &str| d.match_indices('/').map(|(i, _)| i).chain([d.len()]).all(|i| std::fs::symlink_metadata(root.p(&format!("{h}/{}", &d[..i]))).is_ok_and(|m| m.is_dir()));
     let start = |h: &str| START_DIRS.iter().filter(|d| real(h, d)).map(|d| (format!("{h}/{d}"), 4)).collect::<Vec<_>>();
@@ -1152,7 +1152,7 @@ fn program_events(from: i64, to: i64) -> Vec<Event> {
             continue;
         }
         let uid = std::fs::metadata(format!("/proc/{pid}")).map(|m| m.uid()).unwrap_or(u32::MAX);
-        let cmd = crate::report::process::line_without_secrets(&crate::sys::proc::command_line(pid));
+        let cmd = crate::report::process::shown_command(pid, &crate::sys::proc::command_line(pid));
         out.push(Event::new(at, Source::Program, names.get(&uid).cloned().unwrap_or_else(|| uid.to_string()), format!("{} started, still running (PID {pid})", ellipsize(&cmd, 200)), "/proc"));
     }
     out

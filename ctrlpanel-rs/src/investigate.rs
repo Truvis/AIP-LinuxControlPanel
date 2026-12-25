@@ -194,7 +194,10 @@ pub fn investigate_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
         ["collect", args @ ..] => collect_cmd(&ctx, args, o),
         ["list"] | ["list", _] => {
             let dir = words.get(1).copied().unwrap_or(evidence::DIR);
-            let v = evidence::archives(&ctx, dir);
+            let v = match evidence::archives(&ctx, dir) {
+                Ok(v) => v,
+                Err(e) => return fail(e),
+            };
             if o.json {
                 json(&v.iter().map(|(p, n, t)| serde_json::json!({ "archive": p, "bytes": n, "made": t })).collect::<Vec<_>>());
             } else if v.is_empty() {

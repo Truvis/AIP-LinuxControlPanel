@@ -48,6 +48,17 @@ const OWN_WINDOW: &str = "from and to";
 #[derive(Clone, Debug, Default)]
 struct Overview {
     archives: Vec<(String, u64, i64)>,
+    /// Why they can't be listed.
+    unread: String,
+}
+
+impl Overview {
+    fn read(family: crate::distro::Family) -> Overview {
+        match evidence::archives(&Ctx::system(family), evidence::DIR) {
+            Ok(archives) => Overview { archives, unread: String::new() },
+            Err(unread) => Overview { archives: Vec::new(), unread },
+        }
+    }
 }
 
 /// The section.
@@ -131,7 +142,7 @@ impl Investigate {
             TIME => self.read_line(sh),
             COMMANDS if !self.commands_job.busy() => self.commands_job.start(move || history::collect(&Ctx::system(fam).root)),
             FILES if !self.files_job.busy() => self.files_job.start(move || file::candidates(&Ctx::system(fam))),
-            _ => self.over.archives = evidence::archives(&Ctx::system(fam), evidence::DIR),
+            _ => self.over = Overview::read(fam),
         }
     }
 
@@ -147,6 +158,7 @@ impl Investigate {
                 let state = |s: &str| match s {
                     "Evidence" => match self.over.archives.first() {
                         Some((_, n, t)) => (format!("done {} ({})", stamp(*t).get(..16).unwrap_or(""), fmt_bytes(*n)), GREEN),
+                        None if !self.over.unread.is_empty() => ("can't be read".into(), MUTED),
                         None => ("not yet".into(), YELLOW),
                     },
                     "Timeline" if self.line_read => (format!("{} worth a look", self.line.events.iter().filter(|e| e.level != Level::Info).count()), FG),
@@ -378,10 +390,10 @@ impl View for Investigate {
     fn tick(&mut self, sh: &Shared) {
         // an archive made a moment ago is listed, and selected, without asking for it
         if matches!(self.sub, START | EVIDENCE) {
-            let now = evidence::archives(&Ctx::system(sh.distro.family), evidence::DIR);
-            if now != self.over.archives {
-                let newest = now.first().filter(|n| !self.over.archives.contains(n)).map(|n| n.0.clone());
-                self.over.archives = now;
+            let now = Overview::read(sh.distro.family);
+            if now.archives != self.over.archives {
+                let newest = now.archives.first().filter(|n| !self.over.archives.contains(n)).map(|n| n.0.clone());
+                self.over = now;
                 self.rebuild();
                 if let Some(k) = newest.filter(|_| self.sub == EVIDENCE) {
                     self.table.select_key(&k);
@@ -430,6 +442,7 @@ impl View for Investigate {
                 INDICATORS if self.sweep_job.busy() => format!("{}…", crate::app::sentence(&self.sweep_note)),
                 INDICATORS if !self.sweep.indicators.is_empty() => format!("None of the {} indicators was found. {}\n\nThat doesn't say the machine is clean: addresses and files change from one victim to the next.", self.sweep.indicators.len(), self.sweep_note),
                 INDICATORS => "n: paste the indicators of a report (checksums, addresses, domains, paths, file names), or name a file that holds them. Nothing is sent anywhere.".into(),
+                _ if !self.over.unread.is_empty() => format!("{}.", self.over.unread),
                 _ => "No evidence was collected here yet. n collects it: processes, connections and the kernel's state first, then logs and configuration, into one archive with checksums and a log of every step.".into(),
             };
             placeholder(f, area, &title, &msg, MUTED);

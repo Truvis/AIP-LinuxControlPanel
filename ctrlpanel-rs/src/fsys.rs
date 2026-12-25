@@ -339,32 +339,38 @@ impl Root {
         Ok(Some(target))
     }
 
-    /// rename(2) that fails instead of replacing an existing `to` (renameat2 RENAME_NOREPLACE,
-    /// called through syscall(2) so the binary still loads on glibc older than 2.28). File systems
-    /// without the flag get a check-then-rename fallback.
+    /// rename(2) that fails instead of replacing an existing `to`: see [`rename_new`].
     pub fn rename_noreplace(&self, from: &str, to: &str) -> io::Result<()> {
         let (f, t) = (self.at(from, false)?, self.at(to, false)?);
-        // The flag's value from <linux/fs.h>; see rename(2).
-        const RENAME_NOREPLACE: libc::c_uint = 1;
-        // SAFETY: open directories and NUL-terminated names that live across the call.
-        let r = unsafe { libc::syscall(libc::SYS_renameat2, f.dir.as_raw_fd(), f.name.as_ptr(), t.dir.as_raw_fd(), t.name.as_ptr(), RENAME_NOREPLACE) };
-        if r == 0 {
-            return Ok(());
-        }
-        let e = io::Error::last_os_error();
-        // EINVAL: the file system doesn't support the flag. ENOSYS: the kernel has no renameat2
-        // (it arrived in Linux 3.15). Either way, check and then rename: a small race, acceptable
-        // for the root-owned configuration directories this is used on.
-        match e.raw_os_error() {
-            Some(libc::EINVAL) | Some(libc::ENOSYS) => {
-                if openat(&t.dir, &t.name, libc::O_PATH | libc::O_NOFOLLOW, 0).is_ok() {
-                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
-                }
-                // SAFETY: as above.
-                cvt(unsafe { libc::renameat(f.dir.as_raw_fd(), f.name.as_ptr(), t.dir.as_raw_fd(), t.name.as_ptr()) }).map(drop)
+        rename_new((&f.dir, &f.name), (&t.dir, &t.name))
+    }
+}
+
+/// Rename a name in one open directory to a name in another (or the same) without replacing one that is
+/// there (renameat2 RENAME_NOREPLACE, called through syscall(2) so the binary still loads on glibc older
+/// than 2.28). File systems without the flag get a check-then-rename fallback.
+pub(crate) fn rename_new(from: (&File, &CStr), to: (&File, &CStr)) -> io::Result<()> {
+    let ((fd, name), (to_fd, to_name)) = (from, to);
+    // The flag's value from <linux/fs.h>; see rename(2).
+    const RENAME_NOREPLACE: libc::c_uint = 1;
+    // SAFETY: open directories and NUL-terminated names that live across the call.
+    let r = unsafe { libc::syscall(libc::SYS_renameat2, fd.as_raw_fd(), name.as_ptr(), to_fd.as_raw_fd(), to_name.as_ptr(), RENAME_NOREPLACE) };
+    if r == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    // EINVAL: the file system doesn't support the flag. ENOSYS: the kernel has no renameat2
+    // (it arrived in Linux 3.15). Either way, check and then rename: a small race, acceptable
+    // for what this is used on: root's configuration directories, and evidence on a share.
+    match e.raw_os_error() {
+        Some(libc::EINVAL) | Some(libc::ENOSYS) => {
+            if openat(to_fd, to_name, libc::O_PATH | libc::O_NOFOLLOW, 0).is_ok() {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
             }
-            _ => Err(e),
+            // SAFETY: as above.
+            cvt(unsafe { libc::renameat(fd.as_raw_fd(), name.as_ptr(), to_fd.as_raw_fd(), to_name.as_ptr()) }).map(drop)
         }
+        _ => Err(e),
     }
 }
 

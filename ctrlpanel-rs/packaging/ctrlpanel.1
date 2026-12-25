@@ -1738,7 +1738,7 @@ place gets its share; a line that starts with # names those that weren't read to
 .TP
 .BR "investigate commands" " [" \-\-all "] [" \-\-json ]
 Commands in the shell and database histories that deserve a look (downloads run at once, cleared
-histories, read password hashes), or all of them. Passwords are left out. Of a very large history the
+histories, read password hashes), or all of them. The passwords it recognises are left out. Of a very large history the
 newest part is read, which is said.
 .TP
 .BR "investigate files" " [" \-\-json ]
@@ -1766,10 +1766,11 @@ with a checksum of each member, a log of every step and a list of what was left 
 archive goes to
 .I DIR
 (default /var/lib/ctrlpanel/evidence), readable by root only; no file is copied that
-would leave less than 512 MiB there. Without
+would leave less than 512 MiB there (64 MiB for a program that would be gone with its process). Without
 .B secrets on
-known password files, files with a private key, the programs' environments and passwords on command
-lines are left out; shell histories and logs are copied as they are.
+known password files, files that look like they hold a private key or password hashes (in their first MiB),
+the programs' environments and the passwords on command lines that an option, a name or the program tells
+are left out; shell histories, logs and settings such as /etc/fstab are copied as they are.
 .TP
 .BR "investigate list" " [\fIDIR\fP] [" \-\-json ]
 The evidence archives there.
