@@ -89,8 +89,9 @@ t "  and it reads" '[ "$(day | cut -d" " -f1)" -ge 1 ]'
 
 echo "== a compressed day"
 src=$(ls -t "$DIR"/sa[0-9]* | head -1)
-old=$(date -d '-2 days' +%Y%m%d 2>/dev/null || python3 -c "import datetime; print((datetime.date.today()-datetime.timedelta(days=2)).strftime('%Y%m%d'))")
-cp "$src" "$DIR/sa$old"; touch -d '-2 days' "$DIR/sa$old" 2>/dev/null; xz -f "$DIR/sa$old"
+# a day that has no file yet: an image can hold those of the day it was made on
+n=2; while old=$(date -d "-$n days" +%Y%m%d) && ls "$DIR" | grep -qE "^sa($old|${old#??????})(\\.|$)" && [ $n -lt 9 ]; do n=$((n + 1)); done
+cp "$src" "$DIR/sa$old"; touch -d "-$n days" "$DIR/sa$old"; xz -f "$DIR/sa$old"
 t "a day sa2 compressed (xz) is listed as such" '[ "$(js "[x[\"zip\"] for x in d[\"days\"] if x[\"path\"].endswith(\".xz\")]")" = "['"'"'xz'"'"']" ]'
 oldd=$(echo $old | sed 's/\(....\)\(..\)\(..\)/\1-\2-\3/')
 t "  and reads back (decompressed to a private temporary directory, removed after)" '[ "$(day $oldd | cut -d" " -f1)" -ge 1 ] && ! ls -d /tmp/ctrlpanel-sar-* 2>/dev/null'
