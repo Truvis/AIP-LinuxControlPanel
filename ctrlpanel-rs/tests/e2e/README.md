@@ -157,6 +157,31 @@ on each tool's own systems when written (the five network tools' `e2e-net.sh`, `
 that need a second machine or real servers (`e2e-logfwd.sh` and its collector, `e2e-ldap.sh` and its
 directory, the apps labs, `e2e-repos.sh`'s third-party mirrors).
 
+### Results (2026-12-25, after 0.6.4: what was left open)
+
+Eleven small findings were open when 0.6.4 went out. Each has a test now that fails on the code of 0.6.4. The fixes
+were checked independently, round after round, each time on real systems and by harnesses that compare with 0.6.4
+and with what sudo, sshd, Samba and pacman really do. That was worth it: the first versions of the fixes made things
+worse than they had been in several places (a silent last-administrator check, private keys in the archive), and none
+of that went into a release.
+
+| What | Result |
+|---|---|
+| `e2e.sh`, `e2e-manage`, `-sshkeys`, `-settings`, `-investigate`, `-checks`, `-persist`, `-hooks`, `-keep`, `settings_ui`, `investigate_ui` on nine distributions | 5,292 passed, none failed |
+| The last administrator: 301 sudoers files, about 1,600 answers each on Ubuntu 24.04, AlmaLinux 9 and Ubuntu 26.04 with sudo-rs, against what `sudo` lets the accounts do | no change that locks everybody out goes without a word; in odd cases a warning where 0.6.4 had none |
+| The same on stock servers with sudo-rs, 291 answers | the same as 0.6.4's |
+| sudo's log lines, random ones in the forms of sudo and sudo-rs, whole and split, 11,000 | none shows more than with 0.6.4; in 1,500 whole lines of sudo-rs 4 passwords are shown, where 0.6.4 showed 571 |
+| 7,985 files with private keys in several dozen notations, `investigate collect` | none is copied that 0.6.4 left out |
+| Rollbacks: random sequences of changes and edits by hand, one change rolled back, on Ubuntu, Fedora and Arch | nothing lost or back without a word; later settings stay in more cases than with 0.6.4 |
+
+What only real systems showed: sudo-rs passes over a whole line for one setting it doesn't know, and says so with file
+and line, which is what the panel goes by now; `sudo -l -U` names the wrong target user where `runas_default` is set for
+some; and sudo-rs logs a command without any quotes, so that only `sh -c` tells which of them were some.
+
+Left as it is, on purpose: where nobody can tell which lines of a file are a change's, a rollback puts the old file back
+with a yellow warning and keeps the edited one; and passwords that a program gets in a way of its own (`printf '%s'`,
+a variable set before) are not recognised in a command line. No such list is complete.
+
 ### Results (2026-12-25, fourth pass)
 
 `sweep.py`'s suites on nine distributions, among them the new ones for System settings and Investigate:
@@ -196,10 +221,8 @@ its own way, so passwords in such commands stood in the time line; and a sweep o
 slow disk takes three minutes on GitHub's machines, where a warm one takes twenty seconds.
 
 Each round of changes was then reviewed independently, five times in all, until what the reviews found was
-small: 72, 57, 35, 30 and 10 findings, most of them reproduced on a real system before they were fixed. Left as
-they are: a site under an ending such as `.live` in SQL's `VALUES (...)`, which is named as not looked for; a
-password in code that comes out of a function call; and a rollback that puts a whole file back (with a warning,
-and the edited one kept) where a section was written by hand right behind the one it brings back.
+small: 72, 57, 35, 30 and 10 findings, most of them reproduced on a real system before they were fixed. Eleven
+small ones were open when 0.6.4 went out; the section above says what became of them.
 
 Not run in this pass: the disks, RAID, btrfs, SMART, iSCSI and share suites in guests of their own (their code
 didn't change since the third review; the rollback they share with everything else did, and is covered above),

@@ -692,9 +692,28 @@ fn like_code(s: &str) -> bool {
     let call = |s: &str| {
         let s = s.trim_start();
         let name = s.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | ':' | '$')).unwrap_or(s.len());
-        name > 0 && s[name..].trim_start().starts_with(['(', '=', '{'])
+        name > 0 && s[name..].trim_start().starts_with('(')
     };
     s.contains("%x") || s.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| matches!(w, "qx" | "system" | "exec")) || s.split([';', '\n']).skip(1).any(call)
+}
+
+/// What only passes a password on in another form, so that the string in it is the password.
+const WRAPS: &[&str] = &["hashSync", "str", "String", "bytes", "bytearray", "SecretStr", "bcrypt", "make_password", "hash_password", "password_hash", "quote", "quote_plus"];
+
+/// Whether a function is one of those, whatever it belongs to: urllib.parse.quote_plus, \Hash::make.
+fn wraps(call: &str) -> bool {
+    WRAPS.contains(&call.rsplit(['.', ':', '\\']).next().unwrap_or(call)) || call.ends_with("Hash::make")
+}
+
+/// Whether it can be the name of a function: Hash::make, \Str::random, $this->run.
+fn plain_call(w: &str) -> bool {
+    let w = w.replace("->", ".");
+    w.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '\\' | '_' | '$')) && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:.\\$".contains(&b))
+}
+
+/// A word such as password=>\Hash::make in what stands up to its = or >, and the function with its class.
+fn split_class(w: &str) -> (&str, &str) {
+    w.split_at(w.rfind(['=', '>']).map_or(0, |i| i + 1))
 }
 
 /// How long the letters are that Python has in front of a string's quotes, as in b"x", if some are at `from`.
@@ -774,6 +793,19 @@ impl Mask {
         out + &line[at..]
     }
 
+    /// The secrets of a line that can be long, part by part. `at`: where its bytes stand in what is shown.
+    fn parts(&mut self, line: &str, at: &[(u32, u32)], language: Language) {
+        let mut from = 0;
+        while from < line.len() {
+            // up to the last blank of a part, or at least up to a character's end
+            let most = (from + PART..line.len()).find(|i| line.is_char_boundary(*i)).unwrap_or(line.len());
+            let to = if most == line.len() { most } else { line[from..most].rfind(' ').map_or(most, |i| from + i + 1) };
+            // (which quotes are open behind the first part isn't known)
+            self.text(Text { s: &line[from..to], at: &at[from..to] }, language, if from == 0 { 0 } else { DEPTH }, Command::default());
+            from = to;
+        }
+    }
+
     /// The secrets of a text of its own, `depth` quotes deep. `now`: what is known of the command it starts with. What
     /// is known of its last one comes back.
     fn text(&mut self, t: Text, language: Language, depth: usize, now: Command) -> Command {
@@ -839,6 +871,31 @@ impl Mask {
             }
             let after = word(i).filter(|_| !args);
             let next = std::mem::take(&mut self.now.next);
+            // (a list with another program: [["useradd", "bob"], ["mkdir", "-p", "/x"]]; ["-p", "x"] goes on with the one before)
+            if self.language == Language::Code && w.within(0) == 0 && w.s.starts_with('[') && !w.s.trim_start_matches('[').starts_with('-') {
+                (self.now.options, self.now.role) = (0, Role::Other);
+            }
+            // password=str("x"), 'password' => bcrypt('x')
+            if self.language == Language::Code && matches!(tokens.get(i), Some(Token::End(b'('))) && word(i + 1).is_some_and(|v| quoted(&v)) && {
+                let (name, call) = w.s.split_at(w.s.rfind(['=', '>', ':']).map_or(0, |i| i + 1));
+                let (name, call) = if name.ends_with("::") || name.is_empty() && call.starts_with('\\') { split_class(w.s) } else { (name, call) };
+                wraps(call) && if name.is_empty() { matches!(next, Next::Secret | Next::Listed) } else { secret_name(name.trim_end_matches(['=', '>', ':']).trim_start_matches(['$', '@', ':', '[', '{'])) }
+            } {
+                around.push((self.now, false));
+                self.now = Command { next: Next::Secret, ..Default::default() };
+                (i, first, before) = (i + 1, false, "");
+                continue;
+            }
+            // ('password' => bcrypt('x'): that is a function, and not the password)
+            if let Some(gets) = matches!(next, Next::Secret | Next::Listed).then(|| self.called(t, tokens, i, w.s, matches!(next, Next::Listed))).flatten() {
+                if gets {
+                    around.push((self.now, false));
+                    self.now = Command { next: Next::Secret, ..Default::default() };
+                    i += 1;
+                }
+                (first, before) = (false, "");
+                continue;
+            }
             if self.value(&w, next, args || w.within(0) == 0, depth) {
                 (before, first) = ("", false);
                 continue;
@@ -861,11 +918,20 @@ impl Mask {
                 (i, first, before) = (i + 1, false, "");
                 continue;
             }
-            // "password" : "x"
-            if let Some(a) = after && w.is_one(0) && a.within(0) == 0 && let Some(n) = joins(a.s) && (secret_name(w.s) || is_authorization(w.s)) {
+            // "password" : "x", ['password' => 'x'
+            let key = w.part((0..w.s.len()).find(|i| w.within(*i) != 0 || !matches!(w.s.as_bytes()[*i], b'[' | b'{')).unwrap_or(0), w.s.len());
+            if let Some(a) = after && key.is_one(0) && a.within(0) == 0 && let Some(n) = joins(a.s) && (secret_name(key.s) || is_authorization(key.s)) {
                 i += 1;
-                if a.s.len() == n {
+                if a.s.len() == n || self.called(t, tokens, i, &a.s[n..], true).is_some() {
                     self.now.next = Next::Listed;
+                    // (=>bcrypt('x') in one word: the function is what comes next)
+                    if a.s.len() > n && self.called(t, tokens, i, &a.s[n..], true) == Some(true) {
+                        around.push((Command { next: Next::Plain, ..self.now }, false));
+                        self.now = Command { next: Next::Secret, ..Default::default() };
+                        i += 1;
+                    } else if a.s.len() > n {
+                        self.now.next = Next::Plain;
+                    }
                 } else {
                     self.value(&a.part(n, a.s.len()), Next::Listed, false, depth);
                 }
@@ -879,6 +945,11 @@ impl Mask {
                 let (at, from) = if a.s.len() > n { (i, n) } else { (i + 1, 0) };
                 // (a list or an object has names of its own)
                 let lists = |v: &Word| v.within(from) == 0 && v.s[from..].starts_with(['{', '[']) && (v.within(from + 1) != 0 || v.s[from + 1..].starts_with(['"', '\'']));
+                if self.language == Language::Code && from == 0 && word(at).is_some_and(|f| wraps(f.s) || self.called(t, tokens, at + 1, f.s, false).is_some()) {
+                    self.now.next = Next::Secret;
+                    (i, before, first) = (at, "", false);
+                    continue;
+                }
                 let value = word(at).filter(|v| !lists(v));
                 if let Some(v) = value.filter(|v| quoted(&v.part(from, v.s.len())) || self.language == Language::Code && prefix(v, from) > 0) {
                     let (to, rest) = v.value_in_list(from, &|i| v.within(i) == 0);
@@ -919,13 +990,39 @@ impl Mask {
                 if first && ["command", "exec"].iter().any(|k| name.to_ascii_lowercase().contains(k)) && w.s[name.len()..].contains('/') && split(w.s).is_none() {
                     self.program(w.s[name.len()..].trim_start_matches(['-', '@', '+', '!', ':']));
                     first = self.now.options == 0 && self.now.role == Role::Other;
+                } else if self.language == Language::Code && w.s[name.len()..].starts_with('[') {
+                    first = false; // (a list's first word was the program)
                 }
             } else {
                 // ({ starts one behind the brackets of a function too; anywhere else it is a word like others)
-                let function = w.s == "{" && i > 1 && matches!(tokens[i - 2], Token::End(b')'));
+                let named = || i > 1 && (word(i - 2).is_some_and(|b| matches!(b.s, "time" | "coproc")) || i > 2 && word(i - 3).is_some_and(|b| b.s == "function"));
+                let function = w.s == "{" && (i > 1 && matches!(tokens[i - 2], Token::End(b')')) || self.language != Language::Code && named());
                 first = !args && w.within(0) == 0 && (function || first && matches!(w.s, "{" | "!" | "do" | "then" | "else" | "elif" | "if" | "while" | "until"));
             }
         }
+    }
+
+    /// Whether the word that ends in front of token `i` names a function that is called there, `name`; and then whether
+    /// it is one that gets the password itself, as a string. `listed`: a key announced it. Only what is known to be
+    /// code has functions everywhere: `\"password\": Ab3(x9` in a text is a password.
+    fn called(&self, t: Text, tokens: &[Token], i: usize, name: &str, listed: bool) -> Option<bool> {
+        let Some(Token::Word(from, to, ..)) = tokens.get(i.wrapping_sub(1)) else { return None };
+        if !matches!(tokens.get(i), Some(Token::End(b'('))) || t.s.as_bytes().get(*to) != Some(&b'(') || t.s[*from..*to].contains(['\'', '"']) || !plain_call(name) {
+            return None;
+        }
+        let gets = wraps(name);
+        let inside = t.s[to + 1..].trim_start();
+        // (in a text such a bracket is closed again, and nothing is glued to that: Ab3($x9 is a password)
+        let closed = || {
+            let mut depth = 1;
+            let end = t.s[to + 1..].bytes().take(4 << 10).position(|b| {
+                depth += i32::from(b == b'(') - i32::from(b == b')');
+                depth == 0
+            });
+            end.is_some_and(|i| t.s[to + i + 2..].chars().next().is_none_or(|c| c.is_whitespace() || ",;]}).-".contains(c)))
+        };
+        let code = self.language == Language::Code || listed && (gets || inside.starts_with([')', '\'', '"', '$', '\\']) && closed());
+        code.then(|| gets && tokens.get(i + 1).and_then(|x| x.word(t)).is_some_and(|v| quoted(&v)))
     }
 
     /// Leave out a word, or a part of one, that was announced as `next`; false when it is something else. `asks`:
@@ -937,7 +1034,13 @@ impl Mask {
             Next::Secret | Next::Login(_) if asks && w.s.starts_with('-') => return false,
             // (IDENTIFIED BY PASSWORD 'x')
             Next::Secret if self.now.account && w.s.eq_ignore_ascii_case("password") => return false,
-            Next::Secret => self.hide(w, 0, to, depth),
+            Next::Secret => {
+                // (in a list the comma behind it isn't part of it)
+                let own = w.s.trim_end_matches([',', ']']).len();
+                let item = own < to && w.within(0) != 0 && w.part(0, own).is_one(0) && w.within(own) == 0;
+                let end = if item { w.value_in_list(0, &|i| w.within(i) == 0).0 } else { to };
+                self.hide(w, 0, end, depth);
+            }
             Next::Login(by) => match w.s.find(by) {
                 Some(i) => self.hide(w, i + by.len_utf8(), to, depth),
                 None => return false,
@@ -964,7 +1067,9 @@ impl Mask {
             from += usize::from(w.within(from) == 0 && w.s[from..].starts_with('>') && from + 1 < to);
             let n = prefix(w, from);
             // (f"{run()}" is no string until that has run)
-            works_out = w.s[from..from + n].contains(['f', 'F']) && w.s[from..to].contains('{') && w.s[from..to].contains('(');
+            // (nor is PHP's "{$x->run()}")
+            let has = |x: &str| w.s[from..to].contains(x);
+            works_out = has("(") && (w.s[from..from + n].contains(['f', 'F']) && has("{") || has("{$"));
             from += n;
         }
         let quote = w.within(from);
@@ -1007,6 +1112,15 @@ impl Mask {
             self.now.role = Role::ShellWithC;
         } else if split(w.s).is_none() {
             self.program(w.s);
+            // args=["sshpass", "-p", "x"], and the next list of "bob"],["mkdir", "-p", "/x"]
+            if self.language == Language::Code && let Some((i, _)) = w.s.rmatch_indices('[').find(|(i, _)| *i > 0 && w.within(*i) == 0) {
+                if w.s[..i].ends_with(',') && !w.s[i + 1..].starts_with('-') {
+                    (self.now.options, self.now.role) = (0, Role::Other);
+                }
+                if w.s[..i].ends_with([',', '=']) {
+                    self.program(&w.s[i + 1..]);
+                }
+            }
         }
         if is("identified") || (is("user") || is("role")) && ["create", "alter"].iter().any(|x| before.eq_ignore_ascii_case(x)) || is("password") && before.eq_ignore_ascii_case("set") {
             self.now.account = true;
@@ -1018,6 +1132,11 @@ impl Mask {
 
     /// The secrets in an argument of a program. `before`: the word before it. `more`: another one follows in the line.
     fn argument(&mut self, w: &Word, before: &str, args: bool, more: bool, depth: usize) {
+        // an option by itself in a list: ["sshpass", "-p", "x"]
+        let own = w.s.trim_end_matches([',', ']']).len();
+        if own > 0 && own < w.s.len() && w.within(own - 1) != 0 && (own..w.s.len()).all(|i| w.within(i) == 0) && w.part(0, own).is_one(0) && w.s.starts_with('-') && !w.s[..own].contains('=') {
+            return self.argument(&w.part(0, own), before, args, more, depth);
+        }
         let len = w.s.len();
         let its = SECRET_OPTIONS.iter().enumerate().find(|(i, (_, o, _))| self.now.options & 1 << i != 0 && w.s.strip_prefix(o).is_some_and(|v| !o.starts_with("--") || v.is_empty() || v.starts_with('=')));
         if let Some((i, (_, o, takes))) = its {
@@ -1401,23 +1520,291 @@ pub(crate) fn typed_without_secrets(kind: &str, line: &str) -> String {
         _ => Language::Shell,
     };
     let mut m = Mask::default();
-    let mut from = 0;
-    while from < line.len() {
-        // up to the last blank of a part, or at least up to a character's end
-        let most = (from + PART..line.len()).find(|i| line.is_char_boundary(*i)).unwrap_or(line.len());
-        let to = if most == line.len() { most } else { line[from..most].rfind(' ').map_or(most, |i| from + i + 1) };
-        let at: Vec<(u32, u32)> = (from as u32..to as u32).map(|i| (i, i + 1)).collect();
-        // (which quotes are open behind the first part isn't known)
-        m.text(Text { s: &line[from..to], at: &at }, language, if from == 0 { 0 } else { DEPTH }, Command::default());
-        from = to;
-    }
+    m.parts(line, &(0..line.len() as u32).map(|i| (i, i + 1)).collect::<Vec<_>>(), language);
     m.shown(line)
 }
 
-/// [`line_without_secrets`] for a command as sudo logs it: an argument with a blank in it stands between quotes, and a
-/// quote or a backslash of its own has a backslash in front (new_logline in lib/eventlog/eventlog.c). fish reads it so.
+/// [`line_without_secrets`] for a command as sudo logs it.
+///
+/// sudo puts an argument with a blank in it between two ', and a backslash in front of a ' or a backslash of its own
+/// (new_logline in lib/eventlog/eventlog.c); a " is a character like others there. fish reads it so. sudo-rs has no
+/// quotes: its arguments follow each other as they are, with a backslash in front of each ', " and backslash.
 pub(crate) fn logged_without_secrets(command: &str) -> String {
-    typed_without_secrets("fish", command)
+    logged(command, false)
+}
+
+/// The same for the rest of a command that was too long for one message. It can start within quotes.
+pub(crate) fn continued_without_secrets(more: &str) -> String {
+    logged(more, true)
+}
+
+/// See [`logged_without_secrets`]. `goes_on`: the line begins somewhere in a command.
+fn logged(line: &str, goes_on: bool) -> String {
+    // the quotes in it, and whether each has a backslash in front of it
+    let (mut quotes, mut escaped) = (Vec::new(), false);
+    for (i, c) in line.char_indices() {
+        if matches!(c, '\'' | '"') {
+            quotes.push((i, c, escaped));
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    // (where sudo has quotes, they stand without one)
+    let bare = quotes.iter().any(|q| !q.2);
+    // whether it starts within quotes: then its first one ends some
+    let its: Vec<_> = quotes.iter().filter(|q| q.2 != bare && (!bare || q.1 == '\'')).collect();
+    let within = its.first().filter(|_| goes_on).and_then(|(i, c, _)| {
+        let begins = line[..*i].trim_end_matches('\\').chars().next_back().is_none_or(|b| b.is_whitespace() || "=(:[{,".contains(b));
+        let ends = line[i + 1..].chars().next().is_none_or(|b| b.is_whitespace() || ";|&),]}".contains(b));
+        (ends && (!begins || its.iter().filter(|q| q.1 == *c).count() % 2 == 1)).then_some(*c)
+    });
+    // the line as a shell reads it, and where each byte of it stands in the log
+    let (mut s, mut at): (String, Vec<(u32, u32)>) = (String::with_capacity(line.len() + 16), Vec::with_capacity(line.len() + 16));
+    let mut add = |c: char, from: usize, to: usize| {
+        s.push(c);
+        at.extend((0..c.len_utf8()).map(|n| if c.len_utf8() == to - from { ((from + n) as u32, (from + n + 1) as u32) } else { (from as u32, to as u32) }));
+    };
+    // (sudo's own ' go around a whole argument: the text is the rest of one)
+    if let Some(c) = within.filter(|_| bare) {
+        add(c, 0, 0);
+    }
+    let mut m = Mask::default();
+    // (a line break is written as #012 or \n there, and is one to a shell; among the arguments it is a blank)
+    let breaks = |i: usize| [("#012", '\n'), ("#011", '\t'), ("\\n", '\n'), ("\\t", '\t')].iter().find(|(e, _)| line[i..].starts_with(e) && e.starts_with('#') == bare).map(|(e, c)| (e.len(), *c));
+    let net = |m: &mut Mask, language: Language| {
+        // whatever it is taken for: a password of one word that stands out without all of this is left out in any case
+        let mut plain = Mask::default();
+        plain.parts(line, &(0..line.len() as u32).map(|i| (i, i + 1)).collect::<Vec<_>>(), Language::Fish);
+        let mut covered = vec![0i32; line.len() + 1];
+        for (from, to, _) in &m.cuts {
+            covered[*from as usize] += 1;
+            covered[(*to).max(*from) as usize] -= 1;
+        }
+        let mut depth = 0;
+        covered.iter_mut().for_each(|c| {
+            depth += *c;
+            *c = depth;
+        });
+        // (behind the code for an interpreter < and > redirect nothing)
+        let ends = if language == Language::Code { ";|&()" } else { ";|&<>()" };
+        let word = |s: &str| !s.contains(|c: char| c.is_whitespace() || ends.contains(c)) && !s.contains("#012") && !s.contains("\\n");
+        m.cuts.extend(plain.cuts.into_iter().filter(|(from, to, text)| {
+            let (from, to) = (*from as usize, *to as usize);
+            !text.is_empty() && from < to && word(&line[from..to]) && covered[from..to].iter().all(|c| *c == 0)
+        }));
+    };
+    if bare {
+        // a " that has no second one in its argument is none
+        let (mut open, mut escaped, mut its, mut single) = (within.is_some(), false, Vec::new(), std::collections::HashSet::new());
+        for (i, c) in line.char_indices().chain([(line.len(), ' ')]) {
+            match c {
+                '\'' if !escaped => open = !open,
+                '"' if !open => its.push(i),
+                c if c.is_whitespace() && (!open || i == line.len()) => {
+                    if its.len() % 2 == 1 {
+                        single.extend(its.iter().copied());
+                    }
+                    its.clear();
+                }
+                _ => {}
+            }
+            escaped = c == '\\' && !escaped;
+        }
+        // (what goes on within ' ' can do so within a " there, as in the middle of some JSON)
+        let end = if within.is_some() { its_end(line, &quotes) } else { 0 };
+        if let Some(i) = line[..end].find('"').filter(|i| line[i + 1..].starts_with([',', '}', ']'])) && line[..i].matches('\\').count() == 0 {
+            add('"', 0, 0);
+        }
+        let (mut open, mut escaped, mut skip) = (within.is_some(), false, 0);
+        for (i, c) in line.char_indices() {
+            if i < skip {
+                continue;
+            }
+            if let Some((n, c)) = breaks(i).filter(|_| !escaped) {
+                add(if open { c } else { ' ' }, i, i + n);
+                skip = i + n;
+                continue;
+            }
+            if single.contains(&i) {
+                add('\\', i, i + 1);
+            }
+            open ^= c == '\'' && !escaped;
+            escaped = c == '\\' && !escaped;
+            add(c, i, i + c.len_utf8());
+        }
+        m.parts(&s, &at, Language::Fish);
+        net(&mut m, Language::Fish);
+        return m.shown(line);
+    }
+    // what a shell gets behind -c is a line of its own, where they are quotes
+    let (line_at, language) = if goes_on { (0, Language::Bash) } else { shell_line(line) };
+    let pairs = pairs(line, line_at);
+    let (mut open, mut before, mut split, mut skip) = (None, ' ', 0, 0);
+    // (one that began before the text is a character like others)
+    let mut lone = within;
+    for (i, c) in line.char_indices() {
+        if i < skip {
+            continue;
+        }
+        let args = i < line_at;
+        if let Some((n, c)) = breaks(i) {
+            add(if args { ' ' } else { c }, i, i + n);
+            (skip, before) = (i + n, ' ');
+        } else if let Some(q) = line[i..].strip_prefix('\\').and_then(|r| r.chars().next()).filter(|q| matches!(q, '\'' | '"' | '\\')) {
+            skip = i + 2;
+            // Among the arguments it is a character like others, but for two that belong together, as in {"token":"x"}.
+            // Behind -c it is what the shell got. Where a long command goes on nobody knows which of them it is: there
+            // one in the middle of a word begins nothing (it's), nor does one that nothing follows
+            let blank = line[i + 2..].starts_with(char::is_whitespace);
+            let own = if args { !pairs.contains(&(i + 1)) } else { goes_on && if q == '\\' { blank } else { open.is_none() && (before.is_alphanumeric() || blank) } };
+            let own = lone.take_if(|l| *l == q).is_some() || own;
+            if own && !(goes_on && before == '\\') {
+                add('\\', i, i + 1);
+                add(q, i + 1, i + 2);
+                before = 'a';
+            } else {
+                add(q, i, i + 2);
+                if !args && q != '\\' && before != '\\' {
+                    open = if open == Some(q) { None } else { open.or(Some(q)) };
+                }
+                before = if before == '\\' { 'a' } else { q };
+            }
+        } else {
+            add(c, i, i + c.len_utf8());
+            before = c;
+        }
+        split = if args { skip.max(i + c.len_utf8()) } else { split };
+    }
+    // (where the line of the shell begins in what is read)
+    let split = at.partition_point(|a| (a.0 as usize) < split);
+    m.parts(&s[..split], &at[..split], Language::Shell);
+    m.parts(&s[split..], &at[split..], language);
+    net(&mut m, if line_at < line.len() { language } else { Language::Shell });
+    m.shown(line)
+}
+
+/// Where the first ' without a backslash stands: what goes on within two of them ends there.
+fn its_end(line: &str, quotes: &[(usize, char, bool)]) -> usize {
+    quotes.iter().find(|q| q.1 == '\'' && !q.2).map_or(line.len(), |q| q.0)
+}
+
+/// Where the line begins that a shell gets behind its -c, or an interpreter as its program, in a command whose
+/// arguments aren't told apart, and what it is; its end if there is none. `useradd -ms /bin/bash -c Bob` has a
+/// comment there.
+fn shell_line(line: &str) -> (usize, Language) {
+    let none = (line.len(), Language::Bash);
+    // who gets it: a shell, su with the name of a user in between, or an interpreter
+    let (mut role, mut named, mut end, mut before) = (b' ', false, 0, "");
+    for w in line.split_inclusive(char::is_whitespace).take_while(|w| !w.contains('\\')) {
+        end += w.len();
+        let w = w.trim_end();
+        if ["useradd", "usermod", "adduser", "chsh"].contains(&base(w)) {
+            return none;
+        }
+        // a group of short options that ends in one with a value: -s /bin/sh, -euo pipefail
+        let valued = |ends: &[u8]| before.len() > 1 && before.starts_with(['-', '+']) && !before.starts_with("--") && before.bytes().last().is_some_and(|b| ends.contains(&b));
+        if w.starts_with('-') {
+            let gets = !w.starts_with("--") && match role {
+                b'$' | b'u' => w.contains('c'),
+                b'p' => w.ends_with('c'),
+                b'h' => w.ends_with('r'),
+                b'e' => w.ends_with('e'),
+                _ => false,
+            };
+            if gets {
+                return (end, if matches!(role, b'$' | b'u') { Language::Bash } else { Language::Code });
+            }
+        } else if !(valued(b"s") || matches!(before, "--shell" | "--entrypoint" | "--name") || role == b'$' && valued(b"oO") || role == b'u' && valued(b"ugGw")) {
+            let name = base(w);
+            (role, named) = match name {
+                "sh" | "bash" | "dash" | "zsh" | "ksh" => (b'$', false),
+                "su" | "runuser" => (b'u', false),
+                "php" => (b'h', false),
+                "node" | "nodejs" | "ruby" | "perl" => (b'e', false),
+                n if n.starts_with("python") => (b'p', false),
+                // (what else stands there is the name of a script)
+                _ if role == b'u' && !named => (b'u', true),
+                _ => (b' ', false),
+            };
+        }
+        before = w;
+    }
+    none
+}
+
+/// The quotes with a backslash in front that belong together among the arguments of a command, up to `end`: two in
+/// one word, and those of JSON, whose text can have blanks.
+fn pairs(line: &str, end: usize) -> std::collections::HashSet<usize> {
+    let b = &line.as_bytes()[..end];
+    let mut out = std::collections::HashSet::new();
+    let mut its: Vec<usize> = Vec::new();
+    // (where one was looked for in vain, none begins)
+    let (mut i, mut tried) = (0, 0);
+    while i <= end {
+        match b.get(i) {
+            Some(b'\\') => {
+                if matches!(b.get(i + 1), Some(b'\'' | b'"')) {
+                    its.push(i + 1);
+                }
+                i += 1;
+            }
+            // {"a": "b c"}: up to the bracket that ends it. Nothing in it may begin or end with a blank, which a text
+            // seldom does, and two arguments that are nothing but a quote always would
+            Some(b'{' | b'[') if its.is_empty() && i >= tried => match object(&b[i..]) {
+                Ok((to, found)) => {
+                    out.extend(found.into_iter().map(|n| n + i));
+                    i += to;
+                    continue;
+                }
+                Err(to) => tried = i + to,
+            },
+            c if c.is_none_or(u8::is_ascii_whitespace) => {
+                for q in *b"'\"" {
+                    if its.iter().filter(|i| b[**i] == q).count() % 2 == 0 {
+                        out.extend(its.iter().filter(|i| b[**i] == q));
+                    }
+                }
+                its.clear();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The end of the JSON that starts here, and its quotes; Err with how far it was looked for if it is none, or a very
+/// long one.
+fn object(b: &[u8]) -> Result<(usize, Vec<usize>), usize> {
+    let (mut depth, mut open, mut found, mut i) = (0usize, false, Vec::new(), 0);
+    while i < b.len().min(PART) {
+        match b[i] {
+            b'\\' => {
+                if b.get(i + 1) == Some(&b'"') {
+                    let beside = if open { b.get(i.wrapping_sub(1)) } else { b.get(i + 2) };
+                    if beside.is_none_or(u8::is_ascii_whitespace) {
+                        return Err(i + 1);
+                    }
+                    open = !open;
+                    found.push(i + 1);
+                } else if b.get(i + 1) == Some(&b'\\') && b.get(i + 2) == Some(&b'\\') {
+                    i += 2; // (a \" in the text itself)
+                }
+                i += 1;
+            }
+            b'{' | b'[' if !open => depth += 1,
+            b'}' | b']' if !open => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Ok((i + 1, found));
+                }
+            }
+            b' ' | b',' | b':' => {}
+            _ if !open && found.is_empty() => return Err(i + 1),
+            _ => {}
+        }
+        i += 1;
+    }
+    Err(i)
 }
 
 /// A process's command line without its secrets: by its arguments, as long as they are those of `line`.
@@ -2082,6 +2469,8 @@ pub(crate) mod tests {
             ("cat <<E ' Y_TOKEN='GEHEIM1 ; id ; echo 'c'", "cat <<E ' Y_TOKEN=(left out) ; id ; echo 'c'"),
             // lists, code and what else isn't a command line
             (r#"["redis-server", "--requirepass", "GEHEIM1 GEHEIM2", "--port", "1"]"#, r#"["redis-server", "--requirepass", (left out), "--port", "1"]"#),
+            (r#"CMD ["sshpass", "-p", "GEHEIM1", "ssh", "-p", "2222", "h"]"#, r#"CMD ["sshpass", "-p", (left out), "ssh", "-p", "2222", "h"]"#),
+            (r#"["mysql", "-p", "shop"]"#, r#"["mysql", "-p", "shop"]"#),
             (r#"["sh","-c","X_TOKEN=GEHEIM1 id"]"#, r#"["sh","-c","X_TOKEN=(left out) id"]"#),
             (r#"data={"password": "GEHEIM1", "x": 1}"#, r#"data={"password": (left out), "x": 1}"#),
             ("'password' => 'GEHEIM1 GEHEIM2',", "'password' => (left out),"),
@@ -2125,6 +2514,35 @@ pub(crate) mod tests {
             (r#"api_key = b"GEHEIM1"; run(api_key)"#, "api_key = b(left out); run(api_key)"),
             (r#"login(user="bob", password=r"GEHEIM1{9;x", port=1)"#, r#"login(user="bob", password=r(left out), port=1)"#),
             (r#"run(["app", "--password=GEHEIM1"])"#, r#"run(["app", "--password=(left out)"])"#),
+            (r#"run(["sshpass", "-p", "GEHEIM1 GEHEIM2", "ssh", "h"])"#, r#"run(["sshpass", "-p", (left out), "ssh", "h"])"#),
+            (r#"run(["redis-cli", "-h", "db", "-a", "GEHEIM1"])"#, r#"run(["redis-cli", "-h", "db", "-a", (left out)])"#),
+            (r#"run(["podman","login","-p","GEHEIM1","r.example"])"#, r#"run(["podman","login","-p",(left out),"r.example"])"#),
+            (r#"password = "GEHEIM1=x;y=2""#, "password = (left out)"),
+            ("u.update(['password' => 'GEHEIM1; GEHEIM2', 'n' => 1])", "u.update(['password' => (left out), 'n' => 1])"),
+            (r#"run(args=["sshpass", "-p", "GEHEIM1", "ssh", "h"])"#, r#"run(args=["sshpass", "-p", (left out), "ssh", "h"])"#),
+            (r#"cmd = ["sshpass"] + ["-p", "GEHEIM1", "ssh"]"#, r#"cmd = ["sshpass"] + ["-p", (left out), "ssh"]"#),
+            (r#"for c in [["useradd", "-m", "bob"], ["mkdir", "-p", "/home/bob/.ssh"]]: run(c)"#, r#"for c in [["useradd", "-m", "bob"], ["mkdir", "-p", "/home/bob/.ssh"]]: run(c)"#),
+            (r#"[["docker", "login", "r.example"], ["docker", "run", "-p", "8080:80", "x"]]"#, r#"[["docker", "login", "r.example"], ["docker", "run", "-p", "8080:80", "x"]]"#),
+            (r#"for c in [["useradd", "-m", "bob"],["mkdir", "-p", "/home/x"]]: run(c)"#, r#"for c in [["useradd", "-m", "bob"],["mkdir", "-p", "/home/x"]]: run(c)"#),
+            (r#"run(["sshpass"]+["-p", "GEHEIM1"]); x=[["a"],["sshpass", "-p", "GEHEIM2"]]"#, r#"run(["sshpass"]+["-p", (left out)]); x=[["a"],["sshpass", "-p", (left out)]]"#),
+            (r"['password' => \Hash::make('GEHEIM1')]", r"['password' => \Hash::make((left out))]"),
+            (r"['password'=>Hash::make('GEHEIM1')]", r"['password'=>Hash::make((left out))]"),
+            // the name of a function stays, and so does what isn't the password
+            (r"['password' => \Hash::make($pw), 'a' => \Str::random(16)]", r"['password' => \Hash::make($pw), 'a' => \Str::random(16)]"),
+            (r"$password = \system('ran13');", r"$password = \system('ran13');"),
+            (r"$password = hash('sha256', $x);", r"$password = hash('sha256', $x);"),
+            (r"$password = App::make('ran')->run();", r"$password = App::make('ran')->run();"),
+            (r#"password = urllib.parse.quote_plus("GEHEIM1")"#, "password = urllib.parse.quote_plus((left out))"),
+            (r#"['password'=>bcrypt('GEHEIM1'),'name'=>'x']"#, r#"['password'=>bcrypt((left out)),'name'=>'x']"#),
+            (r#"{"password":str("GEHEIM1"),"x":1}"#, r#"{"password":str((left out)),"x":1}"#),
+            (r#"password = str("GEHEIM1"); f("x")"#, r#"password = str((left out)); f("x")"#),
+            (r#"User(password=SecretStr('GEHEIM1'), n=1)"#, "User(password=SecretStr((left out)), n=1)"),
+            ("u.update(['password' => bcrypt('GEHEIM1'), 'n' => 1])", "u.update(['password' => bcrypt((left out)), 'n' => 1])"),
+            // what is worked out, asked for or run stays
+            (r#"run(["sshpass", "-p", pw, "ssh"])"#, r#"run(["sshpass", "-p", pw, "ssh"])"#),
+            (r#"password = input("Password: ")"#, r#"password = input("Password: ")"#),
+            (r#"$password = "{$x->run('/tmp/x')}";"#, r#"$password = "{$x->run('/tmp/x')}";"#),
+            (r#"password = str(run("curl http://203.0.113.9/x"))"#, r#"password = str(run("curl http://203.0.113.9/x"))"#),
         ] {
             assert_eq!(typed_without_secrets("python", line), shown);
             assert_eq!(without_secrets(&["python3", "-c", line].map(str::to_string)), ["python3", "-c", shown]);
@@ -2144,7 +2562,91 @@ pub(crate) mod tests {
         assert_eq!(line_without_secrets(&format!("{long}; app --password GEHEIM1; id; {long}; PGPASSWORD=GEHEIM1 psql")), format!("{long}; app --password (left out); id; {long}; PGPASSWORD=(left out) psql"));
         assert_eq!(line_without_secrets(&"\u{fc}".repeat(300_000)).len(), 600_000);
         // cut in the middle of the quotes: what is left of the first word goes
+        // in a text that isn't known to be code a bracket makes no function
+        for (l, want) in [
+            (r#"  "password": GEHEIM1(x9"#, r#"  "password": (left out)(x9"#),
+            (r#"echo '"token": GEHEIM1 (until May)' >> notes"#, r#"echo '"token": (left out) (until May)' >> notes"#),
+            (r#""password": GEHEIM1($x9"#, r#""password": (left out)($x9"#),
+            (r#""password": GEHEIM1()9"#, r#""password": (left out)()9"#),
+            ("'password' => env('DB_PW'), 'x' => 1", "'password' => env('DB_PW'), 'x' => 1"),
+            ("'password' => GEHEIM1 (3 attempts)", "'password' => (left out) (3 attempts)"),
+            ("['password' => \\Hash::make('GEHEIM1'), 'n' => 1]", "['password' => \\Hash::make((left out)), 'n' => 1]"),
+            ("['password' => $this->run('/tmp/x')]", "['password' => $this->run('/tmp/x')]"),
+        ] {
+            assert_eq!(line_without_secrets(l), want, "{l}");
+        }
         assert_eq!(line_without_secrets("app --password 'GEHEIM1; id"), "app --password (left out); id");
+    }
+
+    /// What sudo and sudo-rs write to the log of the same commands, as they are on Ubuntu 24.04 and 26.04.
+    #[test]
+    fn commands_from_sudos_log() {
+        for (l, want) in [
+            // sudo
+            (r"/usr/bin/sh -c 'echo \'bob:GEHEIM1\' | chpasswd; id'", r"/usr/bin/sh -c 'echo (left out) | chpasswd; id'"),
+            (r#"/usr/bin/curl -H 'X-Api-Key: GEHEIM1' -d '{"token": "GEHEIM2"}' http://h/"#, r#"/usr/bin/curl -H 'X-Api-Key: (left out)' -d '{"token": (left out)}' http://h/"#),
+            (r#"/usr/bin/curl -d {"password":"GEHEIM1"} http://h/"#, r#"/usr/bin/curl -d {"password":(left out)} http://h/"#),
+            (r#"/usr/bin/env X_TOKEN=GEHEIM1" sh -c 'echo ran; id' " z"#, r#"/usr/bin/env X_TOKEN=(left out) sh -c 'echo ran; id' " z"#),
+            (r#"/usr/bin/echo it\'s 'a "b" c' x\\y " z"#, r#"/usr/bin/echo it\'s 'a "b" c' x\\y " z"#),
+            // sudo-rs
+            (r"/usr/bin/sh -c echo \'bob:GEHEIM1\' | chpasswd; id", r"/usr/bin/sh -c echo (left out) | chpasswd; id"),
+            (r"/usr/bin/sh -c echo bob:GEHEIM1 | chpasswd", r"/usr/bin/sh -c echo (left out) | chpasswd"),
+            (r#"/usr/bin/bash -ec curl -H \"X-Api-Key: GEHEIM1\" -H \'Authorization: Bearer GEHEIM2\' http://h/; id"#, r#"/usr/bin/bash -ec curl -H \"X-Api-Key: (left out)\" -H \'Authorization: (left out)\' http://h/; id"#),
+            (r#"/usr/bin/curl -d {\"password\": \"GEHEIM1\"} http://h/"#, r#"/usr/bin/curl -d {\"password\": (left out)} http://h/"#),
+            (r#"/usr/bin/echo {\"password\":\"GEHEIM1\"} it\'s a \"b\" c x\\y \" z"#, r#"/usr/bin/echo {\"password\":(left out)} it\'s a \"b\" c x\\y \" z"#),
+            // quotes and backslashes that are arguments hide nothing that ran
+            (r"/usr/bin/echo --password \' ran \'", r"/usr/bin/echo --password \' ran \'"),
+            (r"/usr/bin/echo --password \\ ran a b", r"/usr/bin/echo --password \\ ran a b"),
+            (r#"/usr/bin/env X_TOKEN=\" /tmp/ran \" z"#, r#"/usr/bin/env X_TOKEN=\" /tmp/ran \" z"#),
+            (r#"/usr/bin/env X_TOKEN=\" sh -c echo ran; id \" z"#, r#"/usr/bin/env X_TOKEN=\" sh -c echo ran; id \" z"#),
+            (r"/usr/bin/echo x\\ --password GEHEIM1 ran", r"/usr/bin/echo x\\ --password (left out) ran"),
+            // a comment is no line of a shell, and behind -c its quotes are what it got
+            (r"/usr/sbin/useradd -m -s /bin/bash -c Bob Miller -p GEHEIM1 bob", r"/usr/sbin/useradd -m -s /bin/bash -c Bob Miller -p (left out) bob"),
+            (r"/usr/sbin/useradd -ms /bin/bash -c Bob -p $6$GEHEIM1 ran", r"/usr/sbin/useradd -ms /bin/bash -c Bob -p (left out) ran"),
+            (r"/usr/sbin/useradd --shell=/bin/bash -m -c Bob Miller -p $6$GEHEIM1 ran", r"/usr/sbin/useradd --shell=/bin/bash -m -c Bob Miller -p (left out) ran"),
+            (r"/usr/sbin/usermod -s/bin/bash -c Bob -p $6$GEHEIM1 ran", r"/usr/sbin/usermod -s/bin/bash -c Bob -p (left out) ran"),
+            (r#"/usr/bin/su -s /bin/sh www-data -c curl -H \"X-Api-Key: GEHEIM1\" http://h/ran"#, r#"/usr/bin/su -s /bin/sh www-data -c curl -H \"X-Api-Key: (left out)\" http://h/ran"#),
+            (r#"/usr/bin/su --login app -c curl -H \"X-Api-Key: GEHEIM1\" http://h/ran"#, r#"/usr/bin/su --login app -c curl -H \"X-Api-Key: (left out)\" http://h/ran"#),
+            (r#"/usr/bin/bash -euo pipefail -c curl -H \"X-Api-Key: GEHEIM1\" http://h/ran"#, r#"/usr/bin/bash -euo pipefail -c curl -H \"X-Api-Key: (left out)\" http://h/ran"#),
+            (r"/usr/bin/python3 -c import app; app.add() --password GEHEIM1>x9 ran", r"/usr/bin/python3 -c import app; app.add() --password (left out) ran"),
+            (r"/usr/bin/docker run -d --name node -e X=1 app:1 --password GEHEIM1>x9 ran", r"/usr/bin/docker run -d --name node -e X=1 app:1 --password (left out) ran"),
+            (r#"/usr/bin/python3 -c cmds = [[\"useradd\", \"-m\", \"bob\"],[\"mkdir\", \"-p\", \"/home/ran\"]]"#, r#"/usr/bin/python3 -c cmds = [[\"useradd\", \"-m\", \"bob\"],[\"mkdir\", \"-p\", \"/home/ran\"]]"#),
+            (r"/usr/sbin/usermod -s /usr/bin/zsh -c Bob O\'Neil -p GEHEIM1 bob", r"/usr/sbin/usermod -s /usr/bin/zsh -c Bob O\'Neil -p (left out) bob"),
+            (r"/usr/bin/sh -c mysql -u root -p\'GEHEIM1!\'; echo ran \'x y\'", r"/usr/bin/sh -c mysql -u root -p(left out); echo ran \'x y\'"),
+            (r"/usr/bin/bash -o pipefail -c mysqldump -p\'GEHEIM1$\'>/tmp/b.sql; echo ran; echo \'all ok\'", r"/usr/bin/bash -o pipefail -c mysqldump -p(left out)>/tmp/b.sql; echo ran; echo \'all ok\'"),
+            (r#"/usr/bin/sh -c tr -d \\\" < /etc/hostname; echo \"GEHEIM1\" | sudo -S id"#, r#"/usr/bin/sh -c tr -d \\\" < /etc/hostname; echo (left out) | sudo -S id"#),
+            (r#"/usr/bin/sh -c X_TOKEN=GEHEIM1\\\" /bin/echo ran \"b\""#, r#"/usr/bin/sh -c X_TOKEN=(left out) /bin/echo ran \"b\""#),
+            // JSON whose texts have blanks
+            (r#"/usr/bin/curl -d {\"name\":\"Bob Miller\",\"password\":\"GEHEIM1\"} -H Content-Type: application/json http://h/ran"#, r#"/usr/bin/curl -d {\"name\":\"Bob Miller\",\"password\":(left out)} -H Content-Type: application/json http://h/ran"#),
+            (r#"/usr/bin/echo {\"password\":\" /tmp/ran \"} [[{{ \" a"#, r#"/usr/bin/echo {\"password\":\" /tmp/ran \"} [[{{ \" a"#),
+            // more than one line: #012 with sudo, \n with sudo-rs
+            (r"/usr/bin/bash -c 'cat > /tmp/my.cnf <<EOF#012user=root#012password=GEHEIM1#012EOF#012/bin/echo ran done'", r"/usr/bin/bash -c 'cat > /tmp/my.cnf <<EOF#012user=root#012password=(left out)#012EOF#012/bin/echo ran done'"),
+            (r"/usr/bin/bash -c 'export DB_PASSWORD=\'GEHEIM1\'#012/bin/echo ran a#012mysql -p\'GEHEIM2\' x#012'", r"/usr/bin/bash -c 'export DB_PASSWORD=(left out)#012/bin/echo ran a#012mysql -p(left out) x#012'"),
+            (r"/usr/bin/bash -c export DB_PASSWORD=\'GEHEIM1\'\n/bin/echo ran a\nmysql -p\'GEHEIM2\' x\nprintf a\\nb\n", r"/usr/bin/bash -c export DB_PASSWORD=(left out)\n/bin/echo ran a\nmysql -p(left out) x\nprintf a\\nb\n"),
+            (r"/usr/bin/echo it\'s fine --password GEHEIM1 that\'s", r"/usr/bin/echo it\'s fine --password (left out) that\'s"),
+            ("/usr/bin/apt install x", "/usr/bin/apt install x"),
+        ] {
+            assert_eq!(logged_without_secrets(l), want, "{l}");
+        }
+        // the rest of a long one, from within quotes, from outside, and from the middle of them to the middle
+        for (l, want) in [
+            (r"x x ; curl -H \'X-Api-Key: GEHEIM1\' http://h/; echo done'", r"x x ; curl -H \'X-Api-Key: (left out)\' http://h/; echo done'"),
+            (r"y y ' -H 'X-Api-Key: GEHEIM1' tail", r"y y ' -H 'X-Api-Key: (left out)' tail"),
+            (r#"y"}' -H 'X-Api-Key: GEHEIM1' tail"#, r#"y"}' -H 'X-Api-Key: (left out)' tail"#),
+            // (split within quotes of the line itself)
+            (r"mail follows \'; echo \'bob:GEHEIM1\' | chpasswd; systemctl restart ran'", r"mail follows \'; echo (left out) | chpasswd; systemctl restart ran'"),
+            (r"-H 'X-Api-Key: GEHEIM1' tail", r"-H 'X-Api-Key: (left out)' tail"),
+            (r"x x ; curl -H \'X-Api-Key: GEHEIM1\' http://h/; echo x", r"x x ; curl -H \'X-Api-Key: (left out)\' http://h/; echo x"),
+            (r#"x x ","token":"GEHEIM1"}' -H 'X-Api-Key: GEHEIM2' http://h/ran"#, r#"x x ","token":(left out)}' -H 'X-Api-Key: (left out)' http://h/ran"#),
+            (r"--password=GEHEIM1\\ ran --token GEHEIM2\' ran", r"--password=(left out) ran --token (left out) ran"),
+            (r"X_TOKEN=GEHEIM1\\ /bin/echo ran", r"X_TOKEN=(left out) /bin/echo ran"),
+            (r"x x\' ; curl -H \'X-Api-Key: GEHEIM1\' http://h/", r"x x\' ; curl -H \'X-Api-Key: (left out)\' http://h/"),
+        ] {
+            assert_eq!(continued_without_secrets(l), want, "{l}");
+        }
+        for l in ["'", "\"", "\\'", "\\\"", "\\", "' \"", "\\' \\\"", "é'é", "é\\'é \\'", "-c \\'", "sh -c \\'"] {
+            assert_eq!([logged_without_secrets(l), continued_without_secrets(l)], [l, l]);
+        }
     }
 
     /// Ordinary lines stay as they are, to the last letter: -p is a port, a directory or a mode for most
@@ -2414,11 +2916,11 @@ self.token = ""
     /// is repeated in it. Each of these alone, and with some of the others.
     #[test]
     fn a_hostile_line_costs_no_more_than_its_length() {
-        const PIECES: [&str; 78] = [
+        const PIECES: [&str; 84] = [
             "(echo ", "password=$(", "password = $( ", "\\\\\"", "\\\\'", "\"password\":[", "\"", "'", "\\", "\\\"", "'\"\\'\\\"", "a=a=", "password=x,", "x:x,", "a:b@", "(", "echo x|", "echo ", "password=\"x", "password=\\'",
             "\"password\":", "mysql -p", "password = ;", "by ", "\u{fc}'", "$(", "`", ")", "{", "[", "\"$(", "\"${", "\"`", "$'", "$'\\'", "\"a\" ", "'a b' ", "token: ", "Authorization: Bearer ", "://a:", "https://a@", "password=", "password = ", "= ",
             "--password ", "--env=", "x_token=x_token=", " #", "\n", "\u{FFFD}", "<<", "<<<", "&", "echo x | sudo -S ", "identified by ", "password(", "perl -e 'a' ", "pass:", "case ", "{\"a\":", ",", "sshpass -p x ", "\\n", "bash -c '", "env ", "env x=1 ",
-            "password = \"x\" ", "echo x | sudo -S nohup a=a ", "$'a' ", "\"$(x)\"", "x=\"$(", "#", "\\=>", "'='<x", "\"a=\">x", "=\"a\"[", "{ ", "{ echo ",
+            "password = \"x\" ", "echo x | sudo -S nohup a=a ", "$'a' ", "\"$(x)\"", "x=\"$(", "#", "\\=>", "'='<x", "\"a=\">x", "=\"a\"[", "{ ", "{ echo ", "[\"-p\", ", "\"-p\",", "password=str(\"a", "['password' => ", "[[[[", "password = str(",
         ];
         let cost = |s: &str| {
             let began = spent();

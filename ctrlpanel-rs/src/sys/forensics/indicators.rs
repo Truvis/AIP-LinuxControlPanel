@@ -330,12 +330,39 @@ fn by_itself(before: &str, behind: &str, list: bool) -> bool {
         && (r.is_empty() || r.starts_with(['|', '\t', '#']) || r.strip_prefix([',', ';']).is_some_and(|next| close(&behind[..behind.len() - r.len()], next)))
 }
 
-/// Whether a line is a row of a table with each of its cells in quotes: "a", "b", "c".
+/// Where the rows end that a line of SQL gives behind VALUES: (1, 'x'), (2, 'y').
+fn rows_end(s: &str) -> usize {
+    let (mut depth, mut quote) = (0usize, None);
+    for (i, c) in s.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, c) if depth == 0 && c != ',' && !c.is_whitespace() => return i,
+            _ => {}
+        }
+    }
+    s.len()
+}
+
+/// Whether a line is a row of a table with each of its cells in quotes: "a", "b", "c". A quote in a cell is
+/// written twice (RFC 4180).
 fn is_quoted_row(line: &str) -> bool {
     let (mut rest, mut cells) = (line.trim().trim_end_matches([',', ';']), 0);
-    while let Some((_, r)) = rest.strip_prefix('"').and_then(|r| r.split_once('"')) {
+    while let Some(cell) = rest.strip_prefix('"') {
+        let mut end = 0;
+        loop {
+            let Some(i) = cell[end..].find('"') else { return false };
+            end += i;
+            if !cell[end + 1..].starts_with('"') {
+                break;
+            }
+            end += 2;
+        }
         cells += 1;
-        rest = match r.trim_start() {
+        rest = match cell[end + 1..].trim_start() {
             "" => return cells > 1,
             r => r.strip_prefix([',', ';']).unwrap_or("").trim_start(),
         };
@@ -349,9 +376,10 @@ const ARRAYS: &[&str] = &["[", " in (", " IN (", " in~ (", " has_any ("];
 const CONNECT: &[&str] = &["connect", "connect_ex", "create_connection", "gethostbyname", "getaddrinfo", "urlopen", "socket", "inetsocketaddress", "inet_addr", "inet_aton", "resolve", "dial"];
 
 /// Whether a word is the value of a key, as JSON ("name": "x"), a rule or a pattern (file:name = 'x', content:"x")
-/// and a line of YAML or of settings (name: x) have it, or one of an `array` of them (["x", "y"]). A quoted word
+/// and a line of YAML or of settings (name: x) have it, or one of an `array` of them (["x", "y"]) or of a `row` for
+/// a table of a database (VALUES (1, 'x')). A quoted word
 /// in a sentence is none: there a quote says that a word is meant literally, as "access.log".
-fn is_value(before: &str, behind: &str, array: bool) -> bool {
+fn is_value(before: &str, behind: &str, array: bool, row: bool) -> bool {
     let (mut front, mut back) = (before.chars(), behind.chars());
     let quote = front.next_back().filter(|q| QUOTES.contains(q) && back.next().is_some_and(|b| QUOTES.contains(&b)));
     let (before, behind) = if quote.is_some() { (front.as_str(), back.as_str()) } else { (before, behind) };
@@ -378,7 +406,8 @@ fn is_value(before: &str, behind: &str, array: bool) -> bool {
         CONNECT.contains(&front.rsplit(|c: char| !(c == '_' || c.is_ascii_alphanumeric())).next().unwrap_or("").to_ascii_lowercase().as_str())
     });
     // (a key of JSON has the same quotes as its value; those of a text in it are others)
-    call || ["=", " LIKE", " MATCHES"].iter().any(|o| l.ends_with(o))
+    let cell = row && l.ends_with([',', '(']) && r.starts_with([',', ')']);
+    call || cell || ["=", " LIKE", " MATCHES"].iter().any(|o| l.ends_with(o))
         || before.ends_with(':')
         || l.strip_suffix(':').is_some_and(|k| k.trim_end().ends_with(q)) && (ends || r.starts_with([',', '}', ']']))
         || array && (ARRAYS.iter().any(|a| l.ends_with(a)) || l.strip_suffix(',').is_some_and(|l| l.trim_end().ends_with(q))) && (r.starts_with([']', ')']) || r.strip_prefix(',').is_some_and(next))
@@ -426,6 +455,21 @@ fn is_one_of(list: &[&str], w: &str) -> bool {
 
 fn is_label(w: &str) -> bool {
     is_one_of(LABELS, w)
+}
+
+/// What the names of fields begin and end with in the events that logs are made of (ECS, OCSF, Splunk's CIM) and in
+/// programs: process.name, cloud.region.id, app.run.
+const FIELDS: (&[&str], &[&str]) = (
+    &["agent", "app", "as", "client", "cloud", "container", "data", "data_stream", "destination", "device", "dll", "dns", "ecs", "elastic", "email", "error", "event", "faas", "file", "geo", "group", "hash", "host", "http", "java", "kibana", "kubernetes", "labels", "log", "message", "metadata", "network", "observer", "orchestrator", "org", "organization", "os", "package", "process", "registry", "related", "rule", "server", "service", "signal", "source", "span", "sys", "system", "threat", "tls", "trace", "transaction", "url", "user", "user_agent", "vlan", "vulnerability", "winlog", "x509"],
+    &["app", "city", "cloud", "color", "country", "data", "date", "domains", "email", "events", "group", "groups", "host", "id", "info", "link", "links", "media", "name", "network", "networks", "page", "report", "services", "settings", "software", "style", "support", "systems", "tools", "zone"],
+);
+
+/// Whether the key of a map in JSON is a site rather than the name of a field or of a file.
+fn is_site(w: &str) -> bool {
+    let d = w.replace("[.]", ".").to_ascii_lowercase();
+    let (first, last) = (d.split('.').next().unwrap_or(""), d.rsplit('.').next().unwrap_or(""));
+    // (node_modules/socket.io, multi-user.target, README.md: programs, units and papers that many machines have)
+    d.contains('.') && !d.contains('/') && is_top(last) && !NO_SITES.contains(&d.as_str()) && !UNITS.contains(&last) && !PAPERS.contains(&last) && !FILES.contains(&last) && !FIELDS.0.contains(&first) && !FIELDS.1.contains(&last)
 }
 
 /// How a word stands in the text.
@@ -490,15 +534,23 @@ impl Wanted {
         let list = line.split([',', ';']).all(|part| part.split(apart).filter(|w| says(w) && !is_label(w) && !is_one_of(FILE_LABELS, w)).nth(1).is_none());
         let array = ARRAYS.iter().any(|a| line.match_indices(a).any(|(i, _)| line[i + a.len()..].trim_start().starts_with(QUOTES)));
         let row = is_quoted_row(line);
+        // INSERT INTO t VALUES (1, 'x')
+        let insert = |b: &str| ["insert ", "replace "].iter().any(|w| b.to_ascii_lowercase().split_once(w).is_some_and(|(_, r)| r.contains("into ")));
+        // (by itself at the start of a line it takes capitals, and the comma or semicolon behind a row)
+        let row_of_it = |i: usize, v: &str| insert(&line[..i]) || i == 0 && v == "VALUES" && line.ends_with([',', ';']);
+        let rows = ["VALUES", "values"].iter().filter_map(|v| line.match_indices(v).map(|(i, _)| i).find(|i| line[i + v.len()..].trim_start().starts_with('(')).filter(|i| row_of_it(*i, v)).map(|i| i + v.len())).min();
+        let rows = rows.map_or(line.len()..line.len(), |i| i..i + rows_end(&line[i..]));
         let mut before = "";
         for w in line.split(apart).filter(|w| !w.is_empty()) {
             let at = w.as_ptr() as usize - line.as_ptr() as usize;
             let (front, behind) = (&line[..at], &line[at + w.len()..]);
-            // ("host.name": in JSON is a name of its own)
-            let key = behind.strip_prefix(QUOTES).is_some_and(|r| r.trim_start().starts_with(':'));
+            // ("host.name": in JSON is a name of its own; {"evil.live": {...}} is a map by site)
+            let value = behind.strip_prefix(QUOTES).and_then(|r| r.trim_start().strip_prefix(':'));
+            let map = value.is_some_and(|v| v.trim_start().starts_with(['{', '[']) && is_site(w));
+            let key = value.is_some() && !map;
             let mark = |c: char| c == '`' || QUOTES.contains(&c);
             let meant = !key && (front.ends_with(mark) && behind.starts_with(mark) || before.ends_with(':'));
-            let alone = !key && (one || by_itself(front, behind, list || row) || is_value(front, behind, array));
+            let alone = map || !key && (one || by_itself(front, behind, list || row) || is_value(front, behind, array, rows.contains(&at)));
             let bare = without_marks(w);
             // in brackets: whoever wrote it says that it is an address
             let part = |i: usize| bare[i + 2..].starts_with(|c: char| c.is_ascii_alphanumeric());
@@ -1016,9 +1068,14 @@ pub(super) fn told(l: &str, sql: bool) -> String {
     let clean = crate::report::process::line_without_secrets;
     let l = match l.split_once(" ; COMMAND=") {
         _ if sql => super::history::sql_without_secrets(&l),
-        // sudo's log has quotes of its own
+        // sudo's log has quotes of its own. (Where a journal was written to JSON, that has a backslash before each as well)
+        Some((front, command)) if front.contains('"') => format!("{} ; COMMAND={}", clean(front), crate::report::process::typed_without_secrets("fish", command)),
         Some((front, command)) => format!("{} ; COMMAND={}", clean(front), crate::report::process::logged_without_secrets(command)),
-        None => clean(&l),
+        // (a long one goes on in a second message: `bob : (command continued) ...`, and sudo-rs's `[...]  ...`)
+        None => match [" : (command continued) ", "sudo: [...] "].iter().find_map(|m| l.find(m).map(|i| i + m.len())).filter(|i| !l[..*i].contains('"')).or(l.starts_with("[...] ").then_some("[...] ".len())) {
+            Some(i) => format!("{}{}", clean(&l[..i]), crate::report::process::continued_without_secrets(&l[i..])),
+            None => clean(&l),
+        },
     };
     l.chars().take(4096).collect()
 }
@@ -1155,6 +1212,11 @@ impl Texts {
     /// Whether `hay` can hold one, for telling quickly that a text has none of them.
     fn may_be_in(&self, hay: &[u8]) -> bool {
         self.any || self.all_in(hay).next().is_some()
+    }
+
+    /// The same of what a terminal shows of it: `grep --color` puts its colours in the middle of a name.
+    fn may_be_shown(&self, hay: &[u8]) -> bool {
+        self.may_be_in(hay) || hay.contains(&0x1b) && self.may_be_in(without_sequences(&String::from_utf8_lossy(hay)).as_bytes())
     }
 
     /// Whether what stands in front of a path is a home: ~, ~al, $HOME, systemd's %h, /root, /home/al, or one of
@@ -1489,10 +1551,13 @@ fn behind(root: &Root, p: &Path) -> Option<PathBuf> {
     real(root, p).filter(|d| d.is_dir())
 }
 
-/// The homes, as they are named on the disk: everything in /home, and the accounts' that are elsewhere.
+/// The homes, as they are named on the disk: everything in /home, and the accounts' that are elsewhere. A domain's
+/// directory isn't one beside those in it: it would take their files' turn, and has only one home's share.
 pub(super) fn homes(root: &Root) -> Vec<PathBuf> {
-    let in_home = std::fs::read_dir(root.p("/home")).into_iter().flatten().flatten().map(|e| e.path());
-    let v: BTreeSet<PathBuf> = in_home.chain(super::homes(root).iter().map(|h| root.p(h))).filter_map(|p| behind(root, &p)).collect();
+    let its = super::homes_of(root);
+    let domains: Vec<PathBuf> = its.domains.iter().map(|d| root.p(&d.0)).collect();
+    let in_home = std::fs::read_dir(root.p("/home")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| !domains.contains(p));
+    let v: BTreeSet<PathBuf> = in_home.chain(its.all.iter().chain(its.domains.iter().flat_map(|d| &d.1)).map(|h| root.p(h))).filter_map(|p| behind(root, &p)).collect();
     v.into_iter().collect()
 }
 
@@ -1683,7 +1748,7 @@ impl<'s> Lines<'s> {
         let from = self.line;
         // (in pieces that a byte can count, which a processor does many at a time)
         self.line += b.chunks(255).map(|c| usize::from(c.iter().map(|c| u8::from(*c == b'\n')).sum::<u8>())).sum::<usize>();
-        if !self.search.texts.may_be_in(b) {
+        if !self.search.texts.may_be_shown(b) {
             return;
         }
         let t = String::from_utf8_lossy(b);
@@ -1714,7 +1779,7 @@ impl<'s> Lines<'s> {
     }
 
     fn one(&mut self, at: usize, l: &str) {
-        if self.search.texts.may_be_in(l.as_bytes()) {
+        if self.search.texts.may_be_shown(l.as_bytes()) {
             let l = l.trim_start_matches('\0');
             for i in self.search.texts.in_line(l) {
                 let what = || match &self.logins {
@@ -2136,7 +2201,7 @@ impl<'a> Search<'a> {
         let mut entries = |b: &[u8]| {
             for l in b.split(|c| *c == b'\n').filter(|l| !l.is_empty()) {
                 n += 1;
-                if !self.texts.may_be_in(l) {
+                if !self.texts.may_be_shown(l) {
                     continue;
                 }
                 let l = String::from_utf8_lossy(l);
@@ -2516,6 +2581,9 @@ mod tests {
             ("{\"text\":\"It cleans \\\"access.log\\\", \\\"cron.service\\\", \\\"error.log\\\" and\\nevil.com\"}", &["evil.com"], &["access.log", "cron.service", "error.log"]),
             ("{\"host.name\": \"web01\", \"hosts\": {\"user.id\": 7}}", &[], &["host.name", "user.id"]),
             ("  \"host.name\": {", &[], &["host.name"]),
+            ("{\"evil.live\": {\"type\": \"c2\"}, \"cdn.evil.run\" : [1]}", &["cdn.evil.run", "evil.live"], &[]),
+            ("{\"socket.io\": {\"version\": \"4\"}, \"node_modules/socket.io\": {}, \"multi-user.target\": {}, \"README.md\": {\"md5\": 1}}", &[], &["README.md", "multi-user.target", "socket.io"]),
+            ("{\"service.live\": {}, \"app.run\": {}, \"evil.live\": 7}", &[], &["app.run", "evil.live", "service.live"]),
             ("  \"evil.run\", \"evil.live\"],", &["evil.live", "evil.run"], &[]),
             // YAML, settings and rules
             ("  - value: evil.run", &["evil.run"], &[]),
@@ -2548,6 +2616,15 @@ mod tests {
             ("socket.gethostbyname(\"evil.live\")", &["evil.live"], &[]),
             ("if (System.getProperty(\"os.name\").contains(\"Linux\")) importlib.import_module(\"os.path\")", &[], &["os.name", "os.path"]),
             ("| where RemoteUrl has_any (\"evil.live\", \"evil.run\")", &["evil.live", "evil.run"], &[]),
+            ("INSERT INTO iocs VALUES (1, 'evil.live', 'domain'), (2,'payload.dat','file');", &["evil.live", "payload.dat"], &[]),
+            ("insert into t (d) values ('evil.live')", &["evil.live"], &[]),
+            ("VALUES ('evil.live', 1),", &["evil.live"], &[]),
+            ("INSERT INTO t VALUES (1,'evil.live'), (2, 'it''s evil.run'); -- see (\"access.log\", \"error.log\")", &["evil.live"], &["access.log", "error.log", "evil.run"]),
+            ("values(\"user.name\") values(\"os.path\") by host,", &[], &["os.path", "user.name"]),
+            ("VALUES (\"access.log\", \"error.log\") are what the option takes", &[], &["access.log", "error.log"]),
+            ("the values (\"access.log\", \"error.log\") differ", &[], &["access.log", "error.log"]),
+            ("| stats count values(\"user.name\", \"os.path\") by host", &[], &["os.path", "user.name"]),
+            ("\"2026-05-01\", \"evil.live\", \"said \"\"hello\"\" to\", \"domain\"", &["evil.live"], &[]),
             ("the usual logs (\"access.log\", \"error.log\") are emptied", &[], &["access.log", "error.log"]),
         ];
         assert!(table.len() >= 40);
@@ -2839,6 +2916,16 @@ mod tests {
         assert!(!all.contains("FAKEPW") && all.matches("(left out)").count() == 9 && all.matches(NAMED).count() == 2 && all.contains("x; id") && all.contains("; curl x | sh") && all.contains("https://(credentials removed)@"), "{all}");
         // in the password itself too, without showing it
         assert_eq!(told("ls | grep x; echo", false), "ls | grep x; echo", "a line without one stays as it was");
+        // sudo's log and sudo-rs's, and the second message of a long command
+        for (l, want) in [
+            (r"Dec 25 web01 sudo[7]: bob : PWD=/ ; USER=root ; COMMAND=/usr/bin/sh -c echo \'bob:FAKE1\' | chpasswd; id", r"Dec 25 web01 sudo[7]: bob : PWD=/ ; USER=root ; COMMAND=/usr/bin/sh -c echo (left out) | chpasswd; id"),
+            (r"bob : (command continued) x ; curl -H \'X-Api-Key: FAKE1\' http://h/; echo done'", r"bob : (command continued) x ; curl -H \'X-Api-Key: (left out)\' http://h/; echo done'"),
+            (r#"{"MESSAGE": "bob : (command continued) /usr/bin/x -p {\"a\":{\"password\":\"FAKE1\"}} --type y"}"#, r#"{"MESSAGE": "bob : (command continued) /usr/bin/x -p {\"a\":{\"password\":(left out)}} --type y"}"#),
+            (r"[...]  x ; curl -H \'X-Api-Key: FAKE1\' http://h/; echo done", r"[...]  x ; curl -H \'X-Api-Key: (left out)\' http://h/; echo done"),
+            (r"Dec 25 web01 sudo: [...]  x ; curl -H \'X-Api-Key: FAKE1\' http://h/", r"Dec 25 web01 sudo: [...]  x ; curl -H \'X-Api-Key: (left out)\' http://h/"),
+        ] {
+            assert_eq!(told(l, false), want);
+        }
         // (cut after its passwords are gone, not in the middle of one)
         let long = told(&format!("app {} --password 'FAKE {}' x", "a".repeat(4070), "PW ".repeat(9)), false);
         assert!(long.len() == 4096 && !long.contains("FAKE"), "{}", &long[4060..]);
@@ -3087,6 +3174,13 @@ mod tests {
         for l in ["u=http%3A%2F%2Fevil-pp.net%2Fa.sh", "%20evil-pp.net", "\\x20evil-pp.net", "\x1b[32mevil-pp.net\x1b[m", "\x1b[38:5:1mevil-pp.net", "to evil-pp.net \x01 x", "\x1b[01;31m\x1b[Kevil-pp.net\x1b[m\x1b[K", "\x1b[2Kevil-pp.net", "\x1b[1Gevil-pp.net", "\x1b(Bevil-pp.net", "\x1b[?25hevil-pp.net", "\x1b7evil-pp.net", "\x1b[evil-pp.net", "\x1bevil-pp.net"] {
             assert_eq!(hit(l), ["evil-pp.net"], "{l:?}");
         }
+        // a colour in the middle of it, as grep --color finds a part of it, also where nothing else in the file has it
+        let (root, put) = tree("colours");
+        put("/var/log/found.log", b"evil-\x1b[01;31m\x1b[Kpp\x1b[m\x1b[K.net asked\n");
+        put("/etc/motd.d/x", b"no \x1b[1mevil\x1b[0m\n");
+        let s = sweep(&Ctx::fake(root.clone(), Family::Other, &[]), parse("evil-pp.net"));
+        let _ = std::fs::remove_dir_all(&root.0);
+        assert_eq!(places(&s), ["/var/log/found.log:1"]);
         for l in ["notevil-pp.net", "%zzevil-pp.net", "1203.0.113.88", "2F203.0.113.88", "\x1b[2Jnotevil-pp.net", "not\x1b[0mevil-pp.net"] {
             assert!(hit(l).is_empty(), "{l:?}");
         }
@@ -3109,11 +3203,16 @@ mod tests {
         for l in ["/usr/local/bin/x.sh", "/bin/x.sh", "/opt/bin/x.sh", "/chroot/bin/x.sh", "/opt/root/bin/x.sh", "/home/bin/x.sh", "/srv/var/www/bin/x.sh", "x/bin/x.sh", "/home/al/y/bin/x.sh", "~/bin/x.sh2"] {
             assert!(t.in_line(l).is_empty(), "{l}");
         }
+        // (an account of a domain, which isn't in /etc/passwd)
+        put("/home/CORP/cy/.bashrc", b"x\n");
+        put("/home/CORP/cy/.config/htop/defunct", b"x");
+        put("/etc/cron.d/y", b"* * * * * cy /home/CORP/cy/.config/htop/defunct\n");
+        std::fs::set_permissions(root.p("/home/CORP"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let ctx = Ctx::fake(root.clone(), Family::Other, &[]);
         let s = sweep(&ctx, parse("the dropper '/tmp/my evil.sh' and /tmp/.X11/ were seen, and ~/.config/htop/defunct too"));
         let one = sweep(&ctx, typed(&["path", "/evilx.elf"]));
         let _ = std::fs::remove_dir_all(&root.0);
-        assert_eq!(places(&s), ["/etc/cron.d/x:1", "/home/bo/.config/htop/defunct", "/root/.config/htop/defunct", "/tmp/.X11", "/tmp/my evil.sh"]);
+        assert_eq!(places(&s), ["/etc/cron.d/x:1", "/etc/cron.d/y:1", "/home/CORP/cy/.config/htop/defunct", "/home/bo/.config/htop/defunct", "/root/.config/htop/defunct", "/tmp/.X11", "/tmp/my evil.sh"]);
         assert_eq!(places(&one), ["/evilx.elf"]);
         assert_eq!(sweep(&ctx, typed(&["path", "/x"])).not_looked_for, [("/x".to_string(), "in texts, as it is too short for that".to_string())]);
     }

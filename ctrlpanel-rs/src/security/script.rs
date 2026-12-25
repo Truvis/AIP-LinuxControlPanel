@@ -72,6 +72,8 @@ struct Simple {
     /// It runs only if what is before it failed (`||`), or didn't (`&&`).
     or: bool,
     and: bool,
+    /// It runs in a shell of its own (`&`).
+    background: bool,
     sets: Vec<(String, Word)>,
     words: Vec<Word>,
     redirects: Vec<Redirect>,
@@ -295,6 +297,9 @@ impl<'a> Reader<'a> {
                 }
                 b'&' if self.at(1) == b'>' => self.redirect(&mut cur, String::new()),
                 b'&' => {
+                    if let (Some(Node::Simple(c)), true) = (&mut cur, self.at(1) != b'&') {
+                        c.background = true;
+                    }
                     end_pipeline(top, &mut cur);
                     self.and |= self.at(1) == b'&';
                     self.i += 1 + usize::from(self.at(1) == b'&');
@@ -1085,7 +1090,7 @@ pub struct Umask {
 
 /// The umasks that a start-up file sets, in its order. An if with an else that sets one in each of its branches
 /// (RHEL 8's /etc/profile) does so for everybody: `all` stands at the first of them. Not those set in
-/// parentheses, a pipe or $( ), which end with that; nor any that isn't written in digits.
+/// parentheses, a pipe or $( ), which end with that, or in the background; nor any that isn't written in digits.
 pub fn umasks(text: &str) -> Vec<Umask> {
     // Whether everybody has another umask after these commands. `left`: some don't get as far as the next one
     fn walk(list: &[Pipeline], left: &mut bool, out: &mut Vec<Umask>) -> bool {
@@ -1094,7 +1099,7 @@ pub fn umasks(text: &str) -> Vec<Umask> {
             match p.as_slice() {
                 [Node::Simple(c)] => match c.words.first().and_then(Word::plain) {
                     Some("return" | "exit") => *left = true,
-                    Some("umask") => {
+                    Some("umask") if !c.background => {
                         let digits = |w: &Word| match w.parts.as_slice() {
                             [Part::Text(t)] if (1..=4).contains(&t.len()) && t.bytes().all(|b| matches!(b, b'0'..=b'7')) => Some(format!("{t:0>3}")),
                             _ => None,
@@ -1136,7 +1141,10 @@ pub fn umasks(text: &str) -> Vec<Umask> {
         }
     }
     let mut out = Vec::new();
-    walk(&Reader::new(start_of(text), 1, 0, 0).list(false), &mut false, &mut out);
+    // (what is cut in the middle of a line would be another command: `umask 02` of `umask 027`)
+    let start = start_of(text);
+    let whole = if start.len() < text.len() { start.rfind('\n').map_or("", |i| &start[..i]) } else { start };
+    walk(&Reader::new(whole, 1, 0, 0).list(false), &mut false, &mut out);
     out
 }
 
@@ -2120,6 +2128,7 @@ mod tests {
             ("(return); umask 077", "1:077*"),
             // gone with the shell it was in, no command, or no digits
             ("(umask 077; mkdir -p ~/.x)\nx=$(umask 077; mktemp)\numask 077 | cat\n( if a; then umask 022; fi )", ""),
+            ("umask 077 &\numask 022 && echo\numask 027 &", "2:022*"),
             ("cat <<E\numask 077\nE\necho 'if\numask 077'\n# umask 077\numask\numask $X\numask u=rwx\numask 088\numask 00777", ""),
             // a file that isn't whole
             ("{ a\nelse umask 077", "2:077"),
@@ -2128,6 +2137,9 @@ mod tests {
             let found: Vec<String> = umasks(t).iter().map(|u| format!("{}:{}{}", u.line, u.value, if u.all { "*" } else { "" })).collect();
             assert_eq!(found.join(" "), want, "{t}");
         }
+        // cut in the middle of its last line, which is left out: `umask 02` is another one than `umask 027`
+        let long = format!("umask 022\n{}umask 027\n", " ".repeat(crate::sys::suspect::JUDGED - 18));
+        assert_eq!(umasks(&long).iter().map(|u| u.value.as_str()).collect::<Vec<_>>(), ["022"]);
     }
 
     /// However a script is made, reading it ends soon and doesn't overflow the stack; one nested

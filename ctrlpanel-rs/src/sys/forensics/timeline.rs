@@ -405,7 +405,7 @@ fn sudo_event(at: i64, msg: &str, from: &str) -> Option<Event> {
     let clean = crate::report::process::logged_without_secrets;
     let ev = |who: &str, what: String| Event::new(at, Source::Privilege, who, what, from);
     let rest = |who: &str, more: &str| {
-        let e = judged(ev(who, format!("sudo, the rest of that command: {}", clean(more))), more);
+        let e = judged(ev(who, format!("sudo, the rest of that command: {}", crate::report::process::continued_without_secrets(more))), more);
         let fields = more.contains("COMMAND=") || more.contains(" ; USER=");
         if e.level != Level::Alert && fields { e.flag(Level::Review, "sudo's own fields in the rest of a long line: the directory before them is that long, or an argument imitates them, so look at the whole line (T1036)") } else { e }
     };
@@ -684,9 +684,13 @@ pub struct Answer {
 /// or [`SHORT`] bytes once the long ones have taken their [`ROOM`]; that there is more of it is said.
 pub fn journal_events(source: Source, out: &mut dyn Read) -> Answer {
     let mut out = BufReader::with_capacity(1 << 16, out);
-    let (mut a, mut long) = (Answer::default(), 0);
+    let hasher = std::hash::RandomState::new();
+    let (mut a, mut long, mut seen) = (Answer::default(), 0, HashSet::new());
     while let Some(e) = entry(&mut out, if long < ROOM { crate::sys::suspect::JUDGED } else { SHORT }) {
-        long += e.values().map(|v| v.0.len().saturating_sub(SHORT)).sum::<usize>();
+        // (a job with a long command writes the same message each time, every minute of a month: it takes a quarter)
+        let more = e.values().map(|v| v.0.len().saturating_sub(SHORT)).sum::<usize>();
+        let new = more > 0 && seen.insert(std::hash::BuildHasher::hash_one(&hasher, e.get("MESSAGE").map_or(&[][..], |v| &v.0)));
+        long += if new || more > 4 * SHORT { more } else { more / 4 };
         a.n += 1;
         a.oldest = journal_time(&e).or(a.oldest);
         a.events.extend(journal_event(source, &e));
@@ -1113,7 +1117,7 @@ impl Place {
 /// somebody filled on purpose) runs out by itself and leaves the others whole.
 fn places(root: &Root, most: usize) -> Vec<Place> {
     let mut v: Vec<Place> = Vec::new();
-    let homes = super::homes(root);
+    let super::Homes { all: homes, domains, .. } = super::homes_of(root);
     // a component that is a link would show another place's files under this home's name
     let real = |h: &str, d: &str| d.match_indices('/').map(|(i, _)| i).chain([d.len()]).all(|i| std::fs::symlink_metadata(root.p(&format!("{h}/{}", &d[..i]))).is_ok_and(|m| m.is_dir()));
     let start = |h: &str| START_DIRS.iter().filter(|d| real(h, d)).map(|d| (format!("{h}/{d}"), 4)).collect::<Vec<_>>();
@@ -1125,6 +1129,15 @@ fn places(root: &Root, most: usize) -> Vec<Place> {
         // two levels of a home, unless it lies in one of the places, which goes deeper
         let below = PLACES.iter().any(|(p, depth)| h.strip_prefix(p).is_some_and(|r| r.starts_with('/') && r.matches('/').count() + 2 <= *depth));
         v.push(Place::new(root, h, start(h).into_iter().chain((!below).then(|| (h.clone(), 2)))));
+    }
+    // a domain's directory is one place, however many homes it has: first what lies in it and in its directories, two
+    // levels of its homes then, and where programs are started from
+    for (d, its) in &domains {
+        let its: HashSet<&str> = its.iter().map(String::as_str).collect();
+        let below = root.list(d).into_iter().map(|n| format!("{d}/{n}")).filter(|p| std::fs::symlink_metadata(root.p(p)).is_ok_and(|m| m.is_dir()));
+        let (theirs, others): (Vec<String>, Vec<String>) = below.partition(|p| its.contains(p.as_str()));
+        let starts: Vec<_> = theirs.iter().flat_map(|h| start(h)).collect();
+        v.push(Place::new(root, d, [(d.clone(), 1)].into_iter().chain(others.into_iter().map(|p| (p, 1))).chain(theirs.into_iter().map(|h| (h, 2))).chain(starts)));
     }
     let mut seen = HashSet::new();
     let mut left = most;
@@ -1967,6 +1980,11 @@ mod tests {
         let n = 2 * (ROOM as u64).div_ceil(judged);
         let a = all((0..n).map(|i| entry(100 - i as i64, "sshd", "", b'x', judged, true)).chain([entry(-300, "sudo", &format!("{sudo}first"), b'x', 0, true)]).collect());
         assert!(a.n as u64 == n + 1 && a.events[n as usize].what == "sudo as root: /bin/first", "{}", a.n);
+        // a job with a long command, every minute of a month: the oldest run is judged as the newest is
+        let job = format!("(root) CMD (/usr/local/bin/job --list={})", "a,".repeat(1000));
+        let jobs = |n: i64| (0..n).map(|i| format!("__REALTIME_TIMESTAMP={}000000\nSYSLOG_IDENTIFIER=CROND\nMESSAGE={job}\n\n", 9_000_000 - 60 * i)).collect::<String>();
+        let runs = journal_events(Source::Job, &mut jobs(43_200).as_bytes());
+        assert!(runs.events.len() == 43_200 && runs.events[43_199].what == runs.events[0].what && runs.events[0].level == Level::Info, "{}", runs.events[43_199].what);
         assert!(a.events[1].what.contains("cut here, ") && a.events[n as usize - 1].what.ends_with(" (126.8 KiB of this message weren't read)"), "{}", a.events[n as usize - 1].what);
     }
 
@@ -2089,6 +2107,30 @@ mod tests {
         assert!(cut.is_none() && all.iter().any(|f| f.path.ends_with("/below")) && all.iter().filter(|f| f.path == "/etc/cron.d/evil").count() == 1);
         let (text, note) = bodyfile_of(&root);
         assert!(note.is_none() && text.lines().count() == all.len());
+        let _ = std::fs::remove_dir_all(&root.0);
+    }
+
+    /// A Windows domain's homes are one place: what lies beside them is seen as before, and they take nobody's turn.
+    #[test]
+    fn homes_of_a_domain_are_one_place() {
+        let root = Root(std::env::temp_dir().join(format!("ctrlpanel-domain-places-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&root.0);
+        for i in 0..40 {
+            for f in [".bashrc", "bin/new1", "a", "b", "c", ".config/autostart/x.desktop"] {
+                put(&root, &format!("/home/CORP/u{i}/{f}"), b"");
+            }
+        }
+        (0..300).for_each(|i| put(&root, &format!("/srv/www/{i}"), b""));
+        for f in ["/srv/www/below/shell.php", "/home/CORP/transfer/upd", "/home/CORP/.start.sh"] {
+            put(&root, f, b"");
+        }
+        std::fs::set_permissions(root.p("/home/CORP"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let v = places(&root, MAX_FILES);
+        let files: Vec<&str> = v.iter().flat_map(|p| &p.files).map(|f| f.path.as_str()).collect();
+        for f in ["/srv/www/below/shell.php", "/home/CORP/transfer/upd", "/home/CORP/.start.sh", "/home/CORP/u7/bin/new1", "/home/CORP/u39/.config/autostart/x.desktop"] {
+            assert_eq!(files.iter().filter(|x| **x == f).count(), 1, "{f}");
+        }
+        assert_eq!(v.iter().filter(|p| p.name.starts_with("/home/CORP")).count(), 1);
         let _ = std::fs::remove_dir_all(&root.0);
     }
 

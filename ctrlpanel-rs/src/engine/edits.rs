@@ -12,7 +12,9 @@
 //! the same order, and none of those it removed is back. Nobody wrote between or next to them; or somebody did,
 //! and all of them are plain settings, each on a line of its own, so that one can go without changing what
 //! the others mean. What is as it was before the change already, as a line it added is simply gone, needs no
-//! undoing, and the rest of the change is looked at alone. In anything else (one of its lines edited, doubled
+//! undoing, and the rest of the change is looked at alone. Where a value that the change had put in the place of
+//! another one is gone, or a section it brought, and nothing says that somebody only wrote them otherwise, that is
+//! done as well, but not without a word ([`nearly`]). In anything else (one of its lines edited, doubled
 //! or moved, a block in braces, YAML, a script) the caller puts the whole file back and keeps the edited one.
 //!
 //! Bytes, not text: a file with a Latin-1 comment is taken back like any other.
@@ -138,6 +140,12 @@ fn placed<'a>(v: &[Line<'a>]) -> Vec<Placed<'a>> {
     v.iter().map(&mut of).collect()
 }
 
+/// [`placed`] for telling where lines went: a blank line or a comment is the same one below another section. At the
+/// end of smb.conf it goes to whichever share is the last.
+fn loosely<'a>(v: &[Line<'a>]) -> Vec<Placed<'a>> {
+    placed(v).into_iter().map(|(s, l)| if frame(l) && !header(l) { (&b""[..], l) } else { (s, l) }).collect()
+}
+
 /// How often each line that sets something stands in each section.
 type Settings<'a> = HashMap<Placed<'a>, usize>;
 
@@ -178,10 +186,10 @@ fn own_dropin(path: &str) -> bool {
 
 /// What a change found and what it left, `b` and `a`, but for what `n` has as it was before the change already: lines
 /// it added that are simply gone, and lines it removed that are there again. None where one of them may have been
-/// edited or moved.
-fn without_undone<'a>(path: &str, b: &[Line<'a>], a: &[Line<'a>], n: &[Line<'a>]) -> Option<(Vec<Line<'a>>, Vec<Line<'a>>)> {
+/// edited or moved; `sure`: also where that is only unlikely.
+fn without_undone<'a>(path: &str, b: &[Line<'a>], a: &[Line<'a>], n: &[Line<'a>], sure: bool) -> Option<(Vec<Line<'a>>, Vec<Line<'a>>)> {
+    let (at, own) = (same(&loosely(a), &loosely(n))?, hunks(&loosely(a), &loosely(b))?);
     let ([old, left, is], [b, a, n]) = ([settings(b), settings(a), settings(n)], [placed(b), placed(a), placed(n)]);
-    let (at, own) = (same(&a, &n)?, hunks(&a, &b)?);
     let undone = |l: &Placed| count(&old, l) != count(&left, l) && count(&is, l) == count(&old, l);
     // what the change replaced and isn't there again: it wouldn't come back in anything's place
     let replaced: HashSet<_> = old.keys().filter(|l| count(&old, l) > count(&left, l) && !undone(l)).map(|l| name(path, l)).collect();
@@ -189,7 +197,19 @@ fn without_undone<'a>(path: &str, b: &[Line<'a>], a: &[Line<'a>], n: &[Line<'a>]
     let block = n.iter().position(|(_, l)| !frame(l) && !l[0].is_ascii_whitespace() && !plain(l)).unwrap_or(n.len());
     let since = || n.iter().enumerate().filter(|(_, l)| !frame(l.1) && count(&is, l) > count(&left, l) && !undone(l));
     let theirs: HashSet<_> = since().flat_map(|(i, (s, l))| names(path, &(s, if i < block { l.trim_ascii_start() } else { l }))).collect();
-    let (lines, headers): (HashSet<Line>, HashSet<Line>) = (since().map(|(_, l)| l.1).collect(), n.iter().map(|l| l.0).collect());
+    // (a section that stood there as a comment is one that was switched on, not one with another name)
+    let dormant: HashSet<Line> = a.iter().filter_map(|l| l.1.trim_ascii().strip_prefix(b"#")).map(<[u8]>::trim_ascii).filter(|l| header(l)).collect();
+    let (lines, headers): (HashSet<Line>, HashSet<Line>) = (since().filter(|(_, l)| !dormant.contains(l.0)).map(|(_, l)| l.1).collect(), n.iter().map(|l| l.0).collect());
+    // a section with another name has at least the lines it had
+    let sections = |v: &[Placed<'a>]| {
+        let mut of: HashMap<Line<'a>, HashSet<Line<'a>>> = HashMap::new();
+        for (s, l) in v.iter().filter(|(_, l)| !sure && !frame(l) && !header(l)) {
+            of.entry(s).or_default().insert(l);
+        }
+        of
+    };
+    let (ours, all) = (sections(&a), sections(&n));
+    let renamed: HashSet<Line> = ours.iter().filter(|(s, _)| !all.contains_key(*s)).filter(|(_, its)| all.iter().any(|(h, v)| !ours.contains_key(h) && its.is_subset(v))).map(|(s, _)| *s).collect();
     // (a line that is there again may stand elsewhere: that has to make no difference)
     let loose = n.iter().all(|(_, l)| plain(l));
     let (mut again, mut gone) = (HashSet::new(), HashSet::new());
@@ -200,16 +220,23 @@ fn without_undone<'a>(path: &str, b: &[Line<'a>], a: &[Line<'a>], n: &[Line<'a>]
             }
             again.insert(i);
         }
+        // the comments that stood there before are back: it was taken back, and no section got another name
+        let as_before = b[back.clone()].iter().any(|l| !l.1.trim_ascii().is_empty()) && b[back.clone()].iter().all(|l| frame(l.1) && n.iter().any(|x| x.1 == l.1));
         for i in was.filter(|i| undone(&a[*i])) {
             let its = name(path, &a[i]);
+            // the value the change had set is gone, with nobody's in its place: the one before it comes back. (In a
+            // list that would let somebody in again, or mount something)
+            let value = !sure && list(path).is_none() && key(path, a[i].1).1;
             // somebody edited it, or gave its section another name
-            if at[i].is_some() || theirs.contains(&its) || replaced.contains(&its) || lines.contains(a[i].1) && !headers.contains(a[i].0) {
+            if at[i].is_some() || theirs.contains(&its) || replaced.contains(&its) && !value || !as_before && lines.contains(a[i].1) && !headers.contains(a[i].0) && (sure || renamed.contains(a[i].0)) {
                 return None;
             }
             // without a name to go by: nothing has taken its place, and it took nobody's
             let lo = at[..i].iter().rev().find_map(|i| *i).map_or(0, |i| i + 1);
             let hi = at[i..].iter().find_map(|i| *i).unwrap_or(n.len());
-            if !key(path, a[i].1).1 && !n[lo..hi].iter().chain(&b[back.clone()]).all(|l| frame(l.1) || undone(l)) {
+            // (a section stands beside another one, and in the place of none)
+            let section = !sure && !a[i].0.is_empty() && !headers.contains(a[i].0) && !renamed.contains(a[i].0);
+            if !key(path, a[i].1).1 && !section && !n[lo..hi].iter().chain(&b[back.clone()]).all(|l| frame(l.1) || undone(l)) {
                 return None;
             }
             gone.insert(i);
@@ -226,6 +253,24 @@ fn without_undone<'a>(path: &str, b: &[Line<'a>], a: &[Line<'a>], n: &[Line<'a>]
 /// `now` without the change that made `after` of `before` (None: there was no such file). The outer None:
 /// it isn't clear which lines are the change's. The inner None: nothing is left in the file, and it goes.
 pub fn take_back(path: &str, before: Option<&[u8]>, after: Option<&[u8]>, now: &[u8]) -> Option<Option<Vec<u8>>> {
+    taken(path, before, after, now, true)
+}
+
+/// [`take_back`] where it isn't certain what became of the change's lines, but likely that they were only taken out:
+/// a value that it had replaced comes back, and every later edit stays. Whoever asked for it has to be told.
+pub fn nearly(path: &str, before: Option<&[u8]>, after: Option<&[u8]>, now: &[u8]) -> Option<Option<Vec<u8>>> {
+    taken(path, before, after, now, false)
+}
+
+/// Whether a rollback that makes `then` of `now` takes or brings back a line that a later change, which made `after`
+/// of `before`, had set or taken out: who set it last isn't the change that is rolled back.
+pub fn set_again(now: &[u8], then: &[u8], before: &[u8], after: &[u8]) -> bool {
+    let lines = [now, then, before, after].map(|t| t.split(|c| *c == b'\n').collect::<Vec<Line>>());
+    let [now, then, before, after] = lines.each_ref().map(|v| settings(v));
+    now.keys().chain(then.keys()).any(|l| count(&now, l) != count(&then, l) && count(&after, l) != count(&before, l))
+}
+
+fn taken(path: &str, before: Option<&[u8]>, after: Option<&[u8]>, now: &[u8], sure: bool) -> Option<Option<Vec<u8>>> {
     if [before, after, Some(now)].iter().flatten().any(|t| t.len() > LARGEST) {
         return None;
     }
@@ -233,23 +278,21 @@ pub fn take_back(path: &str, before: Option<&[u8]>, after: Option<&[u8]>, now: &
     let lines = |t: Option<&'_ [u8]>| t.map(|t| t.split(|c| *c == b'\n').map(<[u8]>::to_vec).collect::<Vec<_>>()).unwrap_or_default();
     let (b, a, n) = (lines(before), lines(after), lines(Some(now)));
     let [b, a, n] = [&b, &a, &n].map(|v| v.iter().map(Vec::as_slice).collect::<Vec<Line>>());
-    // (each line with its section: `enabled=1` in another one is another line. A blank line or a comment is the
-    // same one below another section: at the end of smb.conf it goes to whichever share is the last)
-    let [pb, pa, pn] = [&b, &a, &n].map(|v| placed(v).into_iter().map(|(s, l)| if frame(l) && !header(l) { (&b""[..], l) } else { (s, l) }).collect::<Vec<Placed>>());
-    let (at, own) = (same(&pa, &pn)?, hunks(&pa, &pb)?);
+    // (each line with its section: `enabled=1` in another one is another line)
+    let (at, own) = (same(&loosely(&a), &loosely(&n))?, hunks(&loosely(&a), &loosely(&b))?);
 
     // what the change did is still so: each line it added is there as often as it left it, and none that it
     // removed is back. What isn't may be as it was before the change; then the rest of it is taken back
     let [old, left, is] = [&b, &a, &n].map(|v| settings(v));
     if old.keys().chain(left.keys()).any(|l| count(&old, l) != count(&left, l) && count(&is, l) != count(&left, l)) {
-        let (b, a) = without_undone(path, &b, &a, &n)?;
+        let (b, a) = without_undone(path, &b, &a, &n, sure)?;
         // nothing of it is left to take back: the file stays as it is, to the byte. Only one that the change made
         // goes, if nothing but its own comments is left in it
         if settings(&b) == settings(&a) {
             let bare = n.iter().all(|l| l.trim_ascii().is_empty() || frame(l) && a.contains(l));
             return Some((before.is_some() || !bare).then(|| now.to_vec()));
         }
-        return take_back(path, before.map(|_| b.join(&b'\n')).as_deref(), after.map(|_| a.join(&b'\n')).as_deref(), now);
+        return taken(path, before.map(|_| b.join(&b'\n')).as_deref(), after.map(|_| a.join(&b'\n')).as_deref(), now, sure);
     }
     // nor has somebody set the same anew: there would be two lines for one thing. Or, in a list, one that lets in
     // whom the rollback was to keep out: a key's line copied and changed
@@ -331,6 +374,14 @@ pub fn take_back(path: &str, before: Option<&[u8]>, after: Option<&[u8]>, now: &
     if [&made, &is, &left, &old].iter().flat_map(|of| of.keys()).any(|l| count(&made, l) + count(&left, l) != count(&is, l) + count(&old, l)) {
         return None;
     }
+    // nor is a section there twice that was there once: what somebody made anew under its name would be mixed with it
+    let mut headers: HashMap<Line, [usize; 3]> = HashMap::new();
+    for (i, v) in [&out, &n, &b].into_iter().enumerate() {
+        v.iter().filter(|l| header(l)).for_each(|l| headers.entry(l.trim_ascii()).or_default()[i] += 1);
+    }
+    if list(path).is_none() && headers.values().any(|[out, now, before]| *out > 1 && out > now && out > before) {
+        return None;
+    }
     if out.iter().all(|l| frame(l)) {
         let its: HashSet<Line> = a.iter().copied().collect();
         match (before, out.iter().all(|l| l.trim_ascii().is_empty() || its.contains(l))) {
@@ -357,6 +408,39 @@ mod tests {
             Some(Some(t)) => String::from_utf8(t).unwrap(),
             Some(None) => "gone".into(),
             None => "unclear".into(),
+        }
+    }
+
+    /// [`left`] by [`nearly`].
+    fn almost(path: &str, before: Option<&str>, after: Option<&str>, now: &str) -> String {
+        match nearly(path, before.map(str::as_bytes), after.map(str::as_bytes), now.as_bytes()) {
+            Some(Some(t)) => String::from_utf8(t).unwrap(),
+            Some(None) => "gone".into(),
+            None => "unclear".into(),
+        }
+    }
+
+    /// A value that was replaced and is gone since, and a section that was brought and is gone: the first comes back,
+    /// and later edits stay in any case. Not where somebody has written it otherwise, nor in a list.
+    #[test]
+    fn what_is_likely_gone_leaves_later_edits() {
+        const SSHD: &str = "/etc/ssh/sshd_config";
+        const SMB: &str = "/etc/samba/smb.conf";
+        let share = |n: &str, path: &str| format!("[{n}]\n\tpath = {path}\n\tread only = no\n");
+        let conf = |shares: &str| format!("[global]\n\tworkgroup = A\n{shares}");
+        for (path, before, after, now, then) in [
+            (SSHD, "Port 22\nX11Forwarding yes\nUsePAM yes\n", "Port 22\nX11Forwarding no\nUsePAM yes\n", "Port 22\nUsePAM yes\nAllowAgentForwarding no\n", "Port 22\nX11Forwarding yes\nUsePAM yes\nAllowAgentForwarding no\n"),
+            (SSHD, "X11Forwarding yes\nMatch User x\n  Banner a\n", "X11Forwarding no\nMatch User x\n  Banner a\n", "MaxSessions 2\nMatch User x\n  Banner a\n", "X11Forwarding yes\nMaxSessions 2\nMatch User x\n  Banner a\n"),
+            (SMB, &conf(""), &conf(&share("dc", "/srv/dc")), &conf(&share("db", "/srv/db")), &conf(&share("db", "/srv/db"))),
+            // another name, another value, and lists
+            (SMB, &conf(""), &conf(&share("dc", "/srv/dc")), &conf(&share("db", "/srv/dc")), "unclear"),
+            (SSHD, "X11Forwarding yes\n", "X11Forwarding no\n", "x11forwarding=yes\nAllowAgentForwarding no\n", "unclear"),
+            ("/home/bob/.ssh/authorized_keys", "ssh-ed25519 AAAA1 a\n", "no-pty ssh-ed25519 AAAA1 a\n", "ssh-ed25519 AAAA2 b\n", "unclear"),
+            ("/etc/fstab", "UUID=1 / ext4\nUUID=2 /b ext4\n", "UUID=1 / ext4\nUUID=2 /b ext4 ro\n", "UUID=1 / ext4\nUUID=3 /c ext4\n", "unclear"),
+            ("/etc/crontab", "0 1 * * * root /a\n", "0 2 * * * root /a\n", "MAILTO=x\n", "unclear"),
+        ] {
+            assert_eq!(left(path, Some(before), Some(after), now), "unclear", "{path} {now}");
+            assert_eq!(almost(path, Some(before), Some(after), now), then, "{path} {now}");
         }
     }
 
@@ -396,6 +480,7 @@ mod tests {
             ("there twice", OWN, None, Some(f("A=1\n")), f("A=1\nB=2\nA=1\n")),
             ("in another order", OWN, None, Some(f("A=1\nB=2\n")), f("B=2\nA=1\nC=3\n")),
             ("in another section", "/etc/fail2ban/jail.local", Some("# x\n".into()), Some(format!("# x\n{jail}")), format!("# x\n{nginx}")),
+            ("a share taken out, and made again by hand", "/etc/samba/smb.conf", Some("[global]\n[da]\n\tpath = /srv/da\n\tguest ok = yes\n".into()), Some("[global]\n".into()), "[global]\n[da]\n\tread only = yes\n\tvalid users = bob\n".into()),
             ("removed by the change, set again since", OWN, Some(f("A=0\nC=3\n")), Some(f("A=0\n")), f("A=0\nC=4\n")),
             ("the same in a file made again", OWN, Some(f("A=0\n")), None, f("A=2\n")),
             ("the old value is there again beside another one", OWN, Some(f("A=0\n")), Some(f("A=1\n")), f("A=0\nA=3\nB=2\n")),
@@ -432,6 +517,8 @@ mod tests {
             ("a mount", "/etc/fstab", some("UUID=1 / ext4\n"), "UUID=1 / ext4\nUUID=2 /b ext4\n".into(), "UUID=1 / ext4\nUUID=3 /c ext4\n".into(), "UUID=1 / ext4\nUUID=3 /c ext4\n".into()),
             ("an export", "/etc/exports.d/ctrlpanel.exports", None, "/a *(ro)\n".into(), "/b *(ro)\n".into(), "/b *(ro)\n".into()),
             ("a cron job, and nothing in its place", "/etc/crontab", some("0 1 * * * root /a\n"), "0 1 * * * root /a\n0 2 * * * root /b\n0 3 * * * root /c\n".into(), "0 9 * * * root /z\n0 1 * * * root /a\n0 3 * * * root /c\n".into(), "0 9 * * * root /z\n0 1 * * * root /a\n".into()),
+            ("two repositories by their comments, and the first off again: both have a line that is the same", "/etc/pacman.conf", some("[core]\nInclude = /m\n#[multi]\n#Include = /m\n#[test]\n#Include = /m\n"), "[core]\nInclude = /m\n[multi]\nInclude = /m\n#[test]\n#Include = /m\n".into(), "[core]\nInclude = /m\n#[multi]\n#Include = /m\n[test]\nInclude = /m\n".into(), "[core]\nInclude = /m\n#[multi]\n#Include = /m\n[test]\nInclude = /m\n".into()),
+            ("a repository added and removed again, after another was switched on", "/etc/pacman.conf", some("[core]\nInclude = /m\n#[test]\n#Include = /m\n"), "[core]\nInclude = /m\n#[test]\n#Include = /m\n[multi]\nInclude = /m\n".into(), "[core]\nInclude = /m\n[test]\nInclude = /m\n".into(), "[core]\nInclude = /m\n[test]\nInclude = /m\n".into()),
             ("a line of a block", "x.sh", some("a\n"), "a\nif b\nthen\n c\n d\nfi\n".into(), "a\nif b\nthen\n c\nfi\n".into(), "a\n".into()),
         ] {
             assert_eq!(left(path, before.as_deref(), Some(&after), &now), then, "{why}");
@@ -466,7 +553,7 @@ mod tests {
         // (setting, value) in the order they were first set; none: no file
         let text = |path: &str, v: &[(usize, usize)]| (!v.is_empty()).then(|| v.iter().fold("# Managed\n".to_string(), |t, (k, x)| format!("{t}{}\n", line(path, *k, *x))));
         let get = |v: &[(usize, usize)], k: usize| v.iter().find(|x| x.0 == k).map(|x| x.1);
-        let (mut kept, mut back, mut unclear) = (0, 0, 0);
+        let (mut kept, mut back, mut unclear, mut likely) = (0, 0, 0, 0);
         for n in 0..4_000 {
             let path = ["/etc/ssh/sshd_config.d/01-ctrlpanel-hardening.conf", "/home/bob/.ssh/authorized_keys", "/etc/fstab"][n % 3];
             let mut now: Vec<(usize, usize)> = Vec::new();
@@ -490,6 +577,18 @@ mod tests {
             if is != old && is != new {
                 assert_eq!(l, "unclear", "{what}");
                 unclear += 1;
+                // with nobody's value in its place the old one comes back, and every other setting stays
+                let l = almost(path, text(path, &was).as_deref(), text(path, &then).as_deref(), &file);
+                if is.is_none() && new.is_some() && list(path).is_none() {
+                    let mut lines: Vec<&str> = l.lines().filter(|l| !l.starts_with('#')).collect();
+                    let mut want: Vec<String> = now.iter().copied().chain(old.map(|o| (k, o))).map(|(k, x)| line(path, k, x)).collect();
+                    lines.sort();
+                    want.sort();
+                    assert_eq!(lines, want, "{what} {l}");
+                    likely += 1;
+                } else if is.is_some() || list(path).is_some() {
+                    assert_eq!(l, "unclear", "{what}");
+                }
                 continue;
             }
             let mut lines: Vec<&str> = l.lines().filter(|l| *l != "gone" && !l.starts_with('#')).collect();
@@ -499,7 +598,7 @@ mod tests {
             assert_eq!(lines, want, "{what}");
             if is == old { kept += 1 } else { back += 1 }
         }
-        assert!(kept > 100 && back > 100 && unclear > 100, "{kept} {back} {unclear}");
+        assert!(kept > 100 && back > 100 && unclear > 100 && likely > 3, "{kept} {back} {unclear} {likely}");
     }
 
     /// The other side of it: it isn't gone, but edited. Called gone, it stayed after "rolled back".

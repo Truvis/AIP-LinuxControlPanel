@@ -763,11 +763,18 @@ struct File {
 /// Every history of every home, and what stands out about the files themselves (missing, emptied, linked
 /// away, too large to read whole): (commands, notes).
 pub fn collect(root: &Root) -> (Vec<Command>, Vec<(String, Level, String)>) {
+    collect_of(root, ALL_COMMANDS)
+}
+
+/// [`collect`], at most `room` commands.
+fn collect_of(root: &Root, room: usize) -> (Vec<Command>, Vec<(String, Level, String)>) {
     let mut notes = Vec::new();
     let accounts = crate::sys::users::parse_passwd(&root.read_string("/etc/passwd").unwrap_or_default());
-    let mut homes: Vec<(String, Vec<File>)> = Vec::new();
+    // (those of a domain's accounts, of which there can be thousands, share what the others leave)
+    let mut homes: Vec<(bool, String, Vec<File>)> = Vec::new();
     let mut nth = 0;
-    for home in super::homes(root) {
+    let its = super::homes_of(root);
+    for (home, domain) in its.all.into_iter().map(|h| (h, false)).chain(its.domains.into_iter().flat_map(|d| d.1).map(|h| (h, true))) {
         let user = accounts.iter().find(|a| a.4.trim_end_matches('/') == home.trim_end_matches('/')).map(|a| a.0.clone()).unwrap_or_else(|| home.rsplit('/').next().unwrap_or("").to_string());
         let mut files = Vec::new();
         for (f, kind) in FILES {
@@ -786,16 +793,17 @@ pub fn collect(root: &Root) -> (Vec<Command>, Vec<(String, Level, String)>) {
             files.push(File { path: p, kind, bytes: m.len(), nth });
         }
         files.sort_by_key(|f| f.bytes);
-        homes.push((user, files));
+        homes.push((domain, user, files));
     }
     // the small ones first: what they leave of their share is the others'
-    homes.retain(|h| !h.1.is_empty());
-    homes.sort_by_key(|h| h.1.iter().fold(0u64, |n, f| n.saturating_add(f.bytes)));
-    let (mut bytes, mut room) = (ALL_BYTES, ALL_COMMANDS);
+    homes.retain(|h| !h.2.is_empty());
+    homes.sort_by_key(|h| (h.0, h.2.iter().fold(0u64, |n, f| n.saturating_add(f.bytes))));
+    let (mut bytes, mut room) = (ALL_BYTES, room);
     let mut out: Vec<(usize, Vec<Command>)> = Vec::new();
-    let several = homes.len();
-    for (i, (user, files)) in homes.iter().enumerate() {
-        let (mut own_bytes, mut own_room) = ((bytes / (several - i) as u64).min(ACCOUNT_BYTES), (room / (several - i)).min(ACCOUNT_COMMANDS));
+    let (all, local) = (homes.len(), homes.iter().filter(|h| !h.0).count());
+    for (i, (domain, user, files)) in homes.iter().enumerate() {
+        let several = if *domain { all - i } else { local - i };
+        let (mut own_bytes, mut own_room) = ((bytes / several as u64).min(ACCOUNT_BYTES), (room / several).min(ACCOUNT_COMMANDS));
         for (k, f) in files.iter().enumerate() {
             let left = files.len() - k;
             let most = (own_bytes / left as u64).min(FILE_BYTES);
@@ -886,6 +894,24 @@ pub fn events(cmds: &[Command], from: i64, to: i64) -> Vec<super::timeline::Even
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However many homes a Windows domain has, the commands of the accounts here are read as if there were none.
+    #[test]
+    fn homes_of_a_domain_share_what_is_left() {
+        let root = Root(std::env::temp_dir().join(format!("ctrlpanel-hist-domain-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&root.0);
+        let put = |h: &str, n: usize| {
+            std::fs::create_dir_all(root.p(h)).unwrap();
+            std::fs::write(root.p(&format!("{h}/.bash_history")), "ls\n".repeat(n)).unwrap();
+        };
+        put("/root", 60);
+        (0..30).for_each(|i| put(&format!("/home/CORP/u{i}"), 20));
+        std::fs::set_permissions(root.p("/home/CORP"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let (v, notes) = collect_of(&root, 100);
+        let _ = std::fs::remove_dir_all(&root.0);
+        assert_eq!(v.iter().filter(|c| c.user == "root").count(), 60);
+        assert!(v.len() == 100 && v.iter().any(|c| c.user == "u29") && notes.iter().all(|n| n.0.starts_with("/home/CORP/")), "{} {notes:?}", v.len());
+    }
 
     #[test]
     fn histories_as_each_shell_writes_them() {

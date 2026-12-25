@@ -374,7 +374,7 @@ fn root_login_fix_is_certain_of_the_admin() {
         alices_keys(&root, keys);
         root.write_atomic("/etc/ssh/sshd_config", format!("Include /etc/ssh/sshd_config.d/*.conf\n{conf}\n").as_bytes(), 0o600, None).unwrap();
         let own: String = SSHD_T.lines().filter(|l| !t.lines().any(|x| x.split(' ').next() == l.split(' ').next())).map(|l| format!("{l}\n")).collect();
-        let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, &format!("{t}{own}"))]);
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, &format!("{t}{own}")), ("sudo -V", 0, "Sudo version 1.9.15p5\n")]);
         plan_fix(&ctx, &[&check("ssh-root-login")]).map(|_| ())
     };
     // what lets her stay root
@@ -410,6 +410,8 @@ fn root_login_fix_is_certain_of_the_admin() {
         ("alice ALL=(ALL) NOPASSWD: ALL", locked, true),
         ("alice ALL=(ALL) NOPASSWD: /bin/ls, PASSWD: ALL", locked, false),
         ("Defaults !authenticate\nalice ALL=(ALL) ALL", locked, true),
+        ("Defaults !authenticate\nalice ALL=(ALL) PASSWD: ALL", locked, false),
+        ("Defaults:alice !authenticate\nalice ALL=(ALL) NOPASSWD: /bin/ls, PASSWD: ALL", locked, false),
         ("Defaults targetpw\nalice ALL=(ALL) ALL", "root:!:1::::::\nalice:$y$j9T$x:1::::::\n", false),
         // expired long ago
         (sudo, "root:!:1::::::\nalice:$y$j9T$x:1:::::100:\n", false),
@@ -706,7 +708,7 @@ fn login_defs_edits_in_place() {
     assert_eq!(evaluate(&ctx, &check("acct-pass-warn-age")).status, Status::Fail);
     let plan = plan_fix(&ctx, &[&check("acct-pass-max-days"), &check("acct-umask"), &check("acct-pass-min-days")]).unwrap();
     let Some(Step::Write { content, .. }) = plan.steps.first() else { panic!() };
-    assert_eq!(content, "# comment PASS_MAX_DAYS 1\nPASS_MAX_DAYS\t365\nPASS_MIN_DAYS\t1\nUMASK\t027\n");
+    assert_eq!(content, "# comment PASS_MAX_DAYS 1\nPASS_MAX_DAYS\t365\nPASS_MIN_DAYS\t1\nUMASK\t\t027\n", "with the blanks that were there");
     assert_eq!(plan.steps.len(), 1);
     // a key set twice: the last line counts, and the fix leaves one
     root.write_atomic("/etc/login.defs", b"PASS_MAX_DAYS 365\nUMASK 022\nPASS_MAX_DAYS 99999\n", 0o644, None).unwrap();
@@ -714,7 +716,7 @@ fn login_defs_edits_in_place() {
     assert_eq!(evaluate(&ctx, &check("acct-pass-max-days")).status, Status::Fail);
     let plan = plan_fix(&ctx, &[&check("acct-pass-max-days")]).unwrap();
     let Some(Step::Write { content, .. }) = plan.steps.first() else { panic!() };
-    assert_eq!(content, "PASS_MAX_DAYS\t365\nUMASK 022\n");
+    assert_eq!(content, "PASS_MAX_DAYS 365\nUMASK 022\n");
     let _ = std::fs::remove_dir_all(&root.0);
 }
 

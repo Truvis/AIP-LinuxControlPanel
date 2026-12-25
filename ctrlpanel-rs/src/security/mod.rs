@@ -2539,7 +2539,9 @@ pub(crate) fn login_defs_plan(ctx: &Ctx, key: &str, set: &str) -> Result<Plan, S
             if l.split_whitespace().next() != Some(key) {
                 Some(l.to_string())
             } else {
-                (!std::mem::replace(&mut done, true)).then(|| format!("{key}\t{set}"))
+                // (the blanks between them stay as they are: set back, the line is the one it was)
+                let blanks: String = l.trim_start()[key.len()..].chars().take_while(|c| c.is_whitespace()).collect();
+                (!std::mem::replace(&mut done, true)).then(|| format!("{key}{}{set}", if blanks.is_empty() { "\t" } else { &blanks }))
             }
         })
         .collect();

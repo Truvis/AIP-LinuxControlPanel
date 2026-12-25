@@ -756,6 +756,8 @@ enum Back {
     Unknown,
     /// Edited since: this change's own lines are taken back, which leaves this; None: no file.
     Own(Option<Vec<u8>>),
+    /// The same, but some of its lines are gone, and that they were only taken out is likely, not certain.
+    Nearly(Option<Vec<u8>>),
     /// Edited since, and what is whose isn't clear: the backup goes back over the edits.
     Over,
 }
@@ -765,8 +767,13 @@ enum Back {
 pub enum Since {
     /// They stay.
     Stays,
+    /// They stay, but for what a later change had set or removed again that this one had.
+    Again,
     /// They stay, and nothing else is to do: none of the change's lines is left there.
     Undone,
+    /// They stay, and what stood there before the change comes back, though its own lines are gone already: that has
+    /// to be looked at.
+    Nearly,
     /// They go, and the file as it is now is kept with the change.
     Lost,
     /// Somebody removed the file: it comes back.
@@ -1724,7 +1731,7 @@ impl Engine {
             if matches!(u, Undo::File { path, exact: true, .. } if moved.contains(path)) || rec.made_itself(u) {
                 continue;
             }
-            if let Err(e) = self.undo_later(n, u, &dir) {
+            if let Err(e) = self.undo_later(&rec, n, u, &dir) {
                 problems.push(e);
             }
         }
@@ -1769,6 +1776,7 @@ impl Engine {
             // the change only added to it, and all of it is gone: it doesn't come back for that. One of the
             // system's own that was there before does
             (Some(text), None) if text.as_ref().is_none_or(Vec::is_empty) && (before.is_none() || path.contains("ctrlpanel") || path.ends_with("authorized_keys")) => Back::Own(None),
+            (None, Some(now)) => edits::nearly(path, before.as_deref(), left.as_deref(), now).map_or(Back::Over, Back::Nearly),
             _ => Back::Over,
         }
     }
@@ -1777,7 +1785,7 @@ impl Engine {
     /// clear which lines are this change's, and isn't touched where none of them is left; where it isn't clear,
     /// the backup goes back, and the file as it was until then is kept beside it. Err also for what was done but
     /// the person has to know.
-    fn undo_later(&self, n: usize, u: &Undo, dir: &Path) -> Result<(), String> {
+    fn undo_later(&self, rec: &Record, n: usize, u: &Undo, dir: &Path) -> Result<(), String> {
         let Undo::File { path, .. } = u else { return self.undo_one(u, dir) };
         let now = self.root.read(path).ok();
         // the file as it is now, beside the change's backups
@@ -1785,15 +1793,25 @@ impl Engine {
             let kept = dir.join(format!("{n}.later"));
             write_private(&kept, text).map(|_| kept).map_err(|e| format!("{path} was edited after this change, and that couldn't be saved ({e}), so it is left as it is"))
         };
-        match (self.back(u, dir, now.as_deref()), now) {
-            (Back::Copy, _) => self.undo_one(u, dir),
+        let back = self.back(u, dir, now.as_deref());
+        let is = now.as_deref().unwrap_or_default();
+        let again = match &back {
+            Back::Own(text) => self.set_again(rec, path, is, text.as_deref()),
+            Back::Copy if matches!(u, Undo::File { exact: false, .. }) => self.set_again(rec, path, is, self.saved(u, dir).as_deref()),
+            _ => None,
+        };
+        let nearly = if let Some(title) = again {
+            Err(format!("{path}: a later change ({title}) had set or removed the same: look whether it is now as you want it"))
+        } else if matches!(back, Back::Nearly(_)) { Err(format!("{path}: lines of this change were gone already. What was edited since stays, and what they had replaced is back: look at it")) } else { Ok(()) };
+        match (back, now) {
+            (Back::Copy, _) => self.undo_one(u, dir).and(nearly),
             // (no problem to report: with an older version's record it is nearly always the change's own doing)
             (Back::Unknown, text) => keep(&text.unwrap_or_default()).and_then(|_| self.undo_one(u, dir)),
-            (Back::Own(text), now) if text == now => Ok(()),
-            (Back::Own(None), _) => self.root.remove(path).map_err(|e| format!("{path}: {e}")),
-            (Back::Own(Some(text)), _) => {
+            (Back::Own(text) | Back::Nearly(text), now) if text == now => nearly,
+            (Back::Own(None) | Back::Nearly(None), _) => self.root.remove(path).map_err(|e| format!("{path}: {e}")).and(nearly),
+            (Back::Own(Some(text)) | Back::Nearly(Some(text)), _) => {
                 let meta = self.root.stat(path).ok_or_else(|| format!("{path}: no such file"))?;
-                self.root.write_atomic(path, &text, meta.mode, Some((meta.uid, meta.gid))).map_err(|e| format!("{path}: {e}"))
+                self.root.write_atomic(path, &text, meta.mode, Some((meta.uid, meta.gid))).map_err(|e| format!("{path}: {e}")).and(nearly)
             }
             (Back::Over, None) => {
                 self.undo_one(u, dir)?;
@@ -1805,6 +1823,25 @@ impl Engine {
                 Err(format!("{path} was edited after this change, and those edits went with it: the file as it was until now is {}", kept.display()))
             }
         }
+    }
+
+    /// The file as it was before a change; None where there was none, or it can't be read.
+    fn saved(&self, u: &Undo, dir: &Path) -> Option<Vec<u8>> {
+        let Undo::File { backup: Some(b), exact: false, .. } = u else { return None };
+        fs::read(dir.join(b)).ok()
+    }
+
+    /// The title of a later change that still stands and had set again what a rollback of `rec` takes out of `path`, or
+    /// had removed again what it brings back: that is `now` so and `then` so afterwards.
+    fn set_again(&self, rec: &Record, path: &str, now: &[u8], then: Option<&[u8]>) -> Option<String> {
+        let then = then.unwrap_or_default();
+        if now == then {
+            return None;
+        }
+        self.history().into_iter().filter(|r| r.created_ns > rec.created_ns && r.rolled_back.is_none()).find(|r| {
+            let read = |f: &Option<String>| f.as_ref().and_then(|f| fs::read(self.changes_dir().join(&r.id).join(f)).ok());
+            r.undo.iter().any(|u| matches!(u, Undo::File { path: p, backup, after, sha256_after, .. } if p == path && read(after).or_else(|| (sha256_after == ABSENT).then(Vec::new)).is_some_and(|a| edits::set_again(now, then, &read(backup).unwrap_or_default(), &a))))
+        }).map(|r| crate::util::sanitize(&r.title))
     }
 
     /// The files of a change that were edited since, by their place in its undo list, with what a rollback
@@ -1822,13 +1859,24 @@ impl Engine {
             let now = then.remove(path).unwrap_or_else(|| self.root.read(path).ok());
             let copy = || backup.as_ref().and_then(|b| fs::read(dir.join(b)).ok());
             let left = match self.back(u, &dir, now.as_deref()) {
-                Back::Copy => copy(),
+                Back::Copy => {
+                    let then = copy();
+                    if self.set_again(rec, path, now.as_deref().unwrap_or_default(), then.as_deref()).is_some() {
+                        out.insert(n, Since::Again);
+                    }
+                    then
+                }
                 Back::Unknown => {
                     out.insert(n, Since::Unknown);
                     copy()
                 }
                 Back::Own(text) => {
-                    out.insert(n, if text == now { Since::Undone } else { Since::Stays });
+                    let again = || self.set_again(rec, path, now.as_deref().unwrap_or_default(), text.as_deref()).is_some();
+                    out.insert(n, if text == now { Since::Undone } else if again() { Since::Again } else { Since::Stays });
+                    text
+                }
+                Back::Nearly(text) => {
+                    out.insert(n, Since::Nearly);
                     text
                 }
                 Back::Over => {
@@ -2589,6 +2637,53 @@ mod tests {
         let taken = set("take back", "");
         set("passwords", "# Managed\nPasswordAuthentication no\n");
         assert_eq!(back(&e, &taken, F).0.as_deref(), Some("# Managed\nMaxAuthTries 4\nPasswordAuthentication no\n"));
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// Where later changes, or somebody by hand, had to do with the same line, the rollback does what it can, and says
+    /// that they had.
+    #[test]
+    fn a_rollback_says_who_had_to_do_with_the_same_since() {
+        const F: &str = "/etc/ssh/sshd_config.d/01-ctrlpanel-hardening.conf";
+        let root = temp_root("same-since");
+        let e = Engine::new(root.clone(), false);
+        let set = |title: &str, text: &str| e.apply(&Plan::new(title, "test").step(if text.is_empty() { Step::Remove { path: F.into() } } else { Step::Write { path: F.into(), content: text.into(), mode: 0o600 } })).unwrap();
+        set("off", "# Managed\nPasswordAuthentication no\n");
+        // set again by a later change: it goes, and that is said
+        let tries = set("tries", "# Managed\nPasswordAuthentication no\nMaxAuthTries 4\n");
+        set("off", "# Managed\nPasswordAuthentication no\n");
+        set("tries again", "# Managed\nPasswordAuthentication no\nMaxAuthTries 4\nLogLevel VERBOSE\n");
+        let (text, said, shown) = back(&e, &tries, F);
+        assert_eq!(text.as_deref(), Some("# Managed\nPasswordAuthentication no\nLogLevel VERBOSE\n"));
+        assert!(said.contains("a later change (tries again) had set or removed the same") && shown.starts_with("! ") && shown.contains("had set or removed the same"), "{said} {shown}");
+        // the same where the file is to the byte as the first one left it, and where one was taken out twice
+        for (first, last, then) in [("# Managed\nA 1\n", "", Some("# Managed\nA 1\n")), ("", "# Managed\nA 1\n", None)] {
+            set("start", first);
+            let one = set("one", last);
+            set("two", first);
+            set("three", last);
+            let (text, said, shown) = back(&e, &one, F);
+            assert_eq!(text.as_deref(), then, "{first:?}");
+            assert!(said.contains("(three) had set or removed the same") && shown.starts_with("! "), "{first:?} {said} {shown}");
+        }
+        // and where a later change took it out, and somebody put it there again by hand
+        set("start", "# Managed\nB 1\n");
+        let one = set("one", "# Managed\nB 1\nA 1\n");
+        set("two", "# Managed\nB 1\n");
+        root.write_atomic(F, b"# Managed\nB 1\nA 1\nC 1\n", 0o600, None).unwrap();
+        let (text, said, shown) = back(&e, &one, F);
+        assert_eq!(text.as_deref(), Some("# Managed\nB 1\nC 1\n"));
+        assert!(said.contains("(two) had set or removed the same") && shown.starts_with("! "), "{said} {shown}");
+        // a value that was replaced and is gone since: it comes back, the others stay, and that is said
+        const S: &str = "/etc/ssh/sshd_config";
+        root.write_atomic(S, b"Port 22\nX11Forwarding yes\n", 0o600, None).unwrap();
+        let edit = |text: &str| e.apply(&Plan::new("x", "test").step(Step::Write { path: S.into(), content: text.into(), mode: 0o600 })).unwrap();
+        let x11 = edit("Port 22\nX11Forwarding no\n");
+        edit("Port 22\nX11Forwarding no\nAllowAgentForwarding no\n");
+        edit("Port 22\nAllowAgentForwarding no\n");
+        let (text, said, shown) = back(&e, &x11, S);
+        assert_eq!(text.as_deref(), Some("Port 22\nX11Forwarding yes\nAllowAgentForwarding no\n"));
+        assert!(said.contains("were gone already") && shown.starts_with("! ") && shown.contains("what was edited since stays"), "{said} {shown}");
         let _ = fs::remove_dir_all(&root.0);
     }
 
