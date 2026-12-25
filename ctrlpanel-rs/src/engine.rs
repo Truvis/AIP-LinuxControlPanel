@@ -605,6 +605,14 @@ impl Record {
         self.rolled_back.is_none() && !self.running && (self.interrupted.is_some() || self.undo.iter().any(|u| !matches!(u, Undo::Irreversible { .. })))
     }
 
+    /// Whether `u` is about the owner or the rights of a file or a directory that this change made itself. A rollback
+    /// leaves that out: what it made goes, or stays for what others have put there since, and they need it as it is.
+    /// A second key in authorized_keys let nobody in any more once the file was root's.
+    pub fn made_itself(&self, u: &Undo) -> bool {
+        let (Undo::Owner { path, .. } | Undo::Mode { path, .. }) = u else { return false };
+        self.undo.iter().any(|x| matches!(x, Undo::File { path: p, existed: false, .. } | Undo::Rmdir { path: p } if p == path))
+    }
+
     /// A short human-readable state for the history list, as of now.
     pub fn state(&self) -> String {
         self.state_at(crate::util::now_epoch())
@@ -757,6 +765,8 @@ enum Back {
 pub enum Since {
     /// They stay.
     Stays,
+    /// They stay, and nothing else is to do: none of the change's lines is left there.
+    Undone,
     /// They go, and the file as it is now is kept with the change.
     Lost,
     /// Somebody removed the file: it comes back.
@@ -1711,9 +1721,7 @@ impl Engine {
             })
             .collect();
         for (n, u) in rec.undo.iter().enumerate().rev() {
-            if let Undo::File { path, exact: true, .. } = u
-                && moved.contains(path)
-            {
+            if matches!(u, Undo::File { path, exact: true, .. } if moved.contains(path)) || rec.made_itself(u) {
                 continue;
             }
             if let Err(e) = self.undo_later(n, u, &dir) {
@@ -1753,16 +1761,21 @@ impl Engine {
         let known = left.is_some() || sha256_after == ABSENT;
         // (a link put in its place isn't the file this change wrote)
         let link = fs::symlink_metadata(self.root.p(path)).is_ok_and(|m| m.file_type().is_symlink());
-        match now {
-            None => Back::Over,
-            Some(now) if known && !link => edits::take_back(path, before.as_deref(), left.as_deref(), now).map_or(Back::Over, Back::Own),
-            Some(_) => Back::Over,
+        if !known || link {
+            return Back::Over;
+        }
+        match (edits::take_back(path, before.as_deref(), left.as_deref(), now.unwrap_or_default()), now) {
+            (Some(text), Some(_)) => Back::Own(text),
+            // the change only added to it, and all of it is gone: it doesn't come back for that
+            (Some(text), None) if text.as_ref().is_none_or(Vec::is_empty) => Back::Own(None),
+            _ => Back::Over,
         }
     }
 
     /// Undo entry `n` of a change that is rolled back later. A file edited since keeps those edits where it is
-    /// clear which lines are this change's; where it isn't, the backup goes back, and the file as it was
-    /// until then is kept beside it. Err also for what was done but the person has to know.
+    /// clear which lines are this change's, and isn't touched where none of them is left; where it isn't clear,
+    /// the backup goes back, and the file as it was until then is kept beside it. Err also for what was done but
+    /// the person has to know.
     fn undo_later(&self, n: usize, u: &Undo, dir: &Path) -> Result<(), String> {
         let Undo::File { path, .. } = u else { return self.undo_one(u, dir) };
         let now = self.root.read(path).ok();
@@ -1775,6 +1788,7 @@ impl Engine {
             (Back::Copy, _) => self.undo_one(u, dir),
             // (no problem to report: with an older version's record it is nearly always the change's own doing)
             (Back::Unknown, text) => keep(&text.unwrap_or_default()).and_then(|_| self.undo_one(u, dir)),
+            (Back::Own(text), now) if text == now => Ok(()),
             (Back::Own(None), _) => self.root.remove(path).map_err(|e| format!("{path}: {e}")),
             (Back::Own(Some(text)), _) => {
                 let meta = self.root.stat(path).ok_or_else(|| format!("{path}: no such file"))?;
@@ -1813,7 +1827,7 @@ impl Engine {
                     copy()
                 }
                 Back::Own(text) => {
-                    out.insert(n, Since::Stays);
+                    out.insert(n, if text == now { Since::Undone } else { Since::Stays });
                     text
                 }
                 Back::Over => {
@@ -2574,6 +2588,52 @@ mod tests {
         let taken = set("take back", "");
         set("passwords", "# Managed\nPasswordAuthentication no\n");
         assert_eq!(back(&e, &taken, F).0.as_deref(), Some("# Managed\nMaxAuthTries 4\nPasswordAuthentication no\n"));
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// A setting that was taken back since: rolling back the change that made it had nothing left to do, and put the
+    /// old file over every later setting, password logins off among them.
+    #[test]
+    fn a_rollback_with_nothing_left_to_do_changes_nothing() {
+        const F: &str = "/etc/ssh/sshd_config.d/01-ctrlpanel-hardening.conf";
+        let root = temp_root("nothing-left");
+        let e = Engine::new(root.clone(), false);
+        let set = |text: &str| e.apply(&Plan::new("t", "test").step(if text.is_empty() { Step::Remove { path: F.into() } } else { Step::Write { path: F.into(), content: text.into(), mode: 0o600 } })).unwrap();
+        let stays = format!("{F}: nothing of this change is left there, so it stays as it is");
+        let level = set("# Managed\nLogLevel VERBOSE\n");
+        let x11 = set("# Managed\nLogLevel VERBOSE\nX11Forwarding yes\n");
+        set("# Managed\nLogLevel VERBOSE\nX11Forwarding yes\nPasswordAuthentication no\n");
+        let last = "# Managed\nX11Forwarding yes\nPasswordAuthentication no\n";
+        set(last);
+        let was = fs::metadata(root.p(F)).unwrap();
+        assert_eq!(back(&e, &level, F), (Some(last.into()), String::new(), stays.clone()));
+        assert_eq!(std::os::unix::fs::MetadataExt::ino(&was), std::os::unix::fs::MetadataExt::ino(&fs::metadata(root.p(F)).unwrap()), "it isn't written either");
+        // the others taken back too, and the file gone with the last one: it doesn't come back with LogLevel in it
+        set("");
+        assert_eq!(back(&e, &x11, F), (None, String::new(), stays));
+        // somebody's two keys: his file and his directory stay his for the second one, whether the first is there or not
+        const KEYS: &str = "/home/bob/.ssh/authorized_keys";
+        const BOB: u32 = 1000;
+        for gone in [false, true] {
+            let add = |text: &str| Step::Write { path: KEYS.into(), content: text.into(), mode: 0o600 };
+            let own = |path: &str| Step::Chown { path: path.into(), uid: BOB, gid: BOB };
+            let first = Plan::new("t", "test").step(Step::Mkdir { path: "/home/bob/.ssh".into(), mode: 0o700 }).step(own("/home/bob/.ssh")).step(add("ssh-ed25519 AAAA1 a\n")).step(own(KEYS));
+            let first = match e.apply(&first) {
+                Ok(rec) => rec,
+                Err(why) => {
+                    eprintln!("skipped, only root gives files away: {why}");
+                    break;
+                }
+            };
+            e.apply(&Plan::new("t", "test").step(add("ssh-ed25519 AAAA1 a\nssh-ed25519 AAAA2 b\n"))).unwrap();
+            if gone {
+                root.write_atomic(KEYS, b"ssh-ed25519 AAAA2 b\n", 0o600, Some((BOB, BOB))).unwrap();
+            }
+            assert!(!crate::app::undo_lines(&e, &first).iter().any(|l| l.contains("chown")));
+            assert_eq!(back(&e, &first, KEYS).0.as_deref(), Some("ssh-ed25519 AAAA2 b\n"));
+            assert_eq!([KEYS, "/home/bob/.ssh"].map(|p| root.stat(p).unwrap().uid), [BOB, BOB]);
+            root.remove("/home/bob").unwrap();
+        }
         let _ = fs::remove_dir_all(&root.0);
     }
 
