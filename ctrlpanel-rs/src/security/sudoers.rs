@@ -94,13 +94,14 @@ impl Line {
 
     /// What a rule says about running any command as root, `to_root` when a command without a (user)
     /// runs as root; None when it says nothing about that (one command, another user's) and for a line
-    /// that isn't a rule. Commands taken away by their path leave the rest.
+    /// that isn't a rule. Commands taken away by their path leave the rest. In sudo the last command that
+    /// matches decides, so each stands for itself: a later one may bring the password back.
     pub fn root_rule(&self, to_root: bool) -> Option<RootRule> {
         let (who, mut rest) = names(&self.text);
         if self.defaults().is_some() || who.iter().any(|w| w.ends_with("_Alias")) {
             return None;
         }
-        let mut is: Option<(Gives, bool)> = None;
+        let mut gives: Vec<(Gives, bool)> = Vec::new();
         // HOSTS = COMMANDS, and again after each colon
         loop {
             let (hosts, r) = names(rest);
@@ -132,22 +133,27 @@ impl Line {
                 let command = r[..end].trim();
                 let name = command.trim_start_matches(|c: char| c == '!' || c.is_whitespace());
                 let all = name == "ALL" && every && as_root == Some(true);
-                if command[..command.len() - name.len()].matches('!').count() % 2 == 1 {
-                    if !name.starts_with('/') || name.ends_with('/') || name.contains(['*', '?', '[']) {
-                        is = Some((if all { Gives::Nothing } else { Gives::Rest }, true));
-                    }
+                let is = if command[..command.len() - name.len()].matches('!').count() % 2 == 1 {
+                    let one = name.starts_with('/') && !name.ends_with('/') && !name.contains(['*', '?', '[']);
+                    (!one).then_some(if all { Gives::Nothing } else { Gives::Rest })
                 } else if all && sure {
-                    is = Some((Gives::All, password));
-                } else if as_root != Some(false) && any_command(name) && is.is_none_or(|i| i.0 == Gives::Nothing) {
-                    is = Some((Gives::Perhaps, true));
+                    Some(Gives::All)
+                } else if as_root != Some(false) {
+                    leads_to(name)
+                } else {
+                    None
+                };
+                if matches!(is, Some(Gives::All | Gives::Nothing)) {
+                    gives.clear();
                 }
+                gives.extend(is.map(|is| (is, password)));
                 match r[end..].chars().next() {
                     Some(',') => r = r[end + 1..].trim_start(),
                     Some(_) => {
                         rest = &r[end + 1..];
                         break;
                     }
-                    None => return is.map(|(gives, password)| RootRule { who, gives, password }),
+                    None => return (!gives.is_empty()).then_some(RootRule { who, gives }),
                 }
             }
         }
@@ -295,8 +301,10 @@ pub enum Gives {
     Nothing,
     /// All but some commands, named by a pattern or an alias: it isn't known what is left.
     Rest,
-    /// Something that may come to the same: an alias, a rule for some hosts, a shell, a pattern.
+    /// What may be all of it: an alias, a rule for some hosts.
     Perhaps,
+    /// Some commands that may lead to the same: a shell, a folder, a pattern.
+    Few,
 }
 
 /// What a rule says about running any command as root (see [`Line::root_rule`]).
@@ -305,10 +313,16 @@ pub struct RootRule {
     /// The rule's users as written, a ! in front of a negated one: names, %groups, #IDs, ALL,
     /// aliases.
     pub who: Vec<String>,
-    /// What it gives them.
-    pub gives: Gives,
-    /// sudo asks for a password first.
-    pub password: bool,
+    /// What it gives them, command by command, and whether sudo asks for a password first. All and
+    /// Nothing come first: nothing before them counts.
+    pub gives: Vec<(Gives, bool)>,
+}
+
+impl RootRule {
+    /// Whether it gives any command, and takes none away again but by its path.
+    pub fn gives_all(&self) -> bool {
+        self.gives.first().is_some_and(|(g, _)| *g == Gives::All) && self.gives.iter().all(|(g, _)| *g != Gives::Rest)
+    }
 }
 
 /// Tags that change nothing about which commands a rule allows (sudoers(5), Tag_Spec). NOEXEC
@@ -331,12 +345,15 @@ fn runs_as_root(list: &str) -> Option<bool> {
     root
 }
 
-/// Whether a command in a rule may be any command, or lead to one: ALL, an alias, a pattern, a folder,
-/// a shell or su. Any other program is one command, whatever can be done with it.
-fn any_command(command: &str) -> bool {
+/// Whether a command in a rule may be any command (ALL, an alias) or lead to one (a pattern, a folder, a
+/// shell or su). Any other program is one command, whatever can be done with it.
+fn leads_to(command: &str) -> Option<Gives> {
     let program = command.split_whitespace().next().unwrap_or("");
     let shell = |p: &str| matches!(p.rsplit('/').next(), Some("sh" | "bash" | "dash" | "zsh" | "ksh" | "mksh" | "fish" | "csh" | "tcsh" | "su"));
-    !program.is_empty() && (!program.starts_with('/') || program.ends_with('/') || program.contains(['*', '?', '[']) || shell(program))
+    match program.chars().next()? {
+        c if c.is_ascii_uppercase() => Some(Gives::Perhaps),
+        c => (c != '/' || program.ends_with('/') || program.contains(['*', '?', '[']) || shell(program)).then_some(Gives::Few),
+    }
 }
 
 /// `l` without its comment, and whether it had one. A # starts a comment unless a number follows
@@ -545,9 +562,9 @@ mod tests {
     /// (checked with `cvtsudoers -f json`).
     #[test]
     fn rules_about_root() {
-        let r = |t: &str| Line { file: "f".into(), no: 1, text: t.into() }.root_rule(true).map(|r| (r.who.join(" "), r.gives, r.password));
+        let r = |t: &str| Line { file: "f".into(), no: 1, text: t.into() }.root_rule(true).map(|r| (r.who.join(" "), r.gives));
         use Gives::*;
-        let rule = |who: &str, gives: Gives, password: bool| Some((who.to_string(), gives, password));
+        let rule = |who: &str, gives: Gives, password: bool| Some((who.to_string(), vec![(gives, password)]));
         for (t, want) in [
             ("root\tALL=(ALL:ALL) ALL", rule("root", All, true)),
             ("%sudo , !!bob, !ann ALL = ALL", rule("%sudo bob !ann", All, true)),
@@ -558,24 +575,27 @@ mod tests {
             ("a ALL=(bob) /bin/x\\, y, (root:adm) ALL", rule("a", All, true)),
             ("a web=(ALL) ALL : db = /bin/x : ALL=ALL", rule("a", All, true)),
             ("a ALL=ALL, ! ALL", rule("a", Nothing, true)),
-            ("a ALL=ALL, !!/bin/su, !!!/bin/su", rule("a", All, true)),
+            ("a ALL=ALL, !!/usr/bin/id, !!!/bin/su", rule("a", All, true)),
             ("a ALL=/bin/x ALL", None),
             ("a ALL=() ALL", None),
             ("a ALL=sha256:abc ALL", None),
             // what isn't resolved is said, not left out: the host, the alias, the user, what is left
             ("a ALL, !web = ALL", rule("a", Perhaps, true)),
-            ("a web01=(ALL:ALL) NOPASSWD: ALL", rule("a", Perhaps, true)),
+            ("a web01=(ALL:ALL) NOPASSWD: ALL", rule("a", Perhaps, false)),
             ("a ALL=(OP) ALL", rule("a", Perhaps, true)),
             ("a ALL=(%admins, bob) ALL", rule("a", Perhaps, true)),
             ("a ALL=(ALL, !OP) ALL", rule("a", Perhaps, true)),
             ("a ALL=(OP, !root) ALL", None),
             ("a ALL=EVERY", rule("a", Perhaps, true)),
-            ("a ALL=/usr/bin/", rule("a", Perhaps, true)),
-            ("a ALL=(root) /bin/ls, /usr/bin/su -", rule("a", Perhaps, true)),
+            ("a ALL=/usr/bin/", rule("a", Few, true)),
+            ("a ALL=(root) /bin/ls, /usr/bin/su -", rule("a", Few, true)),
+            ("a ALL=sudoedit /etc/motd", rule("a", Few, true)),
             ("a ALL=(bob) /bin/bash", None),
             ("a ALL=NOEXEC: ALL", rule("a", Perhaps, true)),
-            ("a ALL=ALL, /bin/sh", rule("a", All, true)),
-            ("a ALL=ALL, !SHELLS", rule("a", Rest, true)),
+            // each command for itself, as a later one decides over those before it
+            ("a ALL=NOPASSWD: ALL, PASSWD: /bin/sh, SHELLS", Some(("a".into(), vec![(All, false), (Few, true), (Perhaps, true)]))),
+            ("a ALL=ALL, !SHELLS", Some(("a".into(), vec![(All, true), (Rest, true)]))),
+            ("a ALL=SHELLS, !SHELLS, ALL", rule("a", All, true)),
             ("a web=!ALL", rule("a", Rest, true)),
             ("User_Alias A = ALL", None),
             ("Defaults:a !authenticate", None),

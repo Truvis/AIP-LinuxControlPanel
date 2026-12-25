@@ -286,6 +286,13 @@ fn password_logins_go_only_with_a_key_that_leads_to_root() {
     assert!(try_it("", key, &only("forced-commands-only")).is_err() && try_it("", key, &only("without-password")).is_ok());
     // alice's logins aren't root's
     assert_eq!(try_it("alice ALL=(ALL:ALL) NOPASSWD: ALL", "", &only("no")), Ok(()));
+    // the last rule about her decides, and one by an alias may bring the password back: that sudo knows
+    assert!(try_it("alice ALL=(ALL) NOPASSWD: ALL\nUser_Alias ADMINS = alice\nADMINS ALL=(ALL) ALL", "", "").is_err());
+    for (last, ok) in [("(ALL) ALL", false), ("(ALL) NOPASSWD: ALL", true)] {
+        let says = format!("User alice may run the following commands on web01:\n    (ALL) NOPASSWD: ALL\n    {last}\n");
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T), ("sudo -l -U alice", 0, &says)]);
+        assert_eq!((keys_guard(&ctx).is_ok(), super::admins::guard(&ctx).is_ok()), (ok, ok), "{last}");
+    }
     let _ = std::fs::remove_dir_all(&root.0);
 }
 

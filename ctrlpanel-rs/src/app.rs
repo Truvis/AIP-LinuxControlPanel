@@ -1005,12 +1005,29 @@ fn leave_on_signals() {
     }
 }
 
-/// Run the TUI until the person quits, the terminal goes away or SIGTERM arrives.
+/// Whether the terminal the panel draws on is gone: one that hung up isn't a terminal any more.
+fn terminal_gone() -> bool {
+    // SAFETY: isatty on a standard descriptor.
+    unsafe { libc::isatty(libc::STDOUT_FILENO) != 1 }
+}
+
+/// End the program where its terminal is gone, with the status a shell gives a hang-up (129). There is
+/// nothing to restore then and nobody to tell: ratatui would print to the dead terminal that it can't be
+/// restored, which panics, and again in the panic's own clean-up, which aborts with a core dump.
+fn end_if_gone() {
+    if terminal_gone() {
+        std::process::exit(128 + libc::SIGHUP);
+    }
+}
+
+/// Run the panel until the person quits, the terminal goes away or SIGTERM arrives.
 /// `ratatui::run` sets the terminal up (raw mode, alternate screen) and restores it on the way
 /// out, after a panic too; mouse capture is added here.
-/// Run the panel until the person quits. Ok(true): they asked to restart it as root, which the
-/// caller does once the terminal is back to normal.
+/// Ok(true): the person asked to restart it as root, which the caller does once the terminal is
+/// back to normal.
 pub fn run_tui(sh: Shared) -> io::Result<bool> {
+    // (sudo, which was asked to start the panel again, may have ended because the terminal went away)
+    end_if_gone();
     leave_on_signals();
     // ratatui's restore doesn't turn mouse capture off; without this, a panic would leave the
     // terminal typing escape sequences for every mouse movement.
@@ -1020,11 +1037,14 @@ pub fn run_tui(sh: Shared) -> io::Result<bool> {
         prev(info);
     }));
     ratatui::run(|terminal| {
-        execute!(stdout(), MouseClicks)?;
         let mut app = App::new(sh);
-        let r = app.main_loop(terminal);
+        let r = execute!(stdout(), MouseClicks).and_then(|()| app.main_loop(terminal));
         let _ = execute!(stdout(), DisableMouseCapture, ratatui::crossterm::event::DisableBracketedPaste);
-        r.map(|()| app.restart_sudo)
+        let restart = app.restart_sudo;
+        // what the sections and the terminal panel started ends with them
+        drop(app);
+        end_if_gone();
+        r.map(|()| restart)
     })
 }
 
@@ -1124,8 +1144,7 @@ impl App {
             }
             // A terminal that hung up reads as end-of-file forever (the panel may run under nohup,
             // which ignores the signal): leave.
-            // SAFETY: isatty on a standard descriptor.
-            if unsafe { libc::isatty(libc::STDOUT_FILENO) } != 1 {
+            if terminal_gone() {
                 return Err(io::Error::other("the terminal went away"));
             }
             // Discovered apps become sections after the fixed ones.

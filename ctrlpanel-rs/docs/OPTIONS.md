@@ -240,9 +240,10 @@ changes that aren't applied, ifupdown interfaces are locked.
 Account changes go through useradd, userdel, usermod, gpasswd, groupadd and groupdel, after the
 account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc/subuid`,
 `/etc/subgid`) are saved, so a rollback puts them back exactly.
-A change after which nobody could become root any more is refused. Where that can't be told for
-certain (accounts from a directory, a certificate, a key with a limit), the preview warns with
-`CHECK FIRST` instead: look at it with `--dry-run` before you use `--yes`.
+A change after which nobody could become root any more is refused, also where nothing here shows how
+the account that it is about logs in. Where it can't be told for certain whether somebody is left
+(accounts from a directory, a certificate, a key with a limit), the preview warns with `CHECK FIRST`
+instead: look at it with `--dry-run` before you use `--yes`.
 
 | Command | What it does | Options | Root |
 |---|---|---|---|
@@ -655,5 +656,5 @@ Shipping these to a SIEM, and watching the state directory with auditd, is in
 While a change is applied or rolled back, a hang-up (SSH dropping) or SIGTERM lets it finish and
 be recorded, then ends the program; Ctrl-C stops it before the next step and undoes what was
 done. kill -9 or a power cut leaves it listed as interrupted, and rolling it back undoes the
-finished steps. Output into a pipe that closes early ends with SIGPIPE (exit 141 in a shell),
-as with other tools.
+finished steps. The panel ends with status 129 when its terminal is gone. Output into a pipe that
+closes early ends with SIGPIPE (exit 141 in a shell), as with other tools.
