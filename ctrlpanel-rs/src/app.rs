@@ -663,12 +663,16 @@ pub fn has_tty() -> bool {
     *TTY.get_or_init(|| std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").is_ok())
 }
 
+/// What needs root, for its box: a short reason ("Making changes"), or a whole refusal from the section,
+/// which says it already.
+fn root_reason(what: &str) -> String {
+    if what.contains(':') || what.contains('(') || what.len() > 40 || says_root_needed(what) { what.to_string() } else { format!("{what} needs root.") }
+}
+
 /// The "Root needed" box: what needs it, and either the restart offer or how to get root.
 fn draw_need_root(f: &mut Frame, area: Rect, what: &str) {
     let helper = root_helper();
-    // a short reason ("Making changes") or a whole refusal from the section
-    let first = if what.contains(':') || what.contains('(') || what.len() > 40 { what.to_string() } else { format!("{what} needs root.") };
-    let mut text: Vec<Line> = wrap_words(&first, 76).into_iter().map(|l| Line::from(Span::styled(l, fg(FG)))).collect();
+    let mut text: Vec<Line> = wrap_words(&root_reason(what), 76).into_iter().map(|l| Line::from(Span::styled(l, fg(FG)))).collect();
     text.push(Line::from(Span::styled("The panel is read-only for this account.", fg(MUTED))));
     text.push(Line::from(""));
     let buttons: Vec<(&str, KeyCode, Color)> = match helper {
@@ -5365,6 +5369,7 @@ mod tests {
         assert!(says_root_needed("sssd.conf is root's only: run as root"));
         assert!(!says_root_needed("nothing to act on: the list is empty"));
         assert!(!says_root_needed("the rootfs is full"));
+        assert_eq!((root_reason("Making changes"), root_reason("collecting evidence needs root")), ("Making changes needs root.".into(), "collecting evidence needs root".into()), "said once");
         let w = wrap_words("one two three four five six", 9);
         assert_eq!(w, vec!["one two", "three", "four five", "six"]);
         assert!(w.iter().all(|l| l.chars().count() <= 9));
