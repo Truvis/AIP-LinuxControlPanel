@@ -149,8 +149,11 @@ const LONGEST: usize = 2048;
 /// %2e: curl and browsers take such parts out before they ask. A backslash is a slash to a browser,
 /// and one with any other character than plain ASCII isn't an address until something encodes it.
 fn plain(url: &str) -> bool {
+    if url.len() > LONGEST {
+        return false;
+    }
     let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase().replace("%2e", ".").replace("%2f", "/").replace("%5c", "/");
-    url.len() <= LONGEST && url.bytes().all(|b| b.is_ascii_graphic() && b != b'\\') && !path.split('/').any(|s| s == "." || s == "..")
+    url.bytes().all(|b| b.is_ascii_graphic() && b != b'\\') && !path.split('/').any(|s| s == "." || s == "..")
 }
 
 /// Whether `url` is on a documentation site ([`HOSTS`]).
@@ -186,19 +189,28 @@ pub fn man_url(name: &str, section: &str) -> String {
 }
 
 /// An address at the start of `s`: up to a character that can't be in one, without the punctuation
-/// a sentence puts after it.
+/// a sentence puts after it. One that goes on past [`LONGEST`] is given longer than that, as it is, and so
+/// is no address: cut to size it would lead elsewhere. Anybody can write one (a program's argument, a line
+/// in the log), and this runs for every cell of every frame, so nothing is looked at twice.
 fn url_at(s: &str) -> &str {
-    let end = s.find(|c: char| c.is_whitespace() || c.is_control() || "\"'`<>|\\^{}…".contains(c)).unwrap_or(s.len());
-    let mut u = &s[..end];
-    loop {
-        let t = u.trim_end_matches(['.', ',', ';', ':', '!', '?', '*']);
-        // a closing bracket belongs to the address only when it opened in it
-        let t = if t.ends_with(')') && t.matches('(').count() < t.matches(')').count() || t.ends_with(']') && !t.contains('[') { &t[..t.len() - 1] } else { t };
-        if t.len() == u.len() {
-            return u;
-        }
-        u = t;
+    let ends = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '|' | '\\' | '^' | '{' | '}' | '…');
+    let end: usize = s.chars().take(LONGEST + 1).take_while(|c| !ends(*c)).map(char::len_utf8).sum();
+    let u = &s[..end];
+    if end > LONGEST {
+        return u;
     }
+    // a closing bracket belongs to the address only when it opened in it
+    let mut open = u.matches(')').count().saturating_sub(u.matches('(').count());
+    let square = u.contains('[');
+    let after = u.bytes().rev().take_while(|b| match b {
+        b')' if open > 0 => {
+            open -= 1;
+            true
+        }
+        b']' => !square,
+        b => b".,;:!?*".contains(b),
+    });
+    &u[..end - after.count()]
 }
 
 /// One word that stands for a document: its address and what it is.
@@ -239,7 +251,7 @@ pub fn find(text: &str, names: bool) -> Vec<Link> {
         }
     };
     for line in text.lines() {
-        for (_, u) in in_line(line) {
+        for (_, u) in in_line(line, usize::MAX) {
             add(u.to_string(), host(u).unwrap_or_default());
         }
         if !names {
@@ -670,6 +682,8 @@ struct Drawn {
     pieces: Vec<Piece>,
     /// Whole addresses in texts that are cut where they don't fit (a table's cells).
     whole: Vec<String>,
+    /// There are more of them than [`MOST`], which aren't known.
+    more: bool,
 }
 
 thread_local! {
@@ -681,23 +695,41 @@ pub fn new_frame() {
     DRAWN.with(|d| *d.borrow_mut() = Drawn::default());
 }
 
-/// The documentation addresses in one line of text, each with the character it starts at.
-pub fn in_line(line: &str) -> Vec<(usize, &str)> {
-    let (mut at, mut out) = (0, Vec::new());
+/// The documentation addresses that start in the first `within` characters of a line of text, each with
+/// the character it starts at.
+pub fn in_line(line: &str, within: usize) -> Vec<(usize, &str)> {
+    let (mut at, mut chars, mut out) = (0, 0, Vec::new());
     while let Some(i) = line[at..].find("https://").map(|i| at + i) {
+        chars += line[at..i].chars().count();
+        if chars >= within {
+            break;
+        }
         let u = url_at(&line[i..]);
         if trusted(u) {
-            out.push((line[..i].chars().count(), u));
+            out.push((chars, u));
         }
         at = i + u.len().max(8);
+        chars += line[i..at].chars().count();
     }
     out
 }
 
+/// No terminal has more columns: what starts further along in a cell isn't on screen.
+const WIDEST: usize = 512;
+/// How many addresses in the cells of one frame are kept to tell where one that is cut leads.
+const MOST: usize = 256;
+
 /// `text` is drawn in this frame, and may be cut where it doesn't fit.
 pub fn drawn(text: &str) {
     if text.contains("https://") {
-        DRAWN.with(|d| d.borrow_mut().whole.extend(text.lines().flat_map(in_line).map(|(_, u)| u.to_string())));
+        DRAWN.with(|d| {
+            let mut d = d.borrow_mut();
+            if d.whole.len() < MOST {
+                d.whole.extend(text.lines().take(1).flat_map(|l| in_line(l, WIDEST)).map(|(_, u)| u.to_string()));
+            } else {
+                d.more = true;
+            }
+        });
     }
 }
 
@@ -798,9 +830,9 @@ fn shown_in(buf: &ratatui::buffer::Buffer, known: &[Link], drawn: &Drawn) -> Vec
             longer.dedup();
             let url = match longer[..] {
                 _ if !dots && all().any(|p| p == shown) => shown,
-                [whole] => whole,
+                [whole] if !drawn.more => whole,
                 [] if !dots && !(edge && shown.len() == s.len()) => shown,
-                // cut, and nothing says how it goes on, or more than one address does
+                // cut, and nothing says how it goes on, or more than one address does or may
                 _ => "",
             };
             if trusted(url) {
@@ -942,9 +974,47 @@ mod tests {
 
     #[test]
     fn addresses_end_where_they_end() {
-        for (t, u) in [("https://a.b/c).", "https://a.b/c"), ("https://a.b/c_(d)", "https://a.b/c_(d)"), ("https://a.b/c, and", "https://a.b/c"), ("https://a.b/c'", "https://a.b/c"), ("https://a.b/c…", "https://a.b/c")] {
+        for (t, u) in [("https://a.b/c).", "https://a.b/c"), ("https://a.b/c_(d)", "https://a.b/c_(d)"), ("https://a.b/c, and", "https://a.b/c"), ("https://a.b/c'", "https://a.b/c"), ("https://a.b/c…", "https://a.b/c"), ("https://a.b/c_(d)).", "https://a.b/c_(d)"), ("https://a.b/c?).)]!", "https://a.b/c"), ("https://a.b/[c]]", "https://a.b/[c]]"), ("https://a.b/((c)", "https://a.b/((c)"), ("https://", "https://")] {
             assert_eq!(url_at(t), u, "{t}");
         }
+        // one that goes on too long is none, and isn't cut to one that leads elsewhere
+        for rest in [")".repeat(LONGEST), format!("a{}b", ")".repeat(LONGEST)), "a".repeat(LONGEST)] {
+            assert!(in_line(&format!("see https://docs.kernel.org/{rest} and"), usize::MAX).is_empty());
+        }
+        assert_eq!(in_line("\u{e9} https://docs.kernel.org/a, https://evil.example/ https://docs.kernel.org/b", usize::MAX), [(2, "https://docs.kernel.org/a"), (51, "https://docs.kernel.org/b")]);
+        assert_eq!(in_line("\u{e9} https://docs.kernel.org/a, https://evil.example/ https://docs.kernel.org/b", 51).len(), 1);
+    }
+
+    /// What anybody can put into a cell (a program's argument, a line in the log) is looked at once, and
+    /// no further than a screen is wide: a run of closing brackets took seconds for each frame, on the
+    /// page that shows whose process it is.
+    #[test]
+    fn a_table_of_brackets_is_drawn_at_once() {
+        use ratatui::{Terminal, backend::TestBackend, layout::Constraint};
+        let start = "https://docs.kernel.org/";
+        let from = std::time::Instant::now();
+        for c in [")", "]", ".", "(", "https://", "https://x.y/ ", "https://docs.kernel.org/) "] {
+            let mut t = crate::ui::TableView::default();
+            t.set_rows((0..200).map(|i| crate::ui::TRow::new(i.to_string(), vec![i.to_string(), format!("{start}{}", c.repeat(4096 / c.len()))])).collect());
+            let mut term = Terminal::new(TestBackend::new(240, 203)).unwrap();
+            new_frame();
+            term.draw(|f| t.render(f, f.area(), "x", &["N", "COMMAND"], &[Constraint::Length(5), Constraint::Min(20)], true)).unwrap();
+            on_screen(term.backend().buffer(), &[]);
+            drawn(&format!("{start}{}", c.repeat(100_000)));
+        }
+        assert!(from.elapsed().as_secs() < 10, "{:?}", from.elapsed());
+        // with more addresses than are kept, one that is cut isn't guessed
+        new_frame();
+        let long = format!("{start}admin-guide/sysctl/");
+        for i in 0..MOST + 1 {
+            drawn(&format!("{start}{i}"));
+        }
+        let mut b = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 60, 1));
+        b.set_string(0, 0, &long[..40], fg(CYAN));
+        b.set_string(40, 0, "\u{2502}", fg(CYAN));
+        assert_eq!(on_screen(&b, &[Link { path: long.clone(), note: String::new() }]), []);
+        new_frame();
+        assert_eq!(on_screen(&b, &[Link { path: long, note: String::new() }]).len(), 1);
     }
 
     #[test]
@@ -982,7 +1052,7 @@ mod tests {
         let on = |row: &str, whole: &[&str]| {
             let mut b = Buffer::empty(Rect::new(0, 0, 60, 1));
             b.set_string(0, 0, row, fg(CYAN));
-            let d = Drawn { pieces: Vec::new(), whole: whole.iter().map(|w| w.to_string()).collect() };
+            let d = Drawn { whole: whole.iter().map(|w| w.to_string()).collect(), ..Default::default() };
             shown_in(&b, &[], &d).into_iter().map(|(.., n, u)| (n, u)).collect::<Vec<_>>()
         };
         let k = "https://docs.kernel.org/admin-guide/s";
