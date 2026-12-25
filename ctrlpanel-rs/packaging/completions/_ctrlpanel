@@ -153,6 +153,7 @@ _ctrlpanel() {
         'checks:list every hardening check'
         'report:a Markdown report of the machine or one section'
         'profile:system profiles: list, show, export, load'
+        'settings:settings of the services: SSH, passwords, journal, power, DNS, updates'
         'tune:kernel settings, suggestions and profiles'
         'service:start, stop or restart a unit; resource limits of a service'
         'system:host name, time zone, NTP, locale, keymap, restarts'
@@ -188,6 +189,8 @@ _ctrlpanel() {
         'temps:every temperature sensor, its level and limits'
         'smart:SMART health of every drive; self-tests'
         'troubleshoot:what is wrong right now, worst first'
+        'investigate:a time line, commands, files, indicators and the evidence'
+        'guide:what each page is for, with references'
         'controls:security controls: auditd, AppArmor, SELinux, fail2ban, AIDE'
         'autostart:open the panel on SSH logins, for everyone or chosen users and groups'
         'scan:rootkit scan (deep: every PID and port, packages verified)'
@@ -282,6 +285,13 @@ _ctrlpanel() {
             set) _arguments $common '1:subcommand: ' '2:process ID:_pids' '*:setting:(nice policy rt io io-level cpus oom nofile)' && ret=0 ;;
             *) _arguments $common $json '1:process ID or subcommand:(signal set)' && ret=0 ;;
           esac
+          ;;
+        settings)
+          if (( CURRENT == 3 )); then
+            compadd -- ${(f)"$(ctrlpanel settings 2>/dev/null | awk '/^  / { print $1 }')"} && ret=0
+          else
+            _arguments $common $json '--all[also what this system does not have]' '1:subcommand:((show\:"explain one" set\:"change one" default\:"take the value back"))' && ret=0
+          fi
           ;;
         tune) _arguments $common $json '1:subcommand:(suggest check apply set profiles profile buffers)' '*::argument:' && ret=0 ;;
         completions) _arguments '1:shell:(bash zsh fish)' && ret=0 ;;
@@ -509,6 +519,25 @@ _ctrlpanel() {
             _arguments $common $json '1:seconds to sample, or history:(history)' && ret=0
           fi
           ;;
+        investigate)
+          if (( CURRENT == 2 )); then
+            _values 'subcommand' 'timeline[what happened, on one line of time]' 'bodyfile[every file'"'"'s times, for mactime]' 'commands[the shell histories]' 'files[files that deserve a look]' 'file[one file in depth]' 'sweep[look for known indicators]' 'collect[copy the evidence into one archive]' 'list[the evidence archives]' 'verify[check an archive]' && ret=0
+          elif [[ $words[2] == timeline ]]; then
+            _arguments $common $json '2:from:(1h 6h 1d 3d 7d)' '3:to, or csv:(now csv)' '4:format:(csv)' && ret=0
+          elif [[ $words[2] == commands ]]; then
+            _arguments $common $json '--all[every command, not only those that deserve a look]' && ret=0
+          elif [[ $words[2] == collect ]]; then
+            case $words[CURRENT-1] in
+              files|secrets) _values 'collect' on off && ret=0 ;;
+              *) _alternative 'dirs:directory:_directories' 'words:setting:(case by why files secrets)' && ret=0 ;;
+            esac
+          elif [[ $words[2] == (file|sweep|verify) ]]; then
+            _arguments $common $json '*:file:_files' && ret=0
+          elif [[ $words[2] == list ]]; then
+            _arguments $common $json '2:directory:_directories' && ret=0
+          fi
+          ;;
+        guide) _arguments $common '1:section' '*:page' && ret=0 ;;
         preload) _arguments $common $json '1:subcommand:((off\:"turn /etc/ld.so.preload off"))' && ret=0 ;;
         scan) _arguments $common $json '1:subcommand:((deep\:"every PID and port probed, packages verified"))' && ret=0 ;;
         modules)

@@ -108,6 +108,8 @@ pub mod troubleshoot;
 pub mod perfhist;
 // Common kernel settings, curated: value now, default, what each does; set by plan.
 pub mod tuning;
+/// Settings of the system's services: SSH, passwords, journal, power, DNS, updates.
+pub mod sysset;
 // Kernel modules: loaded, loadable, and the configuration that decides it.
 pub mod modules;
 // Interfaces, addresses, routes, DNS and listening sockets.
@@ -128,6 +130,8 @@ pub mod speedtest;
 pub mod packages;
 // What the dynamic linker loads besides a program's own libraries.
 pub mod preload;
+// what an investigation needs: a time line, evidence, one file's facts, shell histories, indicators
+pub mod forensics;
 // The system's tools, core libraries and PAM modules checked against their packages.
 pub mod pkgverify;
 // /proc readers: CPU, memory, load, processes.

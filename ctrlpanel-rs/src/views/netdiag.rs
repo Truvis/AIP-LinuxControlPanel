@@ -578,7 +578,7 @@ impl Diag {
                 self.links = nd::links();
                 self.pick_form()
             }
-            (DIAGNOSE | PATH, KeyCode::Char('t')) => Act::Input { prompt: "Name to look up and host to reach (empty: cloudflare.com): ".into(), initial: self.target.clone(), tag: "nd-target" },
+            (DIAGNOSE | PATH, KeyCode::Char('t')) => Act::Input { title: "What to test", prompt: "Name to look up and host to reach (empty: cloudflare.com): ".into(), initial: self.target.clone(), tag: "nd-target" },
             (DIAGNOSE, KeyCode::Char('r')) => self.run_diagnose(),
             (DIAGNOSE, KeyCode::Enter) if self.checks.is_empty() && self.diag_rx.is_none() => self.run_diagnose(),
             (DIAGNOSE, KeyCode::Enter) => {
@@ -790,7 +790,7 @@ impl Diag {
             COMPARE => vec![Chip::button("▶ Compare all (r)", KeyCode::Char('r'))],
             LAN if self.lan_loader.busy() => vec![pick, Chip::button("■ Stop (x)", KeyCode::Char('x'))],
             LAN => vec![pick, Chip::button("▶ LAN test… (r)", KeyCode::Char('r'))],
-            TCP => vec![Chip::button("↻ Refresh (r)", KeyCode::Char('r'))],
+            TCP => vec![Chip::button("↻ Read again (r)", KeyCode::Char('r'))],
             _ => vec![],
         }
     }
@@ -802,7 +802,7 @@ impl Diag {
             PATH => vec![("r", "trace"), ("t", "target"), ("i", "interface")],
             COMPARE => vec![("r", "compare all"), ("Enter", "pick that interface")],
             LAN => vec![("r", "run (a form first)"), ("x", "stop"), ("i", "interface")],
-            TCP => vec![("r", "refresh")],
+            TCP => vec![("r", "read again")],
             HISTORY => vec![("Enter", "details")],
             _ => vec![],
         }

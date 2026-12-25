@@ -104,6 +104,13 @@ terminal: a shell inside the panel, for work that is typing by nature), **open**
 | SELinux booleans | Security › Controls › SELinux, `ctrlpanel mac bool` | panel, cli |
 | Troubleshooting resource problems (USE method: errors, saturation, utilization) | Troubleshoot (`!`), `ctrlpanel troubleshoot` | panel, cli |
 | Performance history (sar): what the machine did earlier, day by day; turning recording on, how often, how long | Troubleshoot › History, `ctrlpanel troubleshoot history` | panel, cli |
+| A time line of everything that happened, from login records, logs, packages, files and the kernel; export for Timesketch and mactime | Investigate › Timeline, `ctrlpanel investigate timeline`, `bodyfile` | panel, cli |
+| What was typed: shell and database histories against what intruders do | Investigate › Commands, `ctrlpanel investigate commands` | panel, cli |
+| One file in depth: content, checksums, times, package, who uses it, what starts it | Investigate › Files, `ctrlpanel investigate file` | panel, cli |
+| Looking for the indicators of a report | Investigate › Indicators, `ctrlpanel investigate sweep` | panel, cli |
+| Collecting evidence in the order of volatility, and checking it later | Investigate › Evidence, `ctrlpanel investigate collect`, `verify` | panel, cli |
+| Settings of the system's own services: SSH server, password rules and lockouts, journald, logind, sleep, resolved, timesyncd, coredump, service time-outs, unattended-upgrades and dnf-automatic, system-wide crypto policy | Tuning › System settings, `ctrlpanel settings` | panel, cli |
+| What a page is for and what to mind, with references that open | `?`, `ctrlpanel guide` | panel, cli |
 | Rootkit detection (hidden processes, sockets, modules, eBPF programs and helpers, ftrace hooks, kprobes, patched loader, mounts in every namespace, masquerading processes, cleared logs and login records, taint resets, trojaned binaries, hidden sockets in container namespaces, netfilter hooks, io_uring, NSS, polkit, D-Bus and dispatcher persistence, boot chain, unpackaged and backdated programs) | Kernel › Rootkit scan (`S` deep), the `rk-*` Security checks, `ctrlpanel scan [deep]` | panel, cli |
 | SELinux file-context rules (semanage fcontext) | Security › Controls › SELinux `F`, `ctrlpanel mac fcontext` | panel, cli |
 | SELinux permissive domains | Security › Controls › SELinux `D`, `ctrlpanel mac permissive` | panel, cli |

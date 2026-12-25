@@ -29,6 +29,16 @@ mod meters;
 mod report;
 // System profiles: areas of the configuration exported to a file, and loaded as one change.
 mod sysprofile;
+// documents a text names, and opening them
+mod refs;
+// the guide to every page (docs/GUIDE.md)
+mod guide;
+// what a background job is doing, and whether it was given up on
+mod progress;
+// `ctrlpanel investigate` and `ctrlpanel guide`
+mod investigate;
+// `ctrlpanel settings`
+mod settings_cmd;
 // The terminal panel: a shell in a pseudo-terminal at the bottom of the screen.
 mod term;
 // Editing a file in the user's editor, the way sudoedit does it.
@@ -101,6 +111,13 @@ USAGE
                                               default)
   ctrlpanel profile load FILE [firewall]      bring this machine to a profile as one change; firewall:
                                               its firewall rules, as a change that waits to be kept
+  ctrlpanel settings [--all] [--json]         settings of the system's services: SSH server, passwords and
+                                              lockouts, journal, lid and power key, sleep, DNS, time, crash
+                                              dumps, time-outs, automatic updates, encryption policy (--all:
+                                              also those this system doesn't have)
+  ctrlpanel settings show NAME [--json]       one: what it does, its values, what sets it, the manual
+  ctrlpanel settings set NAME VALUE           change one (NAME: logind.HandleLidSwitch)
+  ctrlpanel settings default NAME             take the panel's value back
   ctrlpanel tune [--json]                     kernel settings: the value now, the default, what boot sets
   ctrlpanel tune suggest [--json]             suggestions for this machine, with the evidence and the advice
   ctrlpanel tune check [--json]               values here the panel doesn't offer or describe (a distribution's own)
@@ -142,6 +159,33 @@ USAGE
                                               /etc/default/sysstat on Debian and Ubuntu)
   ctrlpanel troubleshoot history every MIN    a sample every MIN minutes: 1 2 5 10 15 20 30 60
   ctrlpanel troubleshoot history keep DAYS    keep DAYS days (sysstat's HISTORY)
+  ctrlpanel investigate timeline [FROM [TO]] [csv] [--json]
+                                              what happened, from logins, sudo, accounts, packages, services,
+                                              jobs, files and the kernel, on one line of time; FROM and TO:
+                                              2026-12-24, 2026-12-24T10:00, or how long ago (90m, 6h, 3d;
+                                              default 1d); csv: for Timesketch or a spreadsheet
+  ctrlpanel investigate bodyfile              every file's times for mactime (The Sleuth Kit)
+  ctrlpanel investigate commands [--all] [--json]
+                                              commands in the shell histories that deserve a look, or all
+  ctrlpanel investigate files [--json]        files that deserve a look by where they are; exit 3 when there
+                                              is no alert and a part was left out
+  ctrlpanel investigate file PATH [--json]    one file in depth: content, checksums, all its times, package,
+                                              who uses it, what starts it, telling text inside
+  ctrlpanel investigate sweep FILE|-|INDICATOR... [--json]
+                                              look for the checksums, addresses, domains, paths and file
+                                              names of a report (also hxxp://evil[.]example, 203.0.113[.]9:80);
+                                              nothing is sent anywhere (paths to look for, as they stand:
+                                              sweep path /tmp/x '/tmp/a b'); exit 0: no alert, but there can be
+                                              finds to review; 3: no alert, and a part was left out
+  ctrlpanel investigate collect [DIR] [case ID] [by NAME] [why TEXT] [files off] [secrets on] [--json]
+                                              copy the evidence into one archive, what disappears first
+                                              first, with checksums and a log of every step (default DIR:
+                                              /var/lib/ctrlpanel/evidence)
+  ctrlpanel investigate list [DIR] [--json]   the evidence archives there
+  ctrlpanel investigate verify ARCHIVE [--json]
+                                              check an archive against its manifest
+  ctrlpanel guide [SECTION [PAGE]]            what each page of the panel is for, what to look for, what to
+                                              do and what to mind, with references
   ctrlpanel controls [--json]                 security controls: auditd, AppArmor, SELinux, fail2ban and
                                               AIDE, each installed or not, its state and its rules
   ctrlpanel controls install TOOL             install one: auditd, apparmor, fail2ban, aide
@@ -630,6 +674,8 @@ EXIT STATUS
   net diagnose                a layer that fails
   shares                      a risk, or a mounted share that doesn't answer
   controls aide check         a file added, removed or changed
+  investigate                 commands, files, file, sweep: an alert; verify: an archive that was changed
+3 investigate sweep, files: no alert, but not everything was looked at (the last line says what)
 
 Changes are recorded in /var/lib/ctrlpanel/changes and the journal (journalctl -t ctrlpanel).
 One change runs at a time. A change cut off part-way (killed, power lost) is listed as interrupted
@@ -695,6 +741,8 @@ fn is_option(a: &str) -> bool {
 fn takes(opt: &str, words: &[&str]) -> bool {
     match (opt, words) {
         ("--json", ["audit" | "history" | "cleanup" | "temps" | "scan" | "system" | "preload" | "pv" | "vg" | "lv" | "container" | "disk" | "mac" | "tune" | "startup" | "apps" | "net" | "fstab" | "fw" | "flatpak" | "autofs" | "raid" | "btrfs" | "backups" | "shares" | "netdisk" | "ldap" | "controls" | "autostart" | "modules" | "troubleshoot" | "smart"])
+        | ("--json" | "--all", ["settings"]) | ("--json", ["settings", "show", _])
+        | ("--json", ["investigate", "timeline" | "commands" | "files" | "file" | "sweep" | "collect" | "list" | "verify", ..])
         | ("--json", ["startup" | "apps" | "net" | "fstab" | "fw" | "flatpak" | "autofs" | "raid" | "btrfs" | "backups" | "shares" | "netdisk" | "controls" | "preload" | "modules" | "disk", "list"])
         | ("--json", ["scan", "deep"] | ["tune", "suggest" | "check" | "profiles"] | ["proc", _] | ["ldap", "show"] | ["autostart", "status"])
         | ("--json", ["mac", "summary" | "port" | "fcontext" | "permissive" | "module" | "lsm"])
@@ -709,6 +757,7 @@ fn takes(opt: &str, words: &[&str]) -> bool {
         | ("--failed", ["fix"])
         | ("--markdown", ["checks"])
         | ("--now", ["startup", "enable" | "disable", ..] | ["modules", "add", ..] | ["fstab", "add", ..])
+        | ("--all", ["investigate", "commands"])
         | ("--all", ["startup" | "modules"] | ["startup" | "modules", "list"] | ["modules", "idle"])
         | ("--boot", ["modules", "add", ..] | ["disk", "mount", ..])
         | ("--wake", ["smart"])
@@ -739,9 +788,19 @@ fn main() -> ExitCode {
     }
     let mut o = Opts { dry: false, yes: false, json: false, fail_only: false, failed: false, markdown: false, now: false, all: false, boot: false, wake: false, http: false };
     let mut pos: Vec<String> = Vec::new();
-    // env::args() panics on an argument that isn't valid Unicode: such an argument ends the
-    // program with a panic message rather than a usage error.
-    let mut args = std::env::args().skip(1);
+    // env::args() panics on an argument that isn't valid Unicode, as a file's name can be: such an argument
+    // is refused with a sentence, and the names that the lists of Investigate print can be typed.
+    let mut given: Vec<String> = Vec::new();
+    for a in std::env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(a) => given.push(a),
+            Err(a) => {
+                eprintln!("an argument that isn't text (UTF-8): {}; `investigate file` takes a name with such a byte written as \\xff", util::sanitize(&a.to_string_lossy()));
+                return ExitCode::from(1);
+            }
+        }
+    }
+    let mut args = given.into_iter();
     while let Some(a) = args.next() {
         match a.as_str() {
             // everything after -- is an argument, even if it starts with - (the -.mount unit)
@@ -781,7 +840,7 @@ fn main() -> ExitCode {
     // No legitimate unit, item or entry name contains control characters; refusing them keeps
     // pasted junk and escape sequences out of plans and out of the messages that echo arguments.
     if let Some(a) = pos.iter().find(|a| a.chars().any(char::is_control)) {
-        eprintln!("arguments can't contain control characters (newlines, tabs, escape sequences): {}", util::sanitize(a));
+        eprintln!("arguments can't contain control characters (newlines, tabs, escape sequences): {}{}", util::sanitize(a), if pos.first().is_some_and(|p| p == "investigate") { "; a name with one is written as `investigate files` prints it, \\x0a for a newline" } else { "" });
         return ExitCode::from(1);
     }
     // An option the command doesn't have is refused, not left out: a script that asks for --json and
@@ -838,10 +897,13 @@ fn main() -> ExitCode {
             }
         },
         Some("tune") => tune_cmd(&d, rest, &o),
+        Some("settings") => settings_cmd::settings_cmd(&d, rest, &o),
         Some("profile") => profile_cmd(&d, rest, &o),
         Some("startup") => startup_cmd(&d, rest, &o),
         Some("preload") => preload_cmd(rest, &o),
         Some("troubleshoot") => troubleshoot_cmd(&d, rest, &o),
+        Some("investigate") => investigate::investigate_cmd(&d, rest, &o),
+        Some("guide") => investigate::guide_cmd(rest),
         Some("temps") => temps_cmd(&o),
         Some("smart") => smart_cmd(rest, &o),
         Some("controls") => controls_cmd(&d, rest, &o),
@@ -1005,6 +1067,7 @@ fn print_preview(engine: &Engine, plan: &Plan) {
             Pk::Add => "32",
             Pk::Del => "31",
             Pk::Cmd => "36",
+            Pk::Warn if l.text.starts_with("! CHECK FIRST") => "31;1",
             Pk::Warn => "33",
             Pk::Ctx => "2",
             Pk::Info => "0",
@@ -1241,8 +1304,8 @@ fn rollback(id: Option<&str>, o: &Opts) -> ExitCode {
         return ExitCode::from(1);
     };
     println!("{} {}  ({})", paint("Roll back:", "1"), rec.title, rec.id);
-    for l in app::undo_lines(&rec) {
-        println!("  {l}");
+    for l in app::undo_lines(&engine, &rec) {
+        println!("  {}", if l.starts_with('!') { paint(&l, "33") } else { l });
     }
     if o.dry {
         println!("{}", paint("dry run: nothing was changed", "33"));
@@ -6066,7 +6129,7 @@ fn service_cmd(rest: &[String], o: &Opts) -> ExitCode {
             return fail(format!("ctrlpanel service {verb} needs root (try --dry-run to preview)"));
         }
         let unit = if unit.contains('.') { unit.clone() } else { format!("{unit}.service") };
-        return match sys::systemd::unit_here(&util::run, &unit).and_then(|()| sys::systemd::unit_action_plan(verb, &unit, sys::systemd::unit_now(&util::run, &unit).active)) {
+        return match sys::systemd::unit_here(&util::run, &unit).and_then(|()| sys::systemd::unit_action_now(&util::run, verb, &unit)) {
             Ok(p) => apply(&Engine::new(fsys::Root::default(), o.dry), &p, o),
             Err(e) => fail(e),
         };

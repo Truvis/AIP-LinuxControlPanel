@@ -1516,17 +1516,17 @@ impl View for Storage {
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            0 => vec![("Enter", "what uses the space"), ("M", "remount (a share reconnects)"), ("R", "refresh")],
+            0 => vec![("Enter", "what uses the space"), ("M", "remount (a share reconnects)"), ("R", "read again")],
             2 if crate::sys::fileperm::selinux_on() => vec![("Enter", "open"), ("Backspace", "up"), ("i", "details"), ("p", "permissions"), ("o", "owner"), ("r", "restore SELinux context")],
             2 => vec![("Enter", "open"), ("Backspace", "up"), ("i", "details"), ("p", "permissions"), ("o", "owner")],
-            3 => vec![("n", "add"), ("x", "remove"), ("e", "edit the file"), ("m", "mount/unmount"), ("R", "refresh")],
+            3 => vec![("n", "add"), ("x", "remove"), ("e", "edit the file"), ("m", "mount/unmount"), ("R", "read again")],
             VOLUMES => vec![("P", "new physical volume"), ("g", "new group"), ("a", "add to group"), ("l", "new logical volume"), ("e", "extend volume"), ("x", "remove"), ("n", "new swap file")],
             DISKS => self.disks.hints(),
             HEALTH => self.health.hints(),
             AUTOMOUNT => vec![("n", "new automount directory"), ("a", "add a share"), ("d", "direct mount"), ("x", "remove"), ("e", "edit the file"), ("s", "start autofs")],
             BACKUPS => vec![("r", "run now"), ("t", "timer on/off"), ("l", "log"), ("e", "edit its file"), ("i", "details")],
-            SHARES => vec![("n", "export over NFS"), ("s", "share with Samba"), ("m", "mount a share"), ("M", "reconnect a mount"), ("p", "Samba password"), ("x", "remove the panel's"), ("e", "edit its file"), ("R", "check again"), ("Enter", "details")],
-            NETDISKS => vec![("n", "connect an NBD export"), ("s", "log in to an iSCSI target"), ("c", "connect / log in now"), ("d", "disconnect / log out for now"), ("x", "disconnect / log out and forget"), ("b", "at boot on/off"), ("R", "refresh")],
+            SHARES => vec![("n", "export over NFS"), ("s", "share with Samba"), ("m", "mount a share"), ("M", "reconnect a mount"), ("p", "Samba password"), ("x", "remove the panel's"), ("e", "edit its file"), ("R", "read again"), ("Enter", "details")],
+            NETDISKS => vec![("n", "connect an NBD export"), ("s", "log in to an iSCSI target"), ("c", "connect / log in now"), ("d", "disconnect / log out for now"), ("x", "disconnect / log out and forget"), ("b", "at boot on/off"), ("R", "read again")],
             BTRFS => vec![("c", "scrub"), ("s", "cancel the scrub"), ("b", "balance"), ("n", "new snapshot"), ("x", "delete a snapshot"), ("z", "reset error counters"), ("i", "details")],
             RAID => vec![("c", "check"), ("p", "repair"), ("s", "stop it"), ("x", "take a member out"), ("a", "add a disk"), ("w", "record in mdadm.conf"), ("m", "start the monitor"), ("S", "check on a schedule"), ("e", "edit mdadm.conf"), ("i", "details")],
             _ => vec![],

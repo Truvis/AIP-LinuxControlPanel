@@ -18,6 +18,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 
 # LABEL names the run in the report; BIN is the binary's path inside the target; a UID, if any,
 # comes before the --.
@@ -88,6 +89,20 @@ CASES = [
     # answer to a script that asked for JSON, and `fix ID --failed` would have fixed everything
     (BAD, ["checks", "--json"]), (BAD, ["report", "summary", "--json"]), (BAD, ["profile", "list", "--json"]), (BAD, ["startup", "target", "--json"]), (BAD, ["fw", "preset", "--json"]),
     (BAD, ["user", "add", "cpmatrix", "--json", "--yes"]), (BAD, ["fix", "ssh-x11", "--failed", "--yes"]), (BAD, ["service", "start", "cron", "--now", "--yes"]), (BAD, ["--json"]),
+    # the services' settings: read, explained, previewed; a wrong value or name is refused
+    (RO, ["settings"]), (RO, ["settings", "--json"]), (RO, ["settings", "--all", "--json"]), (RO, ["settings", "show", "login.UMASK"]), (RO, ["settings", "show", "pass_max_days", "--json"]),
+    (DRY, ["settings", "set", "logind.HandleLidSwitch", "ignore", "--dry-run"]), (DRY, ["settings", "set", "login.PASS_WARN_AGE", "12", "--dry-run"]), (MAYBE, ["settings", "default", "login.PASS_WARN_AGE", "--dry-run"]),
+    (BAD, ["settings", "frob"]), (BAD, ["settings", "show"]), (BAD, ["settings", "show", "cpmatrix"]), (BAD, ["settings", "set", "login.UMASK"]), (BAD, ["settings", "set", "login.UMASK", "999", "--yes"]),
+    (BAD, ["settings", "set", "logind.HandleLidSwitch", "explode", "--yes"]), (BAD, ["settings", "set", "login.PASS_MAX_DAYS", "90;reboot", "--yes"]), (BAD, ["settings", "default", "cpmatrix", "--yes"]),
+    # Investigate: read-only but for collect, which only writes its archive; as a normal user a part
+    (RO, ["investigate", "timeline", "1h"]), (RO, ["investigate", "timeline", "2h", "1h", "--json"]), (RO, ["investigate", "timeline", "30m", "csv"]),
+    (RO, ["investigate", "commands"]), (RO, ["investigate", "commands", "--all", "--json"]), (RO, ["investigate", "files"]), (RO, ["investigate", "files", "--json"]),
+    (RO, ["investigate", "file", "/usr/bin/env"]), (RO, ["investigate", "file", "/etc/passwd", "--json"]), (RO, ["investigate", "list"]), (RO, ["investigate", "list", "/tmp", "--json"]),
+    (RO, ["investigate", "sweep", "203.0.113[.]77"]), (RO, ["investigate", "sweep", "path", "/etc/cpmatrix.conf", "--json"]), (DRY, ["investigate", "collect", "/tmp", "case", "7", "--dry-run"]),
+    (BAD, ["investigate"]), (BAD, ["investigate", "frob"]), (BAD, ["investigate", "file"]), (BAD, ["investigate", "file", "relative"]), (BAD, ["investigate", "file", "/cpmatrix"]),
+    (BAD, ["investigate", "timeline", "yesterdayish"]), (BAD, ["investigate", "timeline", "1h", "2h"]), (BAD, ["investigate", "timeline", "1h", "csv", "--json"]), (BAD, ["investigate", "sweep", "nothing here"]), (BAD, ["investigate", "sweep", "path", "/etc/passwd"]),
+    (BAD, ["investigate", "collect", "/cpmatrix"]), (BAD, ["investigate", "collect", "case"]), (BAD, ["investigate", "collect", "/tmp", "files", "maybe"]), (BAD, ["investigate", "verify", "/etc/passwd"]), (BAD, ["investigate", "bodyfile", "--json"]),
+    (RO, ["guide"]), (RO, ["guide", "security", "auditd"]), (RO, ["guide", "Investigate"]), (BAD, ["guide", "cpmatrix"]), (BAD, ["guide", "security", "cpmatrix"]),
     # a negative number is an argument: a day back, a nice value
     (MAYBE, ["troubleshoot", "history", "-1"]), (DRY, ["proc", "set", "1", "nice", "-5", "--dry-run"]), (BAD, ["startup", "timeout", "-5", "--yes"]),
     # a name that isn't here (a misspelt unit, account, package, jail, module, interface) is refused
@@ -238,12 +253,20 @@ CASES = [
 ]
 
 
+# After how many seconds a case counts as hung. The sweep reads what is in /usr/local, /etc, /opt, /srv and
+# more: a machine that builds software has hundreds of thousands of files there, and on a slow disk that
+# isn't cached a build without optimisation takes minutes over them.
+def limit(args):
+    return 900 if args[:2] == ["investigate", "sweep"] else 180
+
+
 # Run ctrlpanel ARGS in the target, as UID if one was given: systemd-nspawn takes --user= (put
 # right after the program's name), nsenter its own -S and -G, and anything else goes through
 # setpriv (real and effective ids, no supplementary groups). stdin is /dev/null, so no case can
 # wait for input. Returns (exit code, stdout, stderr), or (None, "", "TIMEOUT") once TIMEOUT
-# seconds have passed (subprocess kills it).
-def run(args, timeout=180):
+# seconds (by itself those of limit()) have passed (subprocess kills it).
+def run(args, timeout=None):
+    timeout = timeout or limit(args)
     argv = list(EXEC)
     if uid is not None:
         if NSPAWN:
@@ -304,11 +327,15 @@ before = history_count()
 for kind, args in CASES:
     # the arguments as printed: long ones cut to 12 characters, a newline shown as \n
     shown = " ".join(a if len(a) < 40 else a[:12] + "…" for a in args).replace("\n", "\\n") or "(no arguments)"
+    since = time.monotonic()
     code, out, err = run(args + ["--dry-run"] if kind == GONE else args)
     both = out + err
     if code is None:
-        bad(f"{kind:12} {shown}: hung (killed after 180 s)")
+        bad(f"{kind:12} {shown}: hung (killed after {limit(args)} s)")
         continue
+    took = time.monotonic() - since
+    if took > 20:
+        print(f"  slow  {kind:12} {shown}: {took:.0f} s")
     # Rust's panic message ("thread 'main' panicked at ...", with a note about RUST_BACKTRACE): a
     # crash, whatever the exit code
     if "panicked" in both or "RUST_BACKTRACE" in both:
@@ -328,8 +355,12 @@ for kind, args in CASES:
         # 0 or 2; 1 with a reason as a user (no permission); or the default target, which can't be told
         # without systemctl
         good = code in (0, 2) or (nonroot and code == 1 and bool(err.strip())) or cant
+        # a sweep that found nothing but couldn't look everywhere says so: large directories here, and as a
+        # user everybody else's processes and files
+        if args[:2] in (["investigate", "sweep"], ["investigate", "files"]) and code == 3:
+            good = "Left out:" in both or '"left_out"' in out
         # --json output must parse as JSON
-        if good and "--json" in args and code in (0, 2):
+        if good and "--json" in args and code in (0, 2, 3):
             try:
                 json.loads(out)
             except ValueError as e:

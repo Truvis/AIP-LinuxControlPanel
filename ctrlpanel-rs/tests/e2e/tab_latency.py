@@ -21,7 +21,7 @@ ARGS = [a for a in sys.argv[1:] if a != "--as-nobody"]
 CP = ARGS[0] if ARGS else "/work/ctrlpanel"
 LIMIT = float(os.environ.get("TAB_LIMIT", "0.5"))
 # Dashboard last: the panel opens on it, and a key that changes nothing would be timed out
-SECTIONS = "234567890-=+*!,1"
+SECTIONS = "234567890-=+*!@,1"
 ROWS, COLS = 46, 180
 # the theme whose sidebar background where() knows
 os.environ.update(TERM="xterm-256color", LANG="C.UTF-8", CTRLPANEL_THEME="Night")
@@ -55,7 +55,7 @@ def where():
     section by the sidebar's selection background, the sub-tab by its ▸."""
     side = []
     for y in range(4, ROWS - 8):
-        t = screen.display[y][:22]
+        t = screen.display[y][:25]
         if t.startswith("│") and t.strip("│ "):
             side.append((t.strip("│ ").rstrip(), screen.buffer[y][3].bg not in ("default", "1a1b26")))
     for i, (t, sel) in enumerate(side):

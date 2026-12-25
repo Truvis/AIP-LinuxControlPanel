@@ -130,7 +130,7 @@ impl Certs {
                 }
                 Act::Detail(c.name.clone(), l)
             }
-            KeyCode::Char('n') => Act::Input { prompt: "Trust a certificate authority: the path of its certificate (PEM)".into(), initial: String::new(), tag: "trust-ca" },
+            KeyCode::Char('n') => Act::Input { title: "Trust a certificate authority", prompt: "Trust a certificate authority: the path of its certificate (PEM)".into(), initial: String::new(), tag: "trust-ca" },
             KeyCode::Char('x') => {
                 let Some(c) = self.selected() else { return Act::None };
                 match c.found.iter().find(|(_, w)| w.starts_with("trusted CA")) {
@@ -160,6 +160,6 @@ impl Certs {
 
     /// The keys.
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("Enter", "details"), ("n", "trust a CA"), ("x", "stop trusting"), ("r", "look again")]
+        vec![("Enter", "details"), ("n", "trust a CA"), ("x", "stop trusting"), ("r", "read again")]
     }
 }

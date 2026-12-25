@@ -67,7 +67,7 @@ pub struct Knob {
 }
 
 /// Kernel docs for the files in /sys/block/DEV/queue (scheduler, read_ahead_kb).
-const QUEUE: &str = "https://docs.kernel.org/block/queue-sysfs.html";
+const QUEUE: &str = "https://docs.kernel.org/admin-guide/abi-stable-files.html#abi-file-stable-sysfs-block";
 /// Kernel docs for the connection tracking sysctls.
 const CONNTRACK: &str = "https://docs.kernel.org/networking/nf_conntrack-sysctl.html";
 /// Kernel docs for zswap.

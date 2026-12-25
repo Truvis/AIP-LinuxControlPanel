@@ -18,6 +18,9 @@
 //! Fields are read from /etc/shadow rather than `chage -l`, whose output follows the locale.
 
 use crate::engine::{Plan, Step};
+use crate::security::Ctx;
+use crate::security::admins::{Takes, leaves_an_admin};
+use crate::sys::users::password_state;
 
 /// An account's aging, from its /etc/shadow line. None is an empty field (not set).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -36,12 +39,33 @@ pub struct Aging {
     pub expire: Option<i64>,
 }
 
+impl Aging {
+    /// The aging in the fields of a line of /etc/shadow, the name first.
+    pub fn of(f: &[&str]) -> Aging {
+        let n = |i: usize| f.get(i).and_then(|v| v.trim().parse::<i64>().ok());
+        Aging { last: n(2), min: n(3), max: n(4), warn: n(5), inactive: n(6), expire: n(7) }
+    }
+
+    /// The first day on which PAM asks for a new password before anybody gets a shell, whichever way they
+    /// log in, with a key too, and that needs the old one: 0 when it has to be changed at the next login,
+    /// else the day after it expires. None: it doesn't (99999 days is how login.defs writes never).
+    pub fn asks_from(&self) -> Option<i64> {
+        let last = self.last.filter(|l| *l >= 0)?;
+        if last == 0 { Some(0) } else { self.max.filter(|m| (0..99_999).contains(m)).map(|m| last.saturating_add(m + 1)) }
+    }
+
+    /// Whether PAM lets nobody in on `day`: the account expired, or the days in which its expired password
+    /// could still be changed are over (check_shadow_expiry in
+    /// <https://github.com/linux-pam/linux-pam/blob/master/modules/pam_unix/passverify.c>).
+    pub fn over(&self, day: i64) -> bool {
+        self.expire.is_some_and(|e| (0..=day).contains(&e)) || matches!((self.asks_from(), self.inactive), (Some(d), Some(i)) if d > 0 && i >= 0 && d.saturating_add(i) <= day)
+    }
+}
+
 /// The aging of `user` from the text of /etc/shadow.
 pub fn parse(shadow: &str, user: &str) -> Option<Aging> {
     let line = shadow.lines().find(|l| l.split(':').next() == Some(user))?;
-    let f: Vec<&str> = line.split(':').collect();
-    let n = |i: usize| f.get(i).and_then(|v| v.trim().parse::<i64>().ok());
-    Some(Aging { last: n(2), min: n(3), max: n(4), warn: n(5), inactive: n(6), expire: n(7) })
+    Some(Aging::of(&line.split(':').collect::<Vec<_>>()))
 }
 
 /// Days since 1970 as YYYY-MM-DD (UTC, as chage counts them).
@@ -93,8 +117,10 @@ fn chage_args(a: &Aging, user: &str, force: bool) -> Vec<String> {
 
 /// The plan that changes `user`'s aging from `cur` to `new` (and, with `force`, makes the next
 /// login change the password). `today` is days since 1970; `me` is the account running the
-/// panel (root, or who ran sudo), which may not be expired into a lockout.
-pub fn plan(user: &str, cur: &Aging, new: &Aging, force: bool, today: i64, me: &str) -> Result<Plan, String> {
+/// panel (root, or who ran sudo), which may not be expired into a lockout; nor may the last account
+/// that can become root. Where the account has no password that works, one that has to be changed keeps
+/// its owner out as an expiry does: nobody can give the old one.
+pub fn plan(ctx: &Ctx, user: &str, cur: &Aging, new: &Aging, force: bool, today: i64, me: &str) -> Result<Plan, String> {
     for (what, v) in [("minimum", new.min), ("maximum", new.max), ("warning", new.warn), ("inactive", new.inactive)] {
         if v.is_some_and(|x| !(-1..=99_999).contains(&x)) {
             return Err(format!("{what} days: a number from 0 to 99999 (empty for no limit)"));
@@ -113,9 +139,30 @@ pub fn plan(user: &str, cur: &Aging, new: &Aging, force: bool, today: i64, me: &
     if new == cur && !force {
         return Err("nothing changed".into());
     }
+    let hash = ctx.file("/etc/shadow").unwrap_or_default().lines().find_map(|l| l.strip_prefix(user)?.strip_prefix(':')?.split(':').next().map(str::to_string));
+    // the day a new password is asked for, where nobody has the old one to give
+    let stuck = |a: &Aging| a.asks_from().filter(|_| hash.as_ref().is_some_and(|h| matches!(password_state(h), "locked" | "disabled")));
+    let out = |a: &Aging, day: i64| a.over(day) || stuck(a).is_some_and(|d| d <= day);
+    let then = Aging { last: if force { Some(0) } else { new.last }, ..new.clone() };
+    let ends = [then.expire, stuck(&then)].into_iter().flatten().filter(|d| *d > today && !out(cur, *d)).min();
+    let warning = if out(&then, today) && !out(cur, today) {
+        leaves_an_admin(ctx, Takes::Login(user))?
+    } else if let Some(day) = ends {
+        let day = day_to_date(day);
+        match leaves_an_admin(ctx, Takes::Login(user)) {
+            Ok(w) => w.map(|w| format!("{w} (that is from {day} on)")),
+            Err(_) => Some(format!("CHECK FIRST: nobody else can become root here: from {day} on nobody could, unless root or another admin has a password by then")),
+        }
+    } else {
+        None
+    };
     // a rollback puts back the fields that are still as this left them, the last-change day included
     let mut p = Plan::new(format!("Change password aging of {user}"), "users").step(saved(user)).step(Step::Run { argv: chage_args(new, user, force), undo: None });
-    if force {
+    p.notes.extend(warning);
+    if let Some(day) = stuck(&then).filter(|d| stuck(cur) != Some(*d)) {
+        let from = if day > today { format!("from {} on", day_to_date(day)) } else { "from now on".into() };
+        p.notes.push(format!("{user} has no password that works, and {from} each login, by SSH key too, asks for the old one to set a new one: nobody gets in as {user} then, until root sets a password (passwd {user})"));
+    } else if force {
         p.notes.push(format!("{user} must choose a new password at the next login; a login by SSH key may then be refused until they do (PAM's password change needs a terminal)"));
     }
     if let Some(e) = new.expire.filter(|e| *e >= 0) {
@@ -166,21 +213,44 @@ mod tests {
         assert!(date_to_day("2025-02-30").is_none() && date_to_day("x").is_none());
     }
 
+    /// The day a new password is asked for, and when it is too late for one, as pam_unix works it out.
+    #[test]
+    fn when_a_password_stops_a_login() {
+        let a = |last: i64, max: i64, inactive: i64, expire: i64| Aging { last: Some(last), max: Some(max), inactive: Some(inactive), expire: Some(expire), ..Default::default() };
+        for (a, from, over) in [
+            (a(20_000, 90, -1, -1), Some(20_091), None),
+            (a(20_000, 90, 30, -1), Some(20_091), Some(20_121)),
+            (a(20_000, 0, 0, -1), Some(20_001), Some(20_001)),
+            (a(0, 90, 30, -1), Some(0), None),
+            (a(20_000, 99_999, 30, -1), None, None),
+            (a(20_000, -1, 30, -1), None, None),
+            (a(20_000, 99_999, -1, 0), None, Some(0)),
+            (a(20_000, 90, 30, 20_100), Some(20_091), Some(20_100)),
+            (a(i64::MAX, 90, 30, -1), Some(i64::MAX), None),
+        ] {
+            assert_eq!(a.asks_from(), from, "{a:?}");
+            let first = (0..=20_200).find(|d| a.over(*d));
+            assert_eq!(first, over, "{a:?}");
+        }
+        assert_eq!(Aging::default().asks_from(), None);
+    }
+
     /// The chage command, the line saved for its undo; refusals.
     #[test]
     fn plans() {
+        let ctx = Ctx::fake(crate::fsys::Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), crate::distro::Family::Debian, &[]);
         let cur = Aging { last: Some(20400), min: Some(0), max: Some(99999), warn: Some(7), inactive: None, expire: None };
         let new = Aging { max: Some(90), expire: Some(21000), ..cur.clone() };
-        let p = plan("ann", &cur, &new, true, 20500, "root").unwrap();
+        let p = plan(&ctx, "ann", &cur, &new, true, 20500, "root").unwrap();
         let [Step::SnapshotLines { path, name, group: false }, Step::Run { argv, undo: None }] = &p.steps[..] else { panic!("{:?}", p.steps) };
         assert_eq!((path.as_str(), name.as_str()), ("/etc/shadow", "ann"));
         assert_eq!(argv.join(" "), "chage -m 0 -M 90 -W 7 -I -1 -E 21000 -d 0 -- ann");
         assert!(p.reversible(), "the line saved is its undo");
         // expiring yourself is refused; nothing changed is refused
-        assert!(plan("root", &cur, &Aging { expire: Some(20500), ..cur.clone() }, false, 20500, "root").is_err());
-        assert!(plan("ann", &cur, &Aging { expire: Some(20500), ..cur.clone() }, false, 20500, "ann").is_err());
-        assert!(plan("ann", &cur, &cur, false, 20500, "root").is_err());
-        assert!(plan("ann", &cur, &Aging { min: Some(10), max: Some(5), ..cur.clone() }, false, 20500, "root").is_err());
+        assert!(plan(&ctx, "root", &cur, &Aging { expire: Some(20500), ..cur.clone() }, false, 20500, "root").is_err());
+        assert!(plan(&ctx, "ann", &cur, &Aging { expire: Some(20500), ..cur.clone() }, false, 20500, "ann").is_err());
+        assert!(plan(&ctx, "ann", &cur, &cur, false, 20500, "root").is_err());
+        assert!(plan(&ctx, "ann", &cur, &Aging { min: Some(10), max: Some(5), ..cur.clone() }, false, 20500, "root").is_err());
         let pw = password_plan("ann");
         assert_eq!(pw.then_run, ["passwd", "--", "ann"]);
         assert!(matches!(&pw.steps[0], Step::SnapshotLines { path, name, group: false } if path == "/etc/shadow" && name == "ann"));

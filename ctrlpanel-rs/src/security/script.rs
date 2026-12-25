@@ -69,8 +69,9 @@ struct Redirect {
 #[derive(Clone, Debug, Default)]
 struct Simple {
     line: usize,
-    /// It runs only if what is before it failed (`||`).
+    /// It runs only if what is before it failed (`||`), or didn't (`&&`).
     or: bool,
+    and: bool,
     sets: Vec<(String, Word)>,
     words: Vec<Word>,
     redirects: Vec<Redirect>,
@@ -79,8 +80,9 @@ struct Simple {
 #[derive(Clone, Debug)]
 enum Node {
     Simple(Simple),
-    /// `( )`, `{ }`, if, while, for or case, or a function's body with its name.
-    Group { body: Vec<Pipeline>, redirects: Vec<Redirect>, function: Option<String> },
+    /// `( )`, `{ }`, if, while, for or case, or a function's body with its name. `arms`: where the branches of
+    /// an if with an else begin in `body`, one of which runs in any case.
+    Group { kind: Kind, body: Vec<Pipeline>, arms: Vec<usize>, redirects: Vec<Redirect>, function: Option<String> },
 }
 
 /// Commands that hand their output on, one to the next.
@@ -104,13 +106,16 @@ struct Frame {
     function: Option<String>,
     /// In a case: a pattern comes next, not a command.
     pattern: bool,
+    /// In an if: where its branches begin in `done`, and whether there is an else.
+    arms: Vec<usize>,
+    other: bool,
     /// How many are around it in the same list.
     depth: usize,
 }
 
 impl Frame {
     fn new(kind: Kind, function: Option<String>, depth: usize) -> Frame {
-        Frame { kind, done: Vec::new(), now: Vec::new(), function, pattern: false, depth }
+        Frame { kind, done: Vec::new(), now: Vec::new(), function, pattern: false, arms: Vec::new(), other: false, depth }
     }
 }
 
@@ -126,8 +131,9 @@ struct Reader<'a> {
     here: Vec<(bool, String, bool, Rc<RefCell<Word>>)>,
     /// Something was nested too deep, and the rest wasn't read.
     deep: bool,
-    /// The last operator was `||`.
+    /// The last operator was `||`, or `&&`.
     or: bool,
+    and: bool,
 }
 
 fn blank(c: u8) -> bool {
@@ -161,7 +167,7 @@ impl Word {
 
 impl<'a> Reader<'a> {
     fn new(s: &'a str, line: usize, depth: usize, open: usize) -> Reader<'a> {
-        Reader { s, i: 0, line, depth, open, here: Vec::new(), deep: false, or: false }
+        Reader { s, i: 0, line, depth, open, here: Vec::new(), deep: false, or: false, and: false }
     }
 
     fn at(&self, n: usize) -> u8 {
@@ -251,7 +257,8 @@ impl<'a> Reader<'a> {
                 let last = frames.len() == at + 1;
                 let Some(mut f) = frames.pop() else { return true };
                 end_pipeline(&mut f, cur);
-                *cur = Some(Node::Group { body: f.done, redirects: Vec::new(), function: f.function });
+                let arms = if f.other && f.kind == Kind::If { f.arms } else { Vec::new() };
+                *cur = Some(Node::Group { kind: f.kind, body: f.done, arms, redirects: Vec::new(), function: f.function });
                 if last {
                     return true;
                 }
@@ -289,6 +296,7 @@ impl<'a> Reader<'a> {
                 b'&' if self.at(1) == b'>' => self.redirect(&mut cur, String::new()),
                 b'&' => {
                     end_pipeline(top, &mut cur);
+                    self.and |= self.at(1) == b'&';
                     self.i += 1 + usize::from(self.at(1) == b'&');
                 }
                 b'|' if self.at(1) == b'|' => {
@@ -320,7 +328,7 @@ impl<'a> Reader<'a> {
                         let mut r = Reader::new(&self.s[start - 1..self.i - 1], line, self.depth + 1, self.open);
                         let body = r.list(false);
                         self.deep |= r.deep;
-                        cur = Some(Node::Group { body, redirects: Vec::new(), function: None });
+                        cur = Some(Node::Group { kind: Kind::Paren, body, arms: Vec::new(), redirects: Vec::new(), function: None });
                     } else {
                         self.give_up();
                     }
@@ -383,7 +391,12 @@ impl<'a> Reader<'a> {
                         Some("if") => Some(Kind::If),
                         Some("while" | "until") => Some(Kind::Loop),
                         Some("{") => Some(Kind::Brace),
-                        Some("then" | "else" | "elif" | "do" | "!" | "time" | "coproc") => continue,
+                        Some(t @ ("then" | "else")) => {
+                            top.arms.push(top.done.len());
+                            top.other |= t == "else";
+                            continue;
+                        }
+                        Some("elif" | "do" | "!" | "time" | "coproc") => continue,
                         Some("fi") => {
                             close(&mut frames, &mut cur, Kind::If);
                             continue;
@@ -411,12 +424,12 @@ impl<'a> Reader<'a> {
                             continue;
                         }
                         Some("for" | "select") => {
-                            cur = Some(Node::Simple(Simple { line, words: vec![w], ..Default::default() }));
+                            cur = Some(Node::Simple(Simple { words: vec![w], ..self.begun(line) }));
                             Some(Kind::Loop)
                         }
                         Some("case") => {
                             // the subject, then in
-                            let mut c = Simple { line, words: vec![w], ..Default::default() };
+                            let mut c = Simple { words: vec![w], ..self.begun(line) };
                             for _ in 0..4 {
                                 self.lines();
                                 let w = self.word();
@@ -430,7 +443,7 @@ impl<'a> Reader<'a> {
                             Some(Kind::Case)
                         }
                         Some("[[") => {
-                            let mut c = Simple { line, words: vec![w], ..Default::default() };
+                            let mut c = Simple { words: vec![w], ..self.begun(line) };
                             self.condition(&mut c.words);
                             cur = Some(Node::Simple(c));
                             continue;
@@ -468,10 +481,15 @@ impl<'a> Reader<'a> {
         f.done
     }
 
+    /// A new command, after `||` or `&&` if that was read last.
+    fn begun(&mut self, line: usize) -> Simple {
+        Simple { line, or: std::mem::take(&mut self.or), and: std::mem::take(&mut self.and), ..Default::default() }
+    }
+
     /// The simple command being read, a new one if there is none.
     fn simple<'c>(&mut self, cur: &'c mut Option<Node>) -> &'c mut Simple {
         if !matches!(cur, Some(Node::Simple(_))) {
-            *cur = Some(Node::Simple(Simple { line: self.line, or: std::mem::take(&mut self.or), ..Default::default() }));
+            *cur = Some(Node::Simple(self.begun(self.line)));
         }
         match cur {
             Some(Node::Simple(c)) => c,
@@ -1054,6 +1072,74 @@ pub fn judge(text: &str, toolchains: bool) -> Vec<Sign> {
     j.signs
 }
 
+/// A umask that a start-up file of the shells sets.
+#[derive(Debug, PartialEq)]
+pub struct Umask {
+    pub line: usize,
+    /// In octal digits.
+    pub value: String,
+    /// Whoever reads the file has another one from here on than before, in any case. Else it depends: it stands in
+    /// an if, a loop, a function or braces, after && or ||, or after a return.
+    pub all: bool,
+}
+
+/// The umasks that a start-up file sets, in its order. An if with an else that sets one in each of its branches
+/// (RHEL 8's /etc/profile) does so for everybody: `all` stands at the first of them. Not those set in
+/// parentheses, a pipe or $( ), which end with that; nor any that isn't written in digits.
+pub fn umasks(text: &str) -> Vec<Umask> {
+    // Whether everybody has another umask after these commands. `left`: some don't get as far as the next one
+    fn walk(list: &[Pipeline], left: &mut bool, out: &mut Vec<Umask>) -> bool {
+        let mut set = false;
+        for p in list {
+            match p.as_slice() {
+                [Node::Simple(c)] => match c.words.first().and_then(Word::plain) {
+                    Some("return" | "exit") => *left = true,
+                    Some("umask") => {
+                        let digits = |w: &Word| match w.parts.as_slice() {
+                            [Part::Text(t)] if (1..=4).contains(&t.len()) && t.bytes().all(|b| matches!(b, b'0'..=b'7')) => Some(format!("{t:0>3}")),
+                            _ => None,
+                        };
+                        if let Some(value) = c.words.last().and_then(digits) {
+                            let all = !(c.or || c.and || *left);
+                            set |= all;
+                            out.push(Umask { line: c.line, value, all });
+                        }
+                    }
+                    _ => {}
+                },
+                [Node::Group { kind, body, arms, function, .. }] if *kind != Kind::Paren => {
+                    let (from, before) = (out.len(), *left);
+                    let mut all = !arms.is_empty() && !after_and(body);
+                    let starts = if arms.is_empty() { &[0][..] } else { arms };
+                    for (a, b) in starts.iter().zip(starts.iter().skip(1).chain([&body.len()])) {
+                        let mut gone = before;
+                        all &= walk(&body[*a..*b], &mut gone, out);
+                        // (a function's return is its own)
+                        *left |= gone && function.is_none();
+                    }
+                    for (n, u) in out[from..].iter_mut().enumerate() {
+                        u.all = all && n == 0;
+                    }
+                    set |= all;
+                }
+                _ => {}
+            }
+        }
+        set
+    }
+    // Whether the first command of these runs only after another one: && and || are noted with that
+    fn after_and(list: &[Pipeline]) -> bool {
+        match list.first().and_then(|p| p.first()) {
+            Some(Node::Simple(c)) => c.or || c.and,
+            Some(Node::Group { body, .. }) => after_and(body),
+            None => false,
+        }
+    }
+    let mut out = Vec::new();
+    walk(&Reader::new(start_of(text), 1, 0, 0).list(false), &mut false, &mut out);
+    out
+}
+
 /// The host of a URL, and whether anybody on the way could change what comes from it, or nobody
 /// says whose it is: plain HTTP or FTP, a bare public address, a site for pasted text. A name or an
 /// address of the local network isn't, whatever the scheme.
@@ -1250,7 +1336,7 @@ impl Judge {
                     shell = shell.or(open);
                     r
                 }
-                Node::Group { body, redirects, function } => {
+                Node::Group { body, redirects, function, .. } => {
                     let mut from = io.clone();
                     let line = first_line(body);
                     for r in redirects {
@@ -2008,6 +2094,42 @@ mod tests {
         assert_eq!(judge("/root/.cargo/bin/a", false).len(), 1, "of a command line it is one to look at");
     }
 
+    /// Which umask everybody gets who reads a start-up file (*), and which only some: a root's own one was taken for
+    /// everybody's, and one in parentheses, which nobody has afterwards.
+    #[test]
+    fn a_umask_counts_for_everybody_only_where_everybody_gets_it() {
+        for (t, want) in [
+            ("umask 022 # yes\n", "1:022*"),
+            ("PATH=/x; umask 27; export PATH", "1:027*"),
+            ("umask -S \"0077\" >/dev/null", "1:0077*"),
+            ("if [ $UID -gt 199 ] && [ \"`id -gn`\" = \"`id -un`\" ]; then\n    umask 002\nelse\n    umask 022\nfi\n", "2:002* 4:022"),
+            ("if a; then umask 027; elif b; then umask 077; else echo; umask 022; fi", "1:027* 1:077 1:022"),
+            // not in each branch, or after a condition of its own
+            ("if a; then umask 027; elif b; then :; else umask 022; fi", "1:027 1:022"),
+            ("x && if a; then umask 027; else umask 022; fi\numask 077", "1:027 1:022 2:077*"),
+            ("if a; then\n  if b; then umask 027; else umask 077; fi\nfi", "2:027 2:077"),
+            ("if [ \"$(id -u)\" = 0 ]; then\numask 077\nfi", "2:077"),
+            ("[ -n \"$PS1\" ] && umask 077\n[ x ] || umask 002", "1:077 2:002"),
+            ("[[ a ]] &&\n  umask 077\nb && [[ c ]]\numask 022", "2:077 4:022*"),
+            ("f() {\n  umask 077\n  return 0\n}\nf\numask 022", "2:077 6:022*"),
+            ("for i in 1; do umask 077; done; { umask 002; }", "1:077 1:002"),
+            ("case $- in\n*i*) umask 077 ;;\nesac", "2:077"),
+            // what comes after a return is for those who get there
+            ("[ \"$(id -u)\" = 0 ] || return\numask 077", "2:077"),
+            ("if a; then return 0; fi\numask 077", "2:077"),
+            ("(return); umask 077", "1:077*"),
+            // gone with the shell it was in, no command, or no digits
+            ("(umask 077; mkdir -p ~/.x)\nx=$(umask 077; mktemp)\numask 077 | cat\n( if a; then umask 022; fi )", ""),
+            ("cat <<E\numask 077\nE\necho 'if\numask 077'\n# umask 077\numask\numask $X\numask u=rwx\numask 088\numask 00777", ""),
+            // a file that isn't whole
+            ("{ a\nelse umask 077", "2:077"),
+            ("if a; then umask 077; else", "1:077"),
+        ] {
+            let found: Vec<String> = umasks(t).iter().map(|u| format!("{}:{}{}", u.line, u.value, if u.all { "*" } else { "" })).collect();
+            assert_eq!(found.join(" "), want, "{t}");
+        }
+    }
+
     /// However a script is made, reading it ends soon and doesn't overflow the stack; one nested
     /// deeper than is read says so.
     #[test]
@@ -2016,7 +2138,7 @@ mod tests {
             let t = std::time::Instant::now();
             // on the small stack a thread has
             let text = unit.repeat(JUDGED / unit.len());
-            let v = std::thread::spawn(move || judge(&text, true)).join().unwrap();
+            let v = std::thread::spawn(move || (judge(&text, true), umasks(&text)).0).join().unwrap();
             assert!(t.elapsed().as_secs() < 10, "{unit:?}: {:?}", t.elapsed());
             if ["$(", "( ", "{ ", "if ", "f() { "].contains(&unit) {
                 assert!(v.iter().any(|s| s.what == TOO_DEEP && !s.sure), "{unit:?}: {v:?}");

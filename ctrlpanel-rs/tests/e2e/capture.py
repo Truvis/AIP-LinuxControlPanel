@@ -14,6 +14,7 @@ demo data:
   python3 capture.py --setup            # demo users, keys, cron and backup jobs, maps, rules
   python3 capture.py [CTRLPANEL] [OUT]  # the tour (defaults /work/ctrlpanel, /work/shots)
   python3 capture.py --only storage-vm  # the kernel-backed Storage tabs only, for a VM
+  python3 capture.py --only investigate # Investigate on incident-demo.sh's traces, and System settings
   python3 capture.py --only history     # Troubleshoot › History on perfhist-demo.sh's day
 
 Nothing the tour previews is applied: every preview is declined with n."""
@@ -21,7 +22,8 @@ import fcntl, os, pty, select, struct, subprocess, sys, termios, time
 
 # The terminal size; render.py replays the captures at the same size.
 COLS, ROWS = 150, 44
-args = [a for a in sys.argv[1:] if not a.startswith("--")]
+# (the word after --only is that option's, not the binary's path)
+args = [a for i, a in enumerate(sys.argv) if i and not a.startswith("--") and sys.argv[i - 1] != "--only"]
 BIN = args[0] if args else "/work/ctrlpanel"
 OUT = args[1] if len(args) > 1 else "/work/shots"
 ONLY = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else ""
@@ -173,6 +175,30 @@ if ONLY == "security-vm":
     shot("32c-security-access-control")
     key("q", 1)
     sys.exit(0)
+if ONLY == "investigate":
+    # Investigate after incident-demo.sh, and Tuning › System settings
+    key("@", 3)
+    shot("33-investigate")
+    key("v", 6)
+    key("o", 1.5)
+    shot("33b-investigate-timeline")
+    key("v", 3)
+    key("v", 6)
+    key("f", 1)
+    key("/tmp/.kworker.sh", 0.5)
+    key("\r", 4)
+    shot("33c-investigate-file")
+    key("\x1b", 1)
+    key("+", 3)
+    for _ in range(3):
+        key("v", 1.5)
+    key("\x1b[B", 0.3)
+    key("i", 2)
+    shot("27d-tuning-system-settings")
+    key("\x1b", 1)
+    key("q", 1)
+    sys.exit(0)
+
 if ONLY == "history":
     # Troubleshoot › History: yesterday, the day perfhist-demo.sh recorded, and a sample's details
     key("!", 4)

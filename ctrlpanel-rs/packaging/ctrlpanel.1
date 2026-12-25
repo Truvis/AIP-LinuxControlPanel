@@ -60,7 +60,11 @@ confirmed, is waiting for confirmation, or was never confirmed and undone by its
 .BR rollback " " \fIID\fP | latest " [" \-\-yes ]
 Undo a recorded change.
 .B latest
-is the newest change that can still be undone.
+is the newest change that can still be undone. A file edited since keeps the later edits, and only this
+change's own lines go, if it is certain what the file should be without them; if it isn't (one of them was
+edited, moved or doubled, an edit stands inside a block or a section that the change brought, or an older
+version's record doesn't say what it did), the preview says so, the old version replaces the file and the
+edited one is kept with the change.
 .SS System profiles
 .TP
 .B profile list
@@ -126,6 +130,27 @@ In the panel,
 in Processes (each tab), Network \(fc Processes and an app's Processes tab, or the button in a
 process's popup, saves the same file to the reports folder (mode 0600).
 .SS Tuning
+.TP
+.BR settings " [" \-\-all "] [" \-\-json ]
+Settings of the system's own services that otherwise live in a dozen files: the SSH server, passwords
+and lockouts, the journal, lid and power key, sleep, DNS and time, crash dumps, time\-outs,
+automatic updates and the system\-wide encryption policy; each with its value now and what sets it.
+.B \-\-all
+lists also those this system doesn't have, with why.
+.TP
+.BI "settings show " NAME " \fR[\fP\-\-json\fR]\fP"
+One setting: what it does, what each value means, the default, the file that sets it, the manual.
+.TP
+.BI "settings set " "NAME VALUE"
+Change one, for example
+.BR "settings set logind.HandleLidSwitch ignore" ;
+in a drop\-in of the panel's own where the program reads those. Refused, with the place to change it, where
+something else decides. What can shut everybody out of SSH (root and password logins, MaxAuthTries,
+LoginGraceTime, MaxSessions), and the encryption policy, have to be confirmed within 180 seconds, or the
+change is undone.
+.TP
+.BI "settings default " NAME
+Take the panel's value back: another file's, or the default, applies.
 .TP
 .BR tune " [" \-\-json ]
 Kernel settings with the value now, the documented default and what boot sets; a disk's
@@ -204,10 +229,10 @@ also starts it now.
 .BI "startup disable" " UNIT" "\fR [" \-\-now "\fR]"
 Stop starting a unit at boot;
 .B \-\-now
-also stops it now.
+also stops it now. The preview names the units that need it.
 .TP
 .BR "startup mask" | unmask " \fIUNIT\fP"
-Block a unit from starting at all, or lift the block.
+Block a unit from starting at all, or lift the block. The preview names the units that need it.
 .TP
 .BR "startup on" | off " \fIID\fP"
 Turn an item from
@@ -653,10 +678,15 @@ It has no password until one is set with
 .TP
 \fBuser del\fP \fINAME\fP
 Delete an account; its home directory and files stay.
-Root, system accounts and the user running sudo are refused.
+Root, system accounts and the user running sudo are refused, and so is the last account that can
+become root where root itself can't log in, also where nothing here shows how that account logs in.
+Where it can't be told for certain whether somebody is left (accounts from a directory, a certificate, a
+key with a limit), the preview warns instead: look at it with
+.B \-\-dry\-run
+first.
 .TP
 \fBuser groups\fP \fINAME\fP \fIG\fP,...|\fBnone\fP
-Set its supplementary groups.
+Set its supplementary groups; refused when nobody could become root afterwards.
 .TP
 \fBuser shell\fP \fINAME PATH\fP
 Set its login shell (one of
@@ -693,7 +723,8 @@ Mount or unmount an entry, or turn swap on or off.
 .BR "user lock" | unlock " \fINAME\fP"
 Lock or unlock an account's password
 .RB ( "usermod \-L" / \-U );
-root is locked from the Security section, which first checks another admin can log in.
+root is locked from the Security section, which first checks another admin can log in, and the last
+account that can become root isn't locked at all.
 .TP
 .BI "user reset " NAME
 Reset its failed logins
@@ -1222,7 +1253,8 @@ Lift a fail2ban ban; a rollback bans the address again.
 .TP
 .BR "service start" | stop | restart " \fIUNIT\fP"
 Start, stop or restart a unit now; starting is undone by stopping and the reverse. Stopping
-the SSH server or a core service carries a warning in the preview.
+the SSH server or a core service carries a warning in the preview, which also names the units that
+need the one stopped or restarted.
 .TP
 \fBservice limits\fP \fIUNIT\fP [\fBmemory\fP \fISIZE\fP] [\fBcpu\fP \fIPERCENT\fP] [\fBtasks\fP \fIN\fP] [\fBnice\fP \fIN\fP] [\fBnofile\fP \fIN\fP]
 Resource limits of a service as ctrlpanel's drop-in
@@ -1695,6 +1727,75 @@ Keep
 .I DAYS
 days (HISTORY in sysstat's configuration file).
 .TP
+.BR "investigate timeline" " [\fIFROM\fP [\fITO\fP]] [" csv "] [" \-\-json ]
+What happened, on one line of time: logins and refused ones, sudo, accounts, packages, services,
+jobs, files created or changed in the places that matter, kernel events, clock changes and the
+panel's own changes; what deserves a look says why.
+.IR FROM " and " TO
+are a date (2026\-12\-24), a time (2026\-12\-24T10:00) or how long ago (90m, 6h, 3d); the last day
+by default.
+.B csv
+writes the columns Timesketch reads.
+What couldn't be read, or not whole, goes to standard error.
+.TP
+.B investigate bodyfile
+Every file's times in the format of mactime(1) of The Sleuth Kit. Of more than 400,000 files each
+place gets its share; a line that starts with # names those that weren't read to their end.
+.TP
+.BR "investigate commands" " [" \-\-all "] [" \-\-json ]
+Commands in the shell and database histories that deserve a look (downloads run at once, cleared
+histories, read password hashes), or all of them. The passwords it recognises are left out. Of a very large history the
+newest part is read, which is said.
+.TP
+.BR "investigate files" " [" \-\-json ]
+Files that deserve a look by where they are: programs in temporary directories, programs of no
+package, hidden files among the system's programs, running programs whose file was deleted. An
+account other than root's has 200 rows at most; what was left out is the last line, and the exit status
+is 3 when there was no alert in the rest.
+.TP
+.BI "investigate file " PATH " \fR[\fP\-\-json\fR]\fP"
+One file in depth: content, checksums, all its times, rights, package, who uses it, what starts
+it, and the telling text inside. Read as root, its access time stays as it is. A name that isn't text
+is written as the lists print it, such as \exff for a byte.
+.TP
+.BR "investigate sweep " \fIFILE\fP "|\-|" \fIINDICATOR\fP... " [" \-\-json ]
+Look on this machine for the checksums, addresses, domains, paths and file names of a report, also
+written as hxxp://evil[.]example or 203.0.113[.]9:8080; from a file, standard input or the command
+line (paths to look for, each as it stands:
+.BR "sweep path /tmp/x" ).
+What only looks like an indicator, and what every system has, isn't looked for and is named. A file
+that a package installed is a find to review, with the package's name.
+Each directory is searched up to a share of its own (60,000 names, 240,000 in /usr/lib and /usr/share,
+and 8 GiB; the homes together that of four; 5,000 links to other places, 2,000 in a home or a temporary
+directory); the answer names the places, and its last line what was left out.
+The exit status is 2 for an alert, 3 when there was none but something was left out, and 0
+when there was none: there can still be finds to review. Nothing is sent anywhere.
+.TP
+.BR "investigate collect" " [\fIDIR\fP] [" case " \fIID\fP] [" by " \fINAME\fP] [" why " \fITEXT\fP] [" "files off" "] [" "secrets on" "] [" \-\-json ]
+Copy the evidence into one archive, in the order in which it disappears (RFC 3227): processes and
+connections, the kernel's state, temporary files, then logs, configuration and start\-up entries;
+with a checksum of each member, a log of every step and a list of what was left out and why. The
+archive goes to
+.I DIR
+(default /var/lib/ctrlpanel/evidence), readable by root only; no file is copied that
+would leave less than 512 MiB there (64 MiB for a program that would be gone with its process). Without
+.B secrets on
+known password files, files that look like they hold a private key or password hashes (in their first MiB),
+the programs' environments and the passwords on command lines that an option, a name or the program tells
+are left out; shell histories, logs and settings such as /etc/fstab are copied as they are.
+.TP
+.BR "investigate list" " [\fIDIR\fP] [" \-\-json ]
+The evidence archives there.
+.TP
+.BI "investigate verify " ARCHIVE " \fR[\fP\-\-json\fR]\fP"
+Check an archive, member by member, against its manifest and the checksum beside it.
+.TP
+.BR guide " [\fISECTION\fP [\fIPAGE\fP]]"
+What each page of the panel is for, what to look for, what to do and what to mind, with
+references; without
+.IR SECTION ,
+the list of the pages.
+.TP
 .BR scan " [" deep "] [" \-\-json ]
 The rootkit scan: cross-views that a kernel or eBPF rootkit filtering one view shows up in.
 Mounts over
@@ -1814,8 +1915,8 @@ With the panel, every change stops at its preview.
 .TP
 .BR \-y ", " \-\-yes
 Don't ask before applying.
-Firewall changes, and stopping the SSH server or networking, still need a confirmation
-within 180 seconds, or a timer rolls them back.
+Firewall changes, SSH and encryption settings that can shut people out, and stopping the SSH server
+or networking, still need a confirmation within 180 seconds, or a timer rolls them back.
 .TP
 .B \-\-now
 With
@@ -1914,6 +2015,7 @@ Tuning,
 Containers,
 .B !
 Troubleshoot,
+Investigate,
 .B ,
 Settings, then a section for each app found on the machine.
 .PP
@@ -2423,7 +2525,7 @@ AppArmor: \fBP\fP profiles (\fBc\fP/\fBe\fP complain or enforce, \fBd\fP disable
 edit, \fBo\fP local overrides, \fBn\fP new, \fBx\fP remove one the panel made); fail2ban: Enter a
 jail on or off, \fBu\fP unban, \fBb\fP banned list; AIDE: \fBw\fP/\fBl\fP what it watches, the last
 check, \fBc\fP check now, \fBu\fP update the database; Certificates: Enter details, \fBn\fP trust a
-CA, \fBx\fP stop trusting one, \fBr\fP look again; Checks: \fBf\fP fix, \fBspace\fP select, \fBa\fP
+CA, \fBx\fP stop trusting one, \fBr\fP read again; Checks: \fBf\fP fix, \fBspace\fP select, \fBa\fP
 select low-risk, \fBF\fP fix selected, \fBc\fP clear, \fBo\fP problems only, \fBz\fP the other tab,
 \fBu\fP undo last, \fBJ\fP/\fBK\fP scroll details; Change history: Enter rolls back.
 .TP
@@ -2443,12 +2545,14 @@ packages), \fBc\fP what was checked, \fBo\fP turn \fB/etc/ld.so.preload\fP off, 
 Enter or \fBx\fP preview and run, \fBJ\fP/\fBK\fP scroll details.
 .TP
 .BR Tuning " (" + )
-Tabs: Settings, Suggestions, Profiles.
+Tabs: Settings, Suggestions, Profiles, System settings.
 .br
 Settings: Enter or \fBe\fP change (a disk setting per disk; Keep after reboot writes sysctl.d,
 tmpfiles.d or a udev rule), \fBi\fP details, \fBc\fP changed only, \fBb\fP TCP buffers for a link;
 Suggestions: Enter preview, \fBa\fP apply all, \fBi\fP why; Profiles: Enter apply, \fBn\fP save
-current, \fBe\fP edit, \fBx\fP delete, \fBi\fP values.
+current, \fBe\fP edit, \fBx\fP delete, \fBi\fP values; System settings: Enter change, \fBi\fP
+details, \fBx\fP remove the panel's value, \fBc\fP changed only, \fBa\fP also what isn't here, \fBr\fP
+read again.
 .TP
 .BR Containers " (" * )
 Enter settings, \fBs\fP start, \fBx\fP stop, \fBr\fP restart, \fBl\fP logs, \fBp\fP restart policy,
@@ -2457,9 +2561,19 @@ Enter settings, \fBs\fP start, \fBx\fP stop, \fBr\fP restart, \fBl\fP logs, \fBp
 .BR Troubleshoot " (" ! )
 Tabs: Health, Right now (USE), History.
 .br
-Enter go to the view that narrows it down, \fBi\fP why, \fBr\fP check again; History: \fB[\fP
+Enter go to the view that narrows it down, \fBi\fP why, \fBr\fP read again; History: \fB[\fP
 \fB]\fP older and newer day, Enter a sample, \fBe\fP recording on or off, \fBn\fP every N minutes,
 \fBd\fP days kept, \fBr\fP read again, \fBi\fP install sysstat when it is missing.
+.TP
+.BR Investigate " (" @ )
+Tabs: Start here, Timeline, Commands, Files, Indicators, Evidence.
+.br
+Start here: Enter goes to a step's page; Timeline: \fBa l c p m\fP everything, logins, changes,
+programs, machine, \fBo\fP only what deserves a look, \fBt\fP the ten minutes around the event
+(and back), \fBw\fP window, \fBE\fP export (CSV, JSON, body file); Commands: \fBo\fP every
+command, Enter with those around it; Files: Enter examines the file, \fBf\fP one you name;
+Indicators: \fBn\fP new search; Evidence: \fBn\fP collect, Enter check and show, \fBf\fP check
+another archive; \fBr\fP read again.
 .TP
 .BR Settings " (" , )
 Tabs: Settings, Report, About.
@@ -2497,9 +2611,13 @@ Kernel settings kept after reboot by Kernel > sysctl and Tuning.
 .TP
 .I /var/lib/ctrlpanel/changes/ID/
 One directory per change (mode 0700, root only): the undo manifest
-.I manifest.json
-and the originals of the files it changed
-.RI ( N .orig).
+.IR manifest.json ,
+the originals of the files it changed
+.RI ( N .orig),
+what it left of them
+.RI ( N .after),
+and later edits that a rollback replaced
+.RI ( N .later).
 They can hold secrets.
 .TP
 .I /var/lib/ctrlpanel/changes.log
@@ -2669,7 +2787,15 @@ a layer that fails;
 .B shares
 a risk, or a mounted share that doesn't answer;
 .B controls aide check
-a file added, removed or changed.
+a file added, removed or changed;
+.B investigate
+an alert among the commands, the files or the indicators found, or an archive that was changed.
+.TP
+.B 3
+.B investigate sweep
+or
+.B investigate files
+found nothing that is an alert, but didn't look at everything: the last line says what was left out.
 .SH SIGNALS
 While a change is applied or rolled back, a hang\-up (the SSH session dropping) or SIGTERM
 lets it finish and be recorded, then ends the program; Ctrl\-C (SIGINT) stops it before the
@@ -2677,6 +2803,7 @@ next step and undoes what was done.
 A change cut off another way (kill \-9, power loss) is listed as interrupted by
 .B ctrlpanel history
 and can still be rolled back.
+The panel ends with status 129 when its terminal is gone.
 Output into a pipe that closes early ends quietly with SIGPIPE.
 .SH EXAMPLES
 .EX

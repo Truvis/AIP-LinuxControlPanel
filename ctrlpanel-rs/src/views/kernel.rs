@@ -891,9 +891,9 @@ impl View for Kernel {
     /// The keys of the current sub-view.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            COULD => vec![("Enter", "details"), ("space", "mark"), ("l", "load now"), ("b", "block"), ("u", "unblock"), ("m", "add module")],
+            COULD => vec![("Enter", "details"), ("Space", "mark"), ("l", "load now"), ("b", "block"), ("u", "unblock"), ("m", "add module")],
             PRELOAD => vec![("Enter", "details"), ("S", "deep scan"), ("c", "what was checked"), ("o", "turn ld.so.preload off")],
-            LOADED => vec![("Enter", "why and tree"), ("space", "mark"), ("f", "next group"), ("b", "block"), ("u", "unblock"), ("x", "unload now"), ("m", "add module")],
+            LOADED => vec![("Enter", "why and tree"), ("Space", "mark"), ("f", "next group"), ("b", "block"), ("u", "unblock"), ("x", "unload now"), ("m", "add module")],
             SYSCTL => vec![("Enter", "change value")],
             _ => vec![],
         }
@@ -925,7 +925,6 @@ impl View for Kernel {
                 chips
             }
             COULD => vec![Chip::button("▶ Load now (l)", KeyCode::Char('l')), Chip::button("⊘ Block (b)", KeyCode::Char('b')), Chip::button("✓ Unblock (u)", KeyCode::Char('u')), Chip::button("＋ Add module (m)", KeyCode::Char('m'))],
-            SYSCTL => vec![Chip::button("✎ Change value (e)", KeyCode::Char('e'))],
             _ => Vec::new(),
         }
     }

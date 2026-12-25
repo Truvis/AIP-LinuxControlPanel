@@ -203,6 +203,14 @@ impl Root {
         Ok(At { dir: cur, name: CString::new(name)? })
     }
 
+    /// Open the directory `abs` to list it and to open what is in it by name: links are followed as
+    /// [`Root::at`] does, and its access time stays as it is.
+    pub(crate) fn open_dir(&self, abs: &str) -> io::Result<File> {
+        // at() opens the directory a name is in; which name doesn't matter
+        let dir = self.at(&format!("{abs}/x"), false)?.dir;
+        untouched(|quiet| openat(&dir, c".", libc::O_RDONLY | libc::O_DIRECTORY | quiet, 0))
+    }
+
     /// Atomically replace `abs` with `data`, creating parent directories (0755) if needed.
     pub fn write_atomic(&self, abs: &str, data: &[u8], mode: u32, owner: Option<(u32, u32)>) -> io::Result<()> {
         // The temp file goes in the target's own directory: rename(2) is only atomic within one
@@ -331,32 +339,38 @@ impl Root {
         Ok(Some(target))
     }
 
-    /// rename(2) that fails instead of replacing an existing `to` (renameat2 RENAME_NOREPLACE,
-    /// called through syscall(2) so the binary still loads on glibc older than 2.28). File systems
-    /// without the flag get a check-then-rename fallback.
+    /// rename(2) that fails instead of replacing an existing `to`: see [`rename_new`].
     pub fn rename_noreplace(&self, from: &str, to: &str) -> io::Result<()> {
         let (f, t) = (self.at(from, false)?, self.at(to, false)?);
-        // The flag's value from <linux/fs.h>; see rename(2).
-        const RENAME_NOREPLACE: libc::c_uint = 1;
-        // SAFETY: open directories and NUL-terminated names that live across the call.
-        let r = unsafe { libc::syscall(libc::SYS_renameat2, f.dir.as_raw_fd(), f.name.as_ptr(), t.dir.as_raw_fd(), t.name.as_ptr(), RENAME_NOREPLACE) };
-        if r == 0 {
-            return Ok(());
-        }
-        let e = io::Error::last_os_error();
-        // EINVAL: the file system doesn't support the flag. ENOSYS: the kernel has no renameat2
-        // (it arrived in Linux 3.15). Either way, check and then rename: a small race, acceptable
-        // for the root-owned configuration directories this is used on.
-        match e.raw_os_error() {
-            Some(libc::EINVAL) | Some(libc::ENOSYS) => {
-                if openat(&t.dir, &t.name, libc::O_PATH | libc::O_NOFOLLOW, 0).is_ok() {
-                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
-                }
-                // SAFETY: as above.
-                cvt(unsafe { libc::renameat(f.dir.as_raw_fd(), f.name.as_ptr(), t.dir.as_raw_fd(), t.name.as_ptr()) }).map(drop)
+        rename_new((&f.dir, &f.name), (&t.dir, &t.name))
+    }
+}
+
+/// Rename a name in one open directory to a name in another (or the same) without replacing one that is
+/// there (renameat2 RENAME_NOREPLACE, called through syscall(2) so the binary still loads on glibc older
+/// than 2.28). File systems without the flag get a check-then-rename fallback.
+pub(crate) fn rename_new(from: (&File, &CStr), to: (&File, &CStr)) -> io::Result<()> {
+    let ((fd, name), (to_fd, to_name)) = (from, to);
+    // The flag's value from <linux/fs.h>; see rename(2).
+    const RENAME_NOREPLACE: libc::c_uint = 1;
+    // SAFETY: open directories and NUL-terminated names that live across the call.
+    let r = unsafe { libc::syscall(libc::SYS_renameat2, fd.as_raw_fd(), name.as_ptr(), to_fd.as_raw_fd(), to_name.as_ptr(), RENAME_NOREPLACE) };
+    if r == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    // EINVAL: the file system doesn't support the flag. ENOSYS: the kernel has no renameat2
+    // (it arrived in Linux 3.15). Either way, check and then rename: a small race, acceptable
+    // for what this is used on: root's configuration directories, and evidence on a share.
+    match e.raw_os_error() {
+        Some(libc::EINVAL) | Some(libc::ENOSYS) => {
+            if openat(to_fd, to_name, libc::O_PATH | libc::O_NOFOLLOW, 0).is_ok() {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
             }
-            _ => Err(e),
+            // SAFETY: as above.
+            cvt(unsafe { libc::renameat(fd.as_raw_fd(), name.as_ptr(), to_fd.as_raw_fd(), to_name.as_ptr()) }).map(drop)
         }
+        _ => Err(e),
     }
 }
 
@@ -391,8 +405,14 @@ fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r) }
 }
 
+/// Open without changing the access time: `open` gets O_NOATIME to add, which only the owner and root may
+/// ask for, and without it where that is refused.
+pub(crate) fn untouched(open: impl Fn(libc::c_int) -> io::Result<File>) -> io::Result<File> {
+    open(libc::O_NOATIME).or_else(|e| if e.raw_os_error() == Some(libc::EPERM) { open(0) } else { Err(e) })
+}
+
 /// openat(2), close-on-exec; tried again when a signal interrupts it.
-fn openat(dir: &File, name: &CStr, flags: libc::c_int, mode: libc::mode_t) -> io::Result<File> {
+pub(crate) fn openat(dir: &File, name: &CStr, flags: libc::c_int, mode: libc::mode_t) -> io::Result<File> {
     loop {
         // SAFETY: an open directory and a NUL-terminated name; mode is passed as the unsigned int
         // a variadic call promotes it to.
@@ -405,8 +425,13 @@ fn openat(dir: &File, name: &CStr, flags: libc::c_int, mode: libc::mode_t) -> io
     }
 }
 
-/// readlinkat(2); an empty name reads the link `dir` itself is open on (O_PATH).
+/// [`link_bytes`] as text.
 fn link_target(dir: &File, name: &CStr) -> io::Result<String> {
+    String::from_utf8(link_bytes(dir, name)?).map_err(|_| io::Error::other("a symbolic link whose target isn't UTF-8"))
+}
+
+/// readlinkat(2); an empty name reads the link `dir` itself is open on (O_PATH).
+pub(crate) fn link_bytes(dir: &File, name: &CStr) -> io::Result<Vec<u8>> {
     let mut buf = vec![0u8; libc::PATH_MAX as usize];
     // SAFETY: an open descriptor, a NUL-terminated name and a buffer as long as the length passed.
     let n = unsafe { libc::readlinkat(dir.as_raw_fd(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
@@ -414,7 +439,7 @@ fn link_target(dir: &File, name: &CStr) -> io::Result<String> {
         return Err(io::Error::last_os_error());
     }
     buf.truncate(n as usize);
-    String::from_utf8(buf).map_err(|_| io::Error::other("a symbolic link whose target isn't UTF-8"))
+    Ok(buf)
 }
 
 /// A directory only this process can enter, removed with everything in it when this is dropped.
@@ -447,7 +472,7 @@ impl Drop for PrivateDir {
 }
 
 /// The most [`read_file`] reads.
-const READ_MAX: u64 = 256 << 20;
+pub(crate) const READ_MAX: u64 = 256 << 20;
 
 /// A regular file's bytes. A FIFO in a home directory would block a plain open or read until
 /// somebody writes to it, a device could have side effects or never end, and a file of any size
@@ -461,9 +486,10 @@ pub fn read_file(p: &Path) -> io::Result<Vec<u8>> {
 const START_MAX: u64 = 16 << 20;
 
 /// [`read_file`] with this limit: a larger file is an error where it has to be read `whole`, and else its
-/// start is enough.
+/// start is enough. The access time stays as it is: when a history or a program was last read is a trace
+/// that an investigation needs.
 fn read_up_to(p: &Path, max: u64, whole: bool) -> io::Result<Vec<u8>> {
-    let f = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(p)?;
+    let f = untouched(|quiet| OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | quiet).open(p))?;
     let m = f.metadata()?;
     if m.is_dir() {
         return Err(io::Error::from_raw_os_error(libc::EISDIR));
@@ -542,6 +568,30 @@ mod tests {
         let t = root.read_start("/home/u/.ssh/rc").unwrap();
         assert!(t.starts_with("xauth\n") && t.len() as u64 == START_MAX);
         assert!(root.read("/home/u/.ssh/rc").unwrap_err().to_string().contains("larger than"));
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// Reading a file leaves the time it was last read alone, and so does listing a directory opened for it;
+    /// a directory is reached through the links that root made.
+    #[test]
+    fn reading_leaves_the_access_time() {
+        let root = Root(std::env::temp_dir().join(format!("ctrlpanel-atime-{}", std::process::id())));
+        let _ = fs::remove_dir_all(&root.0);
+        root.write_atomic("/d/history", b"id\n", 0o600, None).unwrap();
+        std::os::unix::fs::symlink("d", root.p("/link")).unwrap();
+        // older than a day: relatime would write a new one
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for p in ["/d/history", "/d"] {
+            File::open(root.p(p)).unwrap().set_times(fs::FileTimes::new().set_accessed(old)).unwrap();
+        }
+        assert_eq!(root.read_string("/d/history").as_deref(), Some("id\n"));
+        assert_eq!(root.read_start("/d/history").as_deref(), Some("id\n"));
+        let d = root.open_dir("/link").unwrap();
+        assert_eq!(d.metadata().unwrap().ino(), fs::metadata(root.p("/d")).unwrap().ino());
+        for p in ["/d/history", "/d"] {
+            assert_eq!(fs::metadata(root.p(p)).unwrap().accessed().unwrap(), old, "{p}");
+        }
+        assert!(root.open_dir("/d/history").is_err() && root.open_dir("/none").is_err());
         let _ = fs::remove_dir_all(&root.0);
     }
 

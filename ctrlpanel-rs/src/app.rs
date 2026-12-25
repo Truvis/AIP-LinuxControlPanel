@@ -7,7 +7,7 @@
 //! input, details and help; and changes applied in a background thread so the screen stays
 //! live during long package operations.
 //!
-//! Each pass of the event loop: leave if SIGTERM arrived or the terminal went away; add the
+//! Each pass of the event loop: leave if SIGTERM or SIGHUP arrived or the terminal went away; add the
 //! apps discovery found; let every view pick up the results of its background work; advance
 //! the dialogs that change on their own; tick once a second; draw; wait up to 80 ms for a key
 //! or mouse event; then run a queued editor session. Views never block the loop: slow work runs
@@ -30,6 +30,7 @@ use ratatui::{DefaultTerminal, Frame};
 use crate::distro::Distro;
 use crate::engine::{Engine, Keep, Pk, Plan, PreviewLine, Record, Step, Undo};
 use crate::fsys::Root;
+use crate::sys::links::Link;
 use crate::ui::*;
 use crate::util::{fmt_duration, run, sanitize};
 
@@ -125,11 +126,14 @@ pub enum Act {
     /// One of the process popup's actions on a process (export, priority, a signal), from the
     /// popup or from a process row's key; the panel does it, whatever section asked.
     ProcAction(crate::views::procpop::ProcRef, KeyCode),
-    /// Work that only reads or writes the panel's own output (a report): run on a background
-    /// thread with a progress dialog; what it returns goes to the status line.
+    /// Work that only writes the panel's own output (a report): run on a background thread with a
+    /// progress dialog; what it returns goes to the status line. Esc stops it, and what it wrote goes
+    /// (see [`crate::progress`]).
     Background {
         /// What is running, shown while it does.
         title: String,
+        /// What it writes and where, under the title.
+        note: String,
         /// The work: a message for the status line, or why it failed.
         job: Box<dyn FnOnce() -> Result<String, String> + Send>,
     },
@@ -146,6 +150,8 @@ pub enum Act {
     },
     /// Ask for one line of text; the answer goes to [`View::input`] with `tag`.
     Input {
+        /// The box's title: what is being set or asked for, in a few words.
+        title: &'static str,
         /// The question, shown before the answer.
         prompt: String,
         /// The answer to start from.
@@ -232,18 +238,25 @@ fn header_facts() -> (String, String, u64) {
 }
 
 /// A form hint as lines of at most `w` columns: its own line breaks kept, words wrapped, a
-/// line that starts with spaces continued under its text.
+/// line that starts with spaces continued under its text. Such a line can have columns (a value, two
+/// spaces or more, what it means): the first keeps its place, and the last is continued under itself.
 fn wrap_hint(hint: &str, w: usize) -> Vec<String> {
     let w = w.max(10);
     let mut out = Vec::new();
     for para in hint.split('\n') {
         let indent = para.chars().take_while(|c| *c == ' ').count().min(w / 2);
-        let mut cur = " ".repeat(indent);
+        let (head, text) = match para.trim_end().rfind("  ") {
+            Some(i) if indent > 0 && i >= indent && para[..i + 2].chars().count() <= w / 2 => para.split_at(i + 2),
+            _ => ("", para),
+        };
+        let columns = !head.is_empty();
+        let indent = if columns { head.chars().count() } else { indent };
+        let mut cur = if columns { head.to_string() } else { " ".repeat(indent) };
         let mut empty = true;
-        for word in para.split_whitespace() {
+        for word in text.split_whitespace() {
             let n = word.chars().count();
             if !empty && cur.chars().count() + 1 + n > w {
-                out.push(std::mem::replace(&mut cur, " ".repeat(indent + 2)));
+                out.push(std::mem::replace(&mut cur, " ".repeat(if columns { indent } else { indent + 2 })));
                 empty = true;
             }
             if !empty {
@@ -344,6 +357,10 @@ impl Act {
     /// would hold up the screen.
     pub fn read(title: impl Into<String>, job: impl FnOnce() -> Result<(String, Vec<Line<'static>>), String> + Send + 'static) -> Act {
         Act::Lookup { title: title.into(), note: "reading the system; nothing changes", job: Box::new(job) }
+    }
+    /// Write a file into the folder `dir` on a background thread; the job's answer names it.
+    pub fn write(title: impl Into<String>, dir: &str, job: impl FnOnce() -> Result<String, String> + Send + 'static) -> Act {
+        Act::Background { title: title.into(), note: format!("writing a file into {dir}; Esc stops it and takes the file away"), job: Box::new(job) }
     }
     /// Preview a plan, or say why there is none (the builder's error).
     pub fn plan(r: Result<Plan, String>) -> Act {
@@ -646,12 +663,16 @@ pub fn has_tty() -> bool {
     *TTY.get_or_init(|| std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").is_ok())
 }
 
+/// What needs root, for its box: a short reason ("Making changes"), or a whole refusal from the section,
+/// which says it already.
+fn root_reason(what: &str) -> String {
+    if what.contains(':') || what.contains('(') || what.len() > 40 || says_root_needed(what) { what.to_string() } else { format!("{what} needs root.") }
+}
+
 /// The "Root needed" box: what needs it, and either the restart offer or how to get root.
 fn draw_need_root(f: &mut Frame, area: Rect, what: &str) {
     let helper = root_helper();
-    // a short reason ("Making changes") or a whole refusal from the section
-    let first = if what.contains(':') || what.contains('(') || what.len() > 40 { what.to_string() } else { format!("{what} needs root.") };
-    let mut text: Vec<Line> = wrap_words(&first, 76).into_iter().map(|l| Line::from(Span::styled(l, fg(FG)))).collect();
+    let mut text: Vec<Line> = wrap_words(&root_reason(what), 76).into_iter().map(|l| Line::from(Span::styled(l, fg(FG)))).collect();
     text.push(Line::from(Span::styled("The panel is read-only for this account.", fg(MUTED))));
     text.push(Line::from(""));
     let buttons: Vec<(&str, KeyCode, Color)> = match helper {
@@ -701,7 +722,7 @@ pub(crate) fn about_page(width: usize, room: usize) -> Vec<Line<'static>> {
     for (k, v) in kept {
         text.push(Line::from(vec![Span::raw(pad.clone()), Span::styled(format!("{k:<10}"), fg(MUTED)), Span::styled(v, fg(FG))]));
     }
-    text.extend([Line::from(""), Line::from(Span::styled("To open a link: Shift-click it, or copy it", fg(DIM))).centered()]);
+    text.extend([Line::from(""), Line::from(Span::styled("A click on a link shows ways to open it", fg(DIM))).centered()]);
     // the mark on top, when there is room for it as well
     let mark = crate::logo::lines();
     if room > text.len() + mark.len() {
@@ -768,7 +789,7 @@ enum Dialog {
         /// Brings the plan (or, for background work, its message), or why there is none.
         rx: Receiver<Result<Ready, String>>,
         /// What the dialog says under the title.
-        note: &'static str,
+        note: String,
     },
     /// The countdown after a guarded change: k keeps it, r rolls it back, and so does the
     /// deadline passing. `unit` is the timer that would undo it if this session dropped.
@@ -781,8 +802,9 @@ enum Dialog {
         deadline: Instant,
     },
     /// A titled, scrollable text pane.
-    /// `links` are the files its text refers to, listed under it (`sel` picked with Tab, Enter
-    /// opens it on top, Esc comes back); `file` is the file it shows, when it shows one (e edits it).
+    /// `links` are the files and documents its text refers to, listed under it (`sel` picked with
+    /// Tab, Enter opens it on top, Esc comes back); `file` is the file it shows, when it shows one (e
+    /// edits it).
     Detail {
         /// The title (the path, when it shows a file).
         title: String,
@@ -790,8 +812,8 @@ enum Dialog {
         pane: TextPane,
         /// The selected row's actions as buttons: a label, and the key the view takes for it.
         actions: Vec<(String, KeyCode)>,
-        /// The files its text refers to.
-        links: Vec<crate::sys::links::Link>,
+        /// The files its text refers to, then the documents.
+        links: Vec<Link>,
         /// The link picked with Tab, if any.
         sel: Option<usize>,
         /// The file it shows, when it shows one.
@@ -813,6 +835,8 @@ enum Dialog {
     },
     /// A one-line prompt; Enter hands the value to the view that asked, with `tag`.
     Input {
+        /// The box's title.
+        title: &'static str,
         /// The question.
         prompt: String,
         /// The answer so far.
@@ -836,10 +860,12 @@ enum Dialog {
         /// The view has a file behind the form, which F2 opens.
         edit: bool,
     },
-    /// The key help.
-    Help {
-        /// The key help, scrollable.
-        pane: TextPane,
+    /// A reference: its whole address, and what can be done with it (see [`crate::refs`]).
+    Link {
+        /// The address, on a documentation site.
+        url: String,
+        /// What it is ("manual page sshd_config(5)").
+        note: String,
     },
 }
 
@@ -933,44 +959,76 @@ pub struct App {
     mouse_off: bool,
     /// Where the section was last drawn.
     view_area: Rect,
+    /// The documentation addresses the last frame shows, for the terminal's own hyperlinks.
+    addresses: Vec<crate::refs::Shown>,
     /// The settings while the theme follows the time of day (Settings: Auto).
     auto_theme: Option<Config>,
     /// The person asked to restart the panel as root: run_tui says so once it has left.
     restart_sudo: bool,
+    /// The key the section on screen was given last: a box it opens doesn't offer that key again.
+    asked: KeyCode,
+    /// What the section opens now is about the selected row (its actions belong in the box); not what
+    /// came of a form or a question.
+    about_row: bool,
     /// An Act from a box is being handled: a box it opens goes on top of that one (see `back`).
     nesting: bool,
     /// The header's live meters, sampled once a second.
     meters: crate::meters::Meters,
 }
 
-/// SIGTERM (kill, a session ending) asks the panel to leave the way q does: the terminal is
-/// restored, and a change being applied finishes first.
+/// SIGTERM (kill, a session ending) and SIGHUP (the terminal or the SSH session went away) ask the
+/// panel to leave the way q does: the terminal is restored, a change being applied finishes first, and
+/// a file being written is taken away.
 static TERMINATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The SIGTERM handler: it only stores to an atomic, which is async-signal-safe.
+/// The handler of both: it only stores to an atomic, which is async-signal-safe.
 extern "C" fn on_term(_: libc::c_int) {
     TERMINATE.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Run the TUI until the person quits, the terminal goes away or SIGTERM arrives.
-/// `ratatui::run` sets the terminal up (raw mode, alternate screen) and restores it on the way
-/// out, after a panic too; mouse capture is added here.
-/// Run the panel until the person quits. Ok(true): they asked to restart it as root, which the
-/// caller does once the terminal is back to normal.
-pub fn run_tui(sh: Shared) -> io::Result<bool> {
-    // SAFETY: sigaction with initialized structs; the handler only stores to an atomic.
-    unsafe {
-        let mut old: libc::sigaction = std::mem::zeroed();
-        // Only when SIGTERM has its default action: if whoever started the panel ignores or handles
-        // it, that stays as it is.
-        if libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_DFL {
-            let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = on_term as extern "C" fn(libc::c_int) as libc::sighandler_t;
-            sa.sa_flags = libc::SA_RESTART;
-            libc::sigemptyset(&mut sa.sa_mask);
-            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+/// Let [`on_term`] handle SIGTERM and SIGHUP.
+fn leave_on_signals() {
+    for sig in [libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: sigaction with initialized structs; the handler only stores to an atomic.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            // Only a signal with its default action: if whoever started the panel ignores it (nohup) or
+            // handles it, that stays as it is.
+            if libc::sigaction(sig, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_DFL {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = on_term as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                sa.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut sa.sa_mask);
+                libc::sigaction(sig, &sa, std::ptr::null_mut());
+            }
         }
     }
+}
+
+/// Whether the terminal the panel draws on is gone: one that hung up isn't a terminal any more.
+fn terminal_gone() -> bool {
+    // SAFETY: isatty on a standard descriptor.
+    unsafe { libc::isatty(libc::STDOUT_FILENO) != 1 }
+}
+
+/// End the program where its terminal is gone, with the status a shell gives a hang-up (129). There is
+/// nothing to restore then and nobody to tell: ratatui would print to the dead terminal that it can't be
+/// restored, which panics, and again in the panic's own clean-up, which aborts with a core dump.
+fn end_if_gone() {
+    if terminal_gone() {
+        std::process::exit(128 + libc::SIGHUP);
+    }
+}
+
+/// Run the panel until the person quits, the terminal goes away or SIGTERM arrives.
+/// `ratatui::run` sets the terminal up (raw mode, alternate screen) and restores it on the way
+/// out, after a panic too; mouse capture is added here.
+/// Ok(true): the person asked to restart it as root, which the caller does once the terminal is
+/// back to normal.
+pub fn run_tui(sh: Shared) -> io::Result<bool> {
+    // (sudo, which was asked to start the panel again, may have ended because the terminal went away)
+    end_if_gone();
+    leave_on_signals();
     // ratatui's restore doesn't turn mouse capture off; without this, a panic would leave the
     // terminal typing escape sequences for every mouse movement.
     let prev = std::panic::take_hook();
@@ -979,11 +1037,14 @@ pub fn run_tui(sh: Shared) -> io::Result<bool> {
         prev(info);
     }));
     ratatui::run(|terminal| {
-        execute!(stdout(), MouseClicks)?;
         let mut app = App::new(sh);
-        let r = app.main_loop(terminal);
+        let r = execute!(stdout(), MouseClicks).and_then(|()| app.main_loop(terminal));
         let _ = execute!(stdout(), DisableMouseCapture, ratatui::crossterm::event::DisableBracketedPaste);
-        r.map(|()| app.restart_sudo)
+        let restart = app.restart_sudo;
+        // what the sections and the terminal panel started ends with them
+        drop(app);
+        end_if_gone();
+        r.map(|()| restart)
     })
 }
 
@@ -999,7 +1060,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, form_top: 0, form_follow: true, form_page: 0, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), copy_screen: None, mouse_off: false, view_area: Rect::default(), auto_theme: None, restart_sudo: false, nesting: false, meters: Default::default() }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, form_top: 0, form_follow: true, form_page: 0, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), copy_screen: None, mouse_off: false, view_area: Rect::default(), addresses: Vec::new(), auto_theme: None, restart_sudo: false, asked: KeyCode::Null, about_row: true, nesting: false, meters: Default::default() }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -1009,12 +1070,22 @@ impl App {
         r
     }
 
+    /// The files and references the open box lists.
+    fn dialog_links(&self) -> &[Link] {
+        match &self.dialog {
+            Some(Dialog::Detail { links, .. }) => links,
+            _ => &[],
+        }
+    }
+
     /// Leaving because the terminal went away (an SSH session dropped) or SIGTERM arrived: let
-    /// a change that is being applied or rolled back finish, so it is complete and recorded.
+    /// a change that is being applied or rolled back finish, so it is complete and recorded, and a
+    /// file that is being written be taken away.
     fn finish_busy(&mut self) {
         if let Some(Dialog::Busy { rx, .. }) = &self.dialog {
             let _ = rx.recv();
         }
+        crate::progress::leave();
     }
 
     /// Draw and handle events until the person quits. A terminal that went away returns an
@@ -1063,15 +1134,17 @@ impl App {
         // for spinners, countdowns and results that arrive in the background).
         let mut last_draw = Instant::now() - Duration::from_secs(1);
         let mut dirty = true;
+        // the terminal's own hyperlinks, written over the addresses each frame shows
+        let hyperlinks = crate::refs::hyperlinks();
+        let mut overlay = crate::refs::Overlay::default();
         while !self.quit {
-            // SIGTERM: leave as q does; `main_loop` then lets a change in flight finish.
+            // SIGTERM, SIGHUP: leave as q does; `main_loop` then lets a change in flight finish.
             if TERMINATE.load(std::sync::atomic::Ordering::SeqCst) {
                 return Ok(());
             }
-            // A terminal that hung up reads as end-of-file forever (a hang-up during a change
-            // is held off until the change is done, or the panel may run under nohup): leave.
-            // SAFETY: isatty on a standard descriptor.
-            if unsafe { libc::isatty(libc::STDOUT_FILENO) } != 1 {
+            // A terminal that hung up reads as end-of-file forever (the panel may run under nohup,
+            // which ignores the signal): leave.
+            if terminal_gone() {
                 return Err(io::Error::other("the terminal went away"));
             }
             // Discovered apps become sections after the fixed ones.
@@ -1120,10 +1193,20 @@ impl App {
             // while its output comes faster than it can be shown, 30 frames a second are plenty: the
             // time goes to taking it in
             if (dirty && !(behind && last_draw.elapsed() < Duration::from_millis(33))) || moving() || last_draw.elapsed() >= Duration::from_millis(250) {
+                let mut over = String::new();
                 t.draw(|f| {
                     self.draw(f);
                     crate::glyphs::apply(f.buffer_mut());
+                    if hyperlinks {
+                        over = overlay.frame(f.buffer_mut(), &self.addresses);
+                    }
                 })?;
+                if !over.is_empty() {
+                    use std::io::Write;
+                    let mut o = stdout();
+                    o.write_all(over.as_bytes())?;
+                    o.flush()?;
+                }
                 last_draw = Instant::now();
                 dirty = false;
             }
@@ -1216,7 +1299,7 @@ impl App {
                 self.origin = self.cur;
                 let prompt = format!("Signal to send to process {} (a name such as USR1 or TERM, or a number)", r.pid);
                 self.proc_target = Some((r, None));
-                self.dialog = Some(Dialog::Input { prompt, value: String::new(), tag: procpop::SIGNAL_TAG });
+                self.dialog = Some(Dialog::Input { title: "Send a signal", prompt, value: String::new(), tag: procpop::SIGNAL_TAG });
             }
             'p' => match crate::sys::sched::read(r.pid) {
                 Ok(s) => {
@@ -1321,7 +1404,7 @@ impl App {
     fn scroll(&mut self, down: bool) {
         let code = if down { KeyCode::Down } else { KeyCode::Up };
         match &mut self.dialog {
-            Some(Dialog::Detail { pane, .. } | Dialog::Help { pane }) => {
+            Some(Dialog::Detail { pane, .. }) => {
                 for _ in 0..3 {
                     pane.nav(code);
                 }
@@ -1450,9 +1533,9 @@ impl App {
                 },
             },
             Act::Copy(text) => self.copy(text),
-            Act::Prepare { title, job } => self.wait_for(title, "working out the preview; nothing changes until you confirm it", move || job().map(Ready::Plan)),
-            Act::Background { title, job } => self.wait_for(title, "reading the system; nothing changes", move || job().map(Ready::Done)),
-            Act::Lookup { title, note, job } => self.wait_for(title, note, move || job().map(|(t, l)| Ready::Show(t, l))),
+            Act::Prepare { title, job } => self.wait_for(title, "working out the preview; nothing changes until you confirm it".into(), move || job().map(Ready::Plan)),
+            Act::Background { title, note, job } => self.wait_for(title, note, move || job().map(Ready::Done)),
+            Act::Lookup { title, note, job } => self.wait_for(title, note.into(), move || job().map(|(t, l)| Ready::Show(t, l))),
             // a refusal that says root is needed, in a panel without it: the offer to restart as root
             Act::Status(s, Level::Warn) if !self.sh.is_root && says_root_needed(&s) => self.need_root(&s),
             Act::Status(s, l) => self.set_status(s, l),
@@ -1495,7 +1578,7 @@ impl App {
                     self.need_root("Rolling a change back");
                     return;
                 }
-                let lines = undo_lines(&rec);
+                let lines = undo_lines(&self.sh.engine(), &rec);
                 self.origin = self.cur;
                 self.dialog = Some(Dialog::Rollback { rec, lines, scroll: 0 });
             }
@@ -1503,9 +1586,9 @@ impl App {
                 let actions = self.row_actions();
                 self.dialog = Some(detail(title, lines, actions, None));
             }
-            Act::Input { prompt, initial, tag } => {
+            Act::Input { title, prompt, initial, tag } => {
                 self.origin = self.cur;
-                self.dialog = Some(Dialog::Input { prompt, value: initial, tag });
+                self.dialog = Some(Dialog::Input { title, prompt, value: initial, tag });
             }
             Act::Form { title, fields, tag } => {
                 self.origin = self.cur;
@@ -1548,16 +1631,33 @@ impl App {
 
     /// Run `job` on a background thread, with a progress box up until its answer is there. Most
     /// answer at once: those are waited for a moment, so that no box flashes by first.
-    fn wait_for(&mut self, title: String, note: &'static str, job: impl FnOnce() -> Result<Ready, String> + Send + 'static) {
+    fn wait_for(&mut self, title: String, note: String, job: impl FnOnce() -> Result<Ready, String> + Send + 'static) {
         self.origin = self.cur;
         let (tx, rx) = channel();
+        let n = crate::progress::begin();
         thread::spawn(move || {
-            let _ = tx.send(job());
+            crate::progress::enter(n);
+            let _ = tx.send(crate::progress::finish(job()));
         });
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(r) => self.ready(r),
+            Ok(r) => self.answer(r),
             // still at it, or gone: poll_dialog says so
             Err(_) => self.dialog = Some(Dialog::Preparing { title, since: Instant::now(), rx, note }),
+        }
+    }
+
+    /// Background work is done. What it opens goes on top of the box it was asked from, which comes
+    /// back, with what was typed in it, when it didn't work: the reason is on the status line.
+    fn answer(&mut self, r: Result<Ready, String>) {
+        let failed = r.is_err();
+        if matches!(r, Ok(Ready::Done(_))) {
+            self.back.clear();
+        }
+        self.nesting = !self.back.is_empty();
+        self.ready(r);
+        self.nesting = false;
+        if failed && self.dialog.is_none() {
+            self.dialog = self.back.pop();
         }
     }
 
@@ -1617,10 +1717,7 @@ impl App {
             };
             if let Some(r) = got {
                 self.dialog = None;
-                // asked for from a box: what opens goes on top of that one, as it does at once
-                self.nesting = matches!(r, Ok(Ready::Plan(_) | Ready::Show(..))) && !self.back.is_empty();
-                self.ready(r);
-                self.nesting = false;
+                self.answer(r);
             }
             return;
         }
@@ -1851,7 +1948,7 @@ impl App {
             }
             return;
         }
-        // 1-9, 0, -, =, +, * and ! jump to the fixed sections; apps are
+        // 1-9, 0, -, =, +, *, ! and @ jump to the fixed sections; apps are
         // reached with Tab or a click.
         let idx = match k.code {
             KeyCode::Char(c @ '1'..='9') => Some(c as usize - '1' as usize),
@@ -1861,6 +1958,7 @@ impl App {
             KeyCode::Char('+') => Some(crate::views::TUNING),
             KeyCode::Char('*') => Some(crate::views::CONTAINERS),
             KeyCode::Char('!') => Some(crate::views::TROUBLESHOOT),
+            KeyCode::Char('@') => Some(crate::views::INVESTIGATE),
             _ => None,
         };
         // a section's key takes the keyboard into it, so ↑ ↓ then move in its list (a click in
@@ -1933,11 +2031,24 @@ impl App {
             KeyCode::Tab => self.switch((self.cur + 1) % self.views.len()),
             KeyCode::BackTab => self.switch((self.cur + self.views.len() - 1) % self.views.len()),
             KeyCode::Char('?') => {
-                let mut pane = TextPane::default();
-                pane.set(self.help_lines());
-                self.dialog = Some(Dialog::Help { pane });
+                self.asked = KeyCode::Null;
+                let (title, lines) = self.help();
+                self.dialog = Some(detail(title, lines, Vec::new(), None));
             }
             KeyCode::Char('A') => self.open_settings_tab(crate::views::settings::ABOUT),
+            // the page read again: by the section's own key for it, else as if it were opened anew
+            // (R does that itself: no section has that key)
+            KeyCode::F(5) => {
+                let own = self.views[self.cur].hints().iter().find(|(_, d)| *d == "read again").and_then(|(k, _)| hint_key(k)).filter(|c| *c != KeyCode::Char('R'));
+                if let Some(code) = own {
+                    let a = self.views[self.cur].key(KeyEvent::new(code, KeyModifiers::NONE), &self.sh);
+                    self.handle(a);
+                } else {
+                    self.views[self.cur].activate(&self.sh);
+                    self.activated[self.cur] = true;
+                    self.set_status("reading again", Level::Info);
+                }
+            }
             // every column in full, or fitted to the screen; remembered like the theme
             KeyCode::Char('W') => self.toggle_wide(),
             KeyCode::Char('y') => self.open_copy(),
@@ -1979,6 +2090,8 @@ impl App {
             }
             // Anything else goes to the view.
             _ => {
+                self.asked = k.code;
+                self.about_row = true;
                 let (a, row, idle) = view_key(self.views[self.cur].as_mut(), k, &self.sh);
                 if let Some(why) = idle {
                     self.set_status(why, Level::Info);
@@ -1999,17 +2112,9 @@ impl App {
     /// A key while a dialog is open. The dialog is taken out and put back, unless the key closes
     /// it.
     fn dialog_key(&mut self, k: KeyEvent) {
-        // Ctrl-W: close every box at once (not while a change runs, the lockout guard waits, or
-        // the editor holds unsaved text)
+        // Ctrl-W: close every box at once
         if k.code == KeyCode::Char('w') && k.modifiers.contains(KeyModifiers::CONTROL) {
-            let busy = matches!(self.dialog, Some(Dialog::Busy { .. } | Dialog::Keep { .. })) || matches!(&self.dialog, Some(Dialog::Editor { text, .. }) if text.changed());
-            if !busy {
-                self.dialog = None;
-                self.back.clear();
-                self.dropdown = None;
-                self.set_status("closed", Level::Info);
-            }
-            return;
+            return self.close_all();
         }
         self.dialog_key_top(k);
         // the top box closed: cancelled, the one under it comes back; done, they all close
@@ -2020,6 +2125,41 @@ impl App {
                 self.back.clear();
             }
         }
+    }
+
+    /// Close every box at once (Ctrl-W, the ✕ of a box, a click beside one that only shows something):
+    /// not while a change runs or the lockout guard waits, nor with unsaved text in the editor. A job
+    /// that is waited for is given up, as Esc does.
+    fn close_all(&mut self) {
+        match &self.dialog {
+            Some(Dialog::Busy { .. } | Dialog::Keep { .. }) => return,
+            Some(Dialog::Editor { path, text, .. }) if text.changed() => {
+                let s = format!("{path} has unsaved changes: Ctrl-S saves them, Esc twice closes without saving");
+                return self.set_status(s, Level::Warn);
+            }
+            Some(Dialog::Preparing { title, .. }) => {
+                let title = title.clone();
+                if !self.give_up(&title) {
+                    return;
+                }
+            }
+            _ => self.set_status("closed", Level::Info),
+        }
+        self.dialog = None;
+        self.back.clear();
+        self.dropdown = None;
+    }
+
+    /// Nobody waits for the job `title` any more: it stops, and takes away what it wrote. False when it
+    /// is past stopping, which its answer, a moment later, says more about.
+    fn give_up(&mut self, title: &str) -> bool {
+        let stopped = crate::progress::cancel();
+        if stopped {
+            self.set_status(format!("cancelled: {title}"), Level::Info);
+        } else {
+            self.set_status(format!("{title}: too late to stop it, it is being completed"), Level::Warn);
+        }
+        stopped
     }
 
     /// Handle an Act that came from box `from`: `from` stays under whatever box it opens.
@@ -2059,8 +2199,12 @@ impl App {
             // Nothing to do while a change runs.
             d @ Dialog::Busy { .. } => self.dialog = Some(d),
             // Nothing has changed yet: Esc gives up (the thread's result is dropped).
-            Dialog::Preparing { title, .. } if matches!(k.code, KeyCode::Esc | KeyCode::Char('q')) => self.set_status(format!("cancelled: {title}"), Level::Info),
-            d @ Dialog::Preparing { .. } => self.dialog = Some(d),
+            Dialog::Preparing { title, since, rx, note } => {
+                let gone = matches!(k.code, KeyCode::Esc | KeyCode::Char('q')) && self.give_up(&title);
+                if !gone {
+                    self.dialog = Some(Dialog::Preparing { title, since, rx, note });
+                }
+            }
             Dialog::Keep { rec, unit, deadline } => match k.code {
                 // Keep it: stop the revert timer, then note the confirmation in the history. If the timer
                 // won't stop it could still undo the change, so the person is told how to stop it.
@@ -2098,8 +2242,8 @@ impl App {
                     self.dialog = Some(Dialog::Detail { title, pane, actions, links, sel, file, proc });
                 }
                 KeyCode::Enter if sel.is_some_and(|i| i < links.len()) => {
-                    let path = links[sel.unwrap_or(0)].path.clone();
-                    match file_detail(&path) {
+                    let Link { path, note } = links[sel.unwrap_or(0)].clone();
+                    match if path.starts_with("https://") { Ok(Dialog::Link { url: path, note }) } else { file_detail(&path) } {
                         Ok(d) => {
                             self.back.push(Dialog::Detail { title, pane, actions, links, sel, file, proc });
                             self.dialog = Some(d);
@@ -2126,7 +2270,8 @@ impl App {
                 }
                 // back to the popup this one was opened from
                 KeyCode::Esc | KeyCode::Backspace if !self.back.is_empty() => self.dialog = self.back.pop(),
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.back.clear(),
+                KeyCode::Esc | KeyCode::Char('q') => self.back.clear(),
+                KeyCode::Enter if !actions.iter().any(|(_, c)| *c == KeyCode::Enter) => self.back.clear(),
                 // the process popup's buttons are the panel's own: the same from any section
                 code if proc.is_some() && crate::views::procpop::is_action(code) => {
                     let r = proc.clone();
@@ -2211,14 +2356,30 @@ impl App {
                 (KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q'), _) | (KeyCode::Enter, None) => self.set_status("read-only: nothing was changed", Level::Info),
                 _ => self.dialog = Some(Dialog::NeedRoot { what }),
             },
-            Dialog::Help { mut pane } => match k.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {}
-                code => {
-                    pane.nav(code);
-                    self.dialog = Some(Dialog::Help { pane });
+            Dialog::Link { url, note } => match k.code {
+                KeyCode::Char('o') if crate::refs::has_browser() => match crate::refs::browser(&url) {
+                    Ok(()) => {
+                        self.set_status(format!("opening {url} in your browser"), Level::Ok);
+                        self.dialog = self.back.pop();
+                    }
+                    Err(e) => {
+                        self.set_status(e, Level::Warn);
+                        self.dialog = Some(Dialog::Link { url, note });
+                    }
+                },
+                KeyCode::Char('y') => {
+                    self.copy(url.clone());
+                    self.dialog = Some(Dialog::Link { url, note });
                 }
+                KeyCode::Char('r') | KeyCode::Enter if crate::refs::can_read() => {
+                    let u = url.clone();
+                    let a = Act::Lookup { title: format!("Reading {url}"), note: "fetched over HTTPS from the documentation site; nothing changes here", job: Box::new(move || crate::refs::read_here(&u)) };
+                    self.handle_from(Dialog::Link { url, note }, a);
+                }
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace => {}
+                _ => self.dialog = Some(Dialog::Link { url, note }),
             },
-            Dialog::Input { prompt, mut value, tag } => match k.code {
+            Dialog::Input { title, prompt, mut value, tag } => match k.code {
                 KeyCode::Esc => {}
                 KeyCode::Enter if tag == crate::views::procpop::SIGNAL_TAG => {
                     if let Some((r, _)) = self.proc_target.take() {
@@ -2230,20 +2391,22 @@ impl App {
                     }
                 }
                 KeyCode::Enter => {
+                    // what it leads to is about what was typed, not about the selected row
+                    self.about_row = false;
                     let a = self.views[self.origin].input(tag, value.trim().to_string(), &self.sh);
                     self.handle(a);
                 }
                 KeyCode::Backspace => {
                     value.pop();
-                    self.dialog = Some(Dialog::Input { prompt, value, tag });
+                    self.dialog = Some(Dialog::Input { title, prompt, value, tag });
                 }
-                KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => self.dialog = Some(Dialog::Input { prompt, value: String::new(), tag }),
+                KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => self.dialog = Some(Dialog::Input { title, prompt, value: String::new(), tag }),
                 // At most 200 bytes; control characters never get in.
                 KeyCode::Char(c) if !c.is_control() && value.len() < 200 => {
                     value.push(c);
-                    self.dialog = Some(Dialog::Input { prompt, value, tag });
+                    self.dialog = Some(Dialog::Input { title, prompt, value, tag });
                 }
-                _ => self.dialog = Some(Dialog::Input { prompt, value, tag }),
+                _ => self.dialog = Some(Dialog::Input { title, prompt, value, tag }),
             },
             Dialog::Form { title, mut fields, mut focus, tag, mut error, edit } => {
                 // an open drop-down list has the keys: move, choose, close
@@ -2335,7 +2498,7 @@ impl App {
                                     crate::sysprofile::export_plan(&p, &format!("{}/{name}.json", crate::sysprofile::DIR))
                                 }),
                             };
-                            self.handle(a);
+                            self.handle_from(Dialog::Form { title, fields, focus, tag, error: String::new(), edit }, a);
                             return;
                         }
                         if tag == PROFILE_LOAD_TAG {
@@ -2350,36 +2513,36 @@ impl App {
                                     if firewall { crate::sysprofile::firewall_plan(&ctx, &p) } else { crate::sysprofile::load_plan(&ctx, fam, &p) }
                                 }),
                             };
-                            self.handle(a);
+                            self.handle_from(Dialog::Form { title, fields, focus, tag, error: String::new(), edit }, a);
                             return;
                         }
                         if tag == REPORT_TAG {
                             let section = values.first().map(|v| v.split(':').next().unwrap_or("full").trim().to_string()).unwrap_or_else(|| "full".into());
                             let dir = values.get(1).cloned().filter(|d| d.starts_with('/')).unwrap_or_else(crate::report::default_dir);
                             let d = self.sh.distro.clone();
-                            let a = Act::Background {
-                                title: format!("Writing the {section} report"),
-                                job: Box::new(move || {
-                                    let md = crate::report::build(&d, &section)?;
-                                    crate::report::save(&dir, &section, &md).map(|p| format!("report saved: {p} (Markdown; diagrams in Mermaid)"))
-                                }),
-                            };
-                            self.handle(a);
+                            let into = dir.clone();
+                            let a = Act::write(format!("Writing the {section} report"), &into, move || {
+                                let md = crate::report::build(&d, &section)?;
+                                crate::report::save(&dir, &section, &md).map(|p| format!("report saved: {p} (Markdown; diagrams in Mermaid)"))
+                            });
+                            self.handle_from(Dialog::Form { title, fields, focus, tag, error: String::new(), edit }, a);
                             return;
                         }
                         if is_setting(tag) {
-                            if let Some(a) = self.save_setting(tag, &values) {
-                                self.handle(a);
+                            match self.save_setting(tag, &values) {
+                                Some(Act::Status(e, Level::Warn | Level::Err)) if self.sh.is_root || !says_root_needed(&e) => error = e,
+                                Some(a) => return self.handle(a),
+                                None => return,
                             }
-                            return;
-                        }
-                        if tag == COPY_TAG {
+                        } else if tag == COPY_TAG {
                             self.do_copy(values.first().map_or("", String::as_str), values.get(1).map_or(COPY_TO[0], String::as_str));
                             return;
-                        }
-                        // the process form's own error stays; any other form goes to its view
-                        if tag != crate::views::procpop::CONTROL_TAG {
+                        } else if tag != crate::views::procpop::CONTROL_TAG {
+                            // the process form's own error stays; any other form goes to its view
+                            self.about_row = false;
                             match self.views[self.origin].form(tag, values, &self.sh) {
+                                // a refusal, whichever way the view says it: the form stays, and says why
+                                Ok(Act::Status(e, Level::Warn | Level::Err)) if self.sh.is_root || !says_root_needed(&e) => error = e,
                                 Ok(a) => {
                                     self.handle_from(Dialog::Form { title, fields, focus, tag, error: String::new(), edit }, a);
                                     return;
@@ -2427,56 +2590,76 @@ impl App {
         }
     }
 
-    /// The help dialog: the global keys, the current view's keys, how changes work, and About.
-    fn help_lines(&self) -> Vec<Line<'static>> {
-        let mut v = vec![heading("Everywhere")];
-        for (k, d) in [
-            ("1-9 0 - = + * ! ,", "jump to a section (or click it)"),
-            ("Tab / Shift-Tab", "next / previous section"),
-            ("v", "next tab of the section (or click it in the sidebar)"),
-            ("Left Right", "Left: back to the sidebar, Right: into the section; in an app's section, its tabs"),
-            ("Up Down PgUp PgDn", "move (j/k, Home/End, mouse wheel); click a row to select it"),
-            ("Enter", "open the selected row (or double-click it): its details and a button for each action"),
-            ("e (where offered)", "edit the file in the panel: Ctrl-S saves to a preview, F2 opens $EDITOR, Esc closes"),
-            ("/", "type in the filter box (or click it); Esc clears"),
-            ("< >", "sort by the previous / next column (or click a column header)"),
-            ("R", "refresh this section"),
-            ("?", "this help"),
-            ("A", "about ctrlpanel: Settings › About (or click the mark at the top left)"),
-            ("T", "next colour theme (Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate)"),
-            ("status bar", "a click on a file it names opens it (a Markdown report formatted); elsewhere copies the message. Shift+drag selects text in most terminals"),
-            ("W", "table columns at full width, nothing cut short (→ ← scroll sideways), or fitted to the screen; remembered"),
-            ("y", "copy: the selected row, the table, the page or the screen, to the clipboard or a file; or hand the mouse to the terminal"),
-            (",", "the Settings section: Enter changes the setting selected (theme, animations, symbols, where to open...); reports, About"),
-            ("header meters", "a click on CPU, memory, load, disk, network or temperature opens where it is broken down"),
-            ("q / Ctrl-C", "quit"),
-        ] {
-            v.push(Line::from(vec![Span::styled(format!("  {k:<20}"), bold(ACCENT)), Span::styled(d.to_string(), fg(FG))]));
+    /// The help box: the guide to the page on screen (what it shows, why it matters, what to do with it,
+    /// where to read more: docs/GUIDE.md), its keys, then the keys that work everywhere. Its title and
+    /// lines.
+    fn help(&self) -> (String, Vec<Line<'static>>) {
+        let v = &self.views[self.cur];
+        let tab = v.tabs().get(v.tab()).copied().unwrap_or("");
+        // an app's section: the guide to that tab of every app
+        let section = if self.cur < self.fixed { v.name() } else { "Apps" };
+        let title = if tab.is_empty() { format!("Help: {}", v.label()) } else { format!("Help: {} › {tab}", v.label()) };
+        let mut out = crate::guide::lines(section, tab);
+        if !out.is_empty() {
+            out.push(Line::from(""));
         }
-        v.push(Line::from(""));
-        v.push(heading(self.views[self.cur].name()));
-        let hints = self.views[self.cur].hints();
-        for (k, d) in &hints {
-            v.push(Line::from(vec![Span::styled(format!("  {k:<20}"), bold(ACCENT)), Span::styled(d.to_string(), fg(FG))]));
+        // a key column, and the text beside it wrapped under itself
+        let row = |k: &str, d: &str| kvs(k, d.to_string());
+        out.push(heading("Keys on this page"));
+        let hints = v.hints();
+        for (l, k) in hints.iter().flat_map(|(k, d)| pair_up(k, d)).map(|(k, d)| (d, k)) {
+            out.push(row(&k, &l));
         }
         // the section's buttons its keys don't list (the key bar shows them the same way)
-        let listed: Vec<KeyCode> = hints.iter().flat_map(|(k, _)| k.split('/').filter_map(hint_key)).collect();
-        for c in self.views[self.cur].chips().into_iter().filter(|c| c.button && !listed.contains(&c.key)) {
-            v.push(Line::from(vec![Span::styled(format!("  {:<20}", key_name(c.key)), bold(ACCENT)), Span::styled(chip_text(&c.label), fg(FG))]));
+        let listed: Vec<KeyCode> = hints.iter().flat_map(|(k, _)| hint_keys(k)).collect();
+        for c in v.chips().into_iter().filter(|c| !listed.contains(&c.key)) {
+            out.push(row(&key_name(c.key), &chip_text(&c.label)));
         }
-        v.push(Line::from(""));
-        v.push(heading("Changes"));
-        for l in [
-            "Every change opens a preview first: the exact commands and a diff for every file.",
-            "y (or the Apply button) applies it, n cancels. Files are backed up and the change is",
-            "recorded in /var/lib/ctrlpanel/changes and the journal (tag ctrlpanel), so it can be",
-            "rolled back later from Security > Change history, or with `ctrlpanel rollback`.",
+        out.push(Line::from(""));
+        out.push(heading("Keys everywhere"));
+        for (k, d) in [
+            ("↑ ↓ PgUp PgDn", "move (also j k, Home, End, the mouse wheel); a click selects a row"),
+            ("Enter", "open the selected row, or do the main thing with it (a double click does the same); its box has a button for each action"),
+            ("i", "the row's details, where Enter does something else"),
+            ("← →", "to the sidebar, into the section; sideways in a wide table; in an app's section, its tabs"),
+            ("Tab, Shift-Tab", "next, previous section; in a box: the next file or reference it names"),
+            ("1-9 0 - = + * ! @ ,", "a section by its key in the sidebar"),
+            ("v", "the section's next page"),
+            ("/", "filter the list: every word must start a word in the row; Esc clears"),
+            ("< >", "sort by the previous, next column (or click its header)"),
+            ("F5", "read the page again"),
+            ("W", "columns in full, or fitted to the screen"),
+            ("y", "copy the row, the table, the page or the screen; or hand the mouse to the terminal to select with"),
+            ("F12", "a terminal in the panel"),
+            ("T", "the next colour theme (all of them: Settings)"),
+            (",", "Settings: theme, symbols, animations, reports, About (also A)"),
+            ("Esc", "close the box on top, one at a time; Ctrl-W closes all"),
+            ("q, Ctrl-C", "quit"),
         ] {
-            v.push(Line::from(Span::styled(format!("  {l}"), fg(MUTED))));
+            out.push(row(k, d));
         }
-        v.push(Line::from(""));
-        v.extend(about_lines());
-        v
+        out.push(Line::from(""));
+        out.push(heading("The mouse"));
+        for l in [
+            "Everything that can be pressed can be clicked: sections, pages, rows, column headers, toggles, the keys at the bottom, buttons, scrollbars, and the meters at the top (each opens what it measures).",
+            "A file named in the status line opens; a click elsewhere on the line copies it.",
+            "An underlined address is a reference: a click shows ways to open it. Shift+drag selects text in most terminals.",
+        ] {
+            out.push(Line::from(vec![Span::styled("  • ", fg(ACCENT)), Span::styled(l, fg(FG))]));
+        }
+        out.push(Line::from(""));
+        out.push(heading("Changes"));
+        for l in [
+            "Every change opens a preview first: the exact commands, and a diff for every file. Nothing has happened yet.",
+            "y applies it, n cancels. The files are backed up, and the change is recorded in /var/lib/ctrlpanel/changes and the journal (tag ctrlpanel).",
+            "It can be rolled back later: Security › Change history, or `ctrlpanel rollback`. What can't be undone says so in its preview.",
+            "A change that could cut you off (network, firewall, SSH) is undone by itself unless you confirm within 180 seconds that you can still connect.",
+        ] {
+            out.push(Line::from(vec![Span::styled("  • ", fg(ACCENT)), Span::styled(l, fg(FG))]));
+        }
+        out.push(Line::from(""));
+        out.extend(about_lines());
+        (title, out)
     }
 
     /// A left click at column `x`, row `y`: whatever the frame on screen registered there.
@@ -2596,9 +2779,22 @@ impl App {
                     f.value = if f.is_check() { if f.value == "yes" { "no".into() } else { "yes".into() } } else { v.clone() };
                 }
             }
-            Hit::Close => {
-                self.back.clear();
-                self.dialog = None;
+            Hit::Close => self.close_all(),
+            // a documentation address: the box with the ways to open it, over the one it is in
+            Hit::Url(url) => {
+                let d = Dialog::Link { url, note: String::new() };
+                match self.dialog.take() {
+                    Some(under @ (Dialog::Detail { .. } | Dialog::Confirm { .. } | Dialog::Rollback { .. } | Dialog::Form { .. })) => {
+                        self.dropdown = None;
+                        self.back.push(under);
+                    }
+                    Some(other) => {
+                        self.dialog = Some(other);
+                        return;
+                    }
+                    None => self.back.clear(),
+                }
+                self.dialog = Some(d);
             }
             // a file in a popup's list: open it, as Tab to it and Enter would
             Hit::Link(i) => {
@@ -2644,7 +2840,7 @@ impl App {
                 }
             }
             None => match &mut self.dialog {
-                Some(Dialog::Detail { pane, .. } | Dialog::Help { pane }) => pane.scroll_to(target),
+                Some(Dialog::Detail { pane, .. }) => pane.scroll_to(target),
                 Some(Dialog::Confirm { scroll, .. } | Dialog::Rollback { scroll, .. }) => *scroll = target as u16,
                 Some(Dialog::Form { .. }) => {
                     self.form_top = target;
@@ -2678,17 +2874,27 @@ impl App {
             Act::None => Act::Confirm(crate::sys::confedit::plan(&path, &content, existed)),
             a => a,
         };
+        // refused (not valid, not to be written): the text stays open to be put right
+        let refused = matches!(a, Act::Status(_, Level::Warn | Level::Err));
         self.handle(a);
+        if refused && self.dialog.is_none() {
+            self.dialog = Some(Dialog::Editor { path, text, existed, warned: false });
+        }
     }
 
     /// The selected row's actions: the view's keys (Enter, which opened it, and Esc left out),
     /// as button labels and the keys they send. Empty with no row selected.
     fn row_actions(&mut self) -> Vec<(String, KeyCode)> {
         let hints = self.views[self.cur].hints();
-        if !self.views[self.cur].table().is_some_and(|t| t.selected().is_some()) {
+        if !self.about_row || !self.views[self.cur].table().is_some_and(|t| t.selected().is_some()) {
             return Vec::new();
         }
-        hint_actions(&hints).into_iter().filter(|(_, c)| !matches!(c, KeyCode::Enter | KeyCode::Esc)).collect()
+        // the box is about the row: what acts on the page (its toggles, a new one, read again) stays in
+        // the key bar, and the key that opened the box isn't offered in it
+        let toggles: Vec<KeyCode> = self.views[self.cur].chips().iter().filter(|c| !c.button).map(|c| c.key).collect();
+        let asked = self.asked;
+        // (several keys on one cap show the page's lists: "l L m f s")
+        hint_actions(&hints).into_iter().filter(|(l, _)| !l.split("  ").next().is_some_and(|k| k.contains(' '))).filter(|(l, c)| *c != KeyCode::Esc && *c != asked && !toggles.contains(c) && !page_action(l.split_once("  ").map_or("", |(_, t)| t)) && !(*c == KeyCode::Enter && asked == KeyCode::Enter)).collect()
     }
 
     /// The popup for a row its view opens nothing for: each column's header and value, and the
@@ -2704,15 +2910,14 @@ impl App {
             if cell.trim().is_empty() {
                 continue;
             }
-            let h = if h.is_empty() { "·".to_string() } else { h.to_lowercase() };
+            // a column without a header holds a mark or a state
+            let h = if h.trim().is_empty() { "State".to_string() } else { sentence(&h.trim().to_lowercase()) };
             lines.push(kvw(&h, cell.clone(), w, FG));
         }
-        let title = row.cells.first().cloned().unwrap_or_else(|| row.key.clone());
-        let mut pane = TextPane::default();
-        pane.set(lines);
+        let title = t.row_name().unwrap_or_else(|| row.key.clone());
         let actions = self.row_actions();
         self.back.clear();
-        self.dialog = Some(Dialog::Detail { title: crate::util::ellipsize(&title, 60), pane, actions, links: Vec::new(), sel: None, file: None, proc: None });
+        self.dialog = Some(detail(crate::util::ellipsize(&title, 60), lines, actions, None));
     }
 
     /// Show the Settings section at tab `t` (Settings, Report or About).
@@ -3059,6 +3264,8 @@ impl App {
         // relies on the 17 rows too.)
         // Clicks act only on what this frame draws: none when the panel doesn't fit.
         clear_hits();
+        crate::refs::new_frame();
+        self.addresses.clear();
         self.too_small.set(area.width < 60 || area.height < 17);
         if area.width < 60 || area.height < 17 {
             f.render_widget(Paragraph::new("ctrlpanel needs at least 60x17; enlarge the terminal (q quits)").style(fg(YELLOW)).wrap(Wrap { trim: true }), area);
@@ -3085,7 +3292,7 @@ impl App {
             body = top;
             self.draw_terminal(f, panel);
         }
-        let [side, _, mut main] = Layout::horizontal([Constraint::Length(22), Constraint::Length(1), Constraint::Min(30)]).areas(body);
+        let [side, _, mut main] = Layout::horizontal([Constraint::Length(side_width(area.width)), Constraint::Length(1), Constraint::Min(30)]).areas(body);
         f.render_widget(Block::new().style(Style::new().bg(PANEL)), header);
         // the mark at the top left, the header's full height; a click on it opens About
         let mark = Rect { x: header.x + 2, y: header.y, width: (crate::logo::MINI_W as u16).min(header.width.saturating_sub(2)), height: header.height.min(3) };
@@ -3114,7 +3321,8 @@ impl App {
             chips = rest;
             let tabs: Vec<(String, bool, Hit, u8)> = pages.iter().map(|c| (c.label.clone(), c.on, Hit::Key(c.key), c.tab)).collect();
             let [t, rest] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(main);
-            self.draw_show_bar(f, t, &tabs, "the key in brackets, or click a tab", "");
+            let how = if tabs.iter().any(|(l, ..)| l.ends_with(')')) { "the key in brackets, or click a tab" } else { "click a tab" };
+            self.draw_show_bar(f, t, &tabs, how, "");
             main = rest;
         }
         // the section's note (what needs root, counts...), shown beside its tabs before
@@ -3171,7 +3379,7 @@ impl App {
             let boxes = Rect { height: area.height.saturating_sub(hints.height), ..area };
             let depth = self.back.len().min(4);
             if self.back.is_empty() {
-                let shows = matches!(d, Dialog::Detail { .. } | Dialog::Help { .. });
+                let shows = matches!(d, Dialog::Detail { .. } | Dialog::Link { .. });
                 hit(area, if shows { Hit::Close } else { Hit::Inert });
             } else {
                 // the boxes underneath, each a step down and to the right of the one before and
@@ -3206,6 +3414,19 @@ impl App {
             self.dialog_since.set(None);
         }
         self.draw_hints(f, hints, bar_name, bar_keys);
+        // the documentation addresses on screen: a click opens one (see refs)
+        // (found now: with the symbols of a plain terminal a scrollbar's arrow is a letter)
+        self.addresses = crate::refs::on_screen(f.buffer_mut(), self.dialog_links());
+        for (x, y, w, url) in self.addresses.clone() {
+            // one behind a box, or in the terminal panel, stays text
+            if matches!(hit_at(x, y), Some(Hit::Close | Hit::Terminal | Hit::EditorText)) || matches!(hit_at(x, y), Some(Hit::Key(KeyCode::Esc))) {
+                continue;
+            }
+            for i in 0..w {
+                f.buffer_mut()[(x + i, y)].modifier.insert(Modifier::UNDERLINED);
+            }
+            hit(Rect { x, y, width: w, height: 1 }, Hit::Url(url));
+        }
         // the colour theme, over everything drawn (the faded backdrop has its colours already),
         // then the decorated themes' background and bars
         recolor(f.buffer_mut());
@@ -3514,7 +3735,7 @@ impl App {
     /// The section list with each one's key and badge, scrolled to keep the current section in
     /// view; the discovered apps follow an "Apps" separator.
     fn draw_sidebar(&mut self, f: &mut Frame, area: Rect) {
-        const KEYS: [&str; 16] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "+", "*", "!", ","];
+        const KEYS: [&str; 17] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "+", "*", "!", "@", ","];
         let w = area.width.saturating_sub(2) as usize;
         let rows = self.side_rows();
         let height = area.height.saturating_sub(2) as usize;
@@ -3549,7 +3770,7 @@ impl App {
                     let on = t == cur_tab;
                     let sc = section_color(i);
                     let branch = tree_branch(self.views[i].as_ref(), t);
-                    let label: String = name.chars().take(w.saturating_sub(branch.chars().count() + 2)).collect();
+                    let label = crate::util::ellipsize(name, w.saturating_sub(branch.chars().count() + 2));
                     let text = format!("{}{label}", if on { "▸ " } else { "" });
                     let pad = w.saturating_sub(branch.chars().count() + text.chars().count());
                     // the sidebar's cursor on it: filled, as a selected section is
@@ -3602,6 +3823,9 @@ impl App {
 
     /// The status line: help while filtering, else the last message, dimmed after 12 seconds.
     fn draw_status(&self, f: &mut Frame, area: Rect) {
+        if let Some((s, ..)) = &self.status {
+            crate::refs::drawn(s);
+        }
         // The box's colour: the filter's, the message's level, or dim with nothing to say.
         let (edge, fresh) = if self.filtering {
             (ACCENT, false)
@@ -3684,7 +3908,7 @@ impl App {
             Some(Dialog::Keep { .. }) => vec![("k", "keep the change"), ("r", "roll back now")],
             Some(Dialog::Input { .. }) => vec![("Enter", "ok"), ("Ctrl-U", "clear"), ("Esc", if self.back.is_empty() { "cancel" } else { "back" })],
             Some(Dialog::Form { edit, tag, .. }) => {
-                let mut h = vec![("Tab ↑↓", "field"), ("← → space", "choose"), ("Ctrl-U", "clear"), ("Enter", if is_setting(tag) { "save" } else if *tag == COPY_TAG { "copy" } else { "preview" })];
+                let mut h = vec![("Tab ↑↓", "field"), ("← → space", "choose"), ("Ctrl-U", "clear"), ("Enter", form_verb(tag))];
                 if *edit {
                     h.push(("F2", "edit the file"));
                 }
@@ -3695,7 +3919,7 @@ impl App {
             Some(Dialog::Detail { links, file, .. }) => {
                 let mut h = vec![("↑↓", "scroll")];
                 if !links.is_empty() {
-                    h.push(("Tab", "pick a file"));
+                    h.push(("Tab", "pick a file or reference"));
                     h.push(("Enter", "open it"));
                 }
                 if file.is_some() {
@@ -3704,7 +3928,16 @@ impl App {
                 h.push(("Esc", if self.back.is_empty() { "close" } else { "back" }));
                 h
             }
-            Some(_) => vec![("↑↓", "scroll"), ("Esc", "close")],
+            Some(Dialog::Link { .. }) => {
+                let mut h = vec![("y", "copy the address"), ("Esc", if self.back.is_empty() { "close" } else { "back" })];
+                if crate::refs::can_read() {
+                    h.insert(0, ("r", "read it here"));
+                }
+                if crate::refs::has_browser() {
+                    h.insert(0, ("o", "open in the browser"));
+                }
+                h
+            }
             // the terminal has the keyboard: only its own keys
             None if self.term_open && self.term_focus => vec![("Ctrl-]", "back to the panel"), ("F12", "hide the terminal"), ("Shift+PgUp/PgDn", "scroll back")],
             // the sidebar's keys, then the section's actions (their keys work either way; Enter goes
@@ -3728,21 +3961,16 @@ impl App {
         let term_keys = self.term_open && self.term_focus;
         if self.dialog.is_none()
             && !term_keys
-            && let Some(name) = self.views[self.cur].table().and_then(|t| t.selected()).map(|r| r.cells.first().filter(|c| !c.trim().is_empty()).cloned().unwrap_or_else(|| r.key.clone()))
+            && let Some(name) = self.views[self.cur].table().and_then(|t| t.row_name())
         {
-            items.push(BarItem::Selected(crate::util::ellipsize(name.trim_start_matches("unit:"), 28)));
+            items.push(BarItem::Selected(crate::util::ellipsize(&name, 28)));
         }
         let mut keys: Vec<KeyCode> = Vec::new();
         for (k, d) in hints {
-            let ks: Vec<&str> = k.split('/').collect();
-            let ds: Vec<&str> = d.split('/').collect();
-            let pairs: Vec<(&str, &str)> = if ks.len() > 1 && ks.len() == ds.len() { ks.into_iter().zip(ds).collect() } else { vec![(k, d)] };
-            for (k, d) in pairs {
-                let code = hint_key(k);
-                if let Some(c) = code {
-                    keys.push(c);
-                }
-                items.push(BarItem::Key { cap: k.to_string(), text: d.to_string(), code, quiet: false });
+            for (cap, text) in pair_up(k, d) {
+                let code = hint_key(&cap);
+                keys.extend(hint_keys(&cap));
+                items.push(BarItem::Key { cap, text, code, quiet: false });
             }
         }
         if self.dialog.is_none() && !term_keys {
@@ -3800,6 +4028,8 @@ impl App {
                         Pk::Add => GREEN,
                         Pk::Del => RED,
                         Pk::Cmd => CYAN,
+                        // what may lock everybody out
+                        Pk::Warn if l.text.starts_with("! CHECK FIRST") => RED,
                         Pk::Warn => YELLOW,
                         Pk::Ctx => DIM,
                         Pk::Info => FG,
@@ -3826,6 +4056,7 @@ impl App {
                     Line::from(Span::styled(format!("{} {title}", spinner()), bold(FG))),
                     Line::from(""),
                     Line::from(Span::styled(format!("{note} ({}s)", since.elapsed().as_secs()), fg(MUTED))),
+                    Line::from(Span::styled(sentence(&crate::progress::text()), fg(CYAN))),
                 ];
                 text_popup(f, columns(area, 76), "Working", ACCENT, &text, &mut 0, &[("Esc  Cancel", KeyCode::Esc, MUTED)]);
             }
@@ -3865,10 +4096,7 @@ impl App {
                     pane.render_bare(f, body);
                 }
             }
-            Some(Dialog::Help { pane }) => {
-                let body = popup(f, big, "Help", ACCENT, usize::MAX, &[("Esc  Close", KeyCode::Esc, MUTED)]);
-                pane.render_bare(f, body);
-            }
+            Some(Dialog::Link { url, note }) => draw_link(f, area, url, note),
             Some(Dialog::NeedRoot { what }) => draw_need_root(f, area, what),
             Some(Dialog::Editor { path, text, warned, .. }) => {
                 let changed = text.changed();
@@ -4025,7 +4253,8 @@ impl App {
                 // the whole reason, wrapped: cut to one line it lost the part that says what to do
                 let mut reason = if error.is_empty() { Vec::new() } else { wrap_hint(error, box_w) };
                 // Settings saves at once; everything else is previewed before it changes anything.
-                let mut buttons = vec![(if is_setting(tag) { "Enter  Save" } else if *tag == COPY_TAG { "Enter  Copy" } else if *tag == REPORT_TAG { "Enter  Write" } else { "Enter  Preview" }, KeyCode::Enter, ACCENT)];
+                let enter = button_text("Enter", form_verb(tag));
+                let mut buttons = vec![(enter.as_str(), KeyCode::Enter, ACCENT)];
                 if *edit {
                     buttons.push(("F2  Edit file", KeyCode::F(2), CYAN));
                 }
@@ -4135,7 +4364,7 @@ impl App {
                     }
                 }
             }
-            Some(Dialog::Input { prompt, value, .. }) => {
+            Some(Dialog::Input { title, prompt, value, .. }) => {
                 // the question, then the answer in a lit input box
                 let w = 72.min(area.width.saturating_sub(4)).max(36);
                 let box_w = (w as usize).saturating_sub(10);
@@ -4164,7 +4393,7 @@ impl App {
                 ]));
                 // the answer is last: in view however long the question is
                 let mut end = u16::MAX;
-                text_popup(f, columns(area, w), "Input", ACCENT, &q, &mut end, &[("Enter  OK", KeyCode::Enter, ACCENT), ("Esc  Cancel", KeyCode::Esc, MUTED)]);
+                text_popup(f, columns(area, w), title, ACCENT, &q, &mut end, &[("Enter  OK", KeyCode::Enter, ACCENT), ("Esc  Cancel", KeyCode::Esc, MUTED)]);
             }
             None => {}
         }
@@ -4262,6 +4491,7 @@ fn popup(f: &mut Frame, r: Rect, title: &str, color: Color, want: usize, buttons
 /// within `r`, centred there. What doesn't fit scrolls: `scroll` rows are above the box, never more
 /// than there are, and a scrollbar shows where that is.
 fn text_popup(f: &mut Frame, r: Rect, title: &str, color: Color, text: &[Line], scroll: &mut u16, buttons: &[(&str, KeyCode, Color)]) {
+    let lines = text;
     let text: Vec<Line> = text.iter().flat_map(|l| wrap_line(l, text_width(r))).collect();
     let body = popup(f, fit_rows(r, text.len(), buttons), title, color, text.len(), buttons);
     let over = text.len().saturating_sub(body.height as usize);
@@ -4270,6 +4500,7 @@ fn text_popup(f: &mut Frame, r: Rect, title: &str, color: Color, text: &[Line], 
         text_bar(f, Rect { x: body.x + body.width, width: 1, ..body }, *scroll as usize, over + 1);
     }
     f.render_widget(Paragraph::new(text.into_iter().skip(*scroll as usize).take(body.height as usize).collect::<Vec<_>>()), body);
+    note_addresses(lines, body, *scroll as usize);
 }
 
 /// The columns of text in a popup `r`: its borders and its text's inset taken off.
@@ -4381,11 +4612,11 @@ fn fit_rows(r: Rect, rows: usize, buttons: &[(&str, KeyCode, Color)]) -> Rect {
 
 /// The files a popup's text refers to, under it: a heading, then a row per file (the picked
 /// one highlighted, the rows scrolled to keep it in view), each clickable.
-fn draw_links(f: &mut Frame, area: Rect, links: &[crate::sys::links::Link], sel: Option<usize>) {
+fn draw_links(f: &mut Frame, area: Rect, links: &[Link], sel: Option<usize>) {
     let rows = area.height.saturating_sub(2) as usize;
     let first = sel.map_or(0, |s| s.saturating_sub(rows.saturating_sub(1)));
     let head = Line::from(vec![
-        Span::styled(format!("Files it refers to ({})", links.len()), bold(ACCENT)),
+        Span::styled(links_title(links), bold(ACCENT)),
         Span::styled("   Tab picks one, Enter or a click opens it, Esc comes back", fg(MUTED)),
     ]);
     f.render_widget(Paragraph::new(head), Rect { y: area.y + 1, height: 1, ..area });
@@ -4400,17 +4631,86 @@ fn draw_links(f: &mut Frame, area: Rect, links: &[crate::sys::links::Link], sel:
     }
 }
 
+/// Lines of "key   value" pairs with the values in one column: the keys of a run of such lines are
+/// padded to the longest among them (never beyond 28 columns), whoever wrote them with what width.
+pub(crate) fn aligned(mut lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    let key = |l: &Line| l.spans.first().filter(|s| l.spans.len() > 1 && s.style == fg(MUTED) && s.content.ends_with(' ') && !s.content.starts_with(' ')).map(|s| s.content.trim_end().chars().count()).filter(|n| (1..=26).contains(n));
+    let mut i = 0;
+    while i < lines.len() {
+        let n = lines[i..].iter().take_while(|l| key(l).is_some()).count();
+        let w = lines[i..i + n].iter().filter_map(key).max().unwrap_or(0).max(10) + 2;
+        for l in &mut lines[i..i + n] {
+            let t = l.spans[0].content.trim_end().to_string();
+            l.spans[0].content = format!("{t:<w$}").into();
+        }
+        i += n.max(1);
+    }
+    lines
+}
+
+/// `s` as a sentence: its first letter a capital. Descriptions are written to follow a colon in a
+/// table; in a box they stand alone.
+pub(crate) fn sentence(s: &str) -> String {
+    // a name that starts the text keeps its spelling (vm.swappiness, sshd)
+    let first = s.split([' ', ',', ':']).next().unwrap_or("");
+    if first.contains(['.', '_', '/', '(', '=', '-', '`']) || first.chars().skip(1).any(|c| c.is_uppercase() || c.is_ascii_digit()) {
+        return s.to_string();
+    }
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
 /// A Detail popup for `lines`, with the files they refer to listed under them. `file` is the
 /// file it shows, if any: relative includes start from its directory.
 fn detail(title: String, lines: Vec<Line<'static>>, actions: Vec<(String, KeyCode)>, file: Option<String>) -> Dialog {
     let text: String = lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>() + "\n").collect();
     // a title that is a path is the file shown: its directory is where relative includes start
-    let own = file.clone().or_else(|| title.starts_with('/').then(|| title.clone()));
+    // (and not what happened to one: "/tmp/x created")
+    let own = file.clone().or_else(|| (title.starts_with('/') && (!title.contains(' ') || std::path::Path::new(&title).exists())).then(|| title.clone()));
     let base = own.as_deref().and_then(|p| p.rsplit_once('/')).map(|(d, _)| if d.is_empty() { "/".to_string() } else { d.to_string() });
-    let links = crate::sys::links::find(&text, base.as_deref(), own.as_deref());
+    let mut links = crate::sys::links::find(&text, base.as_deref(), own.as_deref());
+    links.extend(crate::refs::find(&text, own.is_none()));
     let mut pane = TextPane::default();
-    pane.set(lines);
+    pane.set(aligned(lines));
     Dialog::Detail { title, pane, actions, links, sel: None, file, proc: None }
+}
+
+/// The heading over a box's list: files, references, or both.
+fn links_title(links: &[Link]) -> String {
+    let refs = links.iter().filter(|l| l.path.starts_with("https://")).count();
+    match (links.len() - refs, refs) {
+        (n, 0) => format!("Files it refers to ({n})"),
+        (0, n) => format!("References ({n})"),
+        (a, b) => format!("Files it refers to ({a}) and references ({b})"),
+    }
+}
+
+/// The box of a reference: the whole address, and the ways to read it.
+fn draw_link(f: &mut Frame, area: Rect, url: &str, note: &str) {
+    let (browser, here) = (crate::refs::has_browser(), crate::refs::can_read());
+    let mut text = vec![Line::from(Span::styled(url.to_string(), Style::new().fg(CYAN).add_modifier(Modifier::UNDERLINED)))];
+    if !note.is_empty() {
+        text.push(Line::from(Span::styled(note.to_string(), fg(MUTED))));
+    }
+    text.push(Line::from(""));
+    if browser {
+        text.push(Line::from(Span::styled("o opens it in the browser of your desktop session, as you, not as root.", fg(FG))));
+    }
+    if crate::refs::hyperlinks() {
+        text.push(Line::from(Span::styled("Most terminals open the address above on their own: Ctrl+click it (Cmd+click on a Mac; some want Shift as well).", fg(FG))));
+    }
+    if here {
+        text.push(Line::from(Span::styled("r reads the page here, as text. This machine fetches it (HTTPS, documentation sites only).", fg(FG))));
+    }
+    text.push(Line::from(Span::styled("y copies the address, to paste it into a browser anywhere.", fg(FG))));
+    let mut buttons = vec![("y  Copy address", KeyCode::Char('y'), CYAN), ("Esc  Close", KeyCode::Esc, MUTED)];
+    if here {
+        buttons.insert(0, ("r  Read it here", KeyCode::Char('r'), ACCENT));
+    }
+    if browser {
+        buttons.insert(0, ("o  Open in browser", KeyCode::Char('o'), GREEN));
+    }
+    text_popup(f, columns(area, 92), "Reference", ACCENT, &text, &mut 0, &buttons);
 }
 
 /// The files a status message names: (byte start, byte end, path) of each word that is the
@@ -4449,7 +4749,8 @@ fn file_detail(path: &str) -> Result<Dialog, String> {
         lines[0].spans.push(Span::styled("  Markdown, formatted (e opens the text in the editor)", fg(DIM)));
         lines.extend(crate::md::render(&text));
         let base = path.rsplit_once('/').map(|(d, _)| if d.is_empty() { "/".to_string() } else { d.to_string() });
-        let links = crate::sys::links::find(&text, base.as_deref(), Some(path));
+        let mut links = crate::sys::links::find(&text, base.as_deref(), Some(path));
+        links.extend(crate::refs::find(&text, true));
         let mut pane = TextPane::default();
         pane.set(lines);
         return Ok(Dialog::Detail { title: path.to_string(), pane, actions: Vec::new(), links, sel: None, file: Some(path.to_string()), proc: None });
@@ -4464,7 +4765,8 @@ fn file_detail(path: &str) -> Result<Dialog, String> {
     }
     // the links come from the file's own text (the numbered lines would read as paths too)
     let base = path.rsplit_once('/').map(|(d, _)| if d.is_empty() { "/".to_string() } else { d.to_string() });
-    let links = crate::sys::links::find(&text, base.as_deref(), Some(path));
+    let mut links = crate::sys::links::find(&text, base.as_deref(), Some(path));
+    links.extend(crate::refs::find(&text, false));
     let mut pane = TextPane::default();
     pane.set(lines);
     Ok(Dialog::Detail { title: path.to_string(), pane, actions: Vec::new(), links, sel: None, file: Some(path.to_string()), proc: None })
@@ -4589,7 +4891,7 @@ fn chip_text(label: &str) -> String {
 /// A key's name as the key bar shows it.
 fn key_name(k: KeyCode) -> String {
     match k {
-        KeyCode::Char(' ') => "space".into(),
+        KeyCode::Char(' ') => "Space".into(),
         KeyCode::Char(c) => c.to_string(),
         KeyCode::Enter => "Enter".into(),
         KeyCode::Esc => "Esc".into(),
@@ -4605,16 +4907,71 @@ fn key_name(k: KeyCode) -> String {
 fn hint_actions(hints: &[(&'static str, &'static str)]) -> Vec<(String, KeyCode)> {
     let mut out = Vec::new();
     for (k, d) in hints {
-        let ks: Vec<&str> = k.split('/').collect();
-        let ds: Vec<&str> = d.split('/').collect();
-        let pairs: Vec<(&str, &str)> = if ks.len() > 1 && ks.len() == ds.len() { ks.into_iter().zip(ds).collect() } else { vec![(k, d)] };
-        for (k, d) in pairs {
-            if let Some(code) = hint_key(k) {
-                out.push((format!("{d}  {k}"), code));
+        for (k, d) in pair_up(k, d) {
+            if let Some(code) = hint_key(&k) {
+                out.push((button_text(&k, &d), code));
             }
         }
     }
     out
+}
+
+/// What Enter does with a form: a preview, or where nothing is changed and there is nothing to preview,
+/// the thing itself.
+fn form_verb(tag: &str) -> &'static str {
+    match tag {
+        t if is_setting(t) => "save",
+        COPY_TAG => "copy",
+        REPORT_TAG | "export" | "pair-export" => "write",
+        "journal" | "window" => "show",
+        "nd-speed" | "nd-lan" | "tool" => "run",
+        "nd-iface" => "use it",
+        "cap-start" => "capture",
+        "cap-open" => "open",
+        "ldap-lookup" => "look up",
+        // it downloads the databases or deletes them, as chosen
+        "geo-db" => "go ahead",
+        "login" => "log in",
+        "loginfile" => "open in the editor",
+        // a second form comes first
+        "fw-set" | "nd-iscsi" => "next",
+        "sweep" => "search",
+        "collect" => "collect",
+        _ => "preview",
+    }
+}
+
+/// A help row: the keys in a column of their own, what they do beside it.
+fn kvs(k: &str, d: String) -> Line<'static> {
+    Line::from(vec![Span::styled(format!("  {k:<20} "), bold(ACCENT)), Span::styled(d, fg(FG))])
+}
+
+/// "s/x/r" and "start/stop/restart" as three pairs; anything else as the one it is.
+fn pair_up(k: &str, d: &str) -> Vec<(String, String)> {
+    let (ks, ds): (Vec<&str>, Vec<&str>) = (k.split('/').collect(), d.split('/').collect());
+    if ks.len() > 1 && ks.len() == ds.len() { ks.into_iter().zip(ds).map(|(a, b)| (a.to_string(), b.to_string())).collect() } else { vec![(k.to_string(), d.to_string())] }
+}
+
+/// A button's text, the same in every box: the key, two spaces, what it does with a capital.
+pub(crate) fn button_text(key: &str, what: &str) -> String {
+    let mut c = what.chars();
+    let what: String = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
+    format!("{key}  {what}")
+}
+
+/// Whether what a key does is about the page rather than the selected row: make a new one, find, read
+/// again. A row's box leaves those out.
+fn page_action(what: &str) -> bool {
+    const STARTS: &[&str] = &[
+        "new ", "add a ", "add rule", "add module", "add the ", "read again", "find", "install a ", "install all", "import", "details", "everything about", "export over", "share with", "mount a ", "connect an ", "log in to an ", "tcp buffers", "join ", "look a ", "send to a ", "upload the ", "all", "run a tool", "undo last",
+        // every package, not the one the box is about
+        "upgrade all", "full upgrade", "update all", "remove unused", "refresh the package lists", "finish an interrupted",
+        // the page's own settings, and what it measures or watches as a whole
+        "filters", "test message", "geoip", "rule set", "by interface", "masquerade", "ip forwarding", "what is left", "run the checks", "compare all", "target", "monitoring", "prometheus", "alert log", "open a file", "deep scan", "what was checked", "next group", "start recording", "stop recording", "every n", "keep ", "apply all", "save current", "fail2ban bans",
+    ];
+    const WHOLE: &[&str] = &["new", "add", "interface", "window", "export", "capture / stop", "clear"];
+    let w = what.to_lowercase();
+    WHOLE.contains(&w.as_str()) || STARTS.iter().any(|s| w.starts_with(s))
 }
 
 /// Where a form field was drawn: its index, the row of its label, and each option's row (from
@@ -4841,6 +5198,11 @@ thread_local! {
     static STACKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// How wide the sidebar is: on a wide screen, room for the longest page name.
+fn side_width(screen: u16) -> u16 {
+    if screen >= 120 { 25 } else { 22 }
+}
+
 /// The tree branch drawn before a section's tab `t` in the sidebar: "  ├ " or "  └ " (the last
 /// of its level), and a level deeper "  │ ├ " under a tab with more after it, "    ├ " under the
 /// last one.
@@ -4902,6 +5264,11 @@ fn hint_key(k: &str) -> Option<KeyCode> {
     }
 }
 
+/// Every key a hint names, for telling whether a button repeats one: "[ ]" is two.
+fn hint_keys(k: &str) -> Vec<KeyCode> {
+    k.split(['/', ' ']).filter_map(hint_key).collect()
+}
+
 /// The scroll position after a key in the preview and rollback dialogs: by 1 or by 10, from 0 on.
 /// Drawing it stops it at the end, which only the wrapped text says.
 fn scroll_code(scroll: u16, code: KeyCode) -> u16 {
@@ -4916,14 +5283,30 @@ fn scroll_code(scroll: u16, code: KeyCode) -> u16 {
     }
 }
 
-/// What a rollback will do, from the record's undo list.
-/// Newest first, the order they run in, then the `after` commands.
-pub fn undo_lines(rec: &Record) -> Vec<String> {
+/// What a rollback will do, from the record's undo list and the files as they are now.
+/// Newest first, the order they run in, then the `after` commands. A line that starts with ! is a warning.
+pub fn undo_lines(engine: &crate::engine::Engine, rec: &Record) -> Vec<String> {
+    use crate::engine::Since;
+    let edited = engine.edited_since(rec);
     let mut v: Vec<String> = rec
         .undo
         .iter()
+        .enumerate()
         .rev()
-        .map(|u| match u {
+        .filter(|(_, u)| !rec.made_itself(u))
+        .map(|(n, u)| match u {
+            Undo::File { path, .. } if edited.get(&n) == Some(&Since::Stays) => format!("{path}: take this change's own lines back; what was edited since stays"),
+            Undo::File { path, .. } if edited.get(&n) == Some(&Since::Undone) => format!("{path}: nothing of this change is left there, so it stays as it is"),
+            Undo::File { path, .. } if edited.get(&n) == Some(&Since::Removed) => format!("! {path} was removed since: it comes back as it was before this change"),
+            Undo::File { path, existed, .. } if matches!(edited.get(&n), Some(Since::Lost | Since::Unknown)) => {
+                let end = if *existed { "it is restored from the backup" } else { "it is removed, as it didn't exist before" };
+                if edited.get(&n) == Some(&Since::Unknown) {
+                    return format!("! {path}: this record doesn't say what the change left there (an older version made it, or it was cut off), so edits made since go with it: {end}, and the file as it is now is kept in /var/lib/ctrlpanel/changes/{}", rec.id);
+                }
+                let later = engine.later_changes(rec, path);
+                let by = if later.is_empty() { String::new() } else { format!(", also by: {}", crate::util::sanitize(&later.iter().take(3).map(String::as_str).collect::<Vec<_>>().join("; "))) };
+                format!("! {path} was edited since{by}. Those edits can't be told from this change's: {end}, and the edited version is kept in /var/lib/ctrlpanel/changes/{}", rec.id)
+            }
             Undo::File { path, existed: true, exact: true, .. } => format!("restore {path} from the backup, if it is still as this change left it"),
             Undo::File { path, exact: true, .. } => format!("remove {path} (it didn't exist before), if it is still as this change left it"),
             Undo::File { path, existed: true, .. } => format!("restore {path} from the backup"),
@@ -4961,6 +5344,8 @@ fn local_time() -> String {
     format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
+#[cfg(test)]
+mod standard_tests;
 #[cfg(test)]
 mod box_tests;
 
@@ -5018,6 +5403,7 @@ mod tests {
         assert!(says_root_needed("sssd.conf is root's only: run as root"));
         assert!(!says_root_needed("nothing to act on: the list is empty"));
         assert!(!says_root_needed("the rootfs is full"));
+        assert_eq!((root_reason("Making changes"), root_reason("collecting evidence needs root")), ("Making changes needs root.".into(), "collecting evidence needs root".into()), "said once");
         let w = wrap_words("one two three four five six", 9);
         assert_eq!(w, vec!["one two", "three", "four five", "six"]);
         assert!(w.iter().all(|l| l.chars().count() <= 9));
@@ -5225,6 +5611,32 @@ mod tests {
         dead.dedup();
         assert!(dead.is_empty(), "these keys do nothing you can see:\n  {}", dead.join("\n  "));
         assert!(tried > 200, "only {tried} keys tried");
+    }
+
+    /// A hang-up (the SSH session dropped, the window closed) asks the panel to leave, as SIGTERM does: it
+    /// ended the panel on the spot, and half an archive stayed behind. One that is ignored stays so.
+    #[test]
+    fn a_hang_up_leaves_the_ordinary_way() {
+        for (sig, ignored) in [(libc::SIGHUP, false), (libc::SIGTERM, false), (libc::SIGHUP, true)] {
+            // SAFETY: the child calls only what is async-signal-safe (signal, sigaction, raise, _exit).
+            let status = unsafe {
+                match libc::fork() {
+                    0 => {
+                        libc::signal(sig, if ignored { libc::SIG_IGN } else { libc::SIG_DFL });
+                        leave_on_signals();
+                        libc::raise(sig);
+                        libc::_exit(if TERMINATE.load(std::sync::atomic::Ordering::SeqCst) { 7 } else { 8 })
+                    }
+                    pid => {
+                        let mut s = 0;
+                        assert_eq!(libc::waitpid(pid, &mut s, 0), pid);
+                        s
+                    }
+                }
+            };
+            assert!(libc::WIFEXITED(status), "signal {sig} ended it: {status}");
+            assert_eq!(libc::WEXITSTATUS(status), if ignored { 8 } else { 7 }, "signal {sig}, ignored: {ignored}");
+        }
     }
 
     /// Keys that share a cap ("l L m f s", the auditd lists) are clicked one by one: the whole cap was

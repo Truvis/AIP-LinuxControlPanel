@@ -74,7 +74,7 @@ pump(1.5)
 check("  a click on it offers the restart as root", "Root needed" in text(), True)
 key("n", 1)
 bad = []
-for sec in "1234567890-=+*!,":
+for sec in "1234567890-=+*!@,":
     key(sec, 3)
     seen = set()
     for tab in range(8):

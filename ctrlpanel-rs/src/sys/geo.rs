@@ -404,7 +404,8 @@ fn curl_argv<'a>(url: &'a str, to: &'a str) -> [&'a str; 14] {
 }
 
 /// Download DB-IP's free Country and ASN Lite databases into GEO_DIR (this month's, or last
-/// month's early in a month), each checked by opening it before it replaces the one there. Root.
+/// month's early in a month), each checked by opening it before it replaces the one there, and both
+/// put in place at the end: given up on before that, nothing has changed. Root.
 pub fn update() -> Result<String, String> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     if !crate::util::is_root() {
@@ -423,11 +424,15 @@ pub fn update() -> Result<String, String> {
     if !m.is_dir() || m.uid() != 0 || m.permissions().mode() & 0o022 != 0 {
         return Err(format!("{GEO_DIR} isn't a directory of root's that only root may write to"));
     }
-    let mut done = Vec::new();
+    // (the checked file, where it goes, what it is), and why one is missing
+    let (mut ready, mut missing) = (Vec::new(), None);
     for (kind, want) in [("country", "country"), ("asn", "asn")] {
         let mut last_err = String::new();
         let mut got = None;
         for ym in months(crate::util::now_epoch() as i64) {
+            if crate::progress::cancelled() {
+                break;
+            }
             let url = format!("{DBIP_URL}/dbip-{kind}-lite-{ym}.mmdb.gz");
             let gz = dir.join(format!(".dbip-{kind}.mmdb.gz.new"));
             let raw = dir.join(format!(".dbip-{kind}.mmdb.new"));
@@ -460,8 +465,8 @@ pub fn update() -> Result<String, String> {
             match Db::open(&raw) {
                 Ok(db) if kind_of(&db.database_type) == want || (want == "country" && kind_of(&db.database_type) == "city") => {
                     let to = dir.join(format!("dbip-{kind}-lite.mmdb"));
-                    std::fs::rename(&raw, &to).map_err(|e| format!("{}: {e}", to.display()))?;
-                    got = Some(format!("{} ({ym}, {})", to.display(), db.database_type));
+                    let what = format!("{} ({ym}, {})", to.display(), db.database_type);
+                    got = Some((raw, to, what));
                     break;
                 }
                 Ok(db) => {
@@ -475,18 +480,41 @@ pub fn update() -> Result<String, String> {
             }
         }
         match got {
-            Some(g) => done.push(g),
-            None => return Err(if done.is_empty() { last_err } else { format!("{} updated, but {last_err}", done.join(", ")) }),
+            Some(g) => ready.push(g),
+            None => {
+                missing = Some(last_err);
+                break;
+            }
         }
     }
-    reload();
-    Ok(format!("{} (IP geolocation by DB-IP, CC BY 4.0)", done.join("; ")))
+    if !crate::progress::seal() {
+        for (raw, ..) in &ready {
+            let _ = std::fs::remove_file(raw);
+        }
+        return Err("cancelled: the databases are as they were".into());
+    }
+    let mut done = Vec::new();
+    for (raw, to, what) in ready {
+        std::fs::rename(&raw, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+        done.push(what);
+    }
+    if !done.is_empty() {
+        reload();
+    }
+    match missing {
+        None => Ok(format!("{} (IP geolocation by DB-IP, CC BY 4.0)", done.join("; "))),
+        Some(e) if done.is_empty() => Err(e),
+        Some(e) => Err(format!("{} updated, but {e}", done.join(", "))),
+    }
 }
 
 /// Remove the panel's own databases (others' are left alone). Root.
 pub fn remove() -> Result<String, String> {
     if !crate::util::is_root() {
         return Err("removing the panel's GeoIP databases needs root".into());
+    }
+    if !crate::progress::seal() {
+        return Err("cancelled: nothing was removed".into());
     }
     let mut gone = vec![];
     for f in ["dbip-country-lite.mmdb", "dbip-asn-lite.mmdb"] {

@@ -333,7 +333,8 @@ impl Network {
                             } else {
                                 vec![l.proto.clone(), l.local.clone(), l.remote.clone(), labels.of(&l.remote), l.state.clone(), l.process.clone()]
                             };
-                            let r = TRow::new(format!("{}{}{}", l.proto, l.local, l.remote), cells);
+                            let who = l.process.split_once('/').map_or("a program", |(_, n)| n);
+                            let r = TRow::new(format!("{}{}{}", l.proto, l.local, l.remote), cells).named(if l.state == "LISTEN" || l.remote.ends_with(":0") || l.remote.ends_with(":*") { format!("{who} on {}", l.local) } else { format!("{who} to {}", l.remote) });
                             if self.sub == 1 { r.color(2, if l.exposed { YELLOW } else { GREEN }) } else { r.color(3, MUTED).color(4, if l.state == "ESTAB" { GREEN } else { DIM }) }
                         })
                         .collect(),
@@ -347,7 +348,7 @@ impl Network {
                     rows.push(TRow::new("blocked", vec![String::new(), b.clone()]).color(1, YELLOW));
                 }
                 for (i, e) in n.entries.iter().enumerate() {
-                    rows.push(TRow::new(format!("e{i}"), vec![if matches!(e, crate::sys::nat::Nat::Masquerade { .. }) { "masquerade".into() } else { "port forward".into() }, e.text()]).color(0, CYAN));
+                    rows.push(TRow::new(format!("e{i}"), vec![if matches!(e, crate::sys::nat::Nat::Masquerade { .. }) { "masquerade".into() } else { "port forward".into() }, e.text()]).color(0, CYAN).named(e.text()));
                 }
                 for (i, o) in n.others.iter().enumerate() {
                     rows.push(TRow::new(format!("o{i}"), vec!["not ctrlpanel's".into(), o.clone()]).color(0, DIM).color(1, DIM));
@@ -717,7 +718,7 @@ impl View for Network {
                     None => self.table.render(
                         f,
                         body,
-                        &format!("Traffic by process: TCP byte counters, live (Enter: its connections){wait}"),
+                        &format!("Traffic by process: TCP byte counters, live (Enter: the process · o: its connections){wait}"),
                         &["PROCESS", "PID", "↓ IN/S", "↑ OUT/S", "IN", "OUT", "TCP", "UDP", "TALKS TO MOST"],
                         &[Constraint::Length(18), Constraint::Length(8), Constraint::Length(11), Constraint::Length(11), Constraint::Length(10), Constraint::Length(10), Constraint::Length(4), Constraint::Length(4), Constraint::Min(16)],
                         true,
@@ -1083,6 +1084,7 @@ impl View for Network {
             }
             return Ok(Act::Background {
                 title: if remove { "Removing the panel's GeoIP databases".into() } else { "Downloading DB-IP Lite from download.db-ip.com".into() },
+                note: if remove { format!("deleting them from {}", crate::sys::geo::GEO_DIR) } else { format!("into {}; until both are here, what is there stays, and Esc leaves it so", crate::sys::geo::GEO_DIR) },
                 job: Box::new(move || if remove { crate::sys::geo::remove() } else { crate::sys::geo::update() }),
             });
         }
@@ -1339,7 +1341,7 @@ impl View for Network {
             return self.diag.hints();
         }
         match self.sub {
-            0 => vec![("Enter", "settings"), ("i", "info"), ("e", "edit file"), ("x", "remove"), ("u/d", "up/down"), ("b", "new bridge or bond")],
+            0 => vec![("Enter", "settings"), ("i", "info"), ("e", "edit file"), ("x", "remove its configuration"), ("u/d", "up/down"), ("b", "new bridge or bond")],
             2 => vec![("w", "WHOIS of the remote end"), ("G", "GeoIP databases")],
             3 => vec![("e", "edit DNS settings"), ("h", "edit /etc/hosts"), ("r", "edit the routes' interface file")],
             4 => {

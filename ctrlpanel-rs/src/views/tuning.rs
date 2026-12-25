@@ -6,7 +6,8 @@
 //! Tuning: the kernel settings people change most, in one list with the value now, the
 //! default, what each does and where it is documented; suggestions for this machine, each
 //! with the advice it follows; and profiles (built-in and saved) that set many at once. Every
-//! change is previewed, recorded and can be rolled back.
+//! change is previewed, recorded and can be rolled back. System settings is the same list for the
+//! system's own services: SSH, passwords, the journal, power, DNS, updates (sys::sysset).
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -18,17 +19,20 @@ use crate::app::{Act, Field, Loader, Shared, View};
 use crate::engine::{Plan, Step};
 use crate::fsys::Root;
 use crate::security::Ctx;
+use crate::sys::sysset;
 use crate::sys::tuning::{self as tn, Facts, Profile, Row, Suggestion, KNOBS};
 use crate::ui::*;
 
 /// The tabs.
-const SUBS: [&str; 3] = ["Settings", "Suggestions", "Profiles"];
+const SUBS: [&str; 4] = ["Settings", "Suggestions", "Profiles", "System settings"];
 /// The Settings tab's index in SUBS.
 const SETTINGS: usize = 0;
 /// The Suggestions tab's index in SUBS.
 const SUGGEST: usize = 1;
 /// The Profiles tab's index in SUBS.
 const PROFILES: usize = 2;
+/// The System settings tab's index in SUBS.
+const SYSTEM: usize = 3;
 
 /// What the section shows, read together in the background.
 #[derive(Default)]
@@ -60,6 +64,11 @@ pub struct Tuning {
     editing: Option<usize>,
     /// The profile the open form applies.
     applying: Option<usize>,
+    /// The services' settings, read when their tab is first shown.
+    system: Vec<sysset::Row>,
+    system_job: Loader<Vec<sysset::Row>>,
+    /// System settings: also those this system doesn't have.
+    all: bool,
     /// The distribution family, for the context plans are built in (known once activated).
     family: Option<crate::distro::Family>,
 }
@@ -72,6 +81,11 @@ fn group_color(g: &str) -> Color {
         "Network" => CYAN,
         "Security" => RED,
         "Crashes" => PURPLE,
+        "SSH server" | "Encryption" => RED,
+        "Passwords" | "Updates" => YELLOW,
+        "Journal" | "Crash dumps" => PURPLE,
+        "Power" => GREEN,
+        "Names and time" => CYAN,
         _ => ACCENT,
     }
 }
@@ -89,6 +103,26 @@ impl Tuning {
 
     /// Refill the table for the tab shown.
     fn rebuild(&mut self) {
+        if self.sub == SYSTEM {
+            let rows = self
+                .system
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| (self.all || r.value.is_some()) && (!self.changed_only || r.changed()))
+                .map(|(n, r)| {
+                    let i = r.item();
+                    TRow::new(n.to_string(), vec![i.group.into(), i.name.into(), r.value.clone().unwrap_or_else(|| "not here".into()), r.default.clone(), if r.value.is_none() { r.note.clone() } else { i.about.into() }])
+                        .color(0, group_color(i.group))
+                        .color(2, if r.value.is_none() { DIM } else if r.changed() { YELLOW } else { GREEN })
+                        .color(3, MUTED)
+                        .color(4, MUTED)
+                        .search(format!("{} {}", r.id, r.from))
+                        .named(i.name)
+                })
+                .collect();
+            self.table.set_rows(rows);
+            return;
+        }
         let Some(d) = &self.data else { return };
         let rows = match self.sub {
             SETTINGS => d
@@ -185,7 +219,7 @@ impl Tuning {
         }
         lines.push(kv("At boot", row.boot.as_ref().map_or("nothing sets it".to_string(), |(v, f)| format!("{v} (from {f})")), FG));
         lines.push(Line::from(""));
-        lines.push(Line::from(format!("{}.", k.about)));
+        lines.push(Line::from(format!("{}.", crate::app::sentence(k.about))));
         let now = row.value.clone().unwrap_or_default();
         let listed = value_list(row, &now);
         if listed.is_empty() {
@@ -207,6 +241,70 @@ impl Tuning {
         lines.push(Line::from(""));
         lines.push(kv("Documented", k.doc, CYAN));
         Act::Detail(row.label(), lines)
+    }
+
+    /// Read the services' settings again.
+    fn read_system(&mut self) {
+        let family = self.family.unwrap_or(crate::distro::Family::Other);
+        if !self.system_job.busy() {
+            self.system_job.start(move || sysset::read(&Ctx::system(family)));
+        }
+    }
+
+    /// The form that changes a service's setting.
+    fn system_form(&mut self, n: usize) -> Act {
+        let Some(r) = self.system.get(n).cloned() else { return Act::None };
+        let i = r.item();
+        let Some(now) = r.value.clone() else { return Act::warn(format!("{}: {}", i.name, r.note)) };
+        // something else decides it: said before a value is typed, not after
+        if !r.held.is_empty() {
+            return Act::warn(format!("{}: {}", i.name, r.held));
+        }
+        self.editing = Some(n);
+        let mut hint = format!("now {now} · default {}\n{}.", if r.default.is_empty() { "not set" } else { &r.default }, crate::app::sentence(i.about));
+        let field = match i.takes {
+            sysset::Takes::One(list) => {
+                let w = list.iter().map(|(v, _)| v.chars().count()).max().unwrap_or(1);
+                for (v, m) in list.iter().filter(|(_, m)| !m.is_empty()) {
+                    hint.push_str(&format!("\n {} {v:<w$}  {m}", if *v == now { "▸" } else { " " }));
+                }
+                Field::choice("Value", &now, &list.iter().map(|(v, _)| *v).collect::<Vec<_>>(), &hint)
+            }
+            t => {
+                hint.push_str(&format!("\nTakes {}.", takes_words(t)));
+                Field::new("Value", if r.from.is_empty() { String::new() } else { now }, &hint)
+            }
+        };
+        Act::Form { title: i.name.into(), fields: vec![field], tag: "system-set" }
+    }
+
+    /// What a service's setting is, where it comes from, and what each value means.
+    fn system_detail(&self, n: usize) -> Act {
+        let Some(r) = self.system.get(n) else { return Act::None };
+        let i = r.item();
+        let mut l = vec![
+            kv("Now", r.value.clone().unwrap_or_else(|| "not on this system".into()), if r.value.is_none() { DIM } else if r.changed() { YELLOW } else { GREEN }),
+            kv("Default", if r.default.is_empty() { "not set".to_string() } else { r.default.clone() }, FG),
+            kv("Set by", if r.from.is_empty() { "nothing: the default applies".to_string() } else { r.from.clone() }, FG),
+            kv("Written as", format!("{} ({})", i.key, r.id), FG),
+        ];
+        if !r.note.is_empty() {
+            l.push(kv("Note", r.note.clone(), YELLOW));
+        }
+        l.extend([Line::from(""), Line::from(format!("{}.", crate::app::sentence(i.about))), Line::from("")]);
+        match i.takes {
+            sysset::Takes::One(list) => {
+                l.push(heading("Values"));
+                let w = list.iter().map(|(v, _)| v.chars().count()).max().unwrap_or(1);
+                for (v, m) in list {
+                    let on = r.value.as_deref() == Some(*v);
+                    l.push(Line::from(vec![Span::styled(format!(" {} {v:<w$}  ", if on { "▸" } else { " " }), if on { bold(ACCENT) } else { fg(FG) }), Span::styled(*m, fg(if on { FG } else { MUTED }))]));
+                }
+            }
+            t => l.push(kv("Takes", takes_words(t), FG)),
+        }
+        l.extend([Line::from(""), kv("Documented", i.manual(), CYAN)]);
+        Act::Detail(i.name.into(), l)
     }
 
     /// Profile `i` of the last read.
@@ -231,11 +329,18 @@ impl View for Tuning {
             let profiles = tn::profiles(&ctx);
             Data { rows, facts, suggestions, profiles }
         });
+        if self.sub == SYSTEM || !self.system.is_empty() {
+            self.read_system();
+        }
     }
 
     fn poll(&mut self, _sh: &Shared) {
         if let Some(d) = self.loader.poll() {
             self.data = Some(d);
+            self.rebuild();
+        }
+        if let Some(v) = self.system_job.poll() {
+            self.system = v;
             self.rebuild();
         }
     }
@@ -259,6 +364,18 @@ impl View for Tuning {
                 } else { format!("Suggestions for this machine, each from the software's own advice (Enter: preview · a: all · i: source){busy}") };
                 self.table.render(f, area, &title, &["GROUP", "SETTING", "NOW", "SUGGESTED", "WHY"], &[Constraint::Length(8), Constraint::Length(26), Constraint::Length(12), Constraint::Length(12), Constraint::Min(30)], true)
             }
+            SYSTEM if self.system.is_empty() => placeholder(f, area, "Settings of the system's services", "Reading them…", MUTED),
+            SYSTEM => {
+                let busy = if self.system_job.busy() { format!(" {}", spinner()) } else { String::new() };
+                self.table.render(
+                    f,
+                    area,
+                    &format!("Settings of the system's services: now, the default, what each does (Enter: change · i: details){busy}"),
+                    &["GROUP", "SETTING", "NOW", "DEFAULT", "WHAT IT DOES"],
+                    &[Constraint::Length(15), Constraint::Length(30), Constraint::Length(18), Constraint::Length(18), Constraint::Min(24)],
+                    true,
+                )
+            }
             _ => self.table.render(
                 f,
                 area,
@@ -276,9 +393,27 @@ impl View for Tuning {
                 Some(i) => self.setting_form(i),
                 None => Act::info("select a setting to change it"),
             },
+            (SYSTEM, KeyCode::Enter | KeyCode::Char('e')) => match self.selected_index() {
+                Some(i) => self.system_form(i),
+                None => Act::info("select a setting to change it"),
+            },
+            (SYSTEM, KeyCode::Char('i')) => self.selected_index().map_or(Act::None, |i| self.system_detail(i)),
+            (SYSTEM, KeyCode::Char('x')) => match self.selected_index().and_then(|i| self.system.get(i)) {
+                Some(r) => Act::plan(sysset::plan(&self.ctx(), r, None)),
+                None => Act::info("select a setting"),
+            },
+            (SYSTEM, KeyCode::Char('a')) => {
+                self.all = !self.all;
+                self.rebuild();
+                Act::None
+            }
+            (SYSTEM, KeyCode::Char('r')) => {
+                self.read_system();
+                Act::info("reading again")
+            }
             (SETTINGS, KeyCode::Char('i')) => self.selected_index().map_or(Act::None, |i| self.setting_detail(i)),
-            // TCP buffers sized for a link, from any tab
-            (_, KeyCode::Char('b')) => Act::Form {
+            // TCP buffers sized for a link, from any of the kernel's tabs
+            (SETTINGS | SUGGEST | PROFILES, KeyCode::Char('b')) => Act::Form {
                 title: " TCP buffers for a link (ESnet's cases) ".into(),
                 fields: vec![
                     Field::new("Link speed (Mbit/s)", "10000", "the slowest link on the path, in megabits per second (1 Gbit/s is 1000)"),
@@ -286,7 +421,7 @@ impl View for Tuning {
                 ],
                 tag: "tuning-bdp",
             },
-            (SETTINGS, KeyCode::Char('c')) => {
+            (SETTINGS | SYSTEM, KeyCode::Char('c')) => {
                 self.changed_only = !self.changed_only;
                 self.rebuild();
                 Act::None
@@ -376,6 +511,15 @@ impl View for Tuning {
         match self.sub {
             SETTINGS => vec![("Enter", "change"), ("i", "details"), ("c", "changed only"), ("b", "TCP buffers for a link")],
             SUGGEST => vec![("Enter", "preview"), ("a", "apply all"), ("i", "why")],
+            SYSTEM => {
+                let mut v = vec![("Enter", "change"), ("i", "details")];
+                // offered where there is something to take back
+                if self.selected_index().and_then(|i| self.system.get(i)).is_some_and(|r| r.ours) {
+                    v.push(("x", "remove the panel's value"));
+                }
+                v.extend([("c", "changed only"), ("a", "also what isn't here"), ("r", "read again")]);
+                v
+            }
             _ => vec![("Enter", "apply"), ("n", "save current"), ("e", "edit"), ("x", "delete"), ("i", "values")],
         }
     }
@@ -395,11 +539,17 @@ impl View for Tuning {
     fn set_tab(&mut self, i: usize, _sh: &Shared) -> Act {
         self.sub = i;
         self.table = TableView::default();
+        if i == SYSTEM && self.system.is_empty() {
+            self.read_system();
+        }
         self.rebuild();
         Act::None
     }
 
     fn tab_note(&self, _sh: &Shared) -> String {
+        if self.sub == SYSTEM {
+            return format!("{} changed · {} not on this system", self.system.iter().filter(|r| r.changed()).count(), self.system.iter().filter(|r| r.value.is_none()).count());
+        }
         match &self.data {
             Some(d) => {
                 let changed = d.rows.iter().filter(|r| r.changed()).count();
@@ -411,7 +561,8 @@ impl View for Tuning {
 
     fn chips(&self) -> Vec<Chip> {
         match self.sub {
-            SETTINGS => vec![Chip::new("Changed only", KeyCode::Char('c'), self.changed_only), Chip::button("✎ Change", KeyCode::Char('e')), Chip::button("ⓘ Details", KeyCode::Char('i')), Chip::button("⇄ TCP buffers… (b)", KeyCode::Char('b'))],
+            SETTINGS => vec![Chip::new("Changed only", KeyCode::Char('c'), self.changed_only), Chip::button("ⓘ Details", KeyCode::Char('i')), Chip::button("⇄ TCP buffers… (b)", KeyCode::Char('b'))],
+            SYSTEM => vec![Chip::new("Changed only", KeyCode::Char('c'), self.changed_only), Chip::new("Also what isn't here", KeyCode::Char('a'), self.all), Chip::button("ⓘ Details", KeyCode::Char('i')), Chip::button("✗ Remove the panel's value", KeyCode::Char('x'))],
             SUGGEST => vec![Chip::button("▶ Preview", KeyCode::Enter), Chip::button("▶▶ Apply all", KeyCode::Char('a')), Chip::button("ⓘ Why", KeyCode::Char('i'))],
             _ => vec![
                 Chip::button("▶ Apply", KeyCode::Enter),
@@ -426,6 +577,10 @@ impl View for Tuning {
     fn form(&mut self, tag: &str, values: Vec<String>, _sh: &Shared) -> Result<Act, String> {
         let keep = |i: usize| values.get(i).is_some_and(|v| v == "yes");
         match tag {
+            "system-set" => {
+                let r = self.editing.and_then(|n| self.system.get(n)).ok_or("no setting")?;
+                sysset::plan(&self.ctx(), r, Some(values.first().map_or("", String::as_str))).map(Act::Confirm)
+            }
             "tuning-set" => {
                 let pos = self.editing.ok_or("no setting")?;
                 let row = self.rows().get(pos).cloned().ok_or("no setting")?;
@@ -469,6 +624,22 @@ impl View for Tuning {
     fn badge(&self, _sh: &Shared) -> Option<(String, Color)> {
         let n = self.data.as_ref()?.suggestions.len();
         (n > 0).then(|| (n.to_string(), YELLOW))
+    }
+}
+
+/// What a setting takes, in words.
+pub fn takes_words(t: sysset::Takes) -> String {
+    use sysset::Takes as T;
+    match t {
+        T::One(l) => format!("one of {}", l.iter().map(|x| x.0).collect::<Vec<_>>().join(", ")),
+        T::Number(a, b) => format!("a number from {a} to {b}"),
+        T::Time => "a time: 90s, 15min, 2h, 1month".into(),
+        T::Size => "a size: 500M, 2G".into(),
+        T::Addresses => "IP addresses, with spaces between them".into(),
+        T::Hosts => "names or addresses, with spaces between them".into(),
+        T::Clock => "a time of day: 02:00".into(),
+        T::Octal => "octal digits: 027".into(),
+        T::File => "a file's whole path, or none".into(),
     }
 }
 

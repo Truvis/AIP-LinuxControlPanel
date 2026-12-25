@@ -317,6 +317,9 @@ troubleshoot history on
 troubleshoot history off
 troubleshoot history every 5
 troubleshoot history keep 9
+investigate collect /var/tmp case cpdry
+settings set logind.HandleLidSwitch ignore
+settings default login.UMASK
 modules block dummy
 modules unblock dummy
 modules load dummy

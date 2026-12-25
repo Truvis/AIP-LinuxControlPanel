@@ -12,22 +12,37 @@
 //! | has what sudo asks for | NOPASSWD, or a password in /etc/shadow |
 //! | gets in over SSH | `sshd -T` and the Match blocks about it, its authorized keys and who may change them, its shell, its password's age, the account rules of /etc/pam.d/sshd |
 //!
-//! What isn't resolved here (an alias, a netgroup, a rule for one host, commands taken away by a
-//! pattern, a Match block that restricts the account) counts against it: a fix refused for
-//! nothing can be made by hand, a server nobody can get into can't be mended from afar.
+//! What isn't resolved here and sudo doesn't explain either (an alias, a netgroup, a rule for one host,
+//! commands taken away by a pattern, a Match block that restricts the account) counts against it: a fix
+//! refused for nothing can be made by hand, a server nobody can get into can't be mended from afar.
+//!
+//! [`leaves_an_admin`], asked before an account loses something, has two answers for each account, its
+//! right to become root and its way in ([`Chance`]), and keeps what isn't known apart from what can't be
+//! ([`Not`]):
+//!
+//! | Account | Counts |
+//! |---|---|
+//! | that loses something | by its right alone, unless it is shut already for certain ([`shut`]): people come in over another SSH server, with Kerberos, at a console, which nothing here shows |
+//! | that is left | by both: with a yes and a yes nothing is said, with something that isn't known the change comes with a warning, with neither anywhere it is refused |
 
-use std::collections::HashSet;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
-use super::sudoers::{self, RootRule, Sudoers};
-use super::{glob_match, root_grants, Ctx, Matched};
+use super::sudoers::{self, Gives, RootRule, Sudoers};
+use super::{glob_match, pamstack, root_grants, Ctx, Matched};
 use crate::distro::Family;
 use crate::fsys::Meta;
-use crate::sys::sshkeys;
+use crate::sys::aging::Aging;
+use crate::sys::{directory, sshkeys};
 
 /// One account, as the rules of sudo, doas and sshd see it.
+#[derive(Clone)]
 struct Account {
     name: String,
     uid: u32,
+    /// Its own group.
+    gid: u32,
     /// The groups it is in, by name and ID, its own included.
     groups: HashSet<String>,
     gids: HashSet<u32>,
@@ -37,49 +52,94 @@ struct Account {
     hash: String,
     /// Why its password's age keeps it out, its keys too (see [`aged`]).
     aged: Option<String>,
+    /// Its password expired, and the days in which that could still be changed are over.
+    over: bool,
 }
 
-/// Why a login is stopped by the age of the password, if it is: `f` is the account's line in
-/// /etc/shadow and `today` the day (shadow(5)). PAM and sshd look at it whichever way somebody
-/// logs in, with a key too: a password that has to be changed is asked for, which nobody can give
-/// where it is locked, and once the days of field 7 have passed as well nobody gets in at all
-/// (check_shadow_expiry in
-/// <https://github.com/linux-pam/linux-pam/blob/master/modules/pam_unix/passverify.c>).
-fn aged(f: &[&str], today: u64) -> Option<String> {
-    let days = |i: usize| f.get(i).and_then(|d| d.trim().parse::<u64>().ok());
-    let changed = days(2)?;
-    if changed == 0 {
-        return Some("its password has to be changed at the next login (chage -d 0), before it gets a shell".into());
+/// Why an account doesn't count.
+#[derive(Clone, PartialEq)]
+enum Not {
+    /// It can't: this machine's own files say so.
+    Cant(String),
+    /// It may, by something that isn't known here.
+    Unsure(String),
+}
+use Not::{Cant, Unsure};
+
+impl Not {
+    fn why(&self) -> &str {
+        let (Cant(w) | Unsure(w)) = self;
+        w
     }
-    // 99999 is how login.defs writes never
-    let max = days(4).filter(|m| *m < 99_999)?;
-    (changed.saturating_add(max) < today).then(|| format!("its password expired {} days ago (chage -l), which stops a login with a key too", today - changed - max))
+
+    fn maybe(&self) -> bool {
+        matches!(self, Unsure(_))
+    }
+
+    /// The same, said otherwise.
+    fn map(self, say: impl FnOnce(String) -> String) -> Not {
+        match self {
+            Cant(w) => Cant(say(w)),
+            Unsure(w) => Unsure(say(w)),
+        }
+    }
+}
+
+/// Today, in days since 1970.
+fn today() -> i64 {
+    (crate::util::now_epoch() / 86_400) as i64
+}
+
+/// Why a login is stopped by the age of the password on the day `today`, if it is (shadow(5)). PAM and
+/// sshd look at it whichever way somebody logs in, with a key too: a password that has to be changed is
+/// asked for, which nobody can give where it is locked.
+fn aged(a: &Aging, today: i64) -> Option<String> {
+    let from = a.asks_from().filter(|d| *d <= today)?;
+    Some(if from == 0 {
+        "its password has to be changed at the next login (chage -d 0), before it gets a shell".into()
+    } else {
+        format!("its password expired {} days ago (chage -l), which stops a login with a key too", today - from + 1)
+    })
 }
 
 /// The accounts that have a login shell and haven't expired, root left out.
 fn accounts(ctx: &Ctx) -> Vec<Account> {
-    let shadow = ctx.file("/etc/shadow").unwrap_or_default();
-    let group = ctx.file("/etc/group").unwrap_or_default();
-    let today = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400);
+    logins(ctx).into_iter().filter(|a| a.uid != 0).collect()
+}
+
+/// The accounts that have a login shell and haven't expired.
+fn logins(ctx: &Ctx) -> Vec<Account> {
+    let (shadow, group) = (ctx.file("/etc/shadow").unwrap_or_default(), ctx.file("/etc/group").unwrap_or_default());
+    // read once and looked up by name: a server may have thousands of accounts
+    let mut entries: HashMap<&str, Vec<&str>> = HashMap::new();
+    for f in shadow.lines().map(|l| l.split(':').collect::<Vec<_>>()) {
+        entries.entry(f[0]).or_insert(f);
+    }
+    let (mut own, mut of): (HashMap<u32, Vec<&str>>, HashMap<&str, Vec<(&str, Option<u32>)>>) = Default::default();
+    for f in group.lines().map(|l| l.split(':').collect::<Vec<_>>()).filter(|f| f.len() >= 4) {
+        let id = f[2].parse().ok();
+        if let Some(id) = id {
+            own.entry(id).or_default().push(f[0]);
+        }
+        for m in f[3].split(',') {
+            of.entry(m).or_default().push((f[0], id));
+        }
+    }
+    let today = today();
     let mut v = Vec::new();
     for (name, uid, gid, _, home, shell) in crate::sys::users::parse_passwd(&ctx.file("/etc/passwd").unwrap_or_default()) {
-        if uid == 0 || shell.ends_with("nologin") || shell.ends_with("false") {
+        if shell.ends_with("nologin") || shell.ends_with("false") {
             continue;
         }
-        let entry: Vec<&str> = shadow.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f[0] == name).unwrap_or_default();
-        // shadow(5): the eighth field is the day the account expires
-        if entry.get(7).and_then(|d| d.parse::<u64>().ok()).is_some_and(|d| d <= today) {
+        let entry = entries.get(name.as_str()).map_or(&[][..], Vec::as_slice);
+        let aging = Aging::of(entry);
+        if aging.expire.is_some_and(|d| (0..=today).contains(&d)) {
             continue;
         }
-        let (mut groups, mut gids) = (HashSet::new(), HashSet::from([gid]));
-        for f in group.lines().map(|l| l.split(':').collect::<Vec<_>>()).filter(|f| f.len() >= 4) {
-            let id = f[2].parse().ok();
-            if id == Some(gid) || f[3].split(',').any(|m| m == name) {
-                groups.insert(f[0].to_string());
-                gids.extend(id);
-            }
-        }
-        v.push(Account { hash: entry.get(1).unwrap_or(&"").to_string(), aged: aged(&entry, today), name, uid, groups, gids, home, shell });
+        let member = of.get(name.as_str()).map_or(&[][..], Vec::as_slice);
+        let groups = own.get(&gid).into_iter().flatten().chain(member.iter().map(|(g, _)| g)).map(|g| g.to_string()).collect();
+        let gids = member.iter().filter_map(|(_, id)| *id).chain([gid]).collect();
+        v.push(Account { hash: entry.get(1).unwrap_or(&"").to_string(), aged: aged(&aging, today), over: aging.over(today), name, uid, gid, groups, gids, home, shell });
     }
     v
 }
@@ -98,6 +158,9 @@ impl Account {
             let id = |s: &str| s.strip_prefix('#').map(|n| n.parse::<u32>().ok());
             let hit = match w.strip_prefix('%') {
                 Some(g) if g.starts_with(':') => None,
+                // sudo takes %Adm for adm, and Ann for ann (case_insensitive_group and _user), and sudo-rs doesn't
+                Some(g) if !self.groups.contains(g) && self.groups.iter().any(|o| o.eq_ignore_ascii_case(g)) => None,
+                None if w != self.name && w.eq_ignore_ascii_case(&self.name) => None,
                 Some(g) => Some(id(g).map_or_else(|| self.groups.contains(g), |n| n.is_some_and(|n| self.gids.contains(&n)))),
                 None if w == "ALL" => Some(true),
                 None if w.starts_with('+') || is_alias(w) => None,
@@ -173,48 +236,136 @@ pub(super) fn doas_grants(text: &str) -> (HashSet<String>, HashSet<String>) {
 
 /// What the rules let an account do.
 enum Root {
-    /// Nothing that would make it root for certain.
+    /// Nothing that would make it root.
     No,
     /// Any command as root, once it gave the password that is asked for: none, or a password that
     /// isn't there.
     NoPassword(&'static str),
+    /// Whether it does isn't known here, and why.
+    Perhaps(String),
     Yes,
 }
 
+/// How long sudo is asked about accounts, all of them together: a rule for a netgroup or a directory's
+/// group may be about any of thousands.
+const PATIENCE: Duration = Duration::from_secs(5);
+
 /// The rules as sudo and doas read them.
 struct Rules {
-    sudo: Vec<RootRule>,
+    /// Each with the words that say which it is.
+    sudo: Vec<(String, RootRule)>,
+    /// Every line of sudoers and doas.conf that isn't a comment, in lower case, without its backslashes.
+    text: Vec<String>,
+    /// Why sudo may have rules that aren't in `sudo`.
+    unread: Option<String>,
+    /// sudo asks for a password (not with `Defaults !authenticate`).
+    asks: bool,
+    /// Some accounts aren't asked for one (`Defaults:NAME !authenticate`, exempt_group).
+    asks_some: bool,
     /// Whose password sudo asks for isn't the user's (targetpw, rootpw, runaspw): root's.
     roots_password: bool,
     doas: Vec<DoasRule>,
     root_has_password: bool,
+    /// When sudo was first asked about an account ([`PATIENCE`]).
+    since: OnceCell<Instant>,
+    /// [`passes_otherwise`] of sudo and doas, of the console's login and of sshd, looked up when it is
+    /// asked for.
+    sudo_otherwise: OnceCell<Option<String>>,
+    login_otherwise: OnceCell<Option<String>>,
+    sshd_otherwise: OnceCell<Option<String>>,
 }
 
 impl Rules {
     fn read(ctx: &Ctx) -> Rules {
         let there = |b: &str| ["/usr/bin/", "/usr/local/bin/", "/bin/", "/run/wrappers/bin/"].iter().any(|d| ctx.exists(&format!("{d}{b}")));
         // a removed package leaves its sudoers behind (Debian: apt remove)
-        let read = if there("sudo") { Sudoers::of(ctx).unwrap_or_default() } else { Sudoers::default() };
+        let sudo_here = there("sudo");
+        let read = if sudo_here { Sudoers::of(ctx).unwrap_or_default() } else { Sudoers::default() };
         let options = read.options();
         let last = |on: &str| options.iter().rev().find(|o| o.trim_start_matches('!') == on).is_some_and(|o| !o.starts_with('!'));
         let asks = options.iter().rev().find(|o| o.ends_with("authenticate")).is_none_or(|o| o == "authenticate");
         // another default target than root: a rule without one of its own isn't about root
         let to_root = options.iter().rev().find_map(|o| o.strip_prefix("runas_default=")).is_none_or(|u| u.trim_matches('"') == "root");
-        let sudo = read.lines.iter().filter_map(|l| l.root_rule(to_root)).map(|r| RootRule { password: r.password && asks, ..r }).collect();
-        let doas = if there("doas") { doas_rules(&ctx.file("/etc/doas.conf").unwrap_or_default()) } else { Vec::new() };
+        let asks_some = read.lines.iter().filter_map(sudoers::Line::defaults).any(|(global, o)| o.iter().any(|o| sudoers::exempts(o).is_some() || !global && o == "!authenticate"));
+        let sudo = read.lines.iter().filter_map(|l| Some((format!("at {}", l.place()), l.root_rule(to_root)?))).collect();
+        let doas = if there("doas") { ctx.file("/etc/doas.conf").unwrap_or_default() } else { String::new() };
+        let text = read.lines.iter().map(|l| l.text.as_str()).chain(doas.lines()).map(|l| l.replace('\\', "").to_ascii_lowercase()).collect();
+        let from = if sudo_here { directory::elsewhere(ctx, "sudoers") } else { Vec::new() };
+        let unread = if from.is_empty() { read.unread.first().map(|f| format!("{f}, which sudoers includes, can't be read")) } else { Some(format!("sudo has rules from {} as well", from.join(", "))) };
         let shadow = ctx.file("/etc/shadow").unwrap_or_default();
         let root_has_password = shadow.lines().find_map(|l| l.strip_prefix("root:")).is_some_and(|r| crate::sys::users::password_state(r.split(':').next().unwrap_or("")) == "set");
-        Rules { sudo, roots_password: ["targetpw", "rootpw", "runaspw"].into_iter().any(last), doas, root_has_password }
+        Rules { sudo, text, unread, asks, asks_some, roots_password: ["targetpw", "rootpw", "runaspw"].into_iter().any(last), doas: doas_rules(&doas), root_has_password, since: OnceCell::new(), sudo_otherwise: OnceCell::new(), login_otherwise: OnceCell::new(), sshd_otherwise: OnceCell::new() }
     }
 
-    /// Whether `a` becomes root; in both files the last rule about it decides.
+    /// Whether `a` becomes root.
     fn root(&self, a: &Account) -> Root {
-        let mut password = None;
-        for r in &self.sudo {
-            match a.listed(&r.who) {
-                Some(true) if r.gives => password = Some(r.password),
-                Some(true) | None if !r.gives => password = None,
-                _ => {}
+        match self.by(&self.sudo, a) {
+            Root::No if self.unread.is_some() => Root::Perhaps(self.unread.clone().unwrap_or_default()),
+            r => r,
+        }
+    }
+
+    /// The same as sudo itself says (`sudo -l -U`), for what the files leave open: it knows every alias,
+    /// this host's names, netgroups and a directory's rules, of the account as it is now. None: it
+    /// didn't say, or there is no time left to ask.
+    fn asked(&self, ctx: &Ctx, a: &Account) -> Option<Root> {
+        let left = PATIENCE.checked_sub(self.since.get_or_init(Instant::now).elapsed())?;
+        let o = ctx.cmd_within(&["sudo", "-l", "-U", &a.name], Some(left));
+        if o.out.contains("is not allowed to run sudo on") {
+            return Some(self.by(&[], a));
+        }
+        // each rule on a line of its own: `    (ALL : ALL) NOPASSWD: ALL`
+        let rules = o.out.lines().skip_while(|l| !l.contains(" may run the following commands on ")).skip(1).map(str::trim).filter(|l| l.starts_with('('));
+        let rules: Vec<_> = rules.filter_map(|l| Some((format!("\"{l}\""), sudoers::Line { file: String::new(), no: 0, text: format!("ALL ALL={l}") }.root_rule(true)?))).collect();
+        (!rules.is_empty() || o.out.contains(" may run the following commands on ")).then(|| self.by(&rules, a))
+    }
+
+    /// The right of `a` to become root. `ask` sudo where its files leave that open.
+    fn right(&self, ctx: &Ctx, a: &Account, ask: bool) -> Result<(), Not> {
+        let root = match self.root(a) {
+            Root::Perhaps(why) => if ask { self.asked(ctx, a) } else { None }.unwrap_or(Root::Perhaps(why)),
+            r => r,
+        };
+        match root {
+            _ if a.uid == 0 => Ok(()),
+            Root::Yes => Ok(()),
+            Root::No => Err(Cant(String::new())),
+            Root::Perhaps(why) => Err(Unsure(why)),
+            Root::NoPassword(_) if a.hash.is_empty() => Err(Unsure(EMPTY.into())),
+            Root::NoPassword(why) => Err(unless(self.sudo_otherwise.get_or_init(|| passes_otherwise(ctx, &["sudo", "doas"])), why.into())),
+        }
+    }
+
+    /// Whether a rule names the group: any line with its name as a word of its own counts (adm isn't in
+    /// %admin), and any that has a group by its number.
+    fn names(&self, group: &str) -> bool {
+        let part = |c: char| !c.is_whitespace() && !"%,=:!\"()".contains(c);
+        let group = group.to_ascii_lowercase();
+        let word = |l: &str| l.match_indices(&group).any(|(i, _)| !l[..i].ends_with(part) && !l[i + group.len()..].starts_with(part));
+        self.unread.is_some() || self.text.iter().any(|l| word(l) || l.contains("%#"))
+    }
+
+    /// Whether `a` becomes root by these rules of sudo's and by doas's; in both the last one about it
+    /// decides.
+    fn by(&self, sudo: &[(String, RootRule)], a: &Account) -> Root {
+        // what may come of sudo's rules: nothing, or root, and whether it asks for a password then. One that
+        // is certain to be about every command decides over those before it, and one that isn't resolved
+        // leaves what they give possible
+        let (mut may, mut open) = (vec![None], "");
+        for (place, r) in sudo {
+            let named = a.listed(&r.who);
+            for &(gives, password) in r.gives.iter().filter(|_| named != Some(false)) {
+                let is = (!matches!(gives, Gives::Nothing | Gives::Rest)).then_some(password && self.asks);
+                match gives {
+                    Gives::All | Gives::Nothing if named == Some(true) => may = vec![is],
+                    // any other command stays free
+                    Gives::Few if may.contains(&Some(false)) => {}
+                    _ if may.contains(&is) => {}
+                    _ => {
+                        may.push(is);
+                        open = place;
+                    }
+                }
             }
         }
         let doas = self.doas.iter().rfind(|r| {
@@ -225,16 +376,53 @@ impl Rules {
             // a rule about one command changes nothing for the others
             named && r.full
         });
-        match (password, doas.filter(|r| r.permit)) {
-            (Some(false), _) => Root::Yes,
-            (_, Some(d)) if d.nopass || a.has_password() => Root::Yes,
-            (Some(true), _) if self.roots_password => if self.root_has_password { Root::Yes } else { Root::NoPassword("sudo asks for root's password, and there is none that works") },
-            (Some(true), _) if a.has_password() => Root::Yes,
-            (Some(true), _) => Root::NoPassword("sudo asks for a password, and it has none that works"),
-            (_, Some(_)) => Root::NoPassword("doas asks for a password, and it has none that works"),
-            _ => Root::No,
+        let doas = doas.filter(|r| r.permit);
+        let each: Vec<Root> = may.into_iter().map(|asks| match asks {
+            None => Root::No,
+            Some(false) => Root::Yes,
+            Some(true) if self.roots_password => if self.root_has_password { Root::Yes } else { Root::NoPassword("sudo asks for root's password, and there is none that works") },
+            Some(true) if a.has_password() => Root::Yes,
+            Some(true) if self.asks_some => Root::Perhaps("it has no password that works, and whether sudo asks it for one isn't known here (Defaults for some users, exempt_group)".into()),
+            Some(true) => Root::NoPassword("sudo asks for a password, and it has none that works"),
+        }).collect();
+        if each.iter().all(|r| matches!(r, Root::Yes)) || doas.is_some_and(|d| d.nopass || a.has_password()) {
+            return Root::Yes;
         }
+        if each.len() > 1 {
+            return Root::Perhaps(format!("whether the sudo rule {open} lets it isn't known here"));
+        }
+        let doas = doas.map(|_| Root::NoPassword("doas asks for a password, and it has none that works"));
+        each.into_iter().chain(doas).find(|r| !matches!(r, Root::No)).unwrap_or(Root::No)
     }
+}
+
+/// Why sshd refuses an account that its settings name.
+const DENIED: &str = "DenyUsers or DenyGroups keeps it out";
+/// Why an account that has an empty password isn't told for certain.
+const EMPTY: &str = "it has an empty password, which some logins take";
+
+/// What can't be, unless a module of PAM's takes something else: `otherwise` ([`passes_otherwise`]) says so.
+fn unless(otherwise: &Option<String>, why: String) -> Not {
+    match otherwise {
+        Some(m) => Unsure(format!("{why}, but {m}")),
+        None => Cant(why),
+    }
+}
+
+/// What may let somebody without a password in /etc/shadow through one of the programs `services` all
+/// the same: a stack that asks for none, or a module that takes something else (an SSH agent's key, a
+/// token, a password kept elsewhere) and whose yes is enough. A second factor, asked for besides the
+/// password, lets nobody in.
+fn passes_otherwise(ctx: &Ctx, services: &[&str]) -> Option<String> {
+    services.iter().find_map(|s| match pamstack::judge(ctx, s)? {
+        pamstack::Verdict::Refuses => {
+            let other = |m: &String| !AUTH_USUAL.contains(&m.as_str()) && (m != "pam_sss.so" || directory::sssd_answers(ctx));
+            let enough = |m: &String| pamstack::judge_with(ctx, s, &|x| x == m) != Some(pamstack::Verdict::Refuses);
+            let mut modules = pamstack::rules_of(ctx, s, "auth").into_iter().map(|(_, module, _)| module.rsplit('/').next().unwrap_or_default().to_string());
+            modules.find(|m| other(m) && enough(m)).map(|m| format!("{m} in /etc/pam.d/{s} may take something else"))
+        }
+        pamstack::Verdict::LetsIn(why) | pamstack::Verdict::LetsInSome(why) | pamstack::Verdict::Unknown(why) => Some(why),
+    })
 }
 
 /// Whether a comma-separated pattern list (ssh_config(5), PATTERNS) names one of `names`: a
@@ -263,9 +451,8 @@ const HARMLESS: [&str; 13] = [
     "agent-forwarding", "no-agent-forwarding", "port-forwarding", "no-port-forwarding", "x11-forwarding", "no-x11-forwarding", "user-rc", "no-user-rc", "pty", "environment", "permitopen", "permitlisten", "no-touch-required",
 ];
 
-/// The first option of a key that may keep somebody out or give no shell. Options are parted by
-/// commas outside quotes.
-fn limiting(options: &str) -> Option<String> {
+/// A key's options, names and values. They are parted by commas outside quotes.
+fn key_options(options: &str) -> Vec<(String, &str)> {
     let (mut quoted, mut escaped) = (false, false);
     let parts = options.split(|c: char| {
         let comma = c == ',' && !quoted;
@@ -273,8 +460,22 @@ fn limiting(options: &str) -> Option<String> {
         escaped = c == '\\' && !escaped;
         comma
     });
-    let names = parts.map(|o| o.split('=').next().unwrap_or(o).trim().to_string()).filter(|o| !o.is_empty());
-    names.into_iter().find(|o| !HARMLESS.contains(&o.to_ascii_lowercase().as_str()))
+    parts.map(|o| o.split_once('=').unwrap_or((o, ""))).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim_matches('"'))).filter(|(k, _)| !k.is_empty()).collect()
+}
+
+/// Why the options of a key may keep somebody out or give no shell, if they do.
+fn limiting(options: &str) -> Option<Not> {
+    let options = key_options(options);
+    // expiry-time="YYYYMMDD[HHMM[SS]]", with a Z for UTC
+    let now = crate::sys::aging::day_to_date(today()).replace('-', "");
+    if let Some((_, v)) = options.iter().find(|(k, v)| k == "expiry-time" && v.get(..8).is_some_and(|d| d.bytes().all(|b| b.is_ascii_digit()) && d < now.as_str())) {
+        return Some(Cant(format!("is limited (expiry-time): it ended on {v}")));
+    }
+    // cloud-init's own on root's key: it says which account to take, and ends
+    if options.iter().any(|(k, v)| k == "command" && v.starts_with("echo ") && v.contains("Please login as the user")) {
+        return Some(Cant("only says which other account to take (command)".into()));
+    }
+    options.into_iter().find(|(k, _)| !HARMLESS.contains(&k.as_str())).map(|(k, _)| Unsure(format!("is limited ({k})")))
 }
 
 /// The bits of an RSA key: its modulus, the second number after the type (RFC 4253 section 6.6).
@@ -303,23 +504,24 @@ fn own(a: &Account, m: &Meta) -> bool {
 /// up to the home (or /), is the account's or root's and not writable by group or others
 /// (safe_path in <https://github.com/openssh/openssh-portable/blob/master/misc.c>). Debian's sshd
 /// lets a group of one write; that isn't taken for certain.
-fn unread(ctx: &Ctx, a: &Account, file: &str, strict: bool) -> Option<String> {
+fn unread(ctx: &Ctx, a: &Account, file: &str, strict: bool) -> Option<Not> {
     let real = |p: &str| std::fs::canonicalize(ctx.root.p(p)).ok()?.strip_prefix(std::fs::canonicalize(&ctx.root.0).ok()?).ok().map(|r| format!("/{}", r.to_string_lossy()));
-    let Some(path) = real(file) else { return Some(format!("{file} can't be read")) };
+    let Some(path) = real(file) else { return Some(Unsure(format!("{file} can't be read"))) };
     let home = real(&a.home);
     // what it may do there: 4 read, 1 search
     let may = |m: &Meta, bit: u32| m.mode & if own(a, m) { bit << 6 } else if a.gids.contains(&m.gid) { bit << 3 } else { bit } != 0;
     let (mut at, mut within) = (path.as_str(), strict);
     loop {
-        let Some(m) = ctx.root.stat(at) else { return Some(format!("{at} can't be read")) };
+        let Some(m) = ctx.root.stat(at) else { return Some(Unsure(format!("{at} can't be read"))) };
         if !may(&m, if at == path { 4 } else { 1 }) {
-            return Some(format!("{at} (mode {:04o}, owner {}) can't be {} by {}, as whom sshd reads its keys", m.mode, m.uid, if at == path { "read" } else { "entered" }, a.name));
+            return Some(Cant(format!("{at} (mode {:04o}, owner {}) can't be {} by {}, as whom sshd reads its keys", m.mode, m.uid, if at == path { "read" } else { "entered" }, a.name)));
         }
         if within && m.uid != 0 && !own(a, &m) {
-            return Some(format!("{at} belongs to uid {}, and sshd (StrictModes) then ignores the keys in it", m.uid));
+            return Some(Cant(format!("{at} belongs to uid {}, and sshd (StrictModes) then ignores the keys in it", m.uid)));
         }
         if within && m.mode & 0o022 != 0 {
-            return Some(format!("{at} can be changed by others (mode {:04o}), and sshd (StrictModes) then ignores the keys in it", m.mode));
+            let why = format!("{at} can be changed by others (mode {:04o}), and sshd (StrictModes) then ignores the keys in it", m.mode);
+            return Some(if m.mode & 0o002 == 0 && ctx.family == Family::Debian { Unsure(why) } else { Cant(why) });
         }
         // sshd looks no further up than the home; to get there the account has to
         within &= home.as_deref() != Some(at);
@@ -334,9 +536,16 @@ fn unread(ctx: &Ctx, a: &Account, file: &str, strict: bool) -> Option<String> {
 /// hasn't expired; pam_access and pam_time do while their files hold no rule.
 const ACCOUNT_OK: [&str; 11] = ["pam_unix.so", "pam_permit.so", "pam_deny.so", "pam_nologin.so", "pam_localuser.so", "pam_usertype.so", "pam_sss.so", "pam_winbind.so", "pam_systemd_home.so", "pam_faillock.so", "pam_sepermit.so"];
 
+/// Modules in auth rules that take the password in /etc/shadow, or say nothing about who somebody is. A
+/// stack in which one of them lets in by itself is told by [`pamstack::judge`].
+const AUTH_USUAL: [&str; 28] = [
+    "pam_unix.so", "pam_deny.so", "pam_permit.so", "pam_env.so", "pam_faildelay.so", "pam_faillock.so", "pam_tally2.so", "pam_succeed_if.so", "pam_localuser.so", "pam_usertype.so", "pam_nologin.so", "pam_cap.so", "pam_group.so", "pam_securetty.so",
+    "pam_shells.so", "pam_rootok.so", "pam_wheel.so", "pam_access.so", "pam_keyinit.so", "pam_umask.so", "pam_motd.so", "pam_issue.so", "pam_warn.so", "pam_echo.so", "pam_loginuid.so", "pam_sepermit.so", "pam_gnome_keyring.so", "pam_systemd_home.so",
+];
+
 /// A rule of PAM's that may keep the account out after its key or password was right.
 fn pam_may_refuse(ctx: &Ctx) -> Option<String> {
-    super::pamstack::account_rules(ctx, "sshd").into_iter().find_map(|(ctl, module, args)| {
+    pamstack::rules_of(ctx, "sshd", "account").into_iter().find_map(|(ctl, module, args)| {
         let m = module.rsplit('/').next().unwrap_or(&module);
         // its no changes nothing
         if ACCOUNT_OK.contains(&m) || ctl == "sufficient" || ctl == "optional" {
@@ -353,121 +562,269 @@ fn pam_may_refuse(ctx: &Ctx) -> Option<String> {
     })
 }
 
+/// Whether a list of sshd's (DenyUsers, AllowUsers; several lines of one keyword are joined with commas)
+/// names the account. Some(false): as USER@HOST, so from some places only (unless HOST is *).
+fn names_user(list: &str, a: &Account) -> Option<bool> {
+    list.split([',', ' ']).filter(|p| glob_match(p.split('@').next().unwrap_or(p), &a.name)).map(|p| !p.contains('@') || p.ends_with("@*")).max()
+}
+
+/// The same of a list of groups.
+fn names_group(list: &str, a: &Account) -> bool {
+    list.split([',', ' ']).any(|p| a.groups.iter().any(|g| glob_match(p, g)))
+}
+
+/// A value of sshd's that sets nothing.
+fn unset(v: &str) -> bool {
+    matches!(v.to_ascii_lowercase().as_str(), "" | "none" | "any")
+}
+
+/// Whether a value of PermitRootLogin lets root in with a key, whatever else it allows.
+fn permits(v: &str) -> bool {
+    matches!(v.to_ascii_lowercase().as_str(), "yes" | "prohibit-password" | "without-password")
+}
+
+/// The settings in the Match blocks that can be about the account.
+fn blocks(ctx: &Ctx, a: &Account) -> Vec<Matched> {
+    super::sshd_matched(ctx).into_iter().filter(|m| about(m, a)).collect()
+}
+
+/// Why sshd's settings keep the account out, whatever key or password it has. A Match block changes that
+/// only with a line about the same keyword that would let the account in.
+fn refused(ctx: &Ctx, a: &Account, blocks: &[Matched]) -> Option<Not> {
+    let s = ctx.sshd().as_ref().ok()?;
+    type Lets<'a> = &'a dyn Fn(&str) -> bool;
+    let allow = "AllowUsers or AllowGroups doesn't let it in";
+    let rules: [(&str, &str, Lets); 5] = [
+        ("permitrootlogin", "sshd doesn't let it in (PermitRootLogin)", &|v| a.uid != 0 || v.is_empty() || permits(v)),
+        ("denyusers", DENIED, &|v| names_user(v, a) != Some(true)),
+        ("denygroups", DENIED, &|v| !names_group(v, a)),
+        ("allowusers", allow, &|v| unset(v) || names_user(v, a).is_some()),
+        ("allowgroups", allow, &|v| unset(v) || names_group(v, a)),
+    ];
+    let closed = rules.into_iter().filter(|(k, _, lets)| !lets(s.values.get(*k).map_or("", String::as_str)));
+    closed.map(|(k, why, lets)| but_for(why.into(), blocks.iter().find(|m| m.key == k && lets(&m.value)))).min_by_key(Not::maybe)
+}
+
+/// What a setting in a Match block says, for the reason why something isn't certain.
+fn says(m: &Matched) -> String {
+    format!("{}: a Match block sets {} {} for some connections", m.place, if m.key == "permitrootlogin" { "PermitRootLogin" } else { &m.key }, m.value)
+}
+
+/// What can't be, unless a setting in a Match block gives it to some connections.
+fn but_for(why: String, block: Option<&Matched>) -> Not {
+    match block {
+        Some(m) => Unsure(format!("{why}; {}", says(m))),
+        None => Cant(why),
+    }
+}
+
+/// Why the account's shell keeps it out, if it does: sshd looks at it (allowed_user in auth.c), and any
+/// other login ends where it can't be run.
+fn no_shell(ctx: &Ctx, a: &Account) -> Option<String> {
+    let shell = if a.shell.is_empty() { "/bin/sh" } else { a.shell.as_str() };
+    let there = ctx.root.stat(shell).is_some_and(|m| !m.is_dir && m.mode & 0o111 != 0);
+    (!there).then(|| format!("its shell {shell} isn't there or can't be run, and sshd refuses such an account"))
+}
+
+/// Whether sshd's settings can't be told (`why`) because there is no OpenSSH here: a removed package leaves
+/// its configuration behind.
+fn no_server(ctx: &Ctx, why: &str) -> bool {
+    why == "not installed" || !ctx.have("sshd")
+}
+
 /// Whether the SSH server lets the account in with a key of its own or its password, wherever it
-/// comes from. Err: what isn't certain about it.
-fn lets_in(ctx: &Ctx, a: &Account) -> Result<(), String> {
-    let s = ctx.sshd().as_ref().map_err(|e| format!("the SSH server's settings can't be read ({e})"))?;
+/// comes from. Err: what isn't certain about it, and before that what keeps it out for certain.
+fn lets_in(ctx: &Ctx, rules: &Rules, a: &Account) -> Result<(), Not> {
+    lets_in_with(ctx, rules, a, true)
+}
+
+/// The same; without `passwords`, only with a key.
+fn lets_in_with(ctx: &Ctx, rules: &Rules, a: &Account, passwords: bool) -> Result<(), Not> {
+    let s = ctx.sshd().as_ref().map_err(|e| if no_server(ctx, e) && ctx.exists(&format!("{}/.ssh/authorized_keys", a.home)) { Unsure("OpenSSH isn't here, and whether another server takes its key isn't known".into()) } else if no_server(ctx, e) { Cant("there is no SSH server".into()) } else { Unsure(format!("the SSH server's settings can't be read ({e})")) })?;
     let get = |k: &str| s.values.get(k).map_or("", String::as_str);
     let off = |k: &str| get(k).eq_ignore_ascii_case("no");
-    let set = |k: &str| !matches!(get(k).to_ascii_lowercase().as_str(), "" | "none" | "any");
-    // several lines of one keyword are joined with commas
-    let list = |k: &str| get(k).split([',', ' ']).filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>();
-    let user = |p: &str| glob_match(p, &a.name);
-    let group = |p: &String| a.groups.iter().any(|g| glob_match(p, g));
-    // USER@HOST: only from some places unless HOST is *, so it doesn't let in for certain, and may
-    // keep out
-    if list("denyusers").iter().any(|p| user(p.split('@').next().unwrap_or(p))) || list("denygroups").iter().any(group) {
-        return Err("DenyUsers or DenyGroups keeps it out".into());
-    }
-    if set("allowusers") && !list("allowusers").iter().any(|p| user(p.strip_suffix("@*").unwrap_or(p))) || set("allowgroups") && !list("allowgroups").iter().any(group) {
-        return Err("AllowUsers or AllowGroups doesn't let it in from everywhere".into());
-    }
-    if set("forcecommand") {
-        return Err("ForceCommand gives it no shell".into());
-    }
-    let (mut by_key, mut by_password) = (!off("pubkeyauthentication"), get("passwordauthentication").eq_ignore_ascii_case("yes"));
-    for m in super::sshd_matched(ctx).iter().filter(|m| about(m, a)) {
+    let blocks = blocks(ctx, a);
+    let mut unsure = match refused(ctx, a, &blocks) {
+        Some(no @ Cant(_)) => return Err(no),
+        no => no.map(|no| no.why().to_string()),
+    };
+    let mut by_password = passwords && get("passwordauthentication").eq_ignore_ascii_case("yes");
+    for m in &blocks {
         match m.key.as_str() {
-            "pubkeyauthentication" => by_key &= !m.value.eq_ignore_ascii_case("no"),
             "passwordauthentication" => by_password &= !m.value.eq_ignore_ascii_case("no"),
-            "allowusers" | "allowgroups" | "denyusers" | "denygroups" | "authenticationmethods" | "authorizedkeysfile" | "forcecommand" | "chrootdirectory" | "permittty" => return Err(format!("{}: a Match block sets {} for it", m.place, m.key)),
+            "permitrootlogin" if a.uid != 0 || permits(&m.value) => {}
+            "permitrootlogin" | "allowusers" | "allowgroups" | "denyusers" | "denygroups" | "authenticationmethods" | "authorizedkeysfile" | "forcecommand" | "chrootdirectory" | "permittty" => {
+                unsure.get_or_insert_with(|| says(m));
+            }
             _ => {}
         }
     }
     // without PAM sshd refuses an account whose password is locked (auth.c)
     if off("usepam") && a.hash.starts_with('!') {
-        return Err("its password is locked, and without PAM sshd refuses such an account".into());
+        return Err(Cant("its password is locked, and without PAM sshd refuses such an account".into()));
     }
     if let Some(why) = &a.aged {
-        return Err(why.clone());
+        return Err(if off("usepam") { Unsure(why.clone()) } else { Cant(why.clone()) });
     }
-    if ctx.exists("/etc/nologin") {
-        return Err("/etc/nologin keeps everybody but root out".into());
+    if let Some(why) = no_shell(ctx, a) {
+        return Err(Cant(why));
     }
-    // sshd looks at the shell itself (allowed_user in auth.c)
-    let shell = if a.shell.is_empty() { "/bin/sh" } else { a.shell.as_str() };
-    if !ctx.root.stat(shell).is_some_and(|m| !m.is_dir && m.mode & 0o111 != 0) {
-        return Err(format!("its shell {shell} isn't there or can't be run, and sshd refuses such an account"));
-    }
-    if !off("usepam")
-        && let Some(why) = pam_may_refuse(ctx)
-    {
-        return Err(why);
-    }
-    let key = if by_key { has_key(ctx, a, &get, off("strictmodes")) } else { Err("key logins are off (PubkeyAuthentication)".to_string()) };
+    let lax = off("strictmodes");
+    let key = has_key(ctx, a, &get, lax).map_err(|e| match e {
+        // no other setting of a block's can give it one, nor can a file that has none
+        Cant(why) => but_for(why, blocks.iter().find(|m| match m.key.as_str() {
+            "authorizedkeysfile" => !matches!(has_key(ctx, a, &|k| if k == m.key { &m.value } else { get(k) }, lax), Err(Cant(_))),
+            "authorizedkeyscommand" | "trustedusercakeys" => !unset(&m.value),
+            _ => false,
+        })),
+        e => e,
+    });
+    // a block that says otherwise of keys altogether
+    let turned = blocks.iter().find(|m| m.key == "pubkeyauthentication" && m.value.eq_ignore_ascii_case("no") != off("pubkeyauthentication")).map(says);
+    let key = match turned {
+        Some(b) => key.and(Err(Unsure(b))),
+        None if off("pubkeyauthentication") => Err(Cant("key logins are off (PubkeyAuthentication)".into())),
+        None => key,
+    };
     let password = by_password && a.has_password();
     let locked = if by_password { "it has no password that works" } else { "password logins are off" };
-    if !set("authenticationmethods") {
-        return if password { Ok(()) } else { key.map_err(|e| format!("{e}, and {locked}")) };
-    }
-    // each list of methods is one way in; every method of it is asked for
-    let mut why = String::new();
-    for l in get("authenticationmethods").split_whitespace() {
-        // what isn't certain to be answered: a code or a password may be asked for with
-        // keyboard-interactive, and PAM's modules say which
-        let no = l.split(',').find_map(|m| match (m, &key) {
-            ("publickey", Ok(())) => None,
-            ("publickey", Err(e)) => Some(e.clone()),
-            ("password", _) if password => None,
-            ("password", _) => Some(locked.to_string()),
-            _ => Some(format!("sshd asks it for {m} as well (AuthenticationMethods {l}), and whether it can answer that, with a code from an app for one, isn't known here")),
+    // what PAM may take for a password it hasn't, where sshd asks PAM for one (of root only with yes)
+    let sets = |k: &str| blocks.iter().any(|m| m.key == k && m.value.eq_ignore_ascii_case("yes"));
+    let never = |k: &str| off(k) && !sets(k);
+    let asks = !off("usepam") && !(never("passwordauthentication") && never("kbdinteractiveauthentication")) && (a.uid != 0 || get("permitrootlogin").eq_ignore_ascii_case("yes") || sets("permitrootlogin"));
+    let otherwise = || if asks { rules.sshd_otherwise.get_or_init(|| passes_otherwise(ctx, &["sshd"])) } else { &None };
+    if unset(get("authenticationmethods")) {
+        if !password {
+            key.map_err(|e| match e.map(|w| format!("{w}, and {locked}")) {
+                Cant(why) => unless(otherwise(), why),
+                e => e,
+            })?;
+        }
+    } else {
+        // each list of methods is one way in; every method of it is asked for
+        let ways = get("authenticationmethods").split_whitespace().map(|l| {
+            let no = l.split(',').filter_map(|m| match m {
+                "publickey" => key.clone().err(),
+                "password" => (!password).then(|| unless(otherwise(), locked.into())),
+                _ if m.starts_with("keyboard-interactive") && !a.has_password() && otherwise().is_none() => Some(Cant(format!("sshd asks it for {m} as well (AuthenticationMethods {l}), and it has no password that works"))),
+                // a code or a password may be asked for with keyboard-interactive, and PAM's modules say which
+                _ => Some(Unsure(format!("sshd asks it for {m} as well (AuthenticationMethods {l}), and whether it can answer that, with a code from an app for one, isn't known here"))),
+            });
+            no.min_by_key(Not::maybe)
         });
-        match no {
-            None => return Ok(()),
-            Some(n) if why.is_empty() => why = n,
-            Some(_) => {}
+        // the first list that lets it in, or that may
+        if let Some(no) = ways.min_by_key(|no| match no { None => 0, Some(Unsure(_)) => 1, Some(Cant(_)) => 2 }).flatten() {
+            // (a block with other methods helps one that has a key)
+            return Err(match no {
+                Cant(why) if !matches!(key, Err(Cant(_))) => but_for(why, blocks.iter().find(|m| m.key == "authenticationmethods")),
+                no => no,
+            });
         }
     }
-    Err(why)
+    // it gets in, but for what isn't certain
+    let place = |k: &str| names_user(get(k), a) == Some(false);
+    if place("denyusers") || place("allowusers") {
+        unsure.get_or_insert("DenyUsers or AllowUsers lets it in from some places only".into());
+    }
+    if !unset(get("forcecommand")) {
+        unsure.get_or_insert(format!("ForceCommand gives it {} for a shell", get("forcecommand")));
+    }
+    if a.uid != 0 && ctx.exists("/etc/nologin") {
+        unsure.get_or_insert("/etc/nologin keeps everybody but root out while it is there".into());
+    }
+    unsure.or_else(|| if off("usepam") { None } else { pam_may_refuse(ctx) }).map_or(Ok(()), |why| Err(Unsure(why)))
 }
 
 /// Whether a key of the account's lets it in with a shell. Err: why none is certain to.
-fn has_key<'a>(ctx: &Ctx, a: &Account, get: &dyn Fn(&str) -> &'a str, lax: bool) -> Result<(), String> {
+fn has_key<'a>(ctx: &Ctx, a: &Account, get: &dyn Fn(&str) -> &'a str, lax: bool) -> Result<(), Not> {
+    let named = |k: &str| !matches!(get(k), "" | "none");
     let files = match get("authorizedkeysfile") {
         "" => ".ssh/authorized_keys .ssh/authorized_keys2",
-        f if f.eq_ignore_ascii_case("none") => return Err("sshd reads no key files (AuthorizedKeysFile none)".into()),
         f => f,
     };
-    if !matches!(get("revokedkeys"), "" | "none") {
-        return Err(format!("whether {} revokes its keys isn't known here (RevokedKeys)", get("revokedkeys")));
-    }
     let algorithms: Vec<&str> = get("pubkeyacceptedalgorithms").split(',').filter(|a| !a.is_empty()).collect();
     let smallest = get("requiredrsasize").parse::<u64>().unwrap_or(0);
-    let mut why: Option<String> = None;
+    let mut why: Vec<Not> = Vec::new();
     for f in super::extra::key_files(files, &a.name, &a.home) {
         let keys = sshkeys::keys(&ctx.file(&f).unwrap_or_default());
         if keys.is_empty() {
             continue;
         }
         if let Some(w) = unread(ctx, a, &f, !lax) {
-            why.get_or_insert(w);
+            why.push(w);
             continue;
         }
         for k in keys {
             let taken = |a: &&str| *a == k.kind || (k.kind == "ssh-rsa" && a.starts_with("rsa-sha2-"));
-            let no = if let Some(o) = limiting(&k.options) {
-                format!("its key in {f} is limited ({o})")
+            why.push(if let Some(o) = limiting(&k.options) {
+                o.map(|w| format!("its key in {f} {w}"))
             } else if !algorithms.is_empty() && !algorithms.iter().any(taken) {
-                format!("its key in {f} is of a kind sshd doesn't take here ({})", k.kind)
+                Cant(format!("its key in {f} is of a kind sshd doesn't take here ({})", k.kind))
             } else if k.kind == "ssh-rsa" && rsa_bits(&k.line).is_none_or(|b| b < smallest) {
-                format!("its RSA key in {f} is shorter than the {smallest} bits sshd asks for")
+                Cant(format!("its RSA key in {f} is shorter than the {smallest} bits sshd asks for"))
+            } else if named("revokedkeys") {
+                Unsure(format!("whether {} revokes its keys isn't known here (RevokedKeys)", get("revokedkeys")))
             } else {
                 return Ok(());
-            };
-            why.get_or_insert(no);
+            });
         }
     }
-    Err(why.unwrap_or_else(|| "it has no key".into()))
+    // the ways in with a key that no file of the account's shows; systemd's command, which Arch and
+    // others set, knows the keys of a user record of its own (userdbctl(1)), where there is one
+    let record = || ["/etc/userdb", "/run/userdb", "/run/host/userdb", "/usr/local/lib/userdb", "/usr/lib/userdb"].iter().any(|d| ctx.exists(&format!("{d}/{}.user", a.name)));
+    for (k, what) in [("trustedusercakeys", "a certificate"), ("authorizedkeyscommand", "a key it is told of by a program")] {
+        if named(k) && (!get(k).ends_with("/userdbctl ssh-authorized-keys %u") || record()) {
+            why.push(Unsure(format!("sshd takes {what} as well ({k} {}), and whether it has one isn't known here", get(k))));
+        }
+    }
+    let none = || Cant(if files.eq_ignore_ascii_case("none") { "sshd reads no key files (AuthorizedKeysFile none)" } else { "it has no key" }.into());
+    let at = why.iter().position(Not::maybe).unwrap_or(0);
+    Err(why.into_iter().nth(at).unwrap_or_else(none))
+}
+
+/// Refuse to limit root's SSH logins to `new` (a value of PermitRootLogin) unless somebody is certain
+/// to get in and be root afterwards. Allowing more than now needs nobody; where root may still come in
+/// with a key, a key of its own that works will do.
+pub(super) fn root_guard(ctx: &Ctx, new: &str) -> Result<(), String> {
+    let rank = |v: &str| match v.to_ascii_lowercase().as_str() {
+        "yes" => 3,
+        "prohibit-password" | "without-password" => 2,
+        "forced-commands-only" => 1,
+        _ => 0,
+    };
+    let now = ctx.sshd().as_ref().ok().and_then(|s| s.values.get("permitrootlogin")).map_or(3, |v| rank(v));
+    if rank(new) > now || rank(new) == 3 {
+        return Ok(());
+    }
+    if rank(new) == 2 && logins(ctx).iter().any(|a| a.uid == 0 && lets_in_with(ctx, &Rules::read(ctx), a, false).is_ok()) {
+        return Ok(());
+    }
+    guard(ctx)
+}
+
+/// Refuse to take passwords away from SSH unless somebody is certain to get in with a key and to be
+/// root then: root itself where it may log in, or an account that sudo or doas lets become root.
+pub(super) fn keys_guard(ctx: &Ctx) -> Result<(), String> {
+    let rules = Rules::read(ctx);
+    let root_may = ctx.sshd().as_ref().is_ok_and(|s| s.values.get("permitrootlogin").is_some_and(|v| permits(v)));
+    let mut why = Vec::new();
+    for a in logins(ctx) {
+        let root = if a.uid != 0 { rules.root(&a) } else if root_may { Root::Yes } else { Root::No };
+        match root {
+            Root::Perhaps(_) if lets_in_with(ctx, &rules, &a, false).is_ok() && matches!(rules.asked(ctx, &a), Some(Root::Yes)) => return Ok(()),
+            Root::No | Root::Perhaps(_) => {}
+            // a key lets it in, and then it can't become root: a robot's account in the group sudo
+            Root::NoPassword(w) => why.push(format!("{}: {w}", a.name)),
+            Root::Yes => match lets_in_with(ctx, &rules, &a, false) {
+                Ok(()) => return Ok(()),
+                Err(w) => why.push(format!("{}: {}", a.name, w.why())),
+            },
+        }
+    }
+    Err(format!(
+        "refusing to turn off password logins: nobody who can become root is certain to get in with a key, so this could lock you out{}. Add your key first (Users › SSH keys, n) and log in with it once",
+        if why.is_empty() { String::new() } else { format!(" ({})", why.iter().take(3).map(|w| crate::util::sanitize(w)).collect::<Vec<_>>().join("; ")) }
+    ))
 }
 
 /// Refuse to turn off root SSH logins unless another account is certain to log in and become root.
@@ -476,11 +833,12 @@ pub(super) fn guard(ctx: &Ctx) -> Result<(), String> {
     let mut why = Vec::new();
     for a in accounts(ctx) {
         match rules.root(&a) {
-            Root::No => {}
+            Root::Perhaps(_) if lets_in(ctx, &rules, &a).is_ok() && matches!(rules.asked(ctx, &a), Some(Root::Yes)) => return Ok(()),
+            Root::No | Root::Perhaps(_) => {}
             Root::NoPassword(w) => why.push(format!("{}: {w}", a.name)),
-            Root::Yes => match lets_in(ctx, &a) {
+            Root::Yes => match lets_in(ctx, &rules, &a) {
                 Ok(()) => return Ok(()),
-                Err(w) => why.push(format!("{}: {w}", a.name)),
+                Err(w) => why.push(format!("{}: {}", a.name, w.why())),
             },
         }
     }
@@ -493,4 +851,180 @@ pub(super) fn guard(ctx: &Ctx) -> Result<(), String> {
         sudoers::main_file(ctx),
         if root_grants(ctx).commented { " (a %group line in /etc/sudoers is commented out here)" } else { "" }
     ))
+}
+
+/// What a change to an account or a group takes away, for [`leaves_an_admin`].
+#[derive(Clone, Copy, Debug)]
+pub enum Takes<'a> {
+    /// The use of this account: it is deleted, it expires, or its shell lets nobody in.
+    Login(&'a str),
+    /// The password of this account: it is locked.
+    Password(&'a str),
+    /// The groups of this account that aren't among these, which it is in afterwards.
+    Groups(&'a str, &'a [String]),
+    /// This group from everybody in it.
+    Group(&'a str),
+}
+
+/// The two answers that say whether an account can become root.
+#[derive(Clone, PartialEq)]
+struct Chance {
+    /// Its right to: Cant("") where no rule is about it.
+    right: Result<(), Not>,
+    /// Its way in: with a password at the console, or with a key over SSH.
+    way: Result<(), Not>,
+}
+
+impl Chance {
+    /// The two of an account with this `right`: one that has none needs no way in.
+    fn of(ctx: &Ctx, rules: &Rules, a: &Account, right: Result<(), Not>) -> Chance {
+        let way = if matches!(right, Err(Cant(_))) { Err(Cant(String::new())) } else { way_in(ctx, rules, a) };
+        Chance { right, way }
+    }
+
+    /// Whether it can: it needs both.
+    fn both(self) -> Result<(), Not> {
+        match (self.right, self.way) {
+            (Err(no @ Cant(_)), _) => Err(no),
+            // (of one that may have no right to it either there is nothing to say)
+            (Err(_), Err(Cant(_))) => Err(Cant(String::new())),
+            (right, way) => way.and(right),
+        }
+    }
+
+    fn unsure(&self) -> bool {
+        [&self.right, &self.way].into_iter().any(|r| r.as_ref().is_err_and(Not::maybe))
+    }
+}
+
+/// Whether the account is shut for certain, whichever way somebody would come in: its password expired and
+/// the days in which it could be changed are over, its shell isn't there, or DenyUsers names it and it has
+/// no password for the console. (One that expired isn't among the [`logins`].) That it has no key, that
+/// AllowUsers names others or that there is no OpenSSH is no sign of it.
+fn shut(ctx: &Ctx, rules: &Rules, a: &Account) -> bool {
+    a.over || no_shell(ctx, a).is_some() || matches!(way_in(ctx, rules, a), Err(Cant(why)) if why.ends_with(DENIED))
+}
+
+/// The way in of the account.
+fn way_in(ctx: &Ctx, rules: &Rules, a: &Account) -> Result<(), Not> {
+    if a.over {
+        return Err(Cant("its password expired, and the days in which it could still be changed are over (chage -l)".into()));
+    }
+    if let Some(why) = no_shell(ctx, a) {
+        return Err(Cant(why));
+    }
+    if a.hash.is_empty() {
+        return Err(Unsure(EMPTY.into()));
+    }
+    // a password works at the console, whatever sshd says
+    if a.has_password() {
+        return Ok(());
+    }
+    lets_in_with(ctx, rules, a, false).map_err(|e| {
+        // (what it says of passwords is about this question, which leaves them out, not about sshd)
+        match e.map(|w| format!("it has no password that works, and over SSH {}", w.replacen(", and password logins are off", "", 1))) {
+            Cant(why) => unless(rules.login_otherwise.get_or_init(|| passes_otherwise(ctx, &["login"])), why),
+            e => e,
+        }
+    })
+}
+
+/// Refuse a change after which nobody could become root any more: not root itself, with its password
+/// or with a key over SSH, and no account that logs in and may run any command with sudo or doas.
+/// Refused only where nobody can be left, and where the account that loses something has the right to
+/// become root now; a change that takes it from nobody passes in silence. Ok(Some): a warning, where it
+/// hangs on something that isn't known here.
+pub fn leaves_an_admin(ctx: &Ctx, takes: Takes) -> Result<Option<String>, String> {
+    let rules = Rules::read(ctx);
+    let (touched, mut left): (Vec<Account>, Vec<Account>) = logins(ctx).into_iter().partition(|a| match takes {
+        Takes::Login(n) | Takes::Password(n) | Takes::Groups(n, _) => n == a.name,
+        Takes::Group(g) => a.groups.contains(g),
+    });
+    let sure = |a: &Account| rules.right(ctx, a, false).is_ok() && way_in(ctx, &rules, a).is_ok();
+    // the usual cases first: it is no administrator, or not the only one
+    if touched.iter().all(|a| a.uid != 0 && matches!(rules.root(a), Root::No)) || left.iter().any(sure) {
+        return Ok(None);
+    }
+    let ids: HashMap<String, u32> = ctx.file("/etc/group").unwrap_or_default().lines().filter_map(|l| Some((l.split(':').next()?.to_string(), l.split(':').nth(2)?.parse().ok()?))).collect();
+    // PAM's rules may go by any group, and so may settings of sshd's that can't be read
+    let hidden = pam_may_refuse(ctx).is_some() || ctx.sshd().as_ref().is_err_and(|e| !no_server(ctx, e));
+    let said = |a: &Account, no: &Not| format!("{}: {}", a.name, no.why());
+    // whether one had it for certain, who may have had it, who may be left, and why each of the others isn't
+    let (mut lost, mut doubts, mut unsure, mut cant) = (false, Vec::new(), Vec::new(), Vec::new());
+    let mut note = |a: &Account, no: Not| match no {
+        Unsure(_) => unsure.push(said(a, &no)),
+        Cant(ref w) if !w.is_empty() => cant.push(said(a, &no)),
+        Cant(_) => {}
+    };
+    for a in touched {
+        let after = match takes {
+            Takes::Login(_) => None,
+            Takes::Password(_) => Some(Account { hash: format!("!{}", a.hash), ..a.clone() }),
+            Takes::Groups(..) | Takes::Group(_) => {
+                let mut b = a.clone();
+                // its primary group stays, whatever the list in /etc/group says
+                b.groups.retain(|g| ids.get(g) == Some(&a.gid) || matches!(takes, Takes::Group(x) if *g != x));
+                if let Takes::Groups(_, want) = takes {
+                    b.groups.extend(want.iter().cloned());
+                }
+                b.gids = b.groups.iter().filter_map(|g| ids.get(g).copied()).chain([a.gid]).collect();
+                Some(b)
+            }
+        };
+        let other: Vec<&String> = after.iter().flat_map(|b| a.groups.symmetric_difference(&b.groups)).collect();
+        let named = other.iter().any(|g| rules.names(g));
+        let files = |a: &Account| Chance::of(ctx, &rules, a, rules.right(ctx, a, false));
+        let had = files(&a);
+        // it has what it had, and is one of those who are left; unless something that isn't resolved goes by
+        // its groups
+        if after.as_ref().is_some_and(|b| files(b) == had) && !(had.unsure() && !other.is_empty() && (named || hidden)) {
+            left.push(a);
+            continue;
+        }
+        match rules.right(ctx, &a, true) {
+            _ if shut(ctx, &rules, &a) => {}
+            Ok(()) => lost = true,
+            Err(no @ Unsure(_)) => doubts.push(said(&a, &no)),
+            Err(Cant(_)) => {}
+        }
+        // (of its groups sudo would answer for those it is in now)
+        match after.map(|b| Chance::of(ctx, &rules, &b, rules.right(ctx, &b, !named)).both()) {
+            Some(Ok(())) => return Ok(None),
+            Some(Err(no)) => note(&a, no),
+            None => {}
+        }
+    }
+    if !lost && doubts.is_empty() {
+        return Ok(None);
+    }
+    for a in &left {
+        let mut c = Chance::of(ctx, &rules, a, rules.right(ctx, a, false));
+        // what the files leave open of its right sudo can say; one that surely doesn't get in needn't be
+        // asked about
+        if !matches!(c.way, Err(Cant(_))) {
+            c.right = rules.right(ctx, a, true);
+        }
+        match c.both() {
+            Ok(()) => return Ok(None),
+            Err(no) => note(a, no),
+        }
+    }
+    let elsewhere = directory::elsewhere(ctx, "passwd");
+    if !elsewhere.is_empty() {
+        unsure.push(format!("accounts from {}, which aren't looked at here", elsewhere.join(", ")));
+    }
+    let list = |v: &[String]| {
+        let more = v.len().saturating_sub(4);
+        crate::util::sanitize(&format!("{}{}", v[..v.len() - more].join("; "), if more > 0 { format!("; and {more} more") } else { String::new() }))
+    };
+    let why = if cant.is_empty() { String::new() } else { format!(" ({})", list(&cant)) };
+    let first = "First give root a password (passwd root), or give another account a password and the right to use sudo";
+    if !unsure.is_empty() {
+        let others = if cant.is_empty() { String::new() } else { format!(". Nobody else can{why}") };
+        return Ok(Some(format!("CHECK FIRST: it isn't certain that anybody could become root here afterwards. Not known here: {}{others}. Log in as whoever is left and try sudo before you go on", list(&unsure))));
+    }
+    if !lost {
+        return Ok(Some(format!("CHECK FIRST: nobody could become root here afterwards{why}. Whether somebody can now isn't known here: {}. {first}", list(&doubts))));
+    }
+    Err(format!("refusing: nobody could become root here afterwards{why}. {first}"))
 }

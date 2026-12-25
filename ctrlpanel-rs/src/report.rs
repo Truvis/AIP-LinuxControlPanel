@@ -1466,10 +1466,24 @@ pub fn save(dir: &str, section: &str, text: &str) -> Result<String, String> {
     save_as(dir, section, "md", text)
 }
 
-/// [`save`] with another file extension (Copy's text files).
+/// [`save`] with another file extension (Copy's text files). With --dry-run nothing is written: every
+/// file of this kind comes through here.
 pub fn save_as(dir: &str, section: &str, ext: &str, text: &str) -> Result<String, String> {
+    save_or_say(dir, section, ext, text, crate::util::dry_run())
+}
+
+/// [`save_as`], which says what it would do when this is a `dry` run.
+fn save_or_say(dir: &str, section: &str, ext: &str, text: &str, dry: bool) -> Result<String, String> {
+    if dry {
+        return Err(format!("dry run: the file would be written to {dir}"));
+    }
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    // given up on while the text was made: nothing is written at all
+    if crate::progress::cancelled() {
+        return Err("cancelled".into());
+    }
+    crate::progress::writing();
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| format!("{dir}: {e}"))?;
     let host: String = crate::util::read("/proc/sys/kernel/hostname").trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
     let stamp = crate::util::fmt_local(crate::util::now_epoch() as i64).replace([' ', ':'], "").replace('-', "");
@@ -1484,13 +1498,31 @@ pub fn save_as(dir: &str, section: &str, ext: &str, text: &str) -> Result<String
             Err(e) => return Err(format!("{path}: {e}")),
         }
     };
-    f.write_all(text.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
+    if let Err(e) = f.write_all(text.as_bytes()) {
+        // half a report looks like a whole one
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("{path}: {e}"));
+    }
+    crate::progress::wrote(path.as_str());
     Ok(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dry run writes no report, no copy and no export, and makes no directory for one.
+    #[test]
+    fn a_dry_run_saves_nothing() {
+        let dir = std::env::temp_dir().join(format!("ctrlpanel-report-dry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let d = dir.to_string_lossy().into_owned();
+        let e = save_or_say(&d, "x", "txt", "text", true).unwrap_err();
+        assert!(e.starts_with("dry run:") && e.contains(&d) && !dir.exists(), "{e}");
+        let p = save_or_say(&d, "x", "txt", "text", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "text");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Hardware health: each sensor's level and limits with their sources, ~ for a rule of
     /// thumb, hot in bold; the summary's row; SMART unread said so; a container says whose.

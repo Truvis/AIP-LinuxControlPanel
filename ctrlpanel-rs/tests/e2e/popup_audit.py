@@ -30,7 +30,7 @@ NROWS = int(ARGS[1]) if len(ARGS) > 1 and ARGS[1] else 2
 REPORT = ARGS[2] if len(ARGS) > 2 and ARGS[2] else os.path.join(os.path.dirname(os.path.abspath(CP)), "popup_audit_user.json" if AS_NOBODY else "popup_audit.json")
 ROWS, COLS = 46, 180
 # AUDIT_SECTIONS="24" walks only those sections (a quick look at one part)
-SECTIONS = os.environ.get("AUDIT_SECTIONS") or "1234567890-=+*!,"
+SECTIONS = os.environ.get("AUDIT_SECTIONS") or "1234567890-=+*!@,"
 # Enter on these sub-tabs acts at once (a preference flipped and saved): only i is pressed there
 NO_ENTER = {"Settings › Settings"}
 
@@ -127,7 +127,7 @@ def sidebar():
     """The sidebar's rows: (row, text, selected) for the sections and their sub-tabs."""
     out = []
     for y in range(4, ROWS - 8):
-        t = screen.display[y][:22]
+        t = screen.display[y][:25]
         if not t.startswith("│") or not t.strip("│ "):
             continue
         sel = screen.buffer[y][3].bg not in ("default", "1a1b26")
@@ -180,6 +180,39 @@ def check(place):
                 bad.append(f"{what}: {l.strip()[:200]}")
         if OTHER.search(l) and not OWN.search(l):
             review.setdefault(l.strip()[:200], place)
+    return bad + standard(text)
+
+
+# titles that say a state, a kind or nothing, in place of what the box is about (docs/UI-STANDARD.md)
+NO_TITLES = {"", "on", "off", "yes", "no", "tcp", "udp", "tcp6", "udp6", "active", "inactive", "running", "installed", "missing",
+             "enabled", "disabled", "input", "details", "ok", "file", "disk", "part", "deb", "-", "·", "●", "○", "ssh", "ipv4", "ipv6"}
+KEYCAP = r"(?:Enter|Esc|Space|Tab|Backspace|F\d+|Ctrl-\S+(?: / F\d+)?|\S)"
+
+
+def standard(text):
+    """What the box on top (the last title band on the screen) has against the standard: its title, and its
+    buttons, which read "key  What it does"."""
+    bands = [i for i, l in enumerate(text) if "▄" * 12 in l and i + 2 < len(text) and "▀" * 12 in text[i + 2]]
+    if not bands:
+        return []
+    i = max(bands, key=lambda i: text[i].index("▄" * 12))
+    x = text[i].index("▄" * 12)
+    title = re.split(r"\s{3,}|\s+‹", text[i + 1][x:].strip("│ ").lstrip("◆").strip())[0].strip()
+    bad = []
+    if title.lower() in NO_TITLES or re.fullmatch(r"[\d.,\s%:-]*", title):
+        bad.append(f"a box titled {title!r}: the title says what it is about")
+    # the box's bottom edge, and the buttons in the rows above it
+    end = next((j for j in range(i + 3, len(text)) if text[j][x - 1:x] == "╰"), None)
+    if end is None:
+        return bad
+    right = text[end].find("╯", x)
+    rows = [text[j][x:right if right > 0 else None].strip() for j in range(i + 3, end)]
+    while rows and not rows[-1]:
+        rows.pop()
+    for t in re.split(r"\s{5,}", rows[-1]) if rows else []:
+        t = t.strip()
+        if re.fullmatch(r"\S.*  \S", t) and not re.match(KEYCAP + "  ", t) or re.match(KEYCAP + r"  [a-z]", t):
+            bad.append(f"a button reads {t!r}: the standard is \"key  What it does\"")
     return bad
 
 
@@ -235,7 +268,7 @@ def visit(k, tab=None):
 
 def marked():
     """The table's highlighted row (▌ just inside its border; the top bar's meters draw ▌ too)."""
-    return "\n".join(l[22:] for l in lines()[4:-6] if "│▌" in l)
+    return "\n".join(l[25:] for l in lines()[4:-6] if "│▌" in l)
 
 
 def steady(t=1.5):
@@ -253,7 +286,7 @@ def steady(t=1.5):
 def selected():
     """Which row a key acts on: the highlighted row, or where there is no table (the Dashboard's
     tiles, a page of text), all the view shows."""
-    return marked() or "\n".join(l[22:] for l in lines()[4:-6])
+    return marked() or "\n".join(l[25:] for l in lines()[4:-6])
 
 
 # where the popups are read: the first NROWS rows, a row a page down, the last row, then one
@@ -353,7 +386,7 @@ def status():
 
 # keys the shell owns (sections, sub-tabs, copy, theme, quit...) and keys that change the
 # panel's own settings or move the table: the action phase leaves them alone
-SHELL_KEYS = set("qyWTAv<>/?,0123456789-=+*!")
+SHELL_KEYS = set("qyWTAv<>/?,0123456789-=+*!@")
 SKIP_LABELS = ("sidebar", "quit", "help", "copy", "terminal", "filter", "sort", "column", "wide", "theme", "only", "scroll")
 # sections whose keys act at once on the panel's own preferences
 NO_ACTIONS = {"Settings"}

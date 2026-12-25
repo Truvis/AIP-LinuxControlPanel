@@ -108,12 +108,19 @@ pub fn owner_db(ctx: &Ctx) -> Option<std::collections::HashMap<String, String>> 
     let read = |p: &str| std::fs::read_to_string(ctx.root.p(p)).ok();
     match ctx.family {
         Family::Debian => {
+            // dpkg-divert(1): the file that a package lists under one name is at another one, unless the
+            // package is the one that asked for it. Three lines each: from, to, and who (":" for an
+            // administrator, or somebody else who is root, who also means the name with or without /usr)
+            let moved = read("/var/lib/dpkg/diversions").unwrap_or_default();
+            let moved: Vec<&str> = moved.lines().collect();
+            let moved: std::collections::HashMap<String, (&str, &str)> = moved.as_chunks().0.iter().flat_map(|[from, to, by]| if *by == ":" { aliases(from) } else { vec![from.to_string()] }.into_iter().map(|from| (from, (*to, *by)))).collect();
             for n in ctx.list("/var/lib/dpkg/info").into_iter().filter(|n| n.ends_with(".list")) {
                 // pkg.list, or pkg:arch.list for multi-arch packages
                 let pkg = n.trim_end_matches(".list").split(':').next().unwrap_or("").to_string();
                 for l in read(&format!("/var/lib/dpkg/info/{n}")).unwrap_or_default().lines() {
                     if l.starts_with('/') && l.len() > 1 {
-                        m.entry(l.to_string()).or_insert_with(|| pkg.clone());
+                        let at = moved.get(l).filter(|(_, by)| *by != pkg).map_or(l, |(to, _)| to);
+                        m.entry(at.to_string()).or_insert_with(|| pkg.clone());
                     }
                 }
             }
@@ -155,15 +162,15 @@ pub fn owner_db(ctx: &Ctx) -> Option<std::collections::HashMap<String, String>> 
     ["/usr/bin/ls", "/bin/ls"].iter().any(|p| m.contains_key(*p)).then_some(m)
 }
 
-/// The path, and the same without /usr where Debian's database may still name it so.
+/// The path, and the same without /usr or with it: on a merged /usr both name one file, and the database
+/// has the one its package was built with (Debian 12 /bin/ls, Ubuntu 24.04 /usr/bin/ls).
 pub fn aliases(p: &str) -> Vec<String> {
-    let mut v = vec![p.to_string()];
-    if let Some(r) = p.strip_prefix("/usr")
-        && ["/bin/", "/sbin/", "/lib/", "/lib64/", "/lib32/"].iter().any(|d| r.starts_with(d))
-    {
-        v.push(r.to_string());
-    }
-    v
+    let merged = |p: &str| ["/bin/", "/sbin/", "/lib/", "/lib64/", "/lib32/"].iter().any(|d| p.starts_with(d));
+    let other = match p.strip_prefix("/usr") {
+        Some(r) => merged(r).then(|| r.to_string()),
+        None => merged(p).then(|| format!("/usr{p}")),
+    };
+    [p.to_string()].into_iter().chain(other).collect()
 }
 
 /// `dpkg -S` output: path -> packages ("pkg1, pkg2: path"; diversion lines skipped).
@@ -351,6 +358,18 @@ mod tests {
         assert_eq!(db["/usr/lib/x86_64-linux-gnu/security/pam_unix.so"], "libpam-modules");
         assert_eq!(deb.owner("/bin/ls"), Some(Some("coreutils".into())), "merged /usr: /bin/ls is /usr/bin/ls");
         assert_eq!(deb.owner("/usr/bin/cpck"), Some(None));
+        // diversions: one made here, one of a package that lists the file itself, one of a package that doesn't,
+        // and one of the names that a merged /usr left behind
+        root.write_atomic("/var/lib/dpkg/info/coreutils.list", b"/usr/bin/ls\n/usr/bin/tac\n/usr/bin/man\n/bin/cat\n", 0o644, None).unwrap();
+        root.write_atomic("/var/lib/dpkg/info/bash.list", b"/bin/sh\n", 0o644, None).unwrap();
+        root.write_atomic("/var/lib/dpkg/info/dash.list", b"/bin/sh\n", 0o644, None).unwrap();
+        root.write_atomic("/var/lib/dpkg/info/libc6:amd64.list", b"/usr/lib/libc.so.6\n", 0o644, None).unwrap();
+        root.write_atomic("/var/lib/dpkg/diversions", b"/usr/bin/tac\n/usr/bin/tac.distrib\n:\n/usr/bin/cat\n/usr/bin/cat.real\n:\n/bin/sh\n/bin/sh.distrib\ndash\n/usr/bin/man\n/usr/bin/man.REAL\nother\n/lib/libc.so.6\n/lib/libc.so.6.usr-is-merged\nusr-is-merged\n", 0o644, None).unwrap();
+        let deb = Ctx::fake(root.clone(), Family::Debian, &[]);
+        let owner = |p: &str| deb.owner(p).unwrap();
+        for (p, pkg) in [("/usr/bin/tac", ""), ("/usr/bin/tac.distrib", "coreutils"), ("/bin/cat", ""), ("/usr/bin/cat.real", "coreutils"), ("/bin/sh", "dash"), ("/bin/sh.distrib", "bash"), ("/usr/bin/man", ""), ("/usr/bin/man.REAL", "coreutils"), ("/usr/lib/libc.so.6", "libc6"), ("/lib/libc.so.6", "libc6")] {
+            assert_eq!(owner(p).unwrap_or_default(), pkg, "{p}");
+        }
         let rpm = |out: &str, code: i32| owner_db(&Ctx::fake(Root(dir.join("none")), Family::Rhel, &[("rpm -qa --qf [%{FILENAMES}\t%{=NAME}\n]", code, out)]));
         assert_eq!(rpm("/usr/bin/ls\tcoreutils\n/usr/lib64/security/pam_rootok.so\tpam\n", 0).unwrap()["/usr/lib64/security/pam_rootok.so"], "pam");
         assert!(rpm("/usr/bin/true\tcoreutils\n", 0).is_none(), "doesn't know ls: misread");
@@ -373,6 +392,8 @@ mod tests {
         assert_eq!(m["/bin/ls"], vec!["coreutils"]);
         assert_eq!(m["/lib/x86_64-linux-gnu/libc.so.6"], vec!["libc6"]);
         assert_eq!(aliases("/usr/bin/ls"), vec!["/usr/bin/ls", "/bin/ls"]);
+        assert_eq!(aliases("/lib64/ld-linux-x86-64.so.2"), vec!["/lib64/ld-linux-x86-64.so.2", "/usr/lib64/ld-linux-x86-64.so.2"]);
+        assert_eq!(aliases("/etc/bin/x"), vec!["/etc/bin/x"]);
         assert_eq!(aliases("/usr/share/x"), vec!["/usr/share/x"]);
     }
 

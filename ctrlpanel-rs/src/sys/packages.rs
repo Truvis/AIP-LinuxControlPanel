@@ -6,6 +6,7 @@
 //! Package manager adapters for the three supported families. Only Debian/Ubuntu (apt)
 //! is exercised against a real system in the test suite; dnf and pacman follow their docs.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -1025,7 +1026,7 @@ pub fn remove_argv(f: Family, pkgs: &[&str]) -> Option<Vec<String>> {
 pub struct Change {
     /// When, as the log writes it, cut to "YYYY-MM-DD HH:MM".
     pub time: String,
-    /// install, upgrade, remove or purge (dnf: Installed, Upgraded, Erased... lower-cased).
+    /// install, upgrade, remove or purge (dnf: Installed, Upgrade, Erase... lower-cased).
     pub action: String,
     /// The package.
     pub name: String,
@@ -1049,24 +1050,96 @@ pub fn parse_dpkg_log(text: &str) -> Vec<Change> {
         .collect()
 }
 
-/// dnf.rpm.log lines: "2026-12-06T10:00:01+0000 SUBDEBUG Installed: nginx-1:1.24.0-1.el9.x86_64".
+/// The changes in dnf's log (see [`dnf_changes`]), with their times cut to the minute.
 pub fn parse_dnf_log(text: &str) -> Vec<Change> {
-    text.lines()
-        .filter_map(|l| {
-            let (head, rest) = l.split_once(": ")?;
-            let mut h = head.split_whitespace();
-            let (t, _, action) = (h.next()?, h.next()?, h.next()?);
-            let action = action.to_ascii_lowercase();
-            if !matches!(action.as_str(), "installed" | "upgraded" | "upgrade" | "erase" | "erased" | "reinstalled" | "downgraded") {
-                return None;
+    dnf_changes(text).into_iter().map(|(_, c)| c).collect()
+}
+
+/// The changes in the log of dnf 4 (dnf.rpm.log) or dnf 5 (dnf5.log), each with the log's own time stamp.
+///
+/// dnf 4 writes "2026-12-06T10:00:01+0000 SUBDEBUG Installed: nginx-1:1.24.0-1.el9.x86_64", with the words of
+/// FILE_ACTIONS in dnf/transaction.py: Upgrade, Downgrade and Reinstall name the package that comes,
+/// Upgraded, Downgraded and Reinstalled the one that goes for it, which is no change of its own.
+///
+/// dnf 5 writes what rpm calls back (libdnf5/rpm/transaction.cpp): `2026-12-06T10:00:01+0000 [77] INFO RPM
+/// callback install start "nginx-1:1.24.0-1.fc44.x86_64" total 278884`, and `uninstall start` for one that
+/// goes. Only together do they say which it was: a package of the same name that came in the same
+/// transaction took the place of the one that goes, each of one (glibc is there for two architectures).
+pub fn dnf_changes(text: &str) -> Vec<(&str, Change)> {
+    let mut out: Vec<(&str, Change)> = Vec::new();
+    // where dnf 5's current transaction begins in `out`
+    let mut begun = 0;
+    // name-[epoch:]version-release.arch: the name is what is left before the last two hyphens
+    let change = |t: &str, action: &str, nevra: &str| {
+        let mut parts = nevra.trim().rsplitn(3, '-');
+        let (rel, ver, name) = (parts.next()?, parts.next()?, parts.next()?);
+        let version = format!("{}-{}", ver.strip_prefix("0:").unwrap_or(ver), rel.rsplit_once('.').map_or(rel, |(r, _)| r));
+        Some(Change { time: t.replacen('T', " ", 1).get(..16).unwrap_or(t).to_string(), action: action.into(), name: sanitize(name), version: sanitize(&version) })
+    };
+    for l in text.lines() {
+        if let Some((head, rest)) = l.split_once(" RPM callback ") {
+            let t = head.split(' ').next().unwrap_or("");
+            let nevra = rest.split('"').nth(1).unwrap_or("");
+            if rest.starts_with("transaction start") {
+                begun = out.len();
+            } else if rest.starts_with("install start") {
+                out.extend(change(t, "installed", nevra).map(|c| (t, c)));
+            } else if rest.starts_with("uninstall start")
+                && let Some(old) = change(t, "removed", nevra)
+            {
+                match out[begun..].iter_mut().find(|(_, c)| c.name == old.name && c.action == "installed") {
+                    Some((_, new)) => {
+                        new.action = match by_version(&new.version, &old.version) {
+                            Ordering::Less => "downgraded",
+                            Ordering::Equal => "reinstalled",
+                            Ordering::Greater => "upgraded",
+                        }
+                        .into();
+                    }
+                    None => out.push((t, old)),
+                }
             }
-            // name-[epoch:]version-release.arch: the name is what is left before the last two hyphens
-            let nevra = rest.trim();
-            let mut parts = nevra.rsplitn(3, '-');
-            let (rel, ver, name) = (parts.next()?, parts.next()?, parts.next()?);
-            Some(Change { time: t.replacen('T', " ", 1).get(..16).unwrap_or(t).to_string(), action, name: sanitize(name), version: sanitize(&format!("{ver}-{}", rel.rsplit_once('.').map_or(rel, |(r, _)| r))) })
-        })
-        .collect()
+        } else if let Some((head, rest)) = l.split_once(": ") {
+            let mut h = head.split_whitespace();
+            let (Some(t), Some(_), Some(action)) = (h.next(), h.next(), h.next()) else { continue };
+            let action = action.to_ascii_lowercase();
+            if matches!(action.as_str(), "installed" | "upgrade" | "downgrade" | "reinstall" | "erase" | "obsoleted") {
+                out.extend(change(t, &action, rest).map(|c| (t, c)));
+            }
+        }
+    }
+    out
+}
+
+/// Which of two versions (`[epoch:]version-release`) of one rpm package is the newer, as rpm tells it
+/// (rpmvercmp): digits compare as numbers and are newer than letters, and a tilde is older than the end.
+fn by_version(a: &str, b: &str) -> Ordering {
+    // each run of digits or letters: (what it is, how many digits, the text)
+    let runs = |s: &str| {
+        let mut v: Vec<(u8, usize, String)> = Vec::new();
+        for c in s.chars() {
+            let kind = match c {
+                '~' => 0,
+                c if c.is_ascii_digit() => 3,
+                c if c.is_ascii_alphabetic() => 2,
+                _ => 4,
+            };
+            match v.last_mut() {
+                Some(l) if l.0 == kind && kind > 0 => l.2.push(c),
+                _ => v.push((kind, 0, c.to_string())),
+            }
+        }
+        v.retain(|r| r.0 != 4);
+        for r in v.iter_mut().filter(|r| r.0 == 3) {
+            r.2 = r.2.trim_start_matches('0').to_string();
+            r.1 = r.2.len();
+        }
+        // the end
+        v.push((1, 0, String::new()));
+        v
+    };
+    let of = |s: &str| (if s.contains(':') { s.to_string() } else { format!("0:{s}") }).split([':', '-']).map(runs).collect::<Vec<_>>();
+    of(a).cmp(&of(b))
 }
 
 /// pacman.log lines: "[2026-12-06T10:00:01+0000] [ALPM] installed nginx (1.26.2-1)",
@@ -1325,6 +1398,23 @@ mod tests {
         assert_eq!(r.len(), 2);
         assert_eq!((r[0].name.as_str(), r[0].version.as_str(), r[0].time.as_str()), ("nginx", "1:1.24.0-1.el9", "2026-12-06 10:00"));
         assert_eq!((r[1].action.as_str(), r[1].name.as_str()), ("erase", "telnet"));
+        // an upgrade as AlmaLinux 9 logs it: what goes for the new package is no change of its own
+        let r = parse_dnf_log("2026-12-23T18:24:58+0000 SUBDEBUG Upgrade: gnupg2-2.3.3-6.el9_9.x86_64\n2026-12-23T18:25:00+0000 SUBDEBUG Upgraded: gnupg2-2.3.3-5.el9_7.x86_64\n2026-12-23T18:26:00+0000 SUBDEBUG Downgrade: openssl-1:3.0.7-27.el9.x86_64\n2026-12-23T18:26:01+0000 SUBDEBUG Downgraded: openssl-1:3.0.7-28.el9_4.x86_64\n2026-12-23T18:27:00+0000 SUBDEBUG Reinstall: bash-5.1.8-9.el9.x86_64\n2026-12-23T18:27:01+0000 SUBDEBUG Reinstalled: bash-5.1.8-9.el9.x86_64\n");
+        let v: Vec<String> = r.iter().map(|c| format!("{} {} {}", c.action, c.name, c.version)).collect();
+        assert_eq!(v, ["upgrade gnupg2 2.3.3-6.el9_9", "downgrade openssl 1:3.0.7-27.el9", "reinstall bash 5.1.8-9.el9"]);
+        // dnf 5 on Fedora 44: what goes counts only where nothing of its name came in the same transaction
+        let start = "2026-12-23T05:48:09+0000 [77] INFO RPM callback transaction start, total 3\n";
+        let up = "2026-12-23T05:48:10+0000 [77] INFO RPM callback install start \"libgcc-0:16.2.1-3.fc44.x86_64\" total 278884\n2026-12-23T05:48:10+0000 [77] INFO RPM callback install stop \"libgcc-0:16.2.1-3.fc44.x86_64\" amount 278884 total 278884\n2026-12-23T05:48:11+0000 [77] INFO RPM callback uninstall start \"libgcc-0:16.2.1-2.fc44.x86_64\" total 3\n2026-12-23T05:48:18+0000 [77] INFO RPM callback uninstall start \"systemd-standalone-tmpfiles-0:259.10-1.fc44.x86_64\" total 3\n";
+        let down = "2026-12-24T05:48:10+0000 [80] INFO RPM callback install start \"nginx-2:1.9-1.fc44.x86_64\" total 1\n2026-12-24T05:48:11+0000 [80] INFO RPM callback uninstall start \"nginx-2:1.10-1.fc44.x86_64\" total 1\n";
+        let gone = "2026-12-24T05:49:11+0000 [81] INFO RPM callback uninstall start \"nginx-2:1.9-1.fc44.x86_64\" total 1\n";
+        let v: Vec<String> = parse_dnf_log(&format!("{start}{up}{start}{down}{start}{gone}")).iter().map(|c| format!("{} {} {}", c.action, c.name, c.version)).collect();
+        assert_eq!(v, ["upgraded libgcc 16.2.1-3.fc44", "removed systemd-standalone-tmpfiles 259.10-1.fc44", "downgraded nginx 2:1.9-1.fc44", "removed nginx 2:1.9-1.fc44"]);
+        for (a, b) in [("1.10-1", "1.9-9"), ("1.0-1", "1.0~rc1-1"), ("1.0.1-1", "1.0-5"), ("1:0.1-1", "9.9-1"), ("5.1.8-9.el9", "5.1.8-6.el9_1"), ("1.0a-1", "1.0-1"), ("1.01-2", "1.1-1")] {
+            assert!(by_version(a, b).is_gt() && by_version(b, a).is_lt() && by_version(a, a).is_eq(), "{a} {b}");
+        }
+        for t in ["RPM callback ", " RPM callback install start", " RPM callback uninstall start \"\"", "a b install: ", "x: y", "t l Installed: a-b"] {
+            assert!(parse_dnf_log(t).is_empty(), "{t}");
+        }
         let a = parse_pacman_log("[2026-12-06T10:00:01+0000] [PACMAN] Running 'pacman -S nginx'\n[2026-12-06T10:00:02+0000] [ALPM] installed nginx (1.26.2-1)\n[2026-12-06T11:00:00+0000] [ALPM] upgraded linux (6.12.1-1 -> 6.12.2-1)\n");
         assert_eq!(a.len(), 2);
         assert_eq!((a[1].action.as_str(), a[1].name.as_str(), a[1].version.as_str()), ("upgraded", "linux", "6.12.2-1"));

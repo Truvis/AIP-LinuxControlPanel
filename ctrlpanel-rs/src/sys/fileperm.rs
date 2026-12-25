@@ -83,9 +83,22 @@ impl Privileges {
         const F_SETSIG: libc::c_int = 10;
         const OFF: &str = "its setuid and setgid bits and capabilities stay off";
         let fd = f.as_raw_fd();
-        // SAFETY: an open file and integers.
-        if unsafe { libc::fcntl(fd, F_SETSIG, libc::SIGURG) < 0 || libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) < 0 } {
+        // A command that another thread of the panel starts has a copy of every open file between its fork
+        // and its exec, this one's writer included: such a refusal is gone in a moment, a real one isn't.
+        let mut tries = 0;
+        let refused = loop {
+            // SAFETY: an open file and integers.
+            if unsafe { libc::fcntl(fd, F_SETSIG, libc::SIGURG) >= 0 && libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) >= 0 } {
+                break None;
+            }
             let e = std::io::Error::last_os_error();
+            tries += 1;
+            if e.raw_os_error() != Some(libc::EAGAIN) || tries > 10 {
+                break Some(e);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        if let Some(e) = refused {
             return Err(if e.raw_os_error() == Some(libc::EAGAIN) { format!("somebody has it open for writing: {OFF}") } else { format!("whether somebody has it open for writing can't be told ({e}): {OFF}") });
         }
         if content(&f).ok().as_ref() != Some(&self.sha256) {
@@ -154,11 +167,14 @@ pub fn selinux_on() -> bool {
 }
 
 /// Everything about `path` (not following a link at the end).
-pub fn info(path: &str) -> Result<Info, String> {
-    let m = std::fs::symlink_metadata(path).map_err(|e| format!("{path}: {e}"))?;
+pub fn info(at: impl AsRef<std::path::Path>) -> Result<Info, String> {
+    let at = at.as_ref();
+    let shown = at.to_string_lossy();
+    let path = shown.as_ref();
+    let m = std::fs::symlink_metadata(at).map_err(|e| format!("{path}: {e}"))?;
     let t = m.file_type();
     let kind = if t.is_symlink() {
-        format!("symbolic link -> {}", std::fs::read_link(path).map(|p| sanitize(&p.to_string_lossy())).unwrap_or_default())
+        format!("symbolic link -> {}", std::fs::read_link(at).map(|p| sanitize(&p.to_string_lossy())).unwrap_or_default())
     } else if t.is_dir() {
         "directory".into()
     } else if t.is_file() {
@@ -173,6 +189,11 @@ pub fn info(path: &str) -> Result<Info, String> {
         "character device".into()
     };
     let mut i = Info { path: path.to_string(), kind, mode: m.mode() & 0o7777, uid: m.uid(), gid: m.gid(), owner: name_of("/etc/passwd", m.uid()), group: name_of("/etc/group", m.gid()), size: m.len(), ..Info::default() };
+    if at.to_str().is_none() {
+        // the tools are asked by a name that is text
+        i.acl = vec!["not read, nor its other attributes: its name isn't text".into()];
+        return Ok(i);
+    }
     if crate::util::which("getfacl") {
         let o = crate::util::run(&["getfacl", "--absolute-names", "--skip-base", "--omit-header", "--", path]);
         i.acl = o.out.lines().map(str::trim).filter(|l| !l.is_empty()).map(sanitize).collect();
@@ -188,9 +209,13 @@ pub fn info(path: &str) -> Result<Info, String> {
     Ok(i)
 }
 
-/// What to say about a mode: world-writable, setuid and setgid, the usual traps.
+/// What to say about a mode: world-writable, setuid and setgid, the usual traps. Nothing about a
+/// symbolic link's: it always reads 0777 and is never asked for (symlink(7)).
 pub fn mode_notes(i: &Info, mode: u32) -> Vec<String> {
     let mut v = Vec::new();
+    if i.kind.starts_with("symbolic link") {
+        return v;
+    }
     if mode & 0o002 != 0 && !(i.kind == "directory" && mode & 0o1000 != 0) {
         v.push("anyone can write to it (o+w): any user can change it, or (a directory) replace what is in it".into());
     }
@@ -343,6 +368,9 @@ mod tests {
         let li = info(l.to_str().unwrap()).unwrap();
         assert!(li.kind.starts_with("symbolic link"));
         assert!(chmod_plan(&li, "600").unwrap_err().contains("symbolic link"));
+        // a link reads 0777, which says nothing about who can change anything
+        assert_eq!(li.mode, 0o777);
+        assert!(mode_notes(&li, li.mode).is_empty() && !describe(&li).iter().any(|(k, _)| k == "Watch"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -621,6 +621,7 @@ impl View for Dashboard {
         // each panel in its own colour, so the dashboard reads at a glance
         set_section(CYAN);
         let b = block(&format!("CPU {:.0}%  ({} cores)", self.cpu, self.cores.len()), false);
+        hit(cpu, Hit::Open(crate::views::PROCESSES, 0));
         let inner = b.inner(cpu);
         f.render_widget(b, cpu);
         let [spark, act, cores] = Layout::vertical([Constraint::Length(4), Constraint::Length(1), Constraint::Min(1)]).areas(inner);
@@ -661,6 +662,7 @@ impl View for Dashboard {
         // each panel in its own colour, so the dashboard reads at a glance
         set_section(GREEN);
         let b = block("Memory", false);
+        hit(mem, Hit::Open(crate::views::PROCESSES, 0));
         let inner = b.inner(mem);
         f.render_widget(b, mem);
         let [g1, l1, g2, l2] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Length(2)]).areas(inner);
@@ -682,6 +684,7 @@ impl View for Dashboard {
         // each panel in its own colour, so the dashboard reads at a glance
         set_section(PURPLE);
         let b = block(&format!("Network  ↓ {}/s  ↑ {}/s", fmt_bytes(self.rx), fmt_bytes(self.tx)), false);
+        hit(net, Hit::Open(crate::views::NETWORK, crate::views::NET_LIVE));
         let inner = b.inner(net);
         f.render_widget(b, net);
         let [r1, r2] = Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(inner);
@@ -733,6 +736,7 @@ impl View for Dashboard {
         // each panel in its own colour, so the dashboard reads at a glance
         set_section(RED);
         f.render_widget(Paragraph::new(errs).block(block("Recent errors (journal, this boot)", false)), problems);
+        hit(problems, Hit::Open(crate::views::LOGS, crate::views::LOG_JOURNAL));
         // the bar takes what the panel has left after the name, the percentage and the free space
         let bw = (bottom.width as usize).saturating_sub(2 + 18 + 7 + 15).clamp(4, 24);
         let lines: Vec<Line> = self
@@ -751,14 +755,15 @@ impl View for Dashboard {
         // each panel in its own colour, so the dashboard reads at a glance
         set_section(YELLOW);
         f.render_widget(Paragraph::new(lines).block(block("Disks", false)), bottom);
+        hit(bottom, Hit::Open(crate::views::STORAGE, 0));
     }
 
     /// h and t ask for a new host name or time zone; n turns NTP on or off.
     fn key(&mut self, k: KeyEvent, _sh: &Shared) -> Act {
         match k.code {
-            KeyCode::Char('h') => Act::Input { prompt: "New host name (letters, digits, hyphens; dots separate labels)".into(), initial: read_trim("/proc/sys/kernel/hostname"), tag: "hostname" },
+            KeyCode::Char('h') => Act::Input { title: "Host name", prompt: "New host name (letters, digits, hyphens; dots separate labels)".into(), initial: read_trim("/proc/sys/kernel/hostname"), tag: "hostname" },
             KeyCode::Char('t') => Act::Input {
-                prompt: "Time zone, for example Europe/Berlin or America/Chicago".into(),
+                title: "Time zone", prompt: "Time zone, for example Europe/Berlin or America/Chicago".into(),
                 initial: self.info.as_ref().map(|i| i.time.timezone.clone()).unwrap_or_default(),
                 tag: "timezone",
             },
@@ -960,6 +965,26 @@ mod tests {
         let text = |l: Vec<Line>| l.iter().map(|l| l.spans.iter().map(|s| s.content.to_string()).collect::<String>()).collect::<Vec<_>>().join("|");
         assert!(text(error_lines(&Err("the system journal needs root".into()), 5)).contains("couldn't be read: the system journal needs root"));
         assert_eq!(text(error_lines(&Ok(vec![]), 5)), "no errors logged since boot");
+    }
+
+    /// A click on a box opens the section behind it, as the guide says: half of them did nothing.
+    #[test]
+    fn every_box_opens_its_section() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let sh = Shared { distro: crate::distro::detect(), is_root: false, dry_run: true, summary: Default::default(), notice: None };
+        let mut d = Dashboard::default();
+        let mut t = Terminal::new(TestBackend::new(160, 50)).unwrap();
+        crate::ui::clear_hits();
+        t.draw(|f| d.draw(f, f.area(), &sh)).unwrap();
+        let b = t.backend().buffer();
+        let rows: Vec<String> = (0..50).map(|y| (0..160).map(|x| b[(x, y)].symbol().chars().next().unwrap_or(' ')).collect()).collect();
+        for (title, section, page) in [("CPU ", "Processes", "List"), ("Memory", "Processes", "List"), ("Network ", "Network", "Live rates"), ("Disk I/O ", "Processes", "Disk I/O"), ("Disks", "Storage", "Mounts"), ("Logged in now", "Users", "Recent logins"), ("Recent logins", "Users", "Recent logins"), ("Recent errors", "Logs", "Journal")] {
+            let (y, x) = rows.iter().enumerate().find_map(|(y, r)| r.find(title).map(|i| (y, r[..i].chars().count()))).unwrap_or_else(|| panic!("{title}: {}", rows.join("\n")));
+            let Some(Hit::Open(s, p)) = crate::ui::hit_at(x as u16 + 4, y as u16 + 3) else { panic!("a click on {title} does nothing") };
+            let v = &crate::views::all(&sh)[s];
+            assert_eq!((v.name(), v.tabs()[p]), (section, page), "{title}");
+        }
+        assert!(matches!(crate::ui::hit_at(rows.iter().find_map(|r| r.find("Temperatures").map(|i| r[..i].chars().count())).unwrap() as u16, 21), Some(Hit::Key(KeyCode::Char('c')))));
     }
 
     /// chronyc can take seconds (it asks DNS for each source's name): read in the background, not on the

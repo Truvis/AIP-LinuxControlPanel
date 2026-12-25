@@ -132,10 +132,10 @@ for sec in "123456789-=+":
     hdr = None
     # the first data row: the line under the table header (a line starting with a column name)
     for y, line in enumerate(scr.display):
-        if re.search(r"│ ?[A-Z][A-Z /%]{2,} {2,}[A-Z]", line[23:]) and y + 1 < ROWS:
+        if re.search(r"│ ?[A-Z][A-Z /%]{2,} {2,}[A-Z]", line[26:]) and y + 1 < ROWS:
             hdr = y
             break
-    if hdr is None or not scr.display[hdr + 1][23:].strip("│ "):
+    if hdr is None or not scr.display[hdr + 1][26:].strip("│ "):
         check(f"{sec} {name}: no rows to try here (empty list)", True)
         continue
     # the key bar at the bottom names the selected row (▸ NAME) before its actions
@@ -167,8 +167,8 @@ for y, line in enumerate(scr.display):
     if "PID" in line and "USER" in line:
         open_row(y + 1)
         break
-btn = find("TERM  x")
-check("Processes popup: has the row's actions (TERM, KILL, HUP)", btn is not None and find("KILL  K") is not None)
+btn = find("x  TERM")
+check("Processes popup: has the row's actions (TERM, KILL, HUP)", btn is not None and find("K  KILL") is not None)
 if btn:
     seq = status()
     click(btn[0] + 2, btn[1], 1.5)

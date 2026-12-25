@@ -413,7 +413,7 @@ impl View for AppView {
                     return Act::info(format!("{} has no configuration directory of its own", self.app.title));
                 }
                 let dir = self.new_dir();
-                Act::Input { prompt: format!("New file in {dir}/ (a name, or a path such as conf.d/name):"), initial: String::new(), tag: "newfile" }
+                Act::Input { title: "New file", prompt: format!("New file in {dir}/ (a name, or a path such as conf.d/name):"), initial: String::new(), tag: "newfile" }
             }
             KeyCode::Char('x') if self.sub == CONFIG => match self.selected() {
                 Some(c) => Act::plan(apps::remove_plan(&self.app, c)),
@@ -519,14 +519,14 @@ impl View for AppView {
             h.push(("z", "freeze"));
             h
         } else if self.sub == CONFIG {
-            vec![("Enter", "view"), ("e", "edit"), ("n", "new"), ("x", "remove"), ("t", "on/off"), ("c", "check"), ("r", "reload")]
+            vec![("Enter", "view"), ("e", "edit"), ("n", "new"), ("x", "remove"), ("t", "on/off"), ("c", "check"), ("r", "reload the app")]
         } else if self.sub == ACTIVITY {
             let mut v = self.activity.hints(&self.app.id);
             v.push(("e", "edit config"));
             v.push(("r", "reload the app"));
             v
         } else {
-            vec![("e", "edit config"), ("c", "check config"), ("r", "reload")]
+            vec![("e", "edit config"), ("c", "check config"), ("r", "reload the app")]
         }
     }
 

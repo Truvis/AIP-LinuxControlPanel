@@ -59,6 +59,8 @@ mod tuning;
 mod containers;
 // What is wrong right now, worst first, and where to look next.
 mod troubleshoot;
+// For the day something looks wrong: a time line, commands, one file, indicators, evidence.
+pub(crate) mod investigate;
 // The panel's own settings, the Markdown reports and About.
 pub(crate) mod settings;
 
@@ -66,6 +68,7 @@ use ratatui::text::{Line, Span};
 
 // app sections are made at run time, as discovery finds the apps
 pub use apps::AppView;
+pub use tuning::takes_words;
 
 use crate::app::{Act, Field, Shared, View};
 use crate::ui::*;
@@ -97,8 +100,20 @@ pub const TROUBLE_NOW: usize = 1;
 pub const NETWORK: usize = 5;
 /// Network's Traffic tab.
 pub const NET_TRAFFIC: usize = 6;
+/// Network's Live rates tab.
+pub const NET_LIVE: usize = 15;
+/// Logs' place in `all`, and its Journal tab.
+pub const LOGS: usize = 4;
+pub const LOG_JOURNAL: usize = 4;
 /// Settings' place in `all`: the last fixed section.
-pub const SETTINGS: usize = 15;
+pub const SETTINGS: usize = 16;
+/// Investigate's place in `all`.
+pub const INVESTIGATE: usize = 15;
+/// Startup's place in `all`.
+pub const STARTUP: usize = 3;
+/// Kernel's place in `all`, and its Rootkit scan page.
+pub const KERNEL: usize = 10;
+pub const ROOTKIT: usize = 3;
 
 /// The fixed sections, in the order of the section bar; the constants above must stay in step
 /// with it.
@@ -119,6 +134,7 @@ pub fn all(sh: &Shared) -> Vec<Box<dyn View>> {
         Box::new(tuning::Tuning::default()),
         Box::new(containers::Containers::default()),
         Box::new(troubleshoot::Troubleshoot::default()),
+        Box::new(investigate::Investigate::default()),
         Box::new(settings::Settings::default()),
     ]
 }

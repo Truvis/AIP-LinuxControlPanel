@@ -112,7 +112,7 @@ try:
     for _ in range(12):  # v steps through Storage's tabs: ... Network disks, Shares
         key("v", 1.0)
     check("Storage › Shares: the mount answers", wait_for("Shares:", M, "answering", t=60) and "NOT ANSWERING" not in text())
-    check("  its keys: M reconnects, R checks again", "reconnect a mount" in text() and "check again" in text())
+    check("  its keys: M reconnects, R checks again", "reconnect a mount" in text() and "read again" in text())
 
     sh("systemctl stop nfs-server")
     key("R", 1)

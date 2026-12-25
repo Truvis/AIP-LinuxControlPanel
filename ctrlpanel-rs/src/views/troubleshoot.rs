@@ -502,13 +502,13 @@ impl View for Troubleshoot {
     /// The keys.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
-            0 => vec![("Enter", "go there"), ("i", "why"), ("r", "check again")],
+            0 => vec![("Enter", "go there"), ("i", "why"), ("r", "read again")],
             HISTORY => match &self.hist {
                 Some(st) if !st.installed => vec![("i", "install sysstat")],
                 Some(st) => vec![("[ ]", "older / newer day"), ("Enter", "details"), ("e", if st.collecting { "stop recording" } else { "start recording" }), ("n", "every N min"), ("d", "keep N days"), ("r", "read again")],
                 None => vec![],
             },
-            _ => vec![("r", "check again")],
+            _ => vec![("r", "read again")],
         }
     }
 

@@ -262,6 +262,100 @@ fn root_login_fix_needs_another_admin() {
     let _ = std::fs::remove_dir_all(&root.0);
 }
 
+/// Password logins go only when somebody is certain to get in with a key and to be root then. A robot's
+/// account with a key and no password counted, though sudo asks it for one; and root's key counted where a
+/// Match block lets root in from one network only.
+#[test]
+fn password_logins_go_only_with_a_key_that_leads_to_root() {
+    let root = ssh_root("keys-guard", true);
+    let try_it = |sudoers: &str, roots_key: &str, conf: &str| {
+        root.write_atomic("/etc/sudoers", format!("root ALL=(ALL:ALL) ALL\n{sudoers}\n").as_bytes(), 0o440, None).unwrap();
+        root.write_atomic("/root/.ssh/authorized_keys", roots_key.as_bytes(), 0o600, None).unwrap();
+        root.write_atomic("/etc/ssh/sshd_config", format!("Include /etc/ssh/sshd_config.d/*.conf\n{conf}\n").as_bytes(), 0o600, None).unwrap();
+        keys_guard(&Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T)]))
+    };
+    let key = &format!("{KEY} me\n");
+    alices_keys(&root, key);
+    let e = try_it("%sudo ALL=(ALL:ALL) ALL", "", "").unwrap_err();
+    assert!(e.contains("alice: sudo asks for a password, and it has none that works"), "{e}");
+    assert_eq!(try_it("alice ALL=(ALL:ALL) NOPASSWD: ALL", "", ""), Ok(()));
+    assert_eq!(try_it("", key, ""), Ok(()));
+    let only = |v: &str| format!("Match Address *,!10.0.0.0/8\n  PermitRootLogin {v}");
+    let e = try_it("", key, &only("no")).unwrap_err();
+    assert!(e.contains("root: /etc/ssh/sshd_config:3: a Match block sets PermitRootLogin no"), "{e}");
+    assert!(try_it("", key, &only("forced-commands-only")).is_err() && try_it("", key, &only("without-password")).is_ok());
+    // alice's logins aren't root's
+    assert_eq!(try_it("alice ALL=(ALL:ALL) NOPASSWD: ALL", "", &only("no")), Ok(()));
+    // the last rule about her decides, and one by an alias may bring the password back: that sudo knows
+    assert!(try_it("alice ALL=(ALL) NOPASSWD: ALL\nUser_Alias ADMINS = alice\nADMINS ALL=(ALL) ALL", "", "").is_err());
+    for (last, ok) in [("(ALL) ALL", false), ("(ALL) NOPASSWD: ALL", true)] {
+        let says = format!("User alice may run the following commands on web01:\n    (ALL) NOPASSWD: ALL\n    {last}\n");
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, SSHD_T), ("sudo -l -U alice", 0, &says)]);
+        assert_eq!((keys_guard(&ctx).is_ok(), super::admins::guard(&ctx).is_ok()), (ok, ok), "{last}");
+    }
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// RHEL 8 gives sshd its algorithms on the unit's command line, which wins over every file. What was written
+/// into one was checked without those options, and reported as applied.
+#[test]
+fn what_the_unit_s_options_win_over_is_refused() {
+    let unit = "[Service]\nEnvironmentFile=-/etc/crypto.config\nExecStart=/usr/sbin/sshd -D $OPTIONS $CRYPTO_POLICY\n";
+    let root = tree("unit-algos", &[("/etc/ssh/sshd_config", "Port 22\n"), ("/etc/crypto.config", "CRYPTO_POLICY='-oMACs=umac-64-etm@openssh.com,hmac-sha2-512'\n")]);
+    let effective = "sshd -T -o MACs=umac-64-etm@openssh.com,hmac-sha2-512";
+    let ctx = Ctx::fake(root.clone(), Family::Rhel, &[("sshd -T", 0, SSHD_T), (effective, 0, SSHD_T), ("systemctl cat -- sshd.service", 0, unit), ("systemctl show -p LoadState --value sshd.service", 0, "loaded\n")]);
+    let e = fix_sshd(&ctx, &[("MACs", "hmac-sha2-512".into())]).unwrap_err();
+    assert!(e.contains("sets MACs on its command line (systemctl cat sshd.service)"), "{e}");
+    let plan = plan_fix(&ctx, &[&check("ssh-x11")]).unwrap();
+    assert!(plan.steps.iter().any(|s| matches!(s, Step::Verify { argv, .. } if argv.join(" ") == effective)), "{:?}", plan.steps);
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// UMASK 027 in /etc/login.defs is no pass where people get another one when they log in.
+#[test]
+fn a_umask_nobody_gets_is_no_pass() {
+    let root = tree("umask-pass", &[("/etc/login.defs", "UMASK 027\n"), ("/etc/pam.d/postlogin", "session optional pam_umask.so silent\n")]);
+    let run = || evaluate(&Ctx::fake(root.clone(), Family::Rhel, &[]), &check("acct-umask"));
+    assert_eq!(run().status, Status::Pass);
+    let profile = "if a; then\n    umask 002\nelse\n    umask 022\nfi\nfor i in /etc/profile.d/*.sh; do . \"$i\"; done\n";
+    root.write_atomic("/etc/profile", profile.as_bytes(), 0o644, None).unwrap();
+    let f = run();
+    assert!(f.status == Status::Fail && f.detail.contains("people get 002 or 022") && f.items[0].contains("/etc/profile sets a umask of its own"), "{f:?}");
+    let ctx = Ctx::fake(root.clone(), Family::Rhel, &[]);
+    assert!(plan_fix(&ctx, &[&check("acct-umask")]).unwrap().steps.iter().any(|s| matches!(s, Step::Write { path, content, .. } if path == pro::UMASK_SHELLS && content.ends_with("umask 027\n"))));
+    // the panel's file is there, and a line below the loop that reads it wins over it
+    root.write_atomic(pro::UMASK_SHELLS, b"umask 027\n", 0o644, None).unwrap();
+    assert_eq!(run().status, Status::Pass);
+    root.write_atomic("/etc/profile", format!("{profile}umask 022\n").as_bytes(), 0o644, None).unwrap();
+    let f = run();
+    assert!(f.status == Status::Fail && f.detail.contains("people get 022") && f.items[0].starts_with("/etc/profile:7 sets"), "{f:?}");
+    assert!(plan_fix(&Ctx::fake(root.clone(), Family::Rhel, &[]), &[&check("acct-umask")]).unwrap_err().contains("/etc/profile:7"));
+    // root's own at the end is no pass for the others, whether the panel's file is there or not
+    let run_with = |last: &str, own: Option<&str>| {
+        root.write_atomic("/etc/profile", format!("{profile}{last}").as_bytes(), 0o644, None).unwrap();
+        match own {
+            Some(t) => root.write_atomic(pro::UMASK_SHELLS, t.as_bytes(), 0o644, None).unwrap(),
+            None => drop(root.remove(pro::UMASK_SHELLS)),
+        }
+        run()
+    };
+    let roots = "if [ \"$(id -u)\" = 0 ]; then\n    umask 077\nfi\n";
+    let f = run_with(roots, None);
+    assert!(f.status == Status::Fail && f.detail.contains("people get 002 or 022 or 077") && f.items[0].contains("it depends: /etc/profile:8 sets 077"), "{f:?}");
+    assert_eq!(run_with(&roots.replace("077", "022"), Some("umask 027\n")).status, Status::Fail);
+    let refused = plan_fix(&Ctx::fake(root.clone(), Family::Rhel, &[]), &[&check("acct-umask")]).unwrap_err();
+    assert!(refused.contains("it depends: /etc/profile:8 sets 022") && refused.ends_with("change it there"), "everybody else has it already: {refused}");
+    assert_eq!(run_with(roots, Some("umask 027\n")).status, Status::Pass);
+    // the panel's own file with an old value
+    let f = run_with("", Some("umask 022\n"));
+    assert!(f.status == Status::Fail && f.detail.contains("people get 022") && f.items[0].contains("the panel's own file"), "{f:?}");
+    // an administrator's own file that is as strict isn't in the way of /etc/login.defs
+    root.write_atomic("/etc/profile", format!("{profile}umask 077\n").as_bytes(), 0o644, None).unwrap();
+    root.write_atomic("/etc/login.defs", b"UMASK 022\n", 0o644, None).unwrap();
+    assert!(plan_fix(&Ctx::fake(root.clone(), Family::Rhel, &[]), &[&check("acct-umask")]).is_ok());
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
 /// Turning root logins off is refused unless an account is certain to become root after it: one
 /// that sudo lets run any command as root, that has what sudo asks for, and that the SSH server
 /// lets in.
@@ -912,12 +1006,14 @@ fn faillock_and_pwquality() {
             ("/etc/security/faillock.conf", "# deny = 3\n"),
         ],
     );
-    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("pam-auth-update --enable faillock faillock_notify", 0, "")]);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("pam-auth-update", 0, "")]);
     let f = evaluate(&ctx, &check("acct-faillock"));
     assert_eq!(f.status, Status::Fail);
     let plan = plan_fix(&ctx, &[&check("acct-faillock")]).unwrap();
     let text = format!("{plan:?}");
     assert!(text.contains("unlock_time = 900") && text.contains("deny = 3") && text.contains("pam-configs/faillock_notify") && text.contains("--enable"), "{text}");
+    // taken back in a way that Debian 11's pam-auth-update knows as well
+    assert!(text.contains("--package --remove") && !text.contains("--disable"), "{text}");
     // on the stack with deny=4 on the line but the default unlock time: only that is wrong
     let root2 = tree("pam2", &[("/etc/pam.d/system-auth", "auth required pam_faillock.so preauth deny=4 even_deny_root\nauth sufficient pam_unix.so\nauth [default=die] pam_faillock.so authfail\n")]);
     let ctx2 = Ctx::fake(root2.clone(), Family::Rhel, &[]);
@@ -1069,7 +1165,7 @@ fn aide_shipped_timer() {
 #[test]
 fn usbguard_and_faillock_fix_order() {
     let root = tree("usbg2", &[("/sys/bus/usb/devices/usb1", ""), ("/etc/pam.d/common-auth", "auth required pam_unix.so\n")]);
-    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("pam-auth-update --enable faillock faillock_notify", 0, "")]);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("pam-auth-update", 0, "")]);
     let p = plan_fix(&ctx, &[&check("dev-usbguard")]).unwrap();
     let steps: Vec<String> = p.steps.iter().map(|s| format!("{s:?}")).collect();
     // the last step that mentions it (the mask step's undo also says unmask)
@@ -1174,6 +1270,13 @@ fn dnf5_automatic_updates() {
     let root2 = tree("dnf5auto2", &[("/etc/dnf/automatic.conf.d/50-ctrlpanel.conf", "[commands]\napply_updates = yes\nupgrade_type = security\n")]);
     let ctx2 = Ctx::fake(root2.clone(), Family::Rhel, &[(units, 0, &on), ("dnf5 --version", 0, "")]);
     assert_eq!(evaluate(&ctx2, &check("upd-auto")).status, Status::Pass);
+    // what System settings keeps in the same drop-in stays
+    root2.write_atomic("/etc/dnf/automatic.conf.d/50-ctrlpanel.conf", b"[commands]\nreboot = when-needed\nupgrade_type = default\n", 0o644, None).unwrap();
+    let plan = plan_fix(&Ctx::fake(root2.clone(), Family::Rhel, &[(units, 0, off), ("dnf5 --version", 0, "")]), &[&check("upd-auto")]).unwrap();
+    let written: Vec<&String> = plan.steps.iter().filter_map(|s| if let Step::Write { content, .. } = s { Some(content) } else { None }).collect();
+    assert_eq!(written, ["[commands]\nreboot = when-needed\nupgrade_type = default\napply_updates = yes\n"]);
+    assert!(plan.notes.iter().any(|n| n.contains("reboot = when-needed")) && !plan.notes.iter().any(|n| n.contains("stay manual")), "{:?}", plan.notes);
+    root2.write_atomic("/etc/dnf/automatic.conf.d/50-ctrlpanel.conf", b"[commands]\napply_updates = yes\n", 0o644, None).unwrap();
     // a later drop-in that turns it off wins
     root2.write_atomic("/etc/dnf/automatic.conf.d/90-local.conf", b"[commands]\napply_updates = no\n", 0o644, None).unwrap();
     let ctx3 = Ctx::fake(root2.clone(), Family::Rhel, &[(units, 0, &on), ("dnf5 --version", 0, "")]);
@@ -1674,6 +1777,11 @@ fn unattended_upgrades_that_run() {
     assert_eq!(run(on, None).0.status, Status::Pass, "no systemd: cron.daily");
     let (f, p) = run(&format!("{on}APT::Periodic::Enable \"0\";\n"), Some(good));
     assert!(f.status == Status::Fail && f.detail.contains("Enable is 0") && p.contains("APT::Periodic::Enable"), "{f:?} {p}");
+    // a file that apt reads after the panel's usual one: the fix goes behind that, and checks what apt says
+    root.write_atomic("/etc/apt/apt.conf.d/docker-disable-periodic-update", b"APT::Periodic::Enable \"0\";\n", 0o644, None).unwrap();
+    let (_, p) = run(&format!("{on}APT::Periodic::Enable \"0\";\n"), Some(good));
+    assert!(p.contains("/etc/apt/apt.conf.d/zz-ctrlpanel") && p.contains("52ctrlpanel-auto-upgrades") && p.contains(r#"Verify { argv: ["apt-config", "dump", "APT::Periodic::Enable"]"#), "{p}");
+    std::fs::remove_file(root.p("/etc/apt/apt.conf.d/docker-disable-periodic-update")).unwrap();
     let (f, p) = run(on, Some("LoadState=masked\nActiveState=inactive\nUnitFileState=masked\n"));
     assert!(f.status == Status::Fail && p.contains("\"unmask\"") && p.contains("\"enable\"") && p.contains("\"start\""), "{f:?} {p}");
     let (f, p) = run(on, Some("LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n"));
@@ -1881,4 +1989,18 @@ fn sshd_settings_outside_the_global_section() {
         assert_eq!(evaluate(&ctx, &check(id)).status, want, "{id}");
     }
     let _ = std::fs::remove_dir_all(&root.0);
+}
+
+/// Every check gives its reader something that opens: a manual page, the kernel's or the vendor's
+/// documentation, a technique. A control's number alone can't be read without the paid document.
+#[test]
+fn every_check_has_a_reference_that_opens() {
+    let all = catalog::all();
+    let none: Vec<&str> = all.iter().filter(|c| crate::refs::find(&[c.title, c.why, c.risk, c.refs.other, learn::more(c.id)].join("\n"), true).is_empty()).map(|c| c.id).collect();
+    assert!(none.is_empty(), "nothing to open: {none:?}");
+    for (id, text) in learn::MORE {
+        assert!(all.iter().any(|c| c.id == *id), "no check {id}");
+        // each part of the line is found: a typo would drop a reference without a word
+        assert_eq!(crate::refs::find(text, true).len(), text.split(", ").count(), "{id}: {text}");
+    }
 }

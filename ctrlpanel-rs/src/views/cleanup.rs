@@ -158,7 +158,7 @@ impl View for Cleanup {
 
     /// The keys of this section.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("Enter", "preview and run"), ("R", "measure again")]
+        vec![("Enter", "preview and run"), ("R", "read again")]
     }
 
     /// The task table, for the / filter.

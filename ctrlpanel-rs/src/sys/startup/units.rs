@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use super::*;
 use crate::engine::{Keep, Step};
+use crate::sys::systemd;
 use crate::util::{bin_path, now_epoch, run, sanitize};
 
 /// A unit file that can start by itself (service, socket, timer or path), as the Startup view
@@ -57,6 +58,10 @@ pub struct UnitFile {
     /// A System V init script turned into a unit by systemd-sysv-generator (systemd < 260).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sysv: bool,
+    /// The units that need it, for the preview of taking it away. None: not looked up, or systemctl
+    /// didn't say.
+    #[serde(skip)]
+    pub needed: Option<systemd::Needed>,
 }
 
 impl UnitFile {
@@ -353,7 +358,7 @@ pub fn lookup_unit(name: &str) -> Result<UnitFile, String> {
         }
     }
     let (conflicts_running, conflicts_at_boot) = conflicts(name);
-    let mut u = UnitFile { name: name.to_string(), kind: kind_of(name), state: st, active, description, triggers_active, conflicts_running, conflicts_at_boot, ..Default::default() };
+    let mut u = UnitFile { name: name.to_string(), kind: kind_of(name), state: st, active, description, triggers_active, conflicts_running, conflicts_at_boot, needed: systemd::needed(&run, name), ..Default::default() };
     // is-enabled already answers for SysV scripts (through systemd-sysv-install); keep that.
     let sysv_state = u.state.clone();
     let root = Root::default();
@@ -559,6 +564,16 @@ fn revert_guard(unit: &str, cmd: &[String], also: &[String]) -> Step {
     Step::Guard { argv }
 }
 
+/// Whether the unit `by` needs `unit` by its own file, a drop-in, or a link that came with a package:
+/// that stays when the links to `unit` in /etc/systemd/system are gone.
+fn names_unit(root: &Root, by: &str, unit: &str) -> bool {
+    let dropins = UNIT_DIRS.iter().flat_map(|d| root.list(&format!("{d}/{by}.d")).into_iter().filter(|f| f.ends_with(".conf")).map(move |f| format!("{d}/{by}.d/{f}")));
+    // (a specifier, foo@%i.service, may stand for it)
+    let named = |t: &str| t.lines().filter_map(|l| l.split_once('=')).any(|(k, v)| matches!(k.trim(), "Requires" | "Requisite" | "Wants" | "BindsTo" | "Upholds") && v.split_whitespace().any(|w| w == unit || w.contains('%')));
+    fragment(root, by).into_iter().chain(dropins).filter_map(|f| root.read_string(&f)).any(|t| named(&t))
+        || UNIT_DIRS[1..].iter().any(|d| LINK_KINDS.iter().any(|k| is_symlink(root, &format!("{d}/{by}.{k}/{unit}"))))
+}
+
 /// The plan for one action on a unit, or why it can't be done. Stopping, disabling or masking
 /// a core unit is refused; stopping a remote-access or network unit now arms the 180-second
 /// revert timer before anything else. The notes say what to expect.
@@ -711,6 +726,11 @@ pub fn unit_plan(root: &Root, u: &UnitFile, action: UnitAction) -> Result<Plan, 
                 p.steps.push(run2(&["systemctl", "disable", n], &["systemctl", "enable", n]));
             }
             if now && u.running() {
+                // links removed by hand count once systemd read its units again: until then those that
+                // need this one by such a link would be stopped with it
+                if p.steps.iter().any(|s| matches!(s, Step::Unlink { .. })) {
+                    p.steps.push(run2(&["systemctl", "daemon-reload"], &["systemctl", "daemon-reload"]));
+                }
                 // Stop what the socket started first, so a rollback starts the socket (port free)
                 // before the service, which then gets the socket's descriptor.
                 for t in u.triggers_active.iter().filter(|t| valid_unit(t)) {
@@ -754,6 +774,22 @@ pub fn unit_plan(root: &Root, u: &UnitFile, action: UnitAction) -> Result<Plan, 
             Plan::new(format!("Unmask: {n}"), "startup").step(step).note("unmasking doesn't enable or start it")
         }
     };
+    // who needs it, those that require it first; disabled, not by a link that goes with it
+    let mut needed = u.needed.clone();
+    if let Some(needed) = needed.as_mut().filter(|_| u.at_boot() && matches!(action, UnitAction::Disable | UnitAction::DisableNow)) {
+        let stays = |x: &String| !LINK_KINDS.iter().any(|k| u.links.contains(&format!("/etc/systemd/system/{x}.{k}/{n}"))) || names_unit(root, x, n);
+        needed.require.retain(stays);
+        needed.want.retain(stays);
+    }
+    let taken = match action {
+        UnitAction::Disable => Some(systemd::Taken::Disabled),
+        UnitAction::DisableNow => Some(systemd::Taken::Stopped),
+        UnitAction::Mask => Some(systemd::Taken::Masked),
+        UnitAction::Enable | UnitAction::EnableNow | UnitAction::Unmask => None,
+    };
+    if let Some(t) = taken {
+        plan.notes.splice(0..0, systemd::need_notes(needed.as_ref(), t));
+    }
     // the risk comes first among the notes
     if blocks && let Some((_, r)) = boot_risk(n) {
         plan.notes.insert(0, r.into());
@@ -974,6 +1010,45 @@ mod tests {
         let _ = fs::remove_dir_all(&root.0);
     }
 
+    /// A unit that only a link ties to another one doesn't start with it any more once it is disabled, as
+    /// disabling takes the link away: "it still starts" had people mask it. One that the other names in
+    /// its own file, in a drop-in or by a link of its package does.
+    #[test]
+    fn disabling_says_who_still_starts_it() {
+        let root = tree("tied", &[
+            ("/usr/lib/systemd/system/n.timer", "[Install]\nWantedBy=linked.service\nRequiredBy=needs.service named.service\n"),
+            ("/usr/lib/systemd/system/linked.service", "[Unit]\nAfter=n.timer\n"),
+            ("/usr/lib/systemd/system/needs.service", "[Service]\nExecStart=/bin/true\n"),
+            ("/usr/lib/systemd/system/named.service", "[Unit]\nRequires=a.service n.timer\n"),
+            ("/etc/systemd/system/dropin.service.d/x.conf", "[Unit]\nWants=n.timer\n"),
+        ]);
+        let link = |p: &str| {
+            root.symlink(p, "/usr/lib/systemd/system/n.timer").unwrap();
+        };
+        for by in ["linked.service.wants", "needs.service.requires", "named.service.requires", "dropin.service.wants", "vendor.service.wants"] {
+            link(&format!("/etc/systemd/system/{by}/n.timer"));
+        }
+        link("/usr/lib/systemd/system/vendor.service.wants/n.timer");
+        let all = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let mut u = uf("n.timer", "enabled", "active");
+        u.needed = Some(systemd::Needed { require: all(&["named.service", "needs.service"]), want: all(&["dropin.service", "linked.service", "vendor.service"]), start: vec![] });
+        annotate(&root, &mut u, &boot_links(&root));
+        assert_eq!(u.links.len(), 5);
+        let notes_of = |u: &UnitFile, a| unit_plan(&root, u, a).unwrap().notes;
+        let notes = |a| notes_of(&u, a);
+        assert!(notes(UnitAction::Disable)[0].starts_with("named.service, dropin.service, vendor.service need it: it still starts"), "{:?}", notes(UnitAction::Disable));
+        assert!(notes(UnitAction::DisableNow)[0].starts_with("named.service requires it: it is stopped with it"));
+        assert!(notes(UnitAction::Mask)[0].starts_with("named.service, needs.service require it"));
+        // its links taken away one by one (wired by hand): systemd reads that before the stop
+        assert!(u.by_hand);
+        let p = argvs(&unit_plan(&root, &u, UnitAction::DisableNow).unwrap());
+        assert_eq!(p[p.len() - 2..], ["systemctl daemon-reload", "systemctl stop n.timer"]);
+        // only links: nothing is left that starts it
+        u.needed = Some(systemd::Needed { want: all(&["linked.service"]), ..Default::default() });
+        assert!(notes_of(&u, UnitAction::Disable).iter().all(|n| !n.contains("linked.service")));
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
     /// Description= comes from the `[Unit]` section, and the last one wins.
     #[test]
     fn descriptions_from_unit_files() {
@@ -1025,6 +1100,13 @@ mod tests {
         assert!(unit_plan(&Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), &uf("getty@.service", "enabled", ""), UnitAction::Disable).unwrap_err().contains("template"));
         assert!(unit_plan(&Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), &uf("getty@.service", "enabled", ""), UnitAction::Mask).is_ok(), "masking a template is fine");
         assert!(unit_plan(&Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), &uf("-x.service", "enabled", ""), UnitAction::Mask).is_err());
+        // who needs it is named, after the risk
+        let mut db = uf("nftables.service", "enabled", "active");
+        db.needed = Some(systemd::Needed { require: vec!["fail2ban.service".into()], ..Default::default() });
+        for (a, says) in [(UnitAction::Disable, "still starts"), (UnitAction::DisableNow, "stopped with it"), (UnitAction::Mask, "can't start")] {
+            let p = unit_plan(&Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), &db, a).unwrap();
+            assert!(p.notes[0].contains("firewall") && p.notes[1].starts_with("fail2ban.service") && p.notes[1].contains(says), "{a:?}: {:?}", p.notes);
+        }
         // stopping the SSH server now gets the 180 s revert timer, first
         let p = unit_plan(&Root(std::env::temp_dir().join("ctrlpanel-no-such-root")), &uf("ssh.service", "enabled", "active"), UnitAction::DisableNow).unwrap();
         assert!(matches!(&p.steps[0], Step::Guard { argv } if argv.iter().any(|a| a == "--on-active=195") && argv.ends_with(&["enable".to_string(), "--now".to_string(), "ssh.service".to_string()])));

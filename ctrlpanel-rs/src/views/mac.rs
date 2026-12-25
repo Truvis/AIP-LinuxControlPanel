@@ -812,9 +812,9 @@ impl MacView {
             ("selinux", Page::Files) => vec![("n", "add"), ("e", "change type"), ("x", "remove")],
             ("selinux", Page::Permissive) => vec![("n", "make permissive"), ("x", "enforce again")],
             ("selinux", Page::Modules) => vec![("Enter", "enable/disable"), ("i", "install"), ("x", "remove local")],
-            ("selinux", Page::Overview) => vec![("Enter", "why, and the fix"), ("l", "label (narrowest)"), ("f", "the boolean"), ("B", "booleans")],
-            ("apparmor", Page::Overview) => vec![("Enter", "why, and what to do"), ("o", "local overrides"), ("E", "edit profile"), ("c", "complain mode"), ("P", "profiles")],
-            ("selinux", _) => vec![("Enter/space", "boolean on/off"), ("c", "changed only"), ("m", "mode")],
+            ("selinux", Page::Overview) => vec![("Enter", "why, and the fix"), ("l", "label it (narrowest)"), ("f", "turn its boolean on"), ("B", "booleans")],
+            ("apparmor", Page::Overview) => vec![("Enter", "why, and what to do"), ("o", "local overrides"), ("E", "edit its profile"), ("c", "only log it (complain)"), ("P", "profiles")],
+            ("selinux", _) => vec![("Enter", "switch the boolean"), ("c", "changed only"), ("m", "mode")],
             ("apparmor", _) => vec![("c", "complain"), ("e", "enforce"), ("d", "disable/enable"), ("E", "edit"), ("o", "local overrides"), ("n", "new"), ("x", "remove")],
             _ => vec![],
         }

@@ -735,7 +735,7 @@ pub fn all() -> Vec<Check> {
         Check::new("boot-rescue-auth", "Rescue modes ask for root's password; no debug shell", C::Boot, Medium,
             Custom { detect: crate::security::extra::rescue_auth_detect, fix: None },
             "Emergency and rescue modes are a root shell: they must go through sulogin. debug-shell.service, systemd.debug_shell or init=/bin/sh give one with no password at all; Ctrl-Alt-Del on a server's console reboots it.")
-            .refs(r("require_emergency_target_auth, require_singleuser_auth, service_debug-shell_disabled, disable_ctrlaltdel_reboot", "", "UBTU-24-300026", "", "", "RHEL-09-611195, RHEL-09-611200, RHEL-09-211055, RHEL-09-211050").also("systemd-sulogin-shell(8); systemd-debug-generator(8)")),
+            .refs(r("require_emergency_target_auth, require_singleuser_auth, service_debug-shell_disabled, disable_ctrlaltdel_reboot", "", "UBTU-24-300026", "", "", "RHEL-09-611195, RHEL-09-611200, RHEL-09-211055, RHEL-09-211050").also("sulogin(8); systemd-debug-generator(8)")),
         // ------------------------------------------------------------------ baselines, second pass (security::baseline)
         Check::new("upd-os-supported", "The release still gets security updates", C::Updates, High,
             Custom { detect: crate::security::baseline::os_supported_detect, fix: None },

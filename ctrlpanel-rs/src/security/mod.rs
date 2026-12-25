@@ -17,6 +17,8 @@
 
 // The checks themselves: id, title, kind, references.
 pub mod catalog;
+/// What to read about each check.
+pub mod learn;
 // The detectors and fixes of the Custom checks.
 pub mod checks;
 /// The checks added from the professional-practice research: PAM lockout and password
@@ -33,7 +35,7 @@ pub mod script;
 /// Sudoers as sudo reads it: includes followed, continued lines joined.
 pub mod sudoers;
 /// Who is certain to become root when root itself can't log in.
-mod admins;
+pub mod admins;
 /// Whether a PAM stack refuses somebody without credentials, walked as libpam walks it.
 pub mod pamstack;
 
@@ -46,7 +48,7 @@ use crate::distro::Family;
 use crate::engine::{owned, sysctl_path, Plan, Step};
 use crate::fsys::{lookup_id, name_of, Root};
 use crate::sys::packages;
-use crate::util::{bin_path, run, run_timeout, sanitize, which, Output};
+use crate::util::{bin_path, run, run_reading, run_timeout, sanitize, which, Output};
 
 /// How long a package manager query may take when it refreshes its metadata first (dnf with an
 /// expired cache downloads each repository's, EPEL's tens of megabytes on a slow link): the
@@ -285,7 +287,8 @@ impl Want {
             Want::Ge(n) => parse_num(v).is_some_and(|x| x >= n),
             Want::Le(n) => parse_num(v).is_some_and(|x| x <= n),
             Want::Between(a, b) => parse_num(v).is_some_and(|x| (a..=b).contains(&x)),
-            Want::UmaskAtLeast(m) => u32::from_str_radix(v, 8).is_ok_and(|x| x & m == m),
+            // (`002 or 022`: each of them)
+            Want::UmaskAtLeast(m) => v.split(" or ").all(|v| u32::from_str_radix(v, 8).is_ok_and(|x| x & m == m)),
             Want::MaxStartups(s, r, f) => {
                 let p: Vec<u32> = v.split(':').filter_map(|x| x.parse().ok()).collect();
                 match p.as_slice() {
@@ -676,20 +679,34 @@ impl Ctx {
         self.cmd_within(argv, Some(METADATA_TIMEOUT))
     }
 
+    /// [`Ctx::cmd_metadata`] for an answer that can be longer than memory and is needed once (the
+    /// journal's): `read` gets it as it comes ([`run_reading`]), and nothing else keeps it.
+    pub fn cmd_reading<T: Send + 'static>(&self, argv: &[&str], read: impl FnOnce(&mut dyn std::io::Read) -> T + Send + 'static) -> (Option<T>, Output) {
+        if self.fake.is_none() {
+            return run_reading(argv, METADATA_TIMEOUT, read);
+        }
+        let mut o = self.answer(&argv.join(" "), argv, None);
+        (Some(read(&mut std::mem::take(&mut o.out).as_bytes())), o)
+    }
+
     fn cmd_within(&self, argv: &[&str], timeout: Option<std::time::Duration>) -> Output {
         let key = argv.join(" ");
         if let Some(o) = self.cache.borrow().get(&key) {
             return o.clone();
         }
-        let o = match &self.fake {
-            Some(f) => f.get(&key).cloned().unwrap_or_else(|| Output { code: 127, out: String::new(), err: format!("{}: command not found", argv[0]) }),
+        let o = self.answer(&key, argv, timeout);
+        self.cache.borrow_mut().insert(key, o.clone());
+        o
+    }
+
+    fn answer(&self, key: &str, argv: &[&str], timeout: Option<std::time::Duration>) -> Output {
+        match &self.fake {
+            Some(f) => f.get(key).cloned().unwrap_or_else(|| Output { code: 127, out: String::new(), err: format!("{}: command not found", argv[0]) }),
             None => match timeout {
                 Some(t) => run_timeout(argv, t),
                 None => run(argv),
             },
-        };
-        self.cache.borrow_mut().insert(key, o.clone());
-        o
+        }
     }
 
     /// Whether a program is available (in tests: whether any scripted command runs it).
@@ -784,15 +801,17 @@ impl Ctx {
         })
     }
 
+    /// Path -> the package that installed it, read once ([`crate::sys::pkgverify::owner_db`]).
+    pub fn owners(&self) -> Option<&HashMap<String, String>> {
+        self.owners.get_or_init(|| crate::sys::pkgverify::owner_db(self)).as_ref()
+    }
+
     /// The package that installed PATH: Some(Some(pkg)), Some(None) when no package did, None
     /// when there's no package database to ask. Merged /usr is allowed for both ways (dpkg may
     /// record /lib/x for /usr/lib/x and the reverse), and so is a path reached through links.
     pub fn owner(&self, path: &str) -> Option<Option<String>> {
-        let db = self.owners.get_or_init(|| crate::sys::pkgverify::owner_db(self)).as_ref()?;
+        let db = self.owners()?;
         let mut tries = crate::sys::pkgverify::aliases(path);
-        if let Some(r) = ["/bin/", "/sbin/", "/lib/", "/lib64/", "/lib32/"].iter().find(|d| path.starts_with(**d)).map(|_| format!("/usr{path}")) {
-            tries.push(r);
-        }
         if let Ok(c) = std::fs::canonicalize(self.root.p(path))
             && let Ok(rel) = c.strip_prefix(&self.root.0)
         {
@@ -1028,13 +1047,9 @@ fn fix_one(ctx: &Ctx, c: &Check, f: &Finding) -> Result<Plan, String> {
     match c.kind {
         Kind::Sysctl { keys, want, set } => fix_sysctl(ctx, keys, want, set),
         Kind::Sshd { key, want, set } => {
-            // written in the global section, a value changes nothing where a Match block or the
-            // command line sets another
+            // written in the global section, a value changes nothing where a Match block sets another
             if let (true, Some(l)) = (ctx.sshd().as_ref().is_ok_and(|s| s.values.get(&key.to_ascii_lowercase()).is_some_and(|v| want.ok(v))), sshd_loosened(ctx, key, want).0.first()) {
                 return Err(format!("{l}: change it there"));
-            }
-            if sshd_unit_options(ctx).iter().filter_map(|o| sshd_setting(o)).any(|(k, v)| k.eq_ignore_ascii_case(key) && !want.ok(&v)) {
-                return Err(format!("the SSH server's unit sets {key} on its command line (systemctl cat {}), which wins over every file: change it there", ssh_unit(ctx)));
             }
             fix_sshd(ctx, &[(key, set.to_string())])
         }
@@ -1628,6 +1643,20 @@ fn sshd_unit_options(ctx: &Ctx) -> Vec<String> {
     out
 }
 
+/// Why nothing written for `key` counts, whatever the value: the SSH server's unit sets it on its command
+/// line, which wins over every file, or starts it with other files than /etc/ssh/sshd_config. With the
+/// value it sets there.
+pub(crate) fn sshd_unit_decides(ctx: &Ctx, key: &str) -> Option<(Option<String>, String)> {
+    let options = sshd_unit_options(ctx);
+    let cat = || format!("(systemctl cat {})", ssh_unit(ctx));
+    let set = options.iter().filter_map(|o| sshd_setting(o)).find(|(k, _)| k.eq_ignore_ascii_case(key));
+    if let Some((_, v)) = set {
+        return Some((Some(v), format!("the SSH server's unit sets {key} on its command line {}, which wins over every file: change it there", cat())));
+    }
+    let file = options.chunks(2).find_map(|o| if let [f, v] = o { (f == "-f" && v != "/etc/ssh/sshd_config").then_some(v) } else { None })?;
+    Some((None, format!("the SSH server's unit starts it with {} {}, so /etc/ssh/sshd_config doesn't count: change it there", crate::util::sanitize(file), cat())))
+}
+
 /// A keyword, in lower case, and its value: they are separated by whitespace or = (sshd_config(5)),
 /// a comment may follow, and quotes around the value are dropped. None for a line with neither.
 fn sshd_setting(l: &str) -> Option<(String, String)> {
@@ -1702,7 +1731,7 @@ pub(crate) struct Matched {
 impl Matched {
     /// The block applies to every connection: `Match all`, `Match User *`, `Match Address
     /// 0.0.0.0/0`. Every criterion must (they are combined with and).
-    fn everyone(&self) -> bool {
+    pub(crate) fn everyone(&self) -> bool {
         let c = self.criteria.to_ascii_lowercase().replace('=', " ");
         let w: Vec<&str> = c.split_whitespace().collect();
         w == ["all"] || (!w.is_empty() && w.len().is_multiple_of(2) && w.chunks(2).all(|p| !p[1].contains('!') && p[1].split(',').any(|v| matches!(v, "*" | "0.0.0.0/0" | "*.*.*.*"))))
@@ -1861,7 +1890,7 @@ fn sshd_managed_content(ctx: &Ctx, settings: &[(&str, String)]) -> Result<(Strin
     if sshd_uses_dropins(&main) {
         let body = merge_kv(&ctx.file(SSHD_DROPIN).unwrap_or_default(), settings);
         let content = format!(
-            "# Managed by ctrlpanel (hardening fixes). sshd uses the first value it reads for each\n\
+            "# Managed by ctrlpanel (hardening fixes and system settings). sshd uses the first value it reads for each\n\
              # keyword and this file sorts first in sshd_config.d, so these settings win.\n{}\n",
             body.join("\n")
         );
@@ -1906,28 +1935,97 @@ pub fn fix_sshd(ctx: &Ctx, settings: &[(&str, String)]) -> Result<Plan, String> 
     if !sshd_installed(ctx) {
         return Err("the OpenSSH server is not installed".into());
     }
-    // Turning root logins off (anything but yes) first makes sure another admin can log in.
-    if settings.iter().any(|(k, v)| k.eq_ignore_ascii_case("PermitRootLogin") && !v.eq_ignore_ascii_case("yes")) {
-        admins::guard(ctx)?;
+    // sshd -t loads the host keys, which some distributions (Arch) make when the server first starts
+    if let Ok(s) = ctx.sshd()
+        && let Some(keys) = s.values.get("hostkey").filter(|k| !k.is_empty())
+        && !keys.split(',').any(|k| ctx.exists(k))
+    {
+        return Err("the SSH server has no host keys yet, so its configuration can't be checked: start it once (it makes them), then change its settings".into());
+    }
+    // (the value it has there already needs no file)
+    if let Some(why) = settings.iter().find_map(|(k, v)| sshd_unit_decides(ctx, k).filter(|(set, _)| set.as_ref() != Some(v)).map(|(_, why)| why)) {
+        return Err(why);
+    }
+    // Limiting root logins first makes sure that somebody can still log in and become root.
+    if let Some((_, v)) = settings.iter().find(|(k, _)| k.eq_ignore_ascii_case("PermitRootLogin")) {
+        admins::root_guard(ctx, v)?;
     }
     let (path, content, mode) = sshd_managed_content(ctx, settings)?;
+    let mut plan = sshd_write_plan(ctx, Step::Write { path, content, mode });
+    // Each setting must then be the effective one: an earlier file or a Match block could still
+    // win, or an option the unit starts the server with, so it is asked with those.
+    for (k, v) in settings {
+        let mut argv = [sshd_test(ctx), sshd_unit_options(ctx)].concat();
+        if v.eq_ignore_ascii_case("prohibit-password") {
+            // most releases still print the old name of this value (servconf.c), some the new one
+            argv.splice(0..0, owned(&["sh", "-c", "\"$@\" | sed s/without-password/prohibit-password/", "sh"]));
+        }
+        plan.steps.push(Step::Verify { argv, expect: format!("{} {v}", k.to_ascii_lowercase()) });
+    }
+    Ok(plan)
+}
+
+/// Write (or remove) the managed file, check it with `sshd -t` and have sshd read it.
+fn sshd_write_plan(ctx: &Ctx, write: Step) -> Plan {
     let sshd = ctx.bin("sshd");
     let mut plan = Plan::default();
     // sshd -t and -T need the privilege separation directory (see sshd_effective).
     if !ctx.exists("/run/sshd") {
         plan.steps.push(Step::Mkdir { path: "/run/sshd".into(), mode: 0o755 });
     }
-    plan.steps.push(Step::Write { path, content, mode });
-    plan.steps.push(Step::Check { argv: vec![sshd.clone(), "-t".into()] });
-    // Each setting must then be the effective one: an earlier file or a Match block could still
-    // win.
-    for (k, v) in settings {
-        plan.steps.push(Step::Verify { argv: sshd_test(ctx), expect: format!("{} {v}", k.to_ascii_lowercase()) });
-    }
+    plan.steps.push(write);
+    plan.steps.push(Step::Check { argv: vec![sshd, "-t".into()] });
     let unit = ssh_unit(ctx);
     plan.after.push(vec!["systemctl".into(), ssh_apply_verb(ctx, &unit).into(), unit]);
     plan.notes.push("open SSH sessions stay connected through the reload; open a second session and log in before closing this one".into());
-    Ok(plan)
+    plan
+}
+
+/// Take a keyword out of the managed settings again: another file's value or sshd's default applies.
+pub fn unset_sshd(ctx: &Ctx, key: &str) -> Result<Plan, String> {
+    let main = ctx.file("/etc/ssh/sshd_config").ok_or("can't read /etc/ssh/sshd_config")?;
+    let without = |t: &str| t.lines().filter(|l| !l.split_whitespace().next().is_some_and(|k| k.eq_ignore_ascii_case(key))).map(|l| format!("{l}\n")).collect::<String>();
+    let has = |t: &str| t.lines().any(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty());
+    let write = if sshd_uses_dropins(&main) {
+        let text = without(&ctx.file(SSHD_DROPIN).ok_or("the panel's own file doesn't set it")?);
+        if has(&text) { Step::Write { path: SSHD_DROPIN.into(), content: text, mode: 0o600 } } else { Step::Remove { path: SSHD_DROPIN.into() } }
+    } else {
+        let (block, rest) = split_block(&main);
+        let body = without(&block);
+        let content = if has(&body) { format!("{BLOCK_BEGIN} (managed by ctrlpanel; keep it at the top: sshd uses the first value it reads)\n{body}{BLOCK_END}\n{rest}") } else { rest };
+        Step::Write { path: "/etc/ssh/sshd_config".into(), content, mode: ctx.root.stat("/etc/ssh/sshd_config").map_or(0o600, |m| m.mode) }
+    };
+    Ok(sshd_write_plan(ctx, write))
+}
+
+/// The file whose value for `key` sshd uses, and whether it is the panel's own setting, in its drop-in or
+/// its block at the top of sshd_config: the first that has it, before any Match block. None for a default.
+pub fn sshd_set_in(ctx: &Ctx, key: &str) -> Option<(String, bool)> {
+    fn first(ctx: &Ctx, path: &str, key: &str, depth: usize) -> Option<String> {
+        for l in ctx.file(path)?.lines() {
+            let Some((k, v)) = sshd_setting(l) else { continue };
+            if k == "match" {
+                return None;
+            } else if k == "include" && depth < 5 {
+                if let Some(f) = sshd_includes(ctx, &v).iter().find_map(|f| first(ctx, f, key, depth + 1)) {
+                    return Some(f);
+                }
+            } else if k == key {
+                return Some(path.to_string());
+            }
+        }
+        None
+    }
+    let key = key.to_ascii_lowercase();
+    if ctx.file("/etc/ssh/sshd_config").is_some_and(|m| split_block(&m).0.lines().filter_map(sshd_setting).any(|(k, _)| k == key)) {
+        return Some(("/etc/ssh/sshd_config".into(), true));
+    }
+    first(ctx, "/etc/ssh/sshd_config", &key, 0).map(|f| (f.clone(), f == SSHD_DROPIN))
+}
+
+/// Refuse to take passwords away from SSH unless somebody who can become root has a key that works.
+pub(crate) fn keys_guard(ctx: &Ctx) -> Result<(), String> {
+    admins::keys_guard(ctx)
 }
 
 /// The groups sudo or doas lets become root, read from sudoers (with sudoers.d) and doas.conf.
@@ -1978,7 +2076,7 @@ fn sudo_grants(text: &str) -> (HashSet<String>, HashSet<String>) {
     let (mut users, mut groups) = (HashSet::new(), HashSet::new());
     for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let line = sudoers::Line { file: String::new(), no: 0, text: l.to_string() };
-        for who in line.root_rule(true).filter(|r| r.gives).map(|r| r.who).unwrap_or_default() {
+        for who in line.root_rule(true).filter(sudoers::RootRule::gives_all).map(|r| r.who).unwrap_or_default() {
             match who.strip_prefix('%') {
                 Some(g) if g.starts_with(['#', ':']) => {}
                 Some(g) => drop(groups.insert(g.to_string())),
@@ -2400,6 +2498,13 @@ fn detect_login_defs(ctx: &Ctx, key: &str, want: Want) -> Finding {
     if !ctx.exists("/etc/login.defs") {
         return Finding::na("/etc/login.defs not found");
     }
+    // the value in the file isn't the one people get where no session applies it, or their shell sets another
+    if key == "UMASK" && login_defs_value(ctx, key).is_some_and(|v| want.ok(&v)) {
+        let u = pro::umask(ctx);
+        if !want.ok(&u.value) {
+            return Finding::fail(format!("{key} in /etc/login.defs is right, but people get {} when they log in", u.value)).items(vec![u.note]);
+        }
+    }
     match login_defs_value(ctx, key) {
         Some(v) if want.ok(&v) => Finding::pass(format!("{key} {v}")),
         Some(v) => Finding::fail(format!("{key} {v}, want {}", want.describe())),
@@ -2414,9 +2519,18 @@ fn detect_login_defs(ctx: &Ctx, key: &str, want: Want) -> Finding {
     }
 }
 
+/// Set the key in /etc/login.defs, and for UMASK whatever makes sessions apply it.
+pub(crate) fn fix_login_defs(ctx: &Ctx, key: &str, set: &str) -> Result<Plan, String> {
+    let mut plan = login_defs_plan(ctx, key, set)?;
+    if key == "UMASK" {
+        pro::umask_steps(ctx, set, &mut plan)?;
+    }
+    Ok(plan)
+}
+
 /// Set the key on the first line that has it and take out any later one, which would win, or
 /// append it; the file keeps its mode.
-fn fix_login_defs(ctx: &Ctx, key: &str, set: &str) -> Result<Plan, String> {
+pub(crate) fn login_defs_plan(ctx: &Ctx, key: &str, set: &str) -> Result<Plan, String> {
     let text = ctx.file("/etc/login.defs").ok_or("/etc/login.defs not found")?;
     let mut done = false;
     let mut out: Vec<String> = text
