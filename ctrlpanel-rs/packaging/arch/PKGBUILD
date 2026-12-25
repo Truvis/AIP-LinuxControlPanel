@@ -4,7 +4,7 @@
 # The package: its name, version and release (pkgrel goes up when the same version is rebuilt).
 # doc_tests checks that pkgver matches Cargo.toml.
 pkgname=ctrlpanel
-pkgver=0.6.4
+pkgver=0.6.5
 pkgrel=1
 pkgdesc='Linux control panel for the terminal: system views, startup control, hardening audit and clean-up'
 url='https://github.com/Truvis/AIP-LinuxControlPanel'

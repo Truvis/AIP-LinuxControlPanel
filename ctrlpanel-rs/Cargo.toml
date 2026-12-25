@@ -3,7 +3,7 @@
 # it builds with.
 [package]
 name = "ctrlpanel"
-version = "0.6.4"
+version = "0.6.5"
 edition = "2024"
 rust-version = "1.88"
 description = "Linux control panel: system internals, management, hardening and clean-up, in the terminal (Ratatui)"

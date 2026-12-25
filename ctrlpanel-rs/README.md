@@ -30,22 +30,22 @@ From a release: prebuilt, for x86-64 with glibc 2.17 or newer.
 
 ```bash
 # Debian, Ubuntu, Proxmox VE
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.4/ctrlpanel_0.6.4-1_amd64.deb
-sudo apt install ./ctrlpanel_0.6.4-1_amd64.deb
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.5/ctrlpanel_0.6.5-1_amd64.deb
+sudo apt install ./ctrlpanel_0.6.5-1_amd64.deb
 ```
 
 ```bash
 # RHEL, AlmaLinux, Rocky, Fedora
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.4/ctrlpanel-0.6.4-1.x86_64.rpm
-sudo dnf install ./ctrlpanel-0.6.4-1.x86_64.rpm
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.5/ctrlpanel-0.6.5-1.x86_64.rpm
+sudo dnf install ./ctrlpanel-0.6.5-1.x86_64.rpm
 ```
 
 ```bash
 # Arch, and any other distribution: the binary, installed with its man page and completions
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.4/ctrlpanel-x86_64-linux-gnu
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.4/ctrlpanel-rs-0.6.4.tar.gz
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.4/SHA256SUMS
-tar xzf ctrlpanel-rs-0.6.4.tar.gz
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.5/ctrlpanel-x86_64-linux-gnu
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.5/ctrlpanel-rs-0.6.5.tar.gz
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.5/SHA256SUMS
+tar xzf ctrlpanel-rs-0.6.5.tar.gz
 sudo sh ctrlpanel-rs/packaging/install.sh --bin ./ctrlpanel-x86_64-linux-gnu
 ```
 
