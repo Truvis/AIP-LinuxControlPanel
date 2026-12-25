@@ -5263,10 +5263,13 @@ pub fn undo_lines(engine: &crate::engine::Engine, rec: &Record) -> Vec<String> {
         .map(|(n, u)| match u {
             Undo::File { path, .. } if edited.get(&n) == Some(&Since::Stays) => format!("{path}: take this change's own lines back; what was edited since stays"),
             Undo::File { path, .. } if edited.get(&n) == Some(&Since::Removed) => format!("! {path} was removed since: it comes back as it was before this change"),
-            Undo::File { path, existed, .. } if edited.get(&n) == Some(&Since::Lost) => {
+            Undo::File { path, existed, .. } if matches!(edited.get(&n), Some(Since::Lost | Since::Unknown)) => {
+                let end = if *existed { "it is restored from the backup" } else { "it is removed, as it didn't exist before" };
+                if edited.get(&n) == Some(&Since::Unknown) {
+                    return format!("! {path}: this record doesn't say what the change left there (an older version made it, or it was cut off), so edits made since go with it: {end}, and the file as it is now is kept in /var/lib/ctrlpanel/changes/{}", rec.id);
+                }
                 let later = engine.later_changes(rec, path);
                 let by = if later.is_empty() { String::new() } else { format!(", also by: {}", crate::util::sanitize(&later.iter().take(3).map(String::as_str).collect::<Vec<_>>().join("; "))) };
-                let end = if *existed { "it is restored from the backup" } else { "it is removed, as it didn't exist before" };
                 format!("! {path} was edited since{by}. Those edits can't be told from this change's: {end}, and the edited version is kept in /var/lib/ctrlpanel/changes/{}", rec.id)
             }
             Undo::File { path, existed: true, exact: true, .. } => format!("restore {path} from the backup, if it is still as this change left it"),

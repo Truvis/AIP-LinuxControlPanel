@@ -60,9 +60,10 @@ confirmed, is waiting for confirmation, or was never confirmed and undone by its
 .BR rollback " " \fIID\fP | latest " [" \-\-yes ]
 Undo a recorded change.
 .B latest
-is the newest change that can still be undone. A file edited since keeps the later edits; where they can't
-be told from this change's lines, the preview says so, the old version replaces the file and the edited one
-is kept with the change.
+is the newest change that can still be undone. A file edited since keeps the later edits while this change's
+lines are still as it left them; where one was edited, moved, doubled or taken out, or an older version
+made the change and didn't note them, the preview says so, the old version replaces the file and the edited
+one is kept with the change.
 .SS System profiles
 .TP
 .B profile list

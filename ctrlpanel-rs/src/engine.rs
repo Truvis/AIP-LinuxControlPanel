@@ -741,9 +741,11 @@ impl Drop for Held {
 
 /// What a rollback does with a file ([`Engine::back`]).
 enum Back {
-    /// It is as the change left it, or as it was before, or what the change left isn't known: the backup
-    /// goes back.
+    /// It is as the change left it, or as it was before: the backup goes back.
     Copy,
+    /// The record doesn't say what the change left, and the file isn't as it was before it: the backup goes
+    /// back, and the file as it is now is kept, as nobody can tell whether it was edited since.
+    Unknown,
     /// Edited since: this change's own lines are taken back, which leaves this; None: no file.
     Own(Option<Vec<u8>>),
     /// Edited since, and what is whose isn't clear: the backup goes back over the edits.
@@ -759,6 +761,9 @@ pub enum Since {
     Lost,
     /// Somebody removed the file: it comes back.
     Removed,
+    /// The record doesn't say what the change left, so edits, if there are any, go; the file as it is now is
+    /// kept with the change.
+    Unknown,
 }
 
 /// Applies, records and rolls back plans against a [`Root`].
@@ -1737,8 +1742,12 @@ impl Engine {
         let read = |f: &Option<String>| f.as_ref().and_then(|f| fs::read(dir.join(f)).ok());
         let before = read(backup);
         // (what can't be read is undo_one's to report)
-        if sha256_after.is_empty() || [sha256_after, sha256_step].contains(&&fingerprint_of(now)) || *existed != before.is_some() || before.as_deref() == now {
+        if [sha256_after, sha256_step].contains(&&fingerprint_of(now)) || *existed != before.is_some() || before.as_deref() == now {
             return Back::Copy;
+        }
+        if sha256_after.is_empty() {
+            // (after a removal there is nothing to lose)
+            return if now.is_some() { Back::Unknown } else { Back::Copy };
         }
         let left = read(after).filter(|d| sha256(d) == *sha256_after);
         let known = left.is_some() || sha256_after == ABSENT;
@@ -1757,8 +1766,15 @@ impl Engine {
     fn undo_later(&self, n: usize, u: &Undo, dir: &Path) -> Result<(), String> {
         let Undo::File { path, .. } = u else { return self.undo_one(u, dir) };
         let now = self.root.read(path).ok();
+        // the file as it is now, beside the change's backups
+        let keep = |text: &[u8]| {
+            let kept = dir.join(format!("{n}.later"));
+            write_private(&kept, text).map(|_| kept).map_err(|e| format!("{path} was edited after this change, and that couldn't be saved ({e}), so it is left as it is"))
+        };
         match (self.back(u, dir, now.as_deref()), now) {
             (Back::Copy, _) => self.undo_one(u, dir),
+            // (no problem to report: with an older version's record it is nearly always the change's own doing)
+            (Back::Unknown, text) => keep(&text.unwrap_or_default()).and_then(|_| self.undo_one(u, dir)),
             (Back::Own(None), _) => self.root.remove(path).map_err(|e| format!("{path}: {e}")),
             (Back::Own(Some(text)), _) => {
                 let meta = self.root.stat(path).ok_or_else(|| format!("{path}: no such file"))?;
@@ -1769,8 +1785,7 @@ impl Engine {
                 Err(format!("{path} was removed after this change, and is there again as it was before it"))
             }
             (Back::Over, Some(text)) => {
-                let kept = dir.join(format!("{n}.later"));
-                write_private(&kept, &text).map_err(|e| format!("{path} was edited after this change, and that couldn't be saved ({e}), so it is left as it is"))?;
+                let kept = keep(&text)?;
                 self.undo_one(u, dir)?;
                 Err(format!("{path} was edited after this change, and those edits went with it: the file as it was until now is {}", kept.display()))
             }
@@ -1793,6 +1808,10 @@ impl Engine {
             let copy = || backup.as_ref().and_then(|b| fs::read(dir.join(b)).ok());
             let left = match self.back(u, &dir, now.as_deref()) {
                 Back::Copy => copy(),
+                Back::Unknown => {
+                    out.insert(n, Since::Unknown);
+                    copy()
+                }
                 Back::Own(text) => {
                     out.insert(n, Since::Stays);
                     text
@@ -2172,12 +2191,20 @@ fn run_with_start_limit_retry(argv: &[String], timeout: Duration) -> crate::util
 /// changes and rollbacks make it do; until somebody clears the counter the unit is down then, and the
 /// sockets that start it with it: journald loses messages, sshd refuses connections. So the counter is
 /// cleared before, whatever `systemctl reset-failed` says to that. Refused all the same, it is cleared once
-/// more and the command repeated.
+/// more and the command repeated. The `try-` forms start nothing that isn't running: a unit that has failed
+/// stays down, and stays among the failed ones, where the Dashboard and monitoring look for it.
 fn run_starting(argv: &[String], timeout: Duration, run: &dyn Fn(&[String], Duration) -> crate::util::Output) -> crate::util::Output {
     let short = Duration::from_secs(30);
     let ask = |property: &str, unit: &str| run(&owned(&["systemctl", "show", "-p", property, "--value", "--", unit]), short).out;
-    if let Some(reset) = start_reset(argv, &ask) {
-        let _ = run(&reset, short);
+    if let Some(mut reset) = start_reset(argv, &ask) {
+        // (a `try-` form)
+        if start_again(argv) != argv {
+            let units = reset.split_off(3);
+            reset.extend(units.into_iter().filter(|u| matches!(ask("ActiveState", u).trim(), "active" | "reloading")));
+        }
+        if reset.len() > 3 {
+            let _ = run(&reset, short);
+        }
     }
     let o = run(argv, timeout);
     match start_limit_reset(argv, &o, &ask) {
@@ -2591,6 +2618,41 @@ mod tests {
             root.write_atomic(F, b"A 1\nB 2\n", 0o644, None).unwrap();
             let (text, said, _) = back(&e, &rec, F);
             assert_eq!((text.as_deref(), kept(&rec).as_deref()), (before, Some("A 1\nB 2\n")), "{said}");
+        }
+        let _ = fs::remove_dir_all(&root.0);
+    }
+
+    /// 0.6.3 and older didn't note what a removal or a command left. Whether the file is somebody's by now nobody
+    /// can tell: it is kept and said, where it was overwritten without a word.
+    #[test]
+    fn a_record_that_does_not_know_what_it_left_keeps_the_file_that_is_there() {
+        const F: &str = "/etc/exports.d/ctrlpanel.exports";
+        let root = temp_root("old-record");
+        let e = Engine::new(root.clone(), false);
+        for (was, step, now, says) in [
+            (Some("/srv/data\n"), Step::Remove { path: F.into() }, Some("/srv/other\n"), "it is restored from the backup"),
+            (Some("/srv/data\n"), Step::Snapshot { path: F.into() }, Some("/srv/data\n/srv/other\n"), "it is restored from the backup"),
+            (None, Step::Snapshot { path: F.into() }, Some("/srv/other\n"), "it is removed, as it didn't exist before"),
+            // still removed, or put back by hand: nothing is lost
+            (Some("/srv/data\n"), Step::Remove { path: F.into() }, None, ""),
+            (Some("/srv/data\n"), Step::Remove { path: F.into() }, Some("/srv/data\n"), ""),
+        ] {
+            let put = |t: Option<&str>| match t {
+                Some(t) => root.write_atomic(F, t.as_bytes(), 0o644, None).unwrap(),
+                None => drop(root.remove(F)),
+            };
+            put(was);
+            let mut rec = e.apply(&Plan::new("Old", "test").step(step)).unwrap();
+            let Undo::File { sha256_after, after, .. } = &mut rec.undo[0] else { panic!("{:?}", rec.undo) };
+            (*sha256_after, *after) = (String::new(), None);
+            let dir = root.p(&format!("/var/lib/ctrlpanel/changes/{}", rec.id));
+            fs::write(dir.join("manifest.json"), serde_json::to_vec(&rec).unwrap()).unwrap();
+            put(now);
+            let (text, said, shown) = back(&e, &rec, F);
+            // (no problem: after a command the file is another one in any case)
+            assert_eq!((text.as_deref(), said.as_str()), (was, ""), "{now:?}");
+            assert_eq!(fs::read_to_string(dir.join("0.later")).ok().as_deref(), now.filter(|_| !says.is_empty()), "{now:?}");
+            assert_eq!(shown.starts_with("! ") && shown.contains("older version") && shown.contains(says) && shown.contains(&rec.id), !says.is_empty(), "{shown}");
         }
         let _ = fs::remove_dir_all(&root.0);
     }
@@ -3125,6 +3187,29 @@ mod tests {
         assert!(!run(&restart, 9).ok(), "not for ever");
         run(&owned(&["systemctl", "daemon-reload"]), 0);
         assert_eq!(*ran.borrow(), ["systemctl daemon-reload"]);
+    }
+
+    /// `try-restart` and its like do nothing to a unit that has failed, and its mark went all the same: sshd was
+    /// down and no longer among the failed units.
+    #[test]
+    fn a_failed_unit_that_is_not_started_stays_failed() {
+        for (verb, state, resets) in [("try-restart", "active", true), ("try-reload-or-restart", "reloading", true), ("try-reload-or-restart", "failed", false), ("reload-or-try-restart", "inactive", false), ("condrestart", "failed", false), ("reload-or-restart", "failed", true), ("start", "failed", true)] {
+            let ran = std::cell::RefCell::new(Vec::new());
+            // (chrony's two names stand in one command, and only one of them is a unit here)
+            run_starting(&owned(&["systemctl", verb, "ssh.service", "sshd.service"]), Duration::from_secs(1), &|argv, _| {
+                let line = argv.join(" ");
+                let out = match line.as_str() {
+                    "systemctl show -p ActiveState --value -- ssh.service" => state,
+                    "systemctl show -p ActiveState --value -- sshd.service" => "inactive",
+                    _ => "",
+                };
+                ran.borrow_mut().push(line);
+                crate::util::Output { code: 0, out: format!("{out}\n"), err: String::new() }
+            });
+            let reset: Vec<String> = ran.into_inner().into_iter().filter(|l| l.contains("reset-failed")).collect();
+            let want = if verb.contains("try") || verb == "condrestart" { "systemctl reset-failed -- ssh.service" } else { "systemctl reset-failed -- ssh.service sshd.service" };
+            assert_eq!(reset, if resets { vec![want] } else { Vec::new() }, "{verb} {state}");
+        }
     }
 
     /// A rename keeps binary content and mode, previews as mv, refuses when the source is gone,
