@@ -1747,10 +1747,14 @@ mod tests {
         row("her own rule beside her groups", "no groups", &[&sudoers("alice ALL=(ALL) NOPASSWD: ALL"), &hashes("!", "!"), &hers("")], Some(""), none, Nothing);
         complaints.set(None);
         version.set("Sudo version 1.9.15p5\n");
-        // behind an @include of a file that isn't there this sudo may go on or not
-        let torn = ("/etc/sudoers", "root ALL=ALL\nalice ALL=(ALL) NOPASSWD: ALL\n@include /none\nbob ALL=(ALL) ALL\n".to_string());
-        row("behind a missing file", "delete", &[&torn, &has], Some(""), ["", &not("bob")], Refuses(ROOT));
-        row("behind a missing file, and it says so", "delete", &[&torn, &has], Some(""), ["", &may("bob", "(ALL) ALL")], Nothing);
+        // where a file that is included isn't there, this sudo may go on, stop there, or run nothing
+        for bobs in ["@include /none\nbob ALL=(ALL) ALL", "bob ALL=(ALL) ALL\n@include /none"] {
+            let torn = ("/etc/sudoers", format!("root ALL=ALL\nalice ALL=(ALL) NOPASSWD: ALL\n{bobs}\n"));
+            let hers = may("alice", "(ALL) NOPASSWD: ALL");
+            row("a missing file, and he may not", "delete", &[&torn, &has], Some(""), [&hers, &not("bob")], Refuses(ROOT));
+            row("a missing file, and he may", "delete", &[&torn, &has], Some(""), [&hers, &may("bob", "(ALL) ALL")], Nothing);
+            row("a missing file, and no answer", "delete", &[&torn, &has], Some(""), [&hers, ""], Warns("whether the sudo rule at"));
+        }
         // his password works, but sudo asks for root's
         left("root's password for him", &[&sudoers("bob ALL=(ALL) ALL\nDefaults:bob rootpw"), &has], "", Refuses("bob: sudo asks for root's password"));
         left("root's password for her", &[&sudoers("bob ALL=(ALL) ALL\nDefaults:alice targetpw"), &has], "", Nothing);

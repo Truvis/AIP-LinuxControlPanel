@@ -396,9 +396,10 @@ impl Rules {
             Some((k, n)) => Some(if k == ':' { n } else { vec!["+".into()] }),
         }).collect();
         let to_root = targets.is_empty().then(|| is_rs || options.iter().rev().find_map(|o| o.strip_prefix("runas_default=")).is_none_or(|u| u.trim_matches('"') == "root"));
-        let sudo = read.lines.iter().filter_map(|l| Some((format!("at {}", l.place()), l.root_rule_with(to_root, &aliases)?, l))).map(|(place, mut rule, l)| {
-            // (behind a file that isn't there: whether this sudo goes on is for it to say)
-            if !is_rs && read.torn.iter().any(|(f, no)| *f == l.file && *no < l.no) {
+        let sudo = read.lines.iter().filter_map(|l| Some((format!("at {}", l.place()), l.root_rule_with(to_root, &aliases)?))).map(|(place, mut rule)| {
+            // (an included file isn't there: what this sudo makes of the others is for it to say. 1.9.5 reads no further
+            // in that file, or runs nothing at all)
+            if !is_rs && read.torn {
                 rule.gives.iter_mut().for_each(|(g, _)| *g = match *g {
                     Gives::All => Gives::Perhaps,
                     Gives::Nothing => Gives::Rest,
