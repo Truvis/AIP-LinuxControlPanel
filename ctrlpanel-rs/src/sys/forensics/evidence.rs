@@ -1033,7 +1033,7 @@ fn process_files(a: &mut Archive, pids: &[i32], secrets: bool) -> io::Result<()>
 /// Whose file a running program is, for what is said of one that isn't copied: Ok(package). Err: why it is copied,
 /// since it belongs to none. The file of that name has to be the one that runs: a container has a file of its own
 /// under the same name.
-fn package_of(ctx: &Ctx, exe: &[u8], id: (u64, u64)) -> Result<String, &'static str> {
+pub(crate) fn package_of(ctx: &Ctx, exe: &[u8], id: (u64, u64)) -> Result<String, &'static str> {
     let path = String::from_utf8_lossy(exe);
     if !std::fs::metadata(ctx.root.p(&path)).is_ok_and(|m| (m.dev(), m.ino()) == id) {
         return Err("it runs from another file system than this one's, as in a container, or its file was replaced");

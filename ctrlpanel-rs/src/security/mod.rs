@@ -796,11 +796,16 @@ impl Ctx {
         })
     }
 
+    /// Path -> the package that installed it, read once ([`crate::sys::pkgverify::owner_db`]).
+    pub fn owners(&self) -> Option<&HashMap<String, String>> {
+        self.owners.get_or_init(|| crate::sys::pkgverify::owner_db(self)).as_ref()
+    }
+
     /// The package that installed PATH: Some(Some(pkg)), Some(None) when no package did, None
     /// when there's no package database to ask. Merged /usr is allowed for both ways (dpkg may
     /// record /lib/x for /usr/lib/x and the reverse), and so is a path reached through links.
     pub fn owner(&self, path: &str) -> Option<Option<String>> {
-        let db = self.owners.get_or_init(|| crate::sys::pkgverify::owner_db(self)).as_ref()?;
+        let db = self.owners()?;
         let mut tries = crate::sys::pkgverify::aliases(path);
         if let Ok(c) = std::fs::canonicalize(self.root.p(path))
             && let Ok(rel) = c.strip_prefix(&self.root.0)
