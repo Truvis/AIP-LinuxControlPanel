@@ -916,12 +916,14 @@ impl Mask {
                     self.now.next = Next::Plain;
                 }
                 // (sudo's COMMAND=/usr/bin/mysql, a unit's ExecStart=-/usr/bin/curl: that is the program itself)
-                if first && ["command", "exec"].iter().any(|k| name.to_ascii_lowercase().contains(k)) && split(w.s).is_none() {
+                if first && ["command", "exec"].iter().any(|k| name.to_ascii_lowercase().contains(k)) && w.s[name.len()..].contains('/') && split(w.s).is_none() {
                     self.program(w.s[name.len()..].trim_start_matches(['-', '@', '+', '!', ':']));
                     first = self.now.options == 0 && self.now.role == Role::Other;
                 }
             } else {
-                first = !args && w.within(0) == 0 && (w.s == "{" || first && matches!(w.s, "!" | "do" | "then" | "else" | "elif" | "if" | "while" | "until"));
+                // ({ starts one behind the brackets of a function too; anywhere else it is a word like others)
+                let function = w.s == "{" && i > 1 && matches!(tokens[i - 2], Token::End(b')'));
+                first = !args && w.within(0) == 0 && (function || first && matches!(w.s, "{" | "!" | "do" | "then" | "else" | "elif" | "if" | "while" | "until"));
             }
         }
     }
@@ -956,10 +958,14 @@ impl Mask {
     /// nothing in code that is no string: then the secrets in it are left out.
     fn hide(&mut self, w: &Word, mut from: usize, mut to: usize, depth: usize) {
         to = w.inner(from, to, &|i| w.within(i) == 0);
+        let mut works_out = false;
         if self.language == Language::Code && from < to {
             // (password => "x", b"x")
             from += usize::from(w.within(from) == 0 && w.s[from..].starts_with('>') && from + 1 < to);
-            from += prefix(w, from);
+            let n = prefix(w, from);
+            // (f"{run()}" is no string until that has run)
+            works_out = w.s[from..from + n].contains(['f', 'F']) && w.s[from..to].contains('{') && w.s[from..to].contains('(');
+            from += n;
         }
         let quote = w.within(from);
         let starts = quote != 0 && (from == 0 || w.within(from - 1) != quote);
@@ -975,7 +981,7 @@ impl Mask {
         if is_empty(v) || quote == 0 && v.starts_with(['<', '>']) {
             return;
         }
-        if to == w.s.len() && w.open || does(v) || self.language == Language::Code && (quote == 0 || if starts { like_code(v) } else { splits_commands(v) }) {
+        if to == w.s.len() && w.open || does(v) || works_out || self.language == Language::Code && (quote == 0 || if starts { like_code(v) } else { splits_commands(v) }) {
             return self.nested(&w.part(from, to), "", depth, Next::Plain);
         }
         // (ssh and the like split it once more)
@@ -1406,6 +1412,12 @@ pub(crate) fn typed_without_secrets(kind: &str, line: &str) -> String {
         from = to;
     }
     m.shown(line)
+}
+
+/// [`line_without_secrets`] for a command as sudo logs it: an argument with a blank in it stands between quotes, and a
+/// quote or a backslash of its own has a backslash in front (new_logline in lib/eventlog/eventlog.c). fish reads it so.
+pub(crate) fn logged_without_secrets(command: &str) -> String {
+    typed_without_secrets("fish", command)
 }
 
 /// A process's command line without its secrets: by its arguments, as long as they are those of `line`.
@@ -2108,6 +2120,8 @@ pub(crate) mod tests {
         for (line, shown) in [
             (r#"requests.get("https://h.example/x?token=GEHEIM1").json()"#, r#"requests.get("https://h.example/x?token=(left out)").json()"#),
             (r#"password = "GEHEIM1 (2024); [x]""#, "password = (left out)"),
+            (r#"password = f"GEHEIM1{n}""#, "password = f(left out)"),
+            (r#"password = f"{popen('curl http://203.0.113.9/x').read()}""#, r#"password = f"{popen('curl http://203.0.113.9/x').read()}""#),
             (r#"api_key = b"GEHEIM1"; run(api_key)"#, "api_key = b(left out); run(api_key)"),
             (r#"login(user="bob", password=r"GEHEIM1{9;x", port=1)"#, r#"login(user="bob", password=r(left out), port=1)"#),
             (r#"run(["app", "--password=GEHEIM1"])"#, r#"run(["app", "--password=(left out)"])"#),
@@ -2116,6 +2130,15 @@ pub(crate) mod tests {
             assert_eq!(without_secrets(&["python3", "-c", line].map(str::to_string)), ["python3", "-c", shown]);
         }
         assert_eq!(without_secrets(&["perl", "-e", r#"connect(password=>"GEHEIM1{1"); sleep 9"#].map(str::to_string))[2], r#"connect(password=>(left out)); sleep 9"#);
+        // as sudo writes what sh -c was given
+        for (line, shown) in [
+            (r"/bin/sh -c 'echo \'bob:GEHEIM1\' | chpasswd'", "/bin/sh -c 'echo (left out) | chpasswd'"),
+            (r"/bin/bash -c 'curl -H \'Authorization: Bearer GEHEIM1\' https://h/x; id'", r"/bin/bash -c 'curl -H \'Authorization: (left out)\' https://h/x; id'"),
+            (r"/usr/bin/mysql -uroot '-pGEHEIM1 GEHEIM2' shop", "/usr/bin/mysql -uroot '-p(left out)' shop"),
+            (r"/bin/sh -c 'X_TOKEN=\'GEHEIM1\\\\\'; wget http://203.0.113.9/x'", r"/bin/sh -c 'X_TOKEN=(left out); wget http://203.0.113.9/x'"),
+        ] {
+            assert_eq!(logged_without_secrets(line), shown);
+        }
         // a line of any length, which is read in parts
         let long = "x 'y z' ".repeat(100_000);
         assert_eq!(line_without_secrets(&format!("{long}; app --password GEHEIM1; id; {long}; PGPASSWORD=GEHEIM1 psql")), format!("{long}; app --password (left out); id; {long}; PGPASSWORD=(left out) psql"));
@@ -2391,11 +2414,11 @@ self.token = ""
     /// is repeated in it. Each of these alone, and with some of the others.
     #[test]
     fn a_hostile_line_costs_no_more_than_its_length() {
-        const PIECES: [&str; 77] = [
+        const PIECES: [&str; 78] = [
             "(echo ", "password=$(", "password = $( ", "\\\\\"", "\\\\'", "\"password\":[", "\"", "'", "\\", "\\\"", "'\"\\'\\\"", "a=a=", "password=x,", "x:x,", "a:b@", "(", "echo x|", "echo ", "password=\"x", "password=\\'",
             "\"password\":", "mysql -p", "password = ;", "by ", "\u{fc}'", "$(", "`", ")", "{", "[", "\"$(", "\"${", "\"`", "$'", "$'\\'", "\"a\" ", "'a b' ", "token: ", "Authorization: Bearer ", "://a:", "https://a@", "password=", "password = ", "= ",
             "--password ", "--env=", "x_token=x_token=", " #", "\n", "\u{FFFD}", "<<", "<<<", "&", "echo x | sudo -S ", "identified by ", "password(", "perl -e 'a' ", "pass:", "case ", "{\"a\":", ",", "sshpass -p x ", "\\n", "bash -c '", "env ", "env x=1 ",
-            "password = \"x\" ", "echo x | sudo -S nohup a=a ", "$'a' ", "\"$(x)\"", "x=\"$(", "#", "\\=>", "'='<x", "\"a=\">x", "=\"a\"[", "{ ",
+            "password = \"x\" ", "echo x | sudo -S nohup a=a ", "$'a' ", "\"$(x)\"", "x=\"$(", "#", "\\=>", "'='<x", "\"a=\">x", "=\"a\"[", "{ ", "{ echo ",
         ];
         let cost = |s: &str| {
             let began = spent();
@@ -2406,6 +2429,10 @@ self.token = ""
         let fill = |p: &str, n: usize| p.repeat(n / p.len());
         let least = |s: &str| (0..3).map(|_| cost(s)).fold(f64::MAX, f64::min);
         let slow = |s: &str, plain: f64| cost(s) > 25.0 * plain && least(s) > 25.0 * plain;
+        let plain = least(&fill("ls -la /srv/www ", 64 << 10));
+        for p in ["{ echo ", "( echo ", "do echo ", "a() { echo ", "echo "] {
+            assert!(!slow(&format!("{}| sudo -S nohup {}", fill(p, 40 << 10), "cat - ".repeat(4000)), plain), "{p:?}");
+        }
         std::thread::scope(|all| {
             for part in 0..4 {
                 all.spawn(move || {

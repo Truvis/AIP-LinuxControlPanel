@@ -402,7 +402,7 @@ const REFUSALS: &[&str] = &[
 fn sudo_event(at: i64, msg: &str, from: &str) -> Option<Event> {
     const FIELDS: [&str; 9] = ["HOST=", "TTY=", "CHROOT=", "PWD=", "USER=", "GROUP=", "TSID=", "ENV=", "COMMAND="];
     const TWICE: &str = "a directory, a variable or an argument imitates sudo's own fields, so who ran what can be read in two ways: look at the whole line (T1036)";
-    let clean = crate::report::process::line_without_secrets;
+    let clean = crate::report::process::logged_without_secrets;
     let ev = |who: &str, what: String| Event::new(at, Source::Privilege, who, what, from);
     let rest = |who: &str, more: &str| {
         let e = judged(ev(who, format!("sudo, the rest of that command: {}", clean(more))), more);
@@ -717,6 +717,11 @@ fn journal_event(source: Source, e: &Fields) -> Option<Event> {
         (Event::new(at, Source::Service, "", format!("{unit} {what}"), "journal").flag(*level, ""), more)
     } else {
         let (program, (msg, more)) = (first(&["SYSLOG_IDENTIFIER", "_COMM"])?.0, field(e, "MESSAGE"));
+        // (of an address that the cut goes through, the @ that tells a password in it can be out of sight)
+        let msg = match msg.rsplit_once(' ') {
+            Some((front, last)) if more > 0 && last.contains("://") => front.to_string(),
+            _ => msg,
+        };
         // one that was cut always counts: what makes it an event can be in the rest
         let cut = || (more > 0).then(|| Event::new(at, source, "", format!("{program}: {}", crate::report::process::line_without_secrets(&msg)), "journal"));
         (message(at, &program, &msg, "journal").or_else(cut)?, more)

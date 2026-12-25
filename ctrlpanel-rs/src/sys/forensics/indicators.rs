@@ -344,7 +344,9 @@ fn is_quoted_row(line: &str) -> bool {
 }
 
 /// How a list of quoted values starts.
-const ARRAYS: &[&str] = &["[", " in (", " IN ("];
+const ARRAYS: &[&str] = &["[", " in (", " IN (", " in~ (", " has_any ("];
+/// What a program calls to reach another machine.
+const CONNECT: &[&str] = &["connect", "connect_ex", "create_connection", "gethostbyname", "getaddrinfo", "urlopen", "socket", "inetsocketaddress", "inet_addr", "inet_aton", "resolve", "dial"];
 
 /// Whether a word is the value of a key, as JSON ("name": "x"), a rule or a pattern (file:name = 'x', content:"x")
 /// and a line of YAML or of settings (name: x) have it, or one of an `array` of them (["x", "y"]). A quoted word
@@ -366,8 +368,15 @@ fn is_value(before: &str, behind: &str, array: bool) -> bool {
     }
     let Some(q) = quote else { return false };
     let next = |r: &str| r.trim_start().is_empty() || r.trim_start().starts_with(q);
-    // the first argument of a call: connect(("evil.example", 80))
-    let call = before.strip_suffix('(').is_some_and(|b| b.ends_with(|c: char| c == '(' || c == '_' || c.is_ascii_alphanumeric())) && r.starts_with([',', ')']);
+    // where a program connects to: connect(("evil.example", 80)). Not every argument: getProperty("os.name")
+    let port = |r: &str| {
+        let n = r.bytes().take_while(u8::is_ascii_digit).count();
+        (1..=5).contains(&n) && r[n..].trim_start().starts_with(')')
+    };
+    let call = before.ends_with('(') && (before.ends_with("((") && r.strip_prefix(',').is_some_and(|r| port(r.trim_start())) || {
+        let front = before.trim_end_matches('(');
+        CONNECT.contains(&front.rsplit(|c: char| !(c == '_' || c.is_ascii_alphanumeric())).next().unwrap_or("").to_ascii_lowercase().as_str())
+    });
     // (a key of JSON has the same quotes as its value; those of a text in it are others)
     call || ["=", " LIKE", " MATCHES"].iter().any(|o| l.ends_with(o))
         || before.ends_with(':')
@@ -1004,7 +1013,13 @@ const NAMED: &str = "a line that names it (the file holds passwords)";
 pub(super) fn told(l: &str, sql: bool) -> String {
     // (a password that is cut in the middle isn't told by its end any more, so the cut comes last)
     let l = sanitize(&l.chars().take(16_384).collect::<String>());
-    let l = if sql { super::history::sql_without_secrets(&l) } else { crate::report::process::line_without_secrets(&l) };
+    let clean = crate::report::process::line_without_secrets;
+    let l = match l.split_once(" ; COMMAND=") {
+        _ if sql => super::history::sql_without_secrets(&l),
+        // sudo's log has quotes of its own
+        Some((front, command)) => format!("{} ; COMMAND={}", clean(front), crate::report::process::logged_without_secrets(command)),
+        None => clean(&l),
+    };
     l.chars().take(4096).collect()
 }
 
@@ -1657,7 +1672,7 @@ impl<'s> Lines<'s> {
         let sql = history && [&b".mysql"[..], b".maria", b".psql", b".redis"].iter().any(|k| name.starts_with(k));
         let (log, at) = (place.look == Look::Logs, shown(search.root, p));
         let logins = match () {
-            () if log && (name.starts_with(b"wtmp") || name.starts_with(b"btmp")) => Some("a login record names it: Timeline, or `ctrlpanel investigate timeline`, shows who and when".into()),
+            () if log && (name.starts_with(b"wtmp") || name.starts_with(b"btmp")) => Some("a login record names it: `ctrlpanel investigate timeline 90d` shows who and when, or an earlier start".into()),
             () if log && name.starts_with(b"lastlog") => Some("a login record names it: an account's last login came from there".into()),
             () => None,
         };
@@ -2530,6 +2545,9 @@ mod tests {
             ("\"2026-05-01 12:00:00\", \"1265001\", \"evil.live\", \"payload.dat\", \"botnet_cc\"", &["evil.live", "payload.dat"], &[]),
             ("\"it asks evil.live\", \"x\"", &[], &["evil.live"]),
             ("s.connect((\"evil.live\", 4444))", &["evil.live"], &[]),
+            ("socket.gethostbyname(\"evil.live\")", &["evil.live"], &[]),
+            ("if (System.getProperty(\"os.name\").contains(\"Linux\")) importlib.import_module(\"os.path\")", &[], &["os.name", "os.path"]),
+            ("| where RemoteUrl has_any (\"evil.live\", \"evil.run\")", &["evil.live", "evil.run"], &[]),
             ("the usual logs (\"access.log\", \"error.log\") are emptied", &[], &["access.log", "error.log"]),
         ];
         assert!(table.len() >= 40);
@@ -3050,8 +3068,8 @@ mod tests {
         let s = sweep(&Ctx::fake(root.clone(), Family::Other, &[]), parse("198.51.100.77"));
         let _ = std::fs::remove_dir_all(&root.0);
         assert_eq!(s.matches.iter().map(|m| (m.place.as_str(), m.what.as_str())).collect::<Vec<_>>(), [
-            ("/var/log/btmp-20261201", "a login record names it: Timeline, or `ctrlpanel investigate timeline`, shows who and when"),
-            ("/var/log/wtmp", "a login record names it: Timeline, or `ctrlpanel investigate timeline`, shows who and when"),
+            ("/var/log/btmp-20261201", "a login record names it: `ctrlpanel investigate timeline 90d` shows who and when, or an earlier start"),
+            ("/var/log/wtmp", "a login record names it: `ctrlpanel investigate timeline 90d` shows who and when, or an earlier start"),
             ("/var/log/wtmp.txt:1", "al came from 198.51.100.77"),
         ]);
     }
