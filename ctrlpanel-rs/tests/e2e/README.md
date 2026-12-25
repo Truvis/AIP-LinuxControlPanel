@@ -157,6 +157,54 @@ on each tool's own systems when written (the five network tools' `e2e-net.sh`, `
 that need a second machine or real servers (`e2e-logfwd.sh` and its collector, `e2e-ldap.sh` and its
 directory, the apps labs, `e2e-repos.sh`'s third-party mirrors).
 
+### Results (2026-12-25, fourth pass)
+
+`sweep.py`'s suites on nine distributions, among them the new ones for System settings and Investigate:
+
+| Distribution | systemd | Suites | Checks passed | Failed |
+|---|---|---|---|---|
+| Debian 12 | 252 | 30 | 1,192 | 0 |
+| Debian 13 | 257 | 30 | 1,194 | 0 |
+| Ubuntu 24.04 | 255 | 31 | 1,201 | 1 |
+| Ubuntu 26.04 | 259 | 31 | 1,203 | 0 |
+| AlmaLinux 8 | 239 | 32 | 1,135 | 0 |
+| AlmaLinux 9 | 252 | 32 | 1,133 | 0 |
+| AlmaLinux 10 | 257 | 32 | 1,134 | 0 |
+| Fedora 44 | 259 | 33 | 1,180 | 0 |
+| Arch | 263 | 30 | 1,150 | 0 |
+
+The command-line matrix passed on all nine, 428 cases as root and 427 as an ordinary user. AlmaLinux 9 and 10
+and Ubuntu 24.04 ran every suite with the final build. The other six ran them with the build before the last
+fixes, and again with the final one what those touched: `e2e.sh`, the suites for accounts and packages, reports,
+the performance history, persistence, SSH keys, settings, Investigate and dry runs, and three of the panel's.
+
+The one that failed is `upgrades_ui.py`, which expects no update beside the one it holds: Ubuntu had three newer
+packages than the test image, and the panel offered them.
+
+| Elsewhere | Result |
+|---|---|
+| Fedora 44 in QEMU, SELinux enforcing: `e2e-settings.sh`, `e2e-investigate.sh`, `investigate_ui.py` | 81, 93 and 37 passed, none failed |
+| `popup_audit.py`, every section: 1 to 0 on Ubuntu 24.04, the others on AlmaLinux 9 | 1,065 passed; one title flagged, that of a file that is named `installed` |
+| `ui_click_test.py`, every section | 1,325 actions, each with a reaction but one: a page read again that was the same |
+| `ref_urls.py` | 455 addresses on 27 sites: 453 open, 2 refuse scripts, none is gone |
+| Unit tests, clippy, the oldest compiler | 1,140 passed, no finding |
+
+What only real systems showed: several quick changes in ten seconds left SSH, or journald and with it every
+login, waiting, as systemd refuses to start a unit that often (every restart clears that count first now);
+journald's hardening had no effect beside Ubuntu's `syslog.conf`; sudo writes the quotes of `sh -c '...'` in
+its own way, so passwords in such commands stood in the time line; and a sweep of a full `/usr/local` on a cold,
+slow disk takes three minutes on GitHub's machines, where a warm one takes twenty seconds.
+
+Each round of changes was then reviewed independently, five times in all, until what the reviews found was
+small: 72, 57, 35, 30 and 10 findings, most of them reproduced on a real system before they were fixed. Left as
+they are: a site under an ending such as `.live` in SQL's `VALUES (...)`, which is named as not looked for; a
+password in code that comes out of a function call; and a rollback that puts a whole file back (with a warning,
+and the edited one kept) where a section was written by hand right behind the one it brings back.
+
+Not run in this pass: the disks, RAID, btrfs, SMART, iSCSI and share suites in guests of their own (their code
+didn't change since the third review; the rollback they share with everything else did, and is covered above),
+`e2e-controls.sh`, and a real EFI partition.
+
 ### Results (2026-12-24, third review)
 
 `sweep.py`'s suites on nine distributions, for the first time in containers that reach the package mirrors:

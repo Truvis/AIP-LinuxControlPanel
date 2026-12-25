@@ -196,7 +196,7 @@ def try_control(where, label, keyname, x, y, restore):
             return
         x, y = now[0]
     # a page read again can be the same as before, and faster than this can see it being read
-    same = "read again, and the same" if label.startswith("hint ") and text(y)[x + len(cap) :].strip().startswith("read again") else ""
+    same = "read again, and the same" if label.startswith("hint ") and text(y)[x:].lstrip().removeprefix(cap).lstrip().startswith("read again") else ""
     click(x + len(cap) if shared else x + max(1, len(cap) // 2), y, 0)
     until_changed(home)
     ok, what = reaction(home)
