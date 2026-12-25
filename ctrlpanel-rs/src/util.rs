@@ -24,7 +24,7 @@
 
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -162,10 +162,8 @@ impl Pipe {
     /// Start reading `from`.
     fn read(mut from: impl Read + Send + 'static) -> Pipe {
         let text = Arc::new(Mutex::new(Vec::new()));
-        let (keep, open) = channel::<()>();
         let to = Arc::downgrade(&text);
-        thread::spawn(move || {
-            let _keep = keep;
+        let read = Pipe::read_by(move || {
             let mut b = [0u8; 16384];
             loop {
                 match from.read(&mut b) {
@@ -184,7 +182,17 @@ impl Pipe {
                 }
             }
         });
-        Pipe { text, open }
+        Pipe { text, ..read }
+    }
+
+    /// One that `reader` reads, on a thread of its own, and of which nothing is kept here.
+    fn read_by(reader: impl FnOnce() + Send + 'static) -> Pipe {
+        let (keep, open) = channel::<()>();
+        thread::spawn(move || {
+            let _keep = keep;
+            reader();
+        });
+        Pipe { text: Arc::default(), open }
     }
 
     /// How much it has printed.
@@ -276,6 +284,26 @@ pub fn run_timeout(argv: &[&str], timeout: Duration) -> Output {
 /// [`run_timeout`] with extra environment variables (`PGPASSFILE` naming a private file, say);
 /// never a secret itself in a variable another process could read.
 pub fn run_env_timeout(argv: &[&str], env: &[(&str, &str)], timeout: Duration) -> Output {
+    run_piped(argv, env, timeout, Pipe::read)
+}
+
+/// [`run_timeout`] for an answer that can be longer than memory: `read` gets it as it comes, up to where the
+/// program ended or was stopped, and what it makes of it is given back, with an [`Output`] that has no text.
+/// None if it didn't come to its end.
+pub fn run_reading<T: Send + 'static>(argv: &[&str], timeout: Duration, read: impl FnOnce(&mut dyn Read) -> T + Send + 'static) -> (Option<T>, Output) {
+    let (give, made) = channel();
+    let o = run_piped(argv, &[], timeout, |mut out| {
+        Pipe::read_by(move || {
+            let _ = give.send(read(&mut out));
+        })
+    });
+    // The program is over, so there is little left to read. This waits longer only where a failing disk holds
+    // it, or something it left running has the pipe.
+    (made.recv_timeout(CMD_TIMEOUT).ok(), o)
+}
+
+/// [`run_env_timeout`], with stdout read by what `out` makes of it.
+fn run_piped(argv: &[&str], env: &[(&str, &str)], timeout: Duration, out: impl FnOnce(ChildStdout) -> Pipe) -> Output {
     // Nothing to run: report failure rather than panicking on argv[0].
     if argv.is_empty() {
         return Output { code: 1, ..Default::default() };
@@ -319,7 +347,7 @@ pub fn run_env_timeout(argv: &[&str], env: &[(&str, &str)], timeout: Duration) -
     };
     // Take ownership of the pipe ends so each reader thread can own one. The expect can't fire:
     // both were set to Stdio::piped() above.
-    let stdout = Pipe::read(child.stdout.take().expect("piped stdout"));
+    let stdout = out(child.stdout.take().expect("piped stdout"));
     let stderr = Pipe::read(child.stderr.take().expect("piped stderr"));
     // Poll every 10 ms instead of blocking in wait(): a blocking wait couldn't be interrupted
     // when the deadline passes. 10 ms adds no noticeable delay to commands that finish quickly.
@@ -801,7 +829,7 @@ pub fn du_without(path: &Path, budget: &mut usize, without: &std::collections::H
 
 #[cfg(test)]
 mod run_tests {
-    use super::{run_timeout, CMD_TIMEOUT};
+    use super::{run_reading, run_timeout, CMD_TIMEOUT};
     use std::time::{Duration, Instant};
 
     /// `sh -c script` within `limit`, and how long it took.
@@ -827,6 +855,20 @@ mod run_tests {
         let p = super::Pipe::read(std::io::repeat(b'x').take(super::OUTPUT_MAX as u64 + (20 << 20)));
         assert!(p.open.recv_timeout(Duration::from_secs(60)).is_err());
         assert_eq!(p.len(), super::OUTPUT_MAX);
+    }
+
+    /// An answer longer than a pipe or the most that is kept is read as it comes, and what was made of it by the time the
+    /// program was stopped isn't lost.
+    #[test]
+    fn a_long_answer_is_read_as_it_comes() {
+        let count = |r: &mut dyn std::io::Read| std::io::copy(r, &mut std::io::sink()).unwrap();
+        let (n, o) = run_reading(&["head", "-c", "300000000", "/dev/zero"], CMD_TIMEOUT, count);
+        assert_eq!((n, o.code, o.out.as_str()), (Some(300_000_000), 0, ""));
+        let began = Instant::now();
+        let (n, o) = run_reading(&["sh", "-c", "echo first; echo oops >&2; exec sleep 25"], Duration::from_millis(500), count);
+        assert_eq!((n, o.code, o.err.as_str()), (Some(6), 124, "sh: timed out after 0s"));
+        assert!(began.elapsed() < Duration::from_secs(12), "{:?}", began.elapsed());
+        assert_eq!(run_reading(&["/nonexistent"], CMD_TIMEOUT, count).1.code, 127);
     }
 
     /// The timeout holds too when the program it kills started another: 124, and its reason.

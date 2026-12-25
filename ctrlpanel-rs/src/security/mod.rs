@@ -48,7 +48,7 @@ use crate::distro::Family;
 use crate::engine::{owned, sysctl_path, Plan, Step};
 use crate::fsys::{lookup_id, name_of, Root};
 use crate::sys::packages;
-use crate::util::{bin_path, run, run_timeout, sanitize, which, Output};
+use crate::util::{bin_path, run, run_reading, run_timeout, sanitize, which, Output};
 
 /// How long a package manager query may take when it refreshes its metadata first (dnf with an
 /// expired cache downloads each repository's, EPEL's tens of megabytes on a slow link): the
@@ -679,10 +679,14 @@ impl Ctx {
         self.cmd_within(argv, Some(METADATA_TIMEOUT))
     }
 
-    /// [`Ctx::cmd_metadata`] for an answer that can be hundreds of megabytes and is needed once (the
-    /// journal's): it isn't kept in memory.
-    pub fn cmd_once(&self, argv: &[&str]) -> Output {
-        self.answer(&argv.join(" "), argv, Some(METADATA_TIMEOUT))
+    /// [`Ctx::cmd_metadata`] for an answer that can be longer than memory and is needed once (the
+    /// journal's): `read` gets it as it comes ([`run_reading`]), and nothing else keeps it.
+    pub fn cmd_reading<T: Send + 'static>(&self, argv: &[&str], read: impl FnOnce(&mut dyn std::io::Read) -> T + Send + 'static) -> (Option<T>, Output) {
+        if self.fake.is_none() {
+            return run_reading(argv, METADATA_TIMEOUT, read);
+        }
+        let mut o = self.answer(&argv.join(" "), argv, None);
+        (Some(read(&mut std::mem::take(&mut o.out).as_bytes())), o)
     }
 
     fn cmd_within(&self, argv: &[&str], timeout: Option<std::time::Duration>) -> Output {

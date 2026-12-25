@@ -338,9 +338,14 @@ fn write_sign(by: &str, adds: bool, empties: bool, f: &str) -> Option<Why> {
     None
 }
 
+/// A service's name without what kind of unit it is.
+fn plain_unit(unit: &str) -> &str {
+    unit.trim_end_matches(".service").trim_end_matches(".socket")
+}
+
 /// Stopping, disabling or masking the service `unit`.
 fn off_sign(unit: &str) -> Option<Why> {
-    match unit.trim_end_matches(".service").trim_end_matches(".socket") {
+    match plain_unit(unit) {
         "auditd" => Some((Level::Alert, "stops the audit log (T1685.004)")),
         "firewalld" | "ufw" | "nftables" | "iptables" | "ip6tables" | "netfilter-persistent" => Some((Level::Review, "switches the firewall off (T1685)")),
         "rsyslog" | "rsyslogd" | "syslog" | "syslog-ng" | "systemd-journald" => Some((Level::Review, "stops the system's log (T1685)")),
@@ -349,12 +354,19 @@ fn off_sign(unit: &str) -> Option<Why> {
     }
 }
 
-/// Whether pkill, killall or `systemctl kill` is told to send a signal that ends no service: 0 only looks whether it
-/// is there, at HUP auditd and rsyslog read their settings again or open their logs anew, at USR1 auditd starts a
-/// new log. (pkill's -s is a session.)
-fn harmless_signal(name: &str, a: Args) -> bool {
+/// Whether the service `unit` goes on at the signal that pkill, killall or `systemctl kill` is told to send. 0 only
+/// looks whether it is there. At HUP a service reads its settings again or opens its files anew, but an older
+/// systemd's journal ends (239 does, 259 doesn't). At USR1 and USR2 auditd and the journal begin a new log or write
+/// it out, and rsyslog and syslog-ng know USR1 only: any other ends at them. (pkill's -s is a session.)
+fn goes_on(name: &str, a: Args, unit: &str) -> bool {
     let named = a.value(if name == "pkill" { '\0' } else { 's' }, "--signal");
-    named.into_iter().chain(a.all().filter_map(|w| w.strip_prefix('-'))).any(|s| matches!(s.to_ascii_uppercase().trim_start_matches("SIG"), "0" | "HUP" | "1" | "USR1" | "10" | "USR2" | "12" | "CONT" | "18" | "WINCH" | "28"))
+    named.into_iter().chain(a.all().filter_map(|w| w.strip_prefix('-'))).any(|s| match s.to_ascii_uppercase().trim_start_matches("SIG") {
+        "0" | "CONT" | "18" | "WINCH" | "28" => true,
+        "HUP" | "1" => plain_unit(unit) != "systemd-journald",
+        "USR1" | "10" => matches!(plain_unit(unit), "auditd" | "systemd-journald" | "rsyslog" | "rsyslogd" | "syslog-ng"),
+        "USR2" | "12" => matches!(plain_unit(unit), "auditd" | "systemd-journald"),
+        _ => false,
+    })
 }
 
 /// Tools that have one use on a server, by a part of their name.
@@ -433,8 +445,9 @@ fn program_signs(name: &str, a: Args, out: &mut Vec<Why>) {
         "aa-teardown" | "aa-disable" => add(!help, Review, "switches AppArmor off, or a profile of it (T1685)"),
         "systemctl" => {
             let mut w = a.plain();
-            if w.next().is_some_and(|v| matches!(v, "stop" | "disable" | "mask") || v == "kill" && !harmless_signal(name, a)) {
-                out.extend(w.filter_map(off_sign));
+            let verb = w.next().unwrap_or_default();
+            if matches!(verb, "stop" | "disable" | "mask" | "kill") {
+                out.extend(w.filter(|u| verb != "kill" || !goes_on(name, a, u)).filter_map(off_sign));
             }
         }
         // service auditd stop is the one that works on the Red Hat family, whose unit refuses systemctl's
@@ -443,7 +456,7 @@ fn program_signs(name: &str, a: Args, out: &mut Vec<Why>) {
                 out.extend(a.plain().next().and_then(off_sign));
             }
         }
-        "pkill" | "killall" if !harmless_signal(name, a) => out.extend(a.plain().filter_map(off_sign)),
+        "pkill" | "killall" => out.extend(a.plain().filter(|u| !goes_on(name, a, u)).filter_map(off_sign)),
         "auditctl" => {
             add(a.value('e', "") == Some("0"), Alert, "switches auditing off (T1685.004)");
             add(a.holds("-D"), Alert, "deletes the audit rules (T1685.004)");
@@ -997,6 +1010,9 @@ systemctl status auditd
 sudo pkill -HUP auditd
 pkill -USR1 auditd
 pkill --signal SIGUSR2 auditd
+pkill -USR1 rsyslogd
+systemctl kill -s USR2 systemd-journald
+pkill -HUP firewalld
 pkill -hup -x auditd
 pkill -0 auditd
 killall -s HUP rsyslogd
@@ -1080,10 +1096,10 @@ for h in web1 web2; do ssh $h uptime; done
             (Alert, "stops the audit log", &["service auditd stop", "systemctl stop auditd", "systemctl mask auditd.service", "sudo systemctl disable --now auditd", "/etc/init.d/auditd stop", "pkill auditd", "pkill -9 auditd", "pkill -ABRT auditd", "pkill -s 1 auditd", "killall -s KILL auditd", "systemctl kill auditd", "systemctl kill -s SIGSEGV auditd.service", "systemctl stop auditd --signal=HUP"]),
             (Alert, "switches auditing off", &["auditctl -e 0", "auditctl -e0"]),
             (Alert, "deletes the audit rules", &["auditctl -D"]),
-            (Review, "stops the system's log", &["systemctl stop rsyslog", "service rsyslog stop"]),
+            (Review, "stops the system's log", &["systemctl stop rsyslog", "service rsyslog stop", "pkill -USR2 rsyslogd", "killall -s 12 syslog-ng", "systemctl kill -s HUP systemd-journald"]),
             (Review, "switches AppArmor off", &["systemctl disable --now apparmor", "aa-teardown"]),
             (Review, "empties the firewall or a part of it", &["iptables -F", "iptables --flush", "ip6tables -t nat -F", "nft flush ruleset"]),
-            (Review, "switches the firewall off", &["ufw disable", "ufw --force reset", "systemctl stop firewalld", "systemctl disable --now ufw", "systemctl mask nftables", "service iptables stop"]),
+            (Review, "switches the firewall off", &["ufw disable", "ufw --force reset", "systemctl stop firewalld", "systemctl disable --now ufw", "systemctl mask nftables", "service iptables stop", "pkill -USR1 firewalld", "pkill -10 firewalld", "killall --signal SIGUSR2 firewalld", "systemctl kill -s USR1 auditd firewalld.service"]),
             (Review, "lets in what no firewall rule forbids", &["iptables -P INPUT ACCEPT"]),
             (Review, "makes a file unchangeable", &["chattr +i /etc/resolv.conf", "chattr -R +ia /usr/local/x"]),
             (Review, "makes a protected file changeable", &["chattr -i /etc/passwd", "chattr -ia /etc/cron.d/x"]),
