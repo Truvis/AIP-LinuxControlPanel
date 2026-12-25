@@ -1766,8 +1766,9 @@ line (paths to look for, each as it stands:
 What only looks like an indicator, and what every system has, isn't looked for and is named. A file
 that a package installed is a find to review, with the package's name.
 Each directory is searched up to a share of its own (60,000 names, 240,000 in /usr/lib and /usr/share,
-and 8 GiB; the homes together that of four); the answer names the places, and its last line what was
-left out. The exit status is 2 for an alert, 3 when there was none but something was left out, and 0
+and 8 GiB; the homes together that of four; 5,000 links to other places, 2,000 in a home or a temporary
+directory); the answer names the places, and its last line what was left out.
+The exit status is 2 for an alert, 3 when there was none but something was left out, and 0
 when there was none: there can still be finds to review. Nothing is sent anywhere.
 .TP
 .BR "investigate collect" " [\fIDIR\fP] [" case " \fIID\fP] [" by " \fINAME\fP] [" why " \fITEXT\fP] [" "files off" "] [" "secrets on" "] [" \-\-json ]

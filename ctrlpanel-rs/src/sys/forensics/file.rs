@@ -24,7 +24,7 @@ use serde::Serialize;
 
 use super::elf::{self, Elf};
 use super::hash::{self, Sums};
-use super::indicators::{homes, told};
+use super::indicators::{follow, homes, told};
 use super::timeline::{stamp, stat_of, Stat};
 use crate::distro::Family;
 use crate::fsys::Root;
@@ -314,16 +314,16 @@ fn inside(dir: &Path, most: usize) -> Vec<PathBuf> {
 }
 
 /// The start of a start-up file, 16 MiB as [`Root::read_start`] reads, with its access time left as it is.
-/// A link is followed, as whatever starts it does; not to what the kernel makes up, where reading can
-/// take something away (/proc/kmsg).
-fn start_of(p: &Path) -> Option<Vec<u8>> {
-    let real = std::fs::canonicalize(p).ok()?;
+/// A link is followed, as whatever starts it does, though not for longer than any real one takes; not to what
+/// the kernel makes up, where reading can take something away (/proc/kmsg).
+fn start_of(p: &Path) -> std::io::Result<Vec<u8>> {
+    let real = follow("/".into(), p)?;
     if real.starts_with("/proc") || real.starts_with("/sys") {
-        return None;
+        return Ok(Vec::new());
     }
     let mut b = Vec::new();
-    hash::open_quietly(&real).ok()?.take(16 << 20).read_to_end(&mut b).ok()?;
-    Some(b)
+    hash::open_quietly(&real)?.take(16 << 20).read_to_end(&mut b)?;
+    Ok(b)
 }
 
 /// The most start-up files of one home that are read, and the most bytes: its owner chooses how many there
@@ -346,13 +346,16 @@ fn starters(ctx: &Ctx, names: &[String]) -> (Vec<(String, String)>, Vec<String>)
     }
     let own: Vec<PathBuf> = names.iter().map(|n| root.p(n)).collect();
     let mut out = Vec::new();
-    // the bytes of one file, 0 when it can't be read
+    // the bytes of one file, 0 when it can't be read; None when its link is too long to follow
     let mut look = |f: &Path| {
         if own.iter().any(|p| p == f) {
             out.push((shown(root, f), "the file itself is in a place whose files are started".into()));
-            return 0;
+            return Some(0);
         }
-        let Some(b) = start_of(f) else { return 0 };
+        let b = match start_of(f) {
+            Ok(b) => b,
+            Err(e) => return (e.raw_os_error() != Some(libc::ELOOP)).then_some(0),
+        };
         for (i, l) in String::from_utf8_lossy(&b).lines().enumerate() {
             let l = l.trim();
             // the whole path, not the start of a longer one
@@ -361,7 +364,7 @@ fn starters(ctx: &Ctx, names: &[String]) -> (Vec<(String, String)>, Vec<String>)
                 out.push((format!("{}:{}", shown(root, f), i + 1), sanitize(&crate::util::ellipsize(&told(l, false), 200))));
             }
         }
-        b.len()
+        Some(b.len())
     };
     files.iter().for_each(|f| {
         look(f);
@@ -372,13 +375,18 @@ fn starters(ctx: &Ctx, names: &[String]) -> (Vec<(String, String)>, Vec<String>)
         for d in [".config/systemd/user", ".config/autostart"] {
             files.extend(with_drop_ins(&h.join(d), HOME_FILES + 1));
         }
-        let mut left = HOME_BYTES;
+        let (mut left, mut cut) = (HOME_BYTES, false);
         for (i, f) in files.iter().enumerate() {
             if left == 0 || i >= 2 * HOME_FILES {
-                more.push(shown(root, &h));
+                cut = true;
                 break;
             }
-            left = left.saturating_sub(look(f));
+            let n = look(f);
+            cut |= n.is_none();
+            left = left.saturating_sub(n.unwrap_or(0));
+        }
+        if cut {
+            more.push(shown(root, &h));
         }
     }
     (out, more)
@@ -429,13 +437,17 @@ fn package(ctx: &Ctx, names: &[String], sums: Option<&Sums>) -> (String, bool, V
     };
     // who may do what with it, or where it leads, isn't as the package left it
     let rights: Vec<&str> = r.differs.iter().copied().filter(|d| matches!(*d, "mode" | "owner" | "group" | "link" | "capabilities")).collect();
-    let now = std::fs::symlink_metadata(ctx.root.p(&names[0])).map_or(0, |m| m.mode() & 0o7777);
+    let mode = std::fs::symlink_metadata(on_disk(&ctx.root, &names[0])).map_or(0, |m| m.mode());
+    let (now, kind) = (mode & 0o7777, mode & libc::S_IFMT);
     if !rights.is_empty() {
         let was = r.mode.filter(|m| rights.contains(&"mode") && *m != now).map_or(String::new(), |m| format!(" (its mode was {m:04o}, and is {now:04o})"));
-        // (configuration files are there to be changed)
-        notes.push(Note { level: if r.config { Level::Info } else { Level::Review }, what: format!("its {} {} as the package {pkg} installed it{was}", rights.join(" and "), if rights.len() > 1 { "aren't" } else { "isn't" }), why: "changed since, by an administrator or by somebody who wanted a way back (T1222.002)".into() });
+        // (configuration files are there to be changed, and setgid on a directory hands its group on to new files:
+        // systemd sets it on /var/log/journal, and administrators on what a group shares)
+        let shared = kind == libc::S_IFDIR && rights == ["mode"] && r.mode.is_some_and(|m| m ^ now == 0o2000);
+        notes.push(Note { level: if r.config || shared { Level::Info } else { Level::Review }, what: format!("its {} {} as the package {pkg} installed it{was}", rights.join(" and "), if rights.len() > 1 { "aren't" } else { "isn't" }), why: "changed since, by an administrator or by somebody who wanted a way back (T1222.002)".into() });
     }
-    if r.mode.is_some_and(|m| now & !m & 0o6000 != 0) {
+    // (only a file that can be run gives anybody rights by it)
+    if kind == libc::S_IFREG && now & 0o111 != 0 && r.mode.is_some_and(|m| now & !m & 0o6000 != 0) {
         notes.push(Note { level: Level::Alert, what: format!("the package {pkg} didn't install it setuid or setgid, and it is"), why: "whoever runs it gets its owner's or its group's rights: a common way to come back as root (T1548.001)".into() });
     }
     // another content has another size and time as well
@@ -768,11 +780,12 @@ pub fn examine(ctx: &Ctx, path: &str) -> Result<Facts, String> {
     } else if (t.is_char_device() || t.is_block_device()) && !at.starts_with("/dev/") {
         f.notes.push(Note { level: Level::Review, what: "a device file outside /dev".into(), why: "a way around the rights on the real one, or a hiding place (T1564)".into() });
     }
-    let name = path.rsplit('/').next().unwrap_or("");
-    if !name.is_ascii() || name.ends_with(' ') || name.starts_with(' ') || name.chars().any(char::is_control) {
-        f.notes.push(Note { level: Level::Review, what: format!("its name has unusual characters: {name:?}"), why: "a name made to be overlooked or mistaken for another (T1036.006)".into() });
+    // the name it has, not the way it was typed: \xe2\x80\xae is plain text
+    let name = real.file_name().unwrap_or_default().as_bytes();
+    if !name.is_ascii() || name.ends_with(b" ") || name.starts_with(b" ") || name.iter().any(u8::is_ascii_control) {
+        f.notes.push(Note { level: Level::Review, what: format!("its name has unusual characters: \"{}\"", plain_name(name)), why: "a name made to be overlooked or mistaken for another (T1036.006)".into() });
     }
-    if name.starts_with('.') && within(&["/tmp/", "/var/tmp/", "/dev/", "/usr/", "/bin/", "/lib", "/etc/"]) && !packaged {
+    if name.starts_with(b".") && within(&["/tmp/", "/var/tmp/", "/dev/", "/usr/", "/bin/", "/lib", "/etc/"]) && !packaged {
         f.notes.push(Note { level: Level::Review, what: if temporary { "a hidden name in a temporary directory" } else { "a hidden name in a system directory" }.into(), why: "ls doesn't show it (T1564.001)".into() });
     }
     let (started_by, more) = starters(ctx, &names);
@@ -1129,6 +1142,15 @@ mod tests {
         for p in &read {
             assert_eq!(std::fs::metadata(p).unwrap().accessed().unwrap(), old, "{} was read", p.display());
         }
+        // a link to what starts it is followed, and one that would take long is said to be left out
+        let more = "/root has more start-up files than are read here";
+        assert!(!f.notes.iter().any(|n| n.what == more));
+        put("/root/dot/x.service", b"ExecStart=/tmp/implant\n");
+        std::fs::create_dir_all(root.p("/root/.config/systemd/user")).unwrap();
+        std::os::unix::fs::symlink("../../../dot/x.service", root.p("/root/.config/systemd/user/x.service")).unwrap();
+        std::os::unix::fs::symlink(format!("{}x.service", "../user/".repeat(300)), root.p("/root/.config/systemd/user/y.service")).unwrap();
+        let f = examine(&ctx, "/tmp/implant").unwrap();
+        assert!(f.started_by.iter().any(|(p, _)| p == "/root/.config/systemd/user/x.service:1") && f.notes.iter().any(|n| n.what == more), "{:?}", f.notes);
         // (its password isn't shown)
         assert_eq!(examine(&ctx, "/usr/bin/helper").unwrap().started_by, [("/etc/cron.d/job:1".to_string(), "* * * * * root /bin/helper --password=(left out)".to_string())]);
         let _ = std::fs::remove_dir_all(&root.0);
@@ -1205,6 +1227,28 @@ mod tests {
         assert_eq!(got, "findutils; its content is as installed (dpkg has no record of modes and owners)");
     }
 
+    /// A setuid or setgid bit gives rights only on a file that can be run: a directory that hands its group on, as
+    /// systemd's journal and what a group shares, is no alert.
+    #[test]
+    fn a_shared_directory_is_no_alert() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, put) = tree("shared");
+        put("/var/log/journal/x", b"x");
+        put("/usr/bin/tool", b"test");
+        put("/usr/share/data", b"test");
+        let rpm = |p: &str, was: &str, mode: u32| {
+            std::fs::set_permissions(root.p(p), std::fs::Permissions::from_mode(mode)).unwrap();
+            let ask = format!("rpm -qf --qf [%{{=NAME}}\t%{{FILENAMES}}\t%{{FILEDIGESTS}}\t%{{FILEFLAGS}}\t%{{FILEVERIFYFLAGS}}\t%{{FILEMODES:octal}}\n] -- {p}");
+            let verify = format!("rpm -Vf --nofiledigest --nodeps --noscripts -- {p}");
+            let f = examine(&Ctx::fake(root.clone(), Family::Rhel, &[(&ask, 0, &format!("pkg\t{p}\t\t0\t4294967295\t{was}\n")), (&verify, 1, &format!(".M.......    {p}\n"))]), p).unwrap();
+            let of = |w: &str| f.notes.iter().find(|n| n.what.contains(w)).map(|n| n.level);
+            (of("its mode isn't"), of("didn't install it setuid or setgid"))
+        };
+        let got = [rpm("/var/log/journal", "040755", 0o2755), rpm("/var/log/journal", "040755", 0o2777), rpm("/usr/share/data", "0100644", 0o2644), rpm("/usr/bin/tool", "0100755", 0o2755), rpm("/usr/bin/tool", "0100755", 0o4755)];
+        let _ = std::fs::remove_dir_all(&root.0);
+        assert_eq!(got, [(Some(Level::Info), None), (Some(Level::Review), None), (Some(Level::Review), None), (Some(Level::Review), Some(Level::Alert)), (Some(Level::Review), Some(Level::Alert))]);
+    }
+
     /// Two names that differ have two rows, whatever bytes they have, and each is examined by the name in its
     /// row: also one that looks like the way the other is written.
     #[test]
@@ -1225,6 +1269,10 @@ mod tests {
         for (n, p) in &v {
             let f = examine(&ctx, p).unwrap();
             assert_eq!((f.size, &f.path), (*n, p));
+            // what is unusual about it is said, though the way it is written has only plain letters
+            let odd = f.notes.iter().find(|n| n.what.starts_with("its name has unusual characters")).map(|n| n.what.as_str());
+            let name = p.rsplit('/').next().unwrap();
+            assert_eq!(odd, (*n != 5 && *n != 7).then(|| format!("its name has unusual characters: \"{name}\"")).as_deref(), "{p}");
         }
         // typed as it is, where nothing else has that name
         std::fs::remove_file(root.p("/var/tmp").join(std::ffi::OsStr::from_bytes(names[0]))).unwrap();
