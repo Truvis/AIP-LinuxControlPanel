@@ -1801,7 +1801,7 @@ impl Engine {
             _ => None,
         };
         let nearly = if let Some(title) = again {
-            Err(format!("{path}: a later change ({title}) had set or removed the same again, and that is taken back as well"))
+            Err(format!("{path}: a later change ({title}) had set or removed the same: look whether it is now as you want it"))
         } else if matches!(back, Back::Nearly(_)) { Err(format!("{path}: lines of this change were gone already. What was edited since stays, and what they had replaced is back: look at it")) } else { Ok(()) };
         match (back, now) {
             (Back::Copy, _) => self.undo_one(u, dir).and(nearly),
@@ -2655,7 +2655,7 @@ mod tests {
         set("tries again", "# Managed\nPasswordAuthentication no\nMaxAuthTries 4\nLogLevel VERBOSE\n");
         let (text, said, shown) = back(&e, &tries, F);
         assert_eq!(text.as_deref(), Some("# Managed\nPasswordAuthentication no\nLogLevel VERBOSE\n"));
-        assert!(said.contains("a later change (tries again) had set or removed the same again") && shown.starts_with("! ") && shown.contains("had set or removed the same again"), "{said} {shown}");
+        assert!(said.contains("a later change (tries again) had set or removed the same") && shown.starts_with("! ") && shown.contains("had set or removed the same"), "{said} {shown}");
         // the same where the file is to the byte as the first one left it, and where one was taken out twice
         for (first, last, then) in [("# Managed\nA 1\n", "", Some("# Managed\nA 1\n")), ("", "# Managed\nA 1\n", None)] {
             set("start", first);
@@ -2664,7 +2664,7 @@ mod tests {
             set("three", last);
             let (text, said, shown) = back(&e, &one, F);
             assert_eq!(text.as_deref(), then, "{first:?}");
-            assert!(said.contains("(three) had set or removed the same again") && shown.starts_with("! "), "{first:?} {said} {shown}");
+            assert!(said.contains("(three) had set or removed the same") && shown.starts_with("! "), "{first:?} {said} {shown}");
         }
         // and where a later change took it out, and somebody put it there again by hand
         set("start", "# Managed\nB 1\n");
@@ -2673,7 +2673,7 @@ mod tests {
         root.write_atomic(F, b"# Managed\nB 1\nA 1\nC 1\n", 0o600, None).unwrap();
         let (text, said, shown) = back(&e, &one, F);
         assert_eq!(text.as_deref(), Some("# Managed\nB 1\nC 1\n"));
-        assert!(said.contains("(two) had set or removed the same again") && shown.starts_with("! "), "{said} {shown}");
+        assert!(said.contains("(two) had set or removed the same") && shown.starts_with("! "), "{said} {shown}");
         // a value that was replaced and is gone since: it comes back, the others stay, and that is said
         const S: &str = "/etc/ssh/sshd_config";
         root.write_atomic(S, b"Port 22\nX11Forwarding yes\n", 0o600, None).unwrap();

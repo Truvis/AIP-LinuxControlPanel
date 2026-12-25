@@ -341,10 +341,12 @@ impl Rules {
             o.ok().then_some(lines)
         });
         let told = matches!(complaints, Some(Some(_)));
+        // (a file that is included twice is there twice, and complained of twice)
+        let starts: Vec<(String, usize)> = read.lines.iter().map(|l| (l.file.clone(), l.no)).collect();
         for (file, no) in complaints.clone().flatten().unwrap_or_default() {
             // (in the middle of one that goes on over several lines)
-            if let Some(i) = read.lines.iter().rposition(|l| l.file == file && l.no <= no) {
-                read.lines.remove(i);
+            if let Some(at) = starts.iter().filter(|(f, n)| *f == file && *n <= no).map(|(_, n)| *n).max() {
+                read.lines.retain(|l| l.file != file || l.no != at);
             }
         }
         const OWN: [&str; 6] = ["authenticate", "exempt_group", "rootpw", "targetpw", "runaspw", "runas_default"];

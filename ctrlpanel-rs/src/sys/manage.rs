@@ -1738,6 +1738,11 @@ mod tests {
             left(rules, &[&sudoers(rules), &has], "", want);
         }
         complaints.set(Some("/etc/sudoers:3:10: unknown setting: 'x'\n"));
+        // a file that is included twice, and complained of twice: his rule stays, and sudo-rs does ask him
+        complaints.set(Some("/etc/sudoers.d/x:3:15: unknown setting: 'authenticate'\n/etc/sudoers.d/x:3:15: unknown setting: 'authenticate'\n"));
+        let twice = ("/etc/sudoers.d/x", "# his\nbob ALL=(ALL) ALL\nDefaults:bob !authenticate\n".to_string());
+        left("included twice", &[&sudoers("@includedir /etc/sudoers.d\n#includedir /etc/sudoers.d"), &twice, &his("")], "", Refuses("bob: sudo asks for a password, and it has none that works"));
+        complaints.set(Some("/etc/sudoers:3:10: unknown setting: 'x'\n"));
         // a change to groups that sudoers names, with a rule of her own beside
         row("her own rule beside her groups", "no groups", &[&sudoers("alice ALL=(ALL) NOPASSWD: ALL"), &hashes("!", "!"), &hers("")], Some(""), none, Nothing);
         complaints.set(None);
