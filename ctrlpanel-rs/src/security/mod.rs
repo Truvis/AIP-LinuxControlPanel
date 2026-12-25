@@ -287,7 +287,8 @@ impl Want {
             Want::Ge(n) => parse_num(v).is_some_and(|x| x >= n),
             Want::Le(n) => parse_num(v).is_some_and(|x| x <= n),
             Want::Between(a, b) => parse_num(v).is_some_and(|x| (a..=b).contains(&x)),
-            Want::UmaskAtLeast(m) => u32::from_str_radix(v, 8).is_ok_and(|x| x & m == m),
+            // (`002 or 022`: each of them)
+            Want::UmaskAtLeast(m) => v.split(" or ").all(|v| u32::from_str_radix(v, 8).is_ok_and(|x| x & m == m)),
             Want::MaxStartups(s, r, f) => {
                 let p: Vec<u32> = v.split(':').filter_map(|x| x.parse().ok()).collect();
                 match p.as_slice() {

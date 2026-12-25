@@ -11,8 +11,9 @@
 //! added or changed around that: every line it added is there, as often as it left it, in the same section and
 //! the same order, and none of those it removed is back. Nobody wrote between or next to them; or somebody did,
 //! and all of them are plain settings, each on a line of its own, so that one can go without changing what
-//! the others mean. In anything else (one of its lines edited, doubled or moved, a block in braces, YAML, a
-//! script) the caller puts the whole file back and keeps the edited one.
+//! the others mean. What is as it was before the change already, as a line it added is simply gone, needs no
+//! undoing, and the rest of the change is looked at alone. In anything else (one of its lines edited, doubled
+//! or moved, a block in braces, YAML, a script) the caller puts the whole file back and keeps the edited one.
 //!
 //! Bytes, not text: a file with a Latin-1 comment is taken back like any other.
 
@@ -34,7 +35,7 @@ const BLOCKS: [&str; 14] = ["if", "then", "else", "elif", "fi", "for", "while", 
 
 /// For each line of `a` its place in `b`: those of a longest common subsequence. None where too much
 /// differs.
-fn same(a: &[Line], b: &[Line]) -> Option<Vec<Option<usize>>> {
+fn same<T: PartialEq>(a: &[T], b: &[T]) -> Option<Vec<Option<usize>>> {
     let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(x, y)| x == y).count();
     let (am, bm) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
@@ -58,7 +59,7 @@ fn same(a: &[Line], b: &[Line]) -> Option<Vec<Option<usize>>> {
 }
 
 /// Where `a` and `b` differ: the lines of `a`, and those that `b` has in their place.
-fn hunks(a: &[Line], b: &[Line]) -> Option<Vec<(Range<usize>, Range<usize>)>> {
+fn hunks<T: PartialEq>(a: &[T], b: &[T]) -> Option<Vec<(Range<usize>, Range<usize>)>> {
     let to = same(a, b)?;
     let (mut i, mut j, mut out) = (0, 0, Vec::new());
     for (x, y) in to.iter().enumerate().filter_map(|(x, y)| Some((x, (*y)?))).chain([(a.len(), b.len())]) {
@@ -79,7 +80,9 @@ fn header(l: Line) -> bool {
 /// A line that sets nothing: blank, a comment, a section's header.
 fn frame(l: Line) -> bool {
     let l = l.trim_ascii();
-    l.is_empty() || l.starts_with(b"#") || l.starts_with(b";") || l.starts_with(b"//") || header(l)
+    // (//server/share /mnt in fstab is no comment)
+    let mount = || l.split(|c| c.is_ascii_whitespace()).filter(|w| !w.is_empty()).nth(1).is_some_and(|w| w.starts_with(b"/"));
+    l.is_empty() || l.starts_with(b"#") || l.starts_with(b";") || l.starts_with(b"//") && !mount() || header(l)
 }
 
 /// A setting that is one line and means the same wherever it stands in its section, or a line that sets
@@ -96,40 +99,128 @@ fn list(path: &str) -> Option<&'static str> {
 }
 
 /// What a line sets: its first word, up to a blank or an =; in a list what names the entry, so that the same
-/// one is known again with other options, and the whole line where nothing does for certain.
-fn key<'a>(path: &str, l: Line<'a>) -> Line<'a> {
+/// one is known again with other options, and the whole line where nothing does. And whether a line with
+/// another name is something else for certain, and not this one after an edit: a cron line, a swap area or a
+/// sudo rule can start with anything then.
+fn key<'a>(path: &str, l: Line<'a>) -> (Line<'a>, bool) {
     let words = || l.split(|c| c.is_ascii_whitespace()).filter(|w| !w.is_empty());
     let word = |n| words().nth(n).unwrap_or(l);
     match list(path) {
-        None => &l[..l.iter().position(|c| c.is_ascii_whitespace() || *c == b'=').unwrap_or(l.len())],
+        None => {
+            let (name, value) = l.split_at(l.iter().position(|c| c.is_ascii_whitespace() || *c == b'=').unwrap_or(l.len()));
+            let known = value.trim_ascii_start().starts_with(b"=") || ["sshd_config", "ssh_config", "apt.conf", "login.defs"].iter().any(|f| path.contains(f));
+            // (in a script NAME=VALUE may have become export NAME=VALUE)
+            (name, known && plain(l) && ![".sh", "profile", "bashrc"].iter().any(|f| path.ends_with(f)))
+        }
         // the key itself
-        Some("authorized_keys" | "known_hosts") => words().find(|w| w.starts_with(b"AAAA")).unwrap_or(l),
+        Some("authorized_keys" | "known_hosts") => words().find(|w| w.starts_with(b"AAAA")).map_or((l, false), |w| (w, true)),
         // where it is mounted; swap has no such place
-        Some("fstab") if word(1).starts_with(b"/") => word(1),
-        Some("fstab" | "crypttab" | "exports") => word(0),
+        Some("fstab") if word(1).starts_with(b"/") => (word(1), true),
+        Some("fstab") => (word(0), false),
+        Some("crypttab" | "exports" | "modules") => (word(0), true),
         // the module, the path
-        Some("modprobe.d" | "tmpfiles.d") => word(1),
-        Some(_) => l,
+        Some("modprobe.d" | "tmpfiles.d") => (word(1), true),
+        Some(_) => (l, false),
     }
 }
 
-/// How often each line that sets something stands in each section.
-fn settings<'a>(v: &[Line<'a>]) -> HashMap<(Line<'a>, Line<'a>), usize> {
-    let (mut section, mut out): (Line, _) = (b"", HashMap::new());
-    for l in v {
+/// A line, after the header of the section it stands in.
+type Placed<'a> = (Line<'a>, Line<'a>);
+
+fn placed<'a>(v: &[Line<'a>]) -> Vec<Placed<'a>> {
+    let mut section: Line = b"";
+    let mut of = |l: &Line<'a>| {
         if header(l) {
             section = l.trim_ascii();
-        } else if !frame(l) {
-            *out.entry((section, *l)).or_insert(0) += 1;
         }
+        (section, *l)
+    };
+    v.iter().map(&mut of).collect()
+}
+
+/// How often each line that sets something stands in each section.
+type Settings<'a> = HashMap<Placed<'a>, usize>;
+
+fn settings<'a>(v: &[Line<'a>]) -> Settings<'a> {
+    let mut out = HashMap::new();
+    for l in placed(v).into_iter().filter(|(_, l)| !frame(l)) {
+        *out.entry(l).or_insert(0) += 1;
     }
     out
+}
+
+fn count(of: &Settings, l: &Placed) -> usize {
+    of.get(l).copied().unwrap_or(0)
+}
+
+/// What a line sets, and in which section: a list has none, whatever stands in brackets there.
+fn name(path: &str, (section, l): &Placed) -> (Vec<u8>, Vec<u8>) {
+    (if list(path).is_some() { Vec::new() } else { section.to_vec() }, key(path, l).0.to_ascii_lowercase())
+}
+
+/// Every name that a line of somebody else's may go by. In a file of keys that is each word that looks like one, as
+/// its options or its comment can hold a wrong one, and without the control characters that sshd skips in it: who
+/// is to be kept out may have written it.
+fn names(path: &str, l: &Placed) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut v = vec![name(path, l)];
+    if matches!(list(path), Some("authorized_keys" | "known_hosts")) {
+        let words = l.1.split(|c| matches!(c, b' ' | b'\t')).map(|w| w.iter().filter(|c| c.is_ascii_graphic()).map(u8::to_ascii_lowercase).collect::<Vec<u8>>());
+        v.extend(words.filter(|w| w.starts_with(b"aaaa")).map(|w| (Vec::new(), w)));
+    }
+    v
 }
 
 /// Whether `path` is a file of the panel's own that adds to somebody else's: what is in it means something
 /// without the rest of it. A unit or a repository of the panel's doesn't.
 fn own_dropin(path: &str) -> bool {
     path.rsplit_once('/').is_some_and(|(dir, name)| dir.ends_with(".d") && name.contains("ctrlpanel"))
+}
+
+/// What a change found and what it left, `b` and `a`, but for what `n` has as it was before the change already: lines
+/// it added that are simply gone, and lines it removed that are there again. None where one of them may have been
+/// edited or moved.
+fn without_undone<'a>(path: &str, b: &[Line<'a>], a: &[Line<'a>], n: &[Line<'a>]) -> Option<(Vec<Line<'a>>, Vec<Line<'a>>)> {
+    let ([old, left, is], [b, a, n]) = ([settings(b), settings(a), settings(n)], [placed(b), placed(a), placed(n)]);
+    let (at, own) = (same(&a, &n)?, hunks(&a, &b)?);
+    let undone = |l: &Placed| count(&old, l) != count(&left, l) && count(&is, l) == count(&old, l);
+    // what the change replaced and isn't there again: it wouldn't come back in anything's place
+    let replaced: HashSet<_> = old.keys().filter(|l| count(&old, l) > count(&left, l) && !undone(l)).map(|l| name(path, l)).collect();
+    // what others have set since. (A line that is only indented sets the same, but in a block)
+    let block = n.iter().position(|(_, l)| !frame(l) && !l[0].is_ascii_whitespace() && !plain(l)).unwrap_or(n.len());
+    let since = || n.iter().enumerate().filter(|(_, l)| !frame(l.1) && count(&is, l) > count(&left, l) && !undone(l));
+    let theirs: HashSet<_> = since().flat_map(|(i, (s, l))| names(path, &(s, if i < block { l.trim_ascii_start() } else { l }))).collect();
+    let (lines, headers): (HashSet<Line>, HashSet<Line>) = (since().map(|(_, l)| l.1).collect(), n.iter().map(|l| l.0).collect());
+    // (a line that is there again may stand elsewhere: that has to make no difference)
+    let loose = n.iter().all(|(_, l)| plain(l));
+    let (mut again, mut gone) = (HashSet::new(), HashSet::new());
+    for (was, back) in own {
+        for i in back.clone().filter(|i| undone(&b[*i])) {
+            if !loose || theirs.contains(&name(path, &b[i])) {
+                return None;
+            }
+            again.insert(i);
+        }
+        for i in was.filter(|i| undone(&a[*i])) {
+            let its = name(path, &a[i]);
+            // somebody edited it, or gave its section another name
+            if at[i].is_some() || theirs.contains(&its) || replaced.contains(&its) || lines.contains(a[i].1) && !headers.contains(a[i].0) {
+                return None;
+            }
+            // without a name to go by: nothing has taken its place, and it took nobody's
+            let lo = at[..i].iter().rev().find_map(|i| *i).map_or(0, |i| i + 1);
+            let hi = at[i..].iter().find_map(|i| *i).unwrap_or(n.len());
+            if !key(path, a[i].1).1 && !n[lo..hi].iter().chain(&b[back.clone()]).all(|l| frame(l.1) || undone(l)) {
+                return None;
+            }
+            gone.insert(i);
+        }
+    }
+    let without = |v: &[Placed<'a>], out: HashSet<usize>| v.iter().enumerate().filter(|(i, _)| !out.contains(i)).map(|(_, l)| l.1).collect::<Vec<_>>();
+    let (b, a) = (without(&b, again), without(&a, gone));
+    // the rest of it has to be as the change left it
+    let (old, left) = (settings(&b), settings(&a));
+    let still = old.keys().chain(left.keys()).all(|l| count(&old, l) == count(&left, l) || count(&is, l) == count(&left, l));
+    still.then_some((b, a))
 }
 
 /// `now` without the change that made `after` of `before` (None: there was no such file). The outer None:
@@ -142,21 +233,27 @@ pub fn take_back(path: &str, before: Option<&[u8]>, after: Option<&[u8]>, now: &
     let lines = |t: Option<&'_ [u8]>| t.map(|t| t.split(|c| *c == b'\n').map(<[u8]>::to_vec).collect::<Vec<_>>()).unwrap_or_default();
     let (b, a, n) = (lines(before), lines(after), lines(Some(now)));
     let [b, a, n] = [&b, &a, &n].map(|v| v.iter().map(Vec::as_slice).collect::<Vec<Line>>());
-    let (at, own) = (same(&a, &n)?, hunks(&a, &b)?);
+    // (each line with its section: `enabled=1` in another one is another line)
+    let (at, own) = (same(&placed(&a), &placed(&n))?, hunks(&placed(&a), &placed(&b))?);
 
     // what the change did is still so: each line it added is there as often as it left it, and none that it
-    // removed is back
+    // removed is back. What isn't may be as it was before the change; then the rest of it is taken back
     let [old, left, is] = [&b, &a, &n].map(|v| settings(v));
-    let count = |of: &HashMap<(Line, Line), usize>, l: &(Line, Line)| of.get(l).copied().unwrap_or(0);
     if old.keys().chain(left.keys()).any(|l| count(&old, l) != count(&left, l) && count(&is, l) != count(&left, l)) {
-        return None;
+        let (b, a) = without_undone(path, &b, &a, &n)?;
+        // nothing of it is left to take back: the file stays as it is, to the byte. Only one that the change made
+        // goes, if nothing but its own comments is left in it
+        if settings(&b) == settings(&a) {
+            let bare = n.iter().all(|l| l.trim_ascii().is_empty() || frame(l) && a.contains(l));
+            return Some((before.is_some() || !bare).then(|| now.to_vec()));
+        }
+        return take_back(path, before.map(|_| b.join(&b'\n')).as_deref(), after.map(|_| a.join(&b'\n')).as_deref(), now);
     }
     // nor has somebody set the same anew: there would be two lines for one thing. Or, in a list, one that lets in
     // whom the rollback was to keep out: a key's line copied and changed
-    let name = |(section, l): &(Line, Line)| (section.to_vec(), key(path, l).to_ascii_lowercase());
-    let theirs: HashSet<_> = is.iter().filter(|(l, c)| **c > count(&left, l)).map(|(l, _)| name(l)).collect();
-    let changed = |l: &(Line, Line)| count(&old, l) > count(&left, l) || list(path).is_some() && count(&old, l) < count(&left, l);
-    if old.keys().chain(left.keys()).any(|l| changed(l) && plain(l.1) && theirs.contains(&name(l))) {
+    let theirs: HashSet<_> = is.keys().filter(|l| count(&is, l) > count(&left, l)).flat_map(|l| names(path, l)).collect();
+    let changed = |l: &Placed| count(&old, l) > count(&left, l) || list(path).is_some() && count(&old, l) < count(&left, l);
+    if old.keys().chain(left.keys()).any(|l| changed(l) && plain(l.1) && theirs.contains(&name(path, l))) {
         return None;
     }
     let mut mine = vec![false; n.len()];
@@ -293,18 +390,137 @@ mod tests {
         for (why, path, before, after, now) in [
             ("set to something else", OWN, None, Some(f("A=1\n")), f("A=2\nB=2\n")),
             ("the same, over an old value", OWN, Some(f("A=0\n")), Some(f("A=1\n")), f("A=2\nB=2\n")),
-            ("taken out by hand", OWN, None, Some(f("A=1\n")), f("B=2\n")),
-            ("one of two taken out", OWN, None, Some(f("A=1\nB=2\n")), f("A=1\nC=3\n")),
             ("its line is gone, and the old value would come out of nowhere", OWN, Some(f("A=0\n")), Some(f("A=1\n")), f("B=2\n")),
             ("there twice", OWN, None, Some(f("A=1\n")), f("A=1\nB=2\nA=1\n")),
             ("in another order", OWN, None, Some(f("A=1\nB=2\n")), f("B=2\nA=1\nC=3\n")),
             ("in another section", "/etc/fail2ban/jail.local", Some("# x\n".into()), Some(format!("# x\n{jail}")), format!("# x\n{nginx}")),
             ("removed by the change, set again since", OWN, Some(f("A=0\nC=3\n")), Some(f("A=0\n")), f("A=0\nC=4\n")),
             ("the same in a file made again", OWN, Some(f("A=0\n")), None, f("A=2\n")),
-            ("put back already", OWN, Some(f("A=0\nC=3\n")), Some(f("A=0\n")), f("A=0\nC=3\nD=4\n")),
+            ("the old value is there again beside another one", OWN, Some(f("A=0\n")), Some(f("A=1\n")), f("A=0\nA=3\nB=2\n")),
             ("only somebody's comment would stay of a file the change made", OWN, None, Some(f("A=1\n")), f("A=1\n# mine\n")),
         ] {
             assert_eq!(left(path, before.as_deref(), after.as_deref(), &now), "unclear", "{why}");
+        }
+    }
+
+    /// `settings set` A, then B, then A back to its default: rolling back the first had nothing left to do, and took
+    /// the file with B along. So with a key that was replaced: its owner was locked out.
+    #[test]
+    fn what_is_gone_already_needs_no_undoing() {
+        const OWN: &str = "/etc/ssh/sshd_config.d/01-ctrlpanel-hardening.conf";
+        const KEYS: &str = "/home/bob/.ssh/authorized_keys";
+        const REPO: &str = "/etc/yum.repos.d/x.repo";
+        let f = |t: &str| format!("# Managed\n{t}");
+        let some = |t: &str| Some(t.to_string());
+        let repo = |a: u8, b: u8| format!("[a]\nenabled={a}\n[b]\nenabled={b}\n");
+        let theirs = "Match User x\n  X11Forwarding yes\n";
+        for (why, path, before, after, now, then) in [
+            ("taken back since", OWN, None, f("A 1\n"), f("B no\nC no\n"), f("B no\nC no\n")),
+            ("in a file with more", OWN, some(&f("B no\n")), f("B no\nA no\n"), f("B no\nC no\n"), f("B no\nC no\n")),
+            ("one of two: the other goes", OWN, None, f("A 1\nB 2\n"), f("A 1\nC 3\n"), f("C 3\n")),
+            ("the last one", OWN, None, f("A 1\nB 2\n"), f("A 1\n"), "gone".into()),
+            ("nothing but its own comment is left", OWN, None, f("A 1\n"), f(""), "gone".into()),
+            ("or somebody's", OWN, None, f("A 1\n"), "# A 1\n".into(), "# A 1\n".into()),
+            ("a value set back by hand", OWN, some(&f("A 0\n")), f("A 1\n"), f("A 0\nB no\n"), f("A 0\nB no\n")),
+            ("one of two values", OWN, some(&f("A 0\nB 0\n")), f("A 1\nB 1\n"), f("A 0\nB 1\nC 3\n"), f("A 0\nB 0\nC 3\n")),
+            ("taken out by the change, and set again since", OWN, some(&f("A 0\nC 3\n")), f("A 0\n"), f("A 0\nC 3\nD 4\n"), f("A 0\nC 3\nD 4\n")),
+            ("the same in somebody's block is another setting", OWN, None, f("X11Forwarding no\n"), f(theirs), f(theirs)),
+            ("a repository on and off again, and another one on", REPO, some(&repo(0, 0)), repo(1, 0), repo(0, 1), repo(0, 1)),
+            ("a key that was replaced", KEYS, None, "ssh-ed25519 AAAA1 a\n".into(), "ssh-ed25519 AAAA2 b\n".into(), "ssh-ed25519 AAAA2 b\n".into()),
+            ("a mount", "/etc/fstab", some("UUID=1 / ext4\n"), "UUID=1 / ext4\nUUID=2 /b ext4\n".into(), "UUID=1 / ext4\nUUID=3 /c ext4\n".into(), "UUID=1 / ext4\nUUID=3 /c ext4\n".into()),
+            ("an export", "/etc/exports.d/ctrlpanel.exports", None, "/a *(ro)\n".into(), "/b *(ro)\n".into(), "/b *(ro)\n".into()),
+            ("a cron job, and nothing in its place", "/etc/crontab", some("0 1 * * * root /a\n"), "0 1 * * * root /a\n0 2 * * * root /b\n0 3 * * * root /c\n".into(), "0 9 * * * root /z\n0 1 * * * root /a\n0 3 * * * root /c\n".into(), "0 9 * * * root /z\n0 1 * * * root /a\n".into()),
+            ("a line of a block", "x.sh", some("a\n"), "a\nif b\nthen\n c\n d\nfi\n".into(), "a\nif b\nthen\n c\nfi\n".into(), "a\n".into()),
+        ] {
+            assert_eq!(left(path, before.as_deref(), Some(&after), &now), then, "{why}");
+        }
+    }
+
+    /// Settings of one file set, changed and taken back again in any order, and one of those changes rolled back: its
+    /// setting has the value from before it, or keeps the one it has, and every other setting stays.
+    #[test]
+    fn any_change_among_later_ones() {
+        let line = |path: &str, k: usize, x: usize| match list(path) {
+            Some("authorized_keys") => format!("no-pty,from=\"10.0.0.{x}\" ssh-ed25519 AAAA{k} a{k}"),
+            Some(_) => format!("UUID={k} /srv/{k} ext4 nofail,commit={x} 0 0"),
+            None => format!("Key{k} {x}"),
+        };
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        // (setting, value) in the order they were first set; none: no file
+        let text = |path: &str, v: &[(usize, usize)]| (!v.is_empty()).then(|| v.iter().fold("# Managed\n".to_string(), |t, (k, x)| format!("{t}{}\n", line(path, *k, *x))));
+        let get = |v: &[(usize, usize)], k: usize| v.iter().find(|x| x.0 == k).map(|x| x.1);
+        let (mut kept, mut back, mut unclear) = (0, 0, 0);
+        for n in 0..4_000 {
+            let path = ["/etc/ssh/sshd_config.d/01-ctrlpanel-hardening.conf", "/home/bob/.ssh/authorized_keys", "/etc/fstab"][n % 3];
+            let mut now: Vec<(usize, usize)> = Vec::new();
+            let mut changes = Vec::new();
+            for _ in 0..1 + below(8) {
+                let (was, k, v) = (now.clone(), below(5), below(3));
+                now.retain(|x| x.0 != k || v > 0);
+                match now.iter_mut().find(|x| x.0 == k) {
+                    Some(x) => x.1 = v,
+                    None if v > 0 => now.push((k, v)),
+                    None => {}
+                }
+                changes.push((k, was, now.clone()));
+            }
+            let (k, was, then) = changes.swap_remove(below(changes.len()));
+            let Some(file) = text(path, &now).filter(|_| was != then && now != then) else { continue };
+            let l = left(path, text(path, &was).as_deref(), text(path, &then).as_deref(), &file);
+            let (old, new, is) = (get(&was, k), get(&then, k), get(&now, k));
+            let what = format!("{path} {was:?} {then:?} {now:?}: {l}");
+            // another value than those two, or none in place of the old one: nobody knows what is meant by now
+            if is != old && is != new {
+                assert_eq!(l, "unclear", "{what}");
+                unclear += 1;
+                continue;
+            }
+            let mut lines: Vec<&str> = l.lines().filter(|l| *l != "gone" && !l.starts_with('#')).collect();
+            let mut want: Vec<String> = now.iter().filter(|x| x.0 != k).copied().chain(old.map(|o| (k, o))).map(|(k, x)| line(path, k, x)).collect();
+            lines.sort();
+            want.sort();
+            assert_eq!(lines, want, "{what}");
+            if is == old { kept += 1 } else { back += 1 }
+        }
+        assert!(kept > 100 && back > 100 && unclear > 100, "{kept} {back} {unclear}");
+    }
+
+    /// The other side of it: it isn't gone, but edited. Called gone, it stayed after "rolled back".
+    #[test]
+    fn what_was_edited_is_not_gone() {
+        const OWN: &str = "/etc/ssh/sshd_config.d/01-ctrlpanel-hardening.conf";
+        const KEYS: &str = "/home/bob/.ssh/authorized_keys";
+        const KEY: &str = "ssh-ed25519 AAAA1BC c@x\n";
+        for (path, before, after, now) in [
+            (OWN, None, "LogLevel VERBOSE\n", "loglevel=DEBUG\nB no\n"),
+            (OWN, None, "LogLevel VERBOSE\n", "B no\n LogLevel VERBOSE\n"),
+            (OWN, None, "LogLevel VERBOSE\n", "LogLevel VERBOSE\r\nB no\r\n"),
+            // the old value of a line that is gone, and one that is there again in somebody's block
+            (OWN, Some("A 0\n"), "A 1\n", "B no\n"),
+            (OWN, Some("A 0\nB no\n"), "B no\n", "B no\nMatch User x\nA 0\n"),
+            // his key by whoever is to be kept out: under a wrong one, in two halves, under a header, with a copy
+            (KEYS, None, KEY, "environment=\"X= AAAA2\" ssh-ed25519 AAAA1BC c@x\n"),
+            (KEYS, None, KEY, "ssh-ed25519 AAAA1\u{b}BC c@x\nssh-ed25519 AAAA2 b\n"),
+            (KEYS, None, KEY, "# x\n[x]\nssh-ed25519 AAAA1BC c@x\n"),
+            (KEYS, None, KEY, "ssh-ed25519 AAAA1BC c@x\n[x]\nenvironment=\"X= AAAA2\" ssh-ed25519 AAAA1\u{c}BC c@x\n"),
+            // a section with another name
+            ("/etc/yum.repos.d/x.repo", None, "[a]\nbaseurl=https://x\nenabled=1\n", "[b]\nbaseurl=https://x\nenabled=1\n"),
+            // lines that start with anything after an edit
+            ("/etc/crontab", Some("0 1 * * * root /a\n"), "0 2 * * * root /a\n", "MAILTO=x\n"),
+            ("/etc/hosts", Some("127.0.0.1 localhost\n"), "127.0.0.1 localhost\n10.0.0.5 web\n", "127.0.0.1 localhost\n10.0.0.6 web\n"),
+            ("/etc/fstab", Some("UUID=1 / ext4\n"), "UUID=1 / ext4\nUUID=2 none swap sw 0 0\n", "UUID=1 / ext4\n/dev/sdb2 none swap sw 0 0\n"),
+            ("/etc/fstab", Some("UUID=1 / ext4\n"), "UUID=1 / ext4\n//nas/a /mnt/a cifs ro 0 0\n", "UUID=1 / ext4\n//nas/a /mnt/a cifs rw 0 0\n"),
+            ("/etc/sudoers.d/60-ctrlpanel", None, "bob ALL=(ALL) ALL\n", "bob,ann ALL=(ALL) ALL\n"),
+            ("/etc/profile.d/60-ctrlpanel-tmout.sh", None, "TMOUT=900\n", "readonly TMOUT=60\n"),
+            ("nginx.conf", Some("a {\n  b 1;\n}\n"), "a {\n  b 1;\n  c 2;\n}\n", "a {\n  b 1;\n  include c;\n}\n"),
+        ] {
+            assert_eq!(left(path, before, Some(after), now), "unclear", "{path} {now}");
         }
     }
 
@@ -318,6 +534,9 @@ mod tests {
         assert_eq!(left("/etc/yum.repos.d/a.repo", Some(&repo(on, "")), Some(&repo(on, on)), &repo(off, on)), repo(off, ""));
         // the same key set anew under another header is no other value for this one
         assert_eq!(left("/etc/yum.repos.d/a.repo", Some(&repo(on, off)), Some(&repo(on, "")), &repo("enabled=true\n", "")), repo("enabled=true\n", off));
+        // one that the change brought, between others that somebody edited and added since
+        let three = |a: &str, rest: &str| format!("[a]\n{a}[b]\n{on}{rest}");
+        assert_eq!(left("/etc/yum.repos.d/a.repo", Some(&three(on, "")), Some(&three(on, "[c]\nenabled=1\n")), &three(off, "[c]\nenabled=1\n[d]\nenabled=1\n")), three(off, "[d]\nenabled=1\n"));
         // a section the change brought, and somebody's own after it: his keeps its lines, and no empty header stays
         let (conf, multi) = ("[options]\nColor\n", "[multilib]\nInclude = /etc/pacman.d/mirrorlist\n");
         let own = "[custom]\nInclude = /etc/pacman.d/mirrorlist\n";
@@ -426,11 +645,7 @@ mod tests {
             let mut section = "";
             t.split('\n').filter_map(|l| if header(l.as_bytes()) { section = l; None } else { (!frame(l.as_bytes())).then(|| (section.to_string(), l.to_string())) }).collect::<Vec<_>>()
         };
-        let sum = |a: &str, b: &str| {
-            let mut v = [of(a), of(b)].concat();
-            v.sort();
-            v
-        };
+        let count = |t: &str, l: &(String, String)| of(t).iter().filter(|x| *x == l).count();
         let mut taken = 0;
         for round in 0..5_000 {
             let mut edited = |t: &str| {
@@ -455,12 +670,16 @@ mod tests {
             assert!(l == "unclear" || l.contains("mine 1") == now.contains("mine 1"), "{before:?} {after:?} {now:?}: {l:?}");
             // and nothing else happened: the lines the change added are gone, those it removed are back, and all
             // the others are there, each in its section
-            if l != "unclear" && l != "gone" {
-                assert_eq!(sum(&l, &after), sum(&now, before.unwrap_or("")), "{before:?} {after:?} {now:?}: {l:?}");
+            if l != "unclear" {
+                let (l, before) = (if l == "gone" { "" } else { l.as_str() }, before.unwrap_or(""));
+                for x in [l, before, &after, &now].into_iter().flat_map(of) {
+                    let changed = count(before, &x) != count(&after, &x);
+                    assert_eq!(count(l, &x), count(if changed { before } else { &now }, &x), "{x:?}: {before:?} {after:?} {now:?}: {l:?}");
+                }
                 taken += 1;
             }
         }
-        assert!(taken > 500, "only {taken}");
+        assert!(taken > 1000, "only {taken}");
     }
 
     /// Bytes that aren't UTF-8 stay as they are, and a file too large to compare isn't compared.
@@ -473,7 +692,13 @@ mod tests {
         assert_eq!(left("x", None, Some(&many), &many.replace(" 1", " 2")), "unclear");
         // a long file with one place that differs is no trouble
         assert_eq!(left("x", Some(&many), Some(&format!("{many}z 1\n")), &format!("a 1\n{many}z 1\n")), format!("a 1\n{many}"));
+        // nor are as many lines as may differ, all of them gone or there again
+        let (rest, some): (String, String) = ((0..6_000).map(|i| format!("k{i}=1\n")).collect(), (0..MOST - 10).map(|i| format!("0 1 * * {i} root /a\n")).collect());
+        let with = format!("{rest}{some}");
+        for (path, before, after, now, clear) in [("cron", &rest, &with, format!("{rest}# x\n"), true), ("cron", &rest, &with, format!("{rest}y=1\n"), false), ("x", &with, &rest, format!("{with}y=1\n"), true)] {
+            assert!(left(path, Some(before), Some(after), &now) == if clear { &now } else { "unclear" }, "{path} {clear}");
+        }
         assert_eq!(left("x", None, None, ""), "gone");
-        assert_eq!(left("x", Some(""), Some("a 1\n"), ""), "unclear", "somebody emptied it");
+        assert_eq!(left("x", Some(""), Some("a 1\n"), ""), "", "somebody emptied it");
     }
 }

@@ -47,7 +47,7 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 | Command | What it does | Options | Root |
 |---|---|---|---|
 | `history` | Recorded changes, newest first: applied, rolled back, interrupted, being applied now; a guarded change (firewall, SSH or network stop) also confirmed, waiting for confirmation, or undone by its safety timer | `--json` | yes (the backups can hold secrets) |
-| `rollback ID` | Undo one change. A file edited since keeps the later edits while this change's lines are still as it left them; where one was edited, moved, doubled or taken out, or an older version made the change and didn't note them, the preview says so, the old version replaces the file and the edited one is kept with the change | `--yes`, `--dry-run` | yes |
+| `rollback ID` | Undo one change. A file edited since keeps the later edits, and only this change's own lines go, if it is certain what the file should be without them; if it isn't (one of them was edited, moved or doubled, an edit stands inside a block or a section that the change brought, or an older version's record doesn't say what it did), the preview says so, the old version replaces the file and the edited one is kept with the change | `--yes`, `--dry-run` | yes |
 | `rollback latest` | Undo the newest change that can still be undone | `--yes`, `--dry-run` | yes |
 
 ### System profiles
