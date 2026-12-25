@@ -1484,6 +1484,7 @@ mod tests {
         let root = admins(&[("/etc/shadow", LOCKED)]);
         // a change with these files for the usual ones, sshd's settings before those (None: there is no
         // sshd), and what sudo says of alice and of bob (empty: it doesn't answer)
+        let complaints: std::cell::Cell<Option<&str>> = std::cell::Cell::new(None);
         let version = std::cell::Cell::new("Sudo version 1.9.15p5\nSudoers policy plugin version 1.9.15p5\n");
         let row = |what: &str, change: &str, files: &[&File], sshd: Option<&str>, sudo: [&str; 2], says: Says| {
             let usual: Vec<_> = files.iter().map(|(p, t)| {
@@ -1497,6 +1498,7 @@ mod tests {
             let mut cmds: Vec<_> = [("sudo -l -U alice", sudo[0]), ("sudo -l -U bob", sudo[1])].map(|(c, says)| (c, i32::from(says.is_empty()), says)).into();
             cmds.extend(sshd.map(|_| ("sshd -T", 0, settings.as_str())));
             cmds.push(("sudo -V", 0, version.get()));
+            cmds.extend(complaints.get().map(|c| ("sudo -l -U root", 0, c)));
             let ctx = Ctx::fake(root.clone(), Family::Debian, &cmds);
             let r = match change {
                 "delete" => delete_user(&ctx, "alice"),
@@ -1720,7 +1722,30 @@ mod tests {
                 row(&format!("{v}rootpw beside it"), change, &[&sudoers("alice ALL=(ALL) ALL\nDefaults:alice !authenticate, rootpw"), &hashes("$6$a$b", "!")], Some(""), none, Warns("CHECK FIRST"));
             }
         }
+        // where it says which lines it passes over, the others are what they are for sudo
+        version.set("sudo-rs 0.2.13-0ubuntu1.3\n");
+        for (rules, says, want) in [
+            ("bob ALL=(ALL) ALL", "User root may run the following commands on web01:\n    (ALL : ALL) ALL\n", Nothing),
+            ("bob ALL=(ALL) ALL\nDefaults:bob rootpw", "", Refuses("bob: sudo asks for root's password")),
+            ("bob ALL=(ALL) ALL\nDefaults:bob logfile=/x, rootpw", "/etc/sudoers:4:14: unknown setting: 'logfile'\nDefaults:bob logfile=/x, rootpw\n             ^~~~~~~~\n", Nothing),
+            ("bob ALL=(ALL) ALL, NOPASSWD: sha256:0a /usr/bin/id", "/etc/sudoers:3:30: digest specifications are not supported\n", Refuses(ROOT)),
+            ("Defaults runas_default=daemon\nbob ALL=ALL", "/etc/sudoers:3:10: unknown setting: 'runas_default'\n", Nothing),
+            ("bob ALL = \\\n (ALL) ALL, \\\n sha256:0a /usr/bin/id", "/etc/sudoers:5:2: digest specifications are not supported\n", Refuses(ROOT)),
+            // anything else it says leaves its rules open
+            ("bob ALL=(ALL) LOG_OUTPUT: ALL", "/etc/sudoers:3:15: this tag is ignored by sudo-rs\n", Warns("whether sudo-rs takes the rules")),
+        ] {
+            complaints.set(Some(says));
+            left(rules, &[&sudoers(rules), &has], "", want);
+        }
+        complaints.set(Some("/etc/sudoers:3:10: unknown setting: 'x'\n"));
+        // a change to groups that sudoers names, with a rule of her own beside
+        row("her own rule beside her groups", "no groups", &[&sudoers("alice ALL=(ALL) NOPASSWD: ALL"), &hashes("!", "!"), &hers("")], Some(""), none, Nothing);
+        complaints.set(None);
         version.set("Sudo version 1.9.15p5\n");
+        // behind an @include of a file that isn't there this sudo may go on or not
+        let torn = ("/etc/sudoers", "root ALL=ALL\nalice ALL=(ALL) NOPASSWD: ALL\n@include /none\nbob ALL=(ALL) ALL\n".to_string());
+        row("behind a missing file", "delete", &[&torn, &has], Some(""), ["", &not("bob")], Refuses(ROOT));
+        row("behind a missing file, and it says so", "delete", &[&torn, &has], Some(""), ["", &may("bob", "(ALL) ALL")], Nothing);
         // his password works, but sudo asks for root's
         left("root's password for him", &[&sudoers("bob ALL=(ALL) ALL\nDefaults:bob rootpw"), &has], "", Refuses("bob: sudo asks for root's password"));
         left("root's password for her", &[&sudoers("bob ALL=(ALL) ALL\nDefaults:alice targetpw"), &has], "", Nothing);

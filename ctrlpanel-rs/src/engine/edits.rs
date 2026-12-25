@@ -262,12 +262,12 @@ pub fn nearly(path: &str, before: Option<&[u8]>, after: Option<&[u8]>, now: &[u8
     taken(path, before, after, now, false)
 }
 
-/// Whether a rollback that makes `then` of `now` takes a line that a later change, which made `after` of `before`,
-/// had set.
+/// Whether a rollback that makes `then` of `now` takes or brings back a line that a later change, which made `after`
+/// of `before`, had set or taken out: who set it last isn't the change that is rolled back.
 pub fn set_again(now: &[u8], then: &[u8], before: &[u8], after: &[u8]) -> bool {
     let lines = [now, then, before, after].map(|t| t.split(|c| *c == b'\n').collect::<Vec<Line>>());
     let [now, then, before, after] = lines.each_ref().map(|v| settings(v));
-    now.keys().any(|l| count(&now, l) > count(&then, l) && count(&after, l) > count(&before, l))
+    now.keys().chain(then.keys()).any(|l| count(&now, l) != count(&then, l) && count(&after, l) != count(&before, l))
 }
 
 fn taken(path: &str, before: Option<&[u8]>, after: Option<&[u8]>, now: &[u8], sure: bool) -> Option<Option<Vec<u8>>> {
@@ -374,6 +374,14 @@ fn taken(path: &str, before: Option<&[u8]>, after: Option<&[u8]>, now: &[u8], su
     if [&made, &is, &left, &old].iter().flat_map(|of| of.keys()).any(|l| count(&made, l) + count(&left, l) != count(&is, l) + count(&old, l)) {
         return None;
     }
+    // nor is a section there twice that was there once: what somebody made anew under its name would be mixed with it
+    let mut headers: HashMap<Line, [usize; 3]> = HashMap::new();
+    for (i, v) in [&out, &n, &b].into_iter().enumerate() {
+        v.iter().filter(|l| header(l)).for_each(|l| headers.entry(l.trim_ascii()).or_default()[i] += 1);
+    }
+    if list(path).is_none() && headers.values().any(|[out, now, before]| *out > 1 && out > now && out > before) {
+        return None;
+    }
     if out.iter().all(|l| frame(l)) {
         let its: HashSet<Line> = a.iter().copied().collect();
         match (before, out.iter().all(|l| l.trim_ascii().is_empty() || its.contains(l))) {
@@ -472,6 +480,7 @@ mod tests {
             ("there twice", OWN, None, Some(f("A=1\n")), f("A=1\nB=2\nA=1\n")),
             ("in another order", OWN, None, Some(f("A=1\nB=2\n")), f("B=2\nA=1\nC=3\n")),
             ("in another section", "/etc/fail2ban/jail.local", Some("# x\n".into()), Some(format!("# x\n{jail}")), format!("# x\n{nginx}")),
+            ("a share taken out, and made again by hand", "/etc/samba/smb.conf", Some("[global]\n[da]\n\tpath = /srv/da\n\tguest ok = yes\n".into()), Some("[global]\n".into()), "[global]\n[da]\n\tread only = yes\n\tvalid users = bob\n".into()),
             ("removed by the change, set again since", OWN, Some(f("A=0\nC=3\n")), Some(f("A=0\n")), f("A=0\nC=4\n")),
             ("the same in a file made again", OWN, Some(f("A=0\n")), None, f("A=2\n")),
             ("the old value is there again beside another one", OWN, Some(f("A=0\n")), Some(f("A=1\n")), f("A=0\nA=3\nB=2\n")),

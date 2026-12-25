@@ -227,6 +227,8 @@ pub struct Sudoers {
     pub files: Vec<String>,
     /// Files an include names that couldn't be read: what they grant isn't known.
     pub unread: Vec<String>,
+    /// Where a line names one of them: file and line. Older versions of sudo (1.9.5) go no further in that file.
+    pub torn: Vec<(String, usize)>,
 }
 
 impl Sudoers {
@@ -289,7 +291,10 @@ impl Sudoers {
                 }
                 match file(&f) {
                     Some(t) => self.walk(&f, &t, depth + 1, file, list),
-                    None => self.unread.push(f),
+                    None => {
+                        self.unread.push(f);
+                        self.torn.extend((!dir).then(|| (path.to_string(), no)));
+                    }
                 }
             }
         }

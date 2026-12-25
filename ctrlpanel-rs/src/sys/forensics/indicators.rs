@@ -468,7 +468,8 @@ const FIELDS: (&[&str], &[&str]) = (
 fn is_site(w: &str) -> bool {
     let d = w.replace("[.]", ".").to_ascii_lowercase();
     let (first, last) = (d.split('.').next().unwrap_or(""), d.rsplit('.').next().unwrap_or(""));
-    d.contains('.') && is_top(last) && !FILES.contains(&last) && !FIELDS.0.contains(&first) && !FIELDS.1.contains(&last)
+    // (node_modules/socket.io, multi-user.target, README.md: programs, units and papers that many machines have)
+    d.contains('.') && !d.contains('/') && is_top(last) && !NO_SITES.contains(&d.as_str()) && !UNITS.contains(&last) && !PAPERS.contains(&last) && !FILES.contains(&last) && !FIELDS.0.contains(&first) && !FIELDS.1.contains(&last)
 }
 
 /// How a word stands in the text.
@@ -2581,6 +2582,7 @@ mod tests {
             ("{\"host.name\": \"web01\", \"hosts\": {\"user.id\": 7}}", &[], &["host.name", "user.id"]),
             ("  \"host.name\": {", &[], &["host.name"]),
             ("{\"evil.live\": {\"type\": \"c2\"}, \"cdn.evil.run\" : [1]}", &["cdn.evil.run", "evil.live"], &[]),
+            ("{\"socket.io\": {\"version\": \"4\"}, \"node_modules/socket.io\": {}, \"multi-user.target\": {}, \"README.md\": {\"md5\": 1}}", &[], &["README.md", "multi-user.target", "socket.io"]),
             ("{\"service.live\": {}, \"app.run\": {}, \"evil.live\": 7}", &[], &["app.run", "evil.live", "service.live"]),
             ("  \"evil.run\", \"evil.live\"],", &["evil.live", "evil.run"], &[]),
             // YAML, settings and rules

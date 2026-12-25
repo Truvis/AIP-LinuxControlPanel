@@ -698,16 +698,17 @@ fn like_code(s: &str) -> bool {
 }
 
 /// What only passes a password on in another form, so that the string in it is the password.
-const WRAPS: &[&str] = &["make", "hashSync", "hash", "str", "String", "bytes", "bytearray", "SecretStr", "bcrypt", "make_password", "hash_password", "password_hash", "quote", "quote_plus"];
+const WRAPS: &[&str] = &["hashSync", "str", "String", "bytes", "bytearray", "SecretStr", "bcrypt", "make_password", "hash_password", "password_hash", "quote", "quote_plus"];
 
 /// Whether a function is one of those, whatever it belongs to: urllib.parse.quote_plus, \Hash::make.
 fn wraps(call: &str) -> bool {
-    WRAPS.contains(&call.rsplit(['.', ':', '\\']).next().unwrap_or(call))
+    WRAPS.contains(&call.rsplit(['.', ':', '\\']).next().unwrap_or(call)) || call.ends_with("Hash::make")
 }
 
-/// Whether it can be the name of a function.
+/// Whether it can be the name of a function: Hash::make, \Str::random, $this->run.
 fn plain_call(w: &str) -> bool {
-    w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '\\' || c == '_') && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:.\\".contains(&b))
+    let w = w.replace("->", ".");
+    w.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '\\' | '_' | '$')) && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:.\\$".contains(&b))
 }
 
 /// A word such as password=>\Hash::make in what stands up to its = or >, and the function with its class.
@@ -885,9 +886,9 @@ impl Mask {
                 (i, first, before) = (i + 1, false, "");
                 continue;
             }
-            // ('password' => bcrypt('x') where nobody says that it is PHP: that is a function, and not the password)
-            if self.language != Language::Code && matches!(next, Next::Listed) && w.within(0) == 0 && matches!(tokens.get(i), Some(Token::End(b'('))) && plain_call(w.s) {
-                if wraps(w.s) && word(i + 1).is_some_and(|v| quoted(&v)) {
+            // ('password' => bcrypt('x'): that is a function, and not the password)
+            if let Some(gets) = matches!(next, Next::Secret | Next::Listed).then(|| self.called(t, tokens, i, w.s, matches!(next, Next::Listed))).flatten() {
+                if gets {
                     around.push((self.now, false));
                     self.now = Command { next: Next::Secret, ..Default::default() };
                     i += 1;
@@ -921,8 +922,16 @@ impl Mask {
             let key = w.part((0..w.s.len()).find(|i| w.within(*i) != 0 || !matches!(w.s.as_bytes()[*i], b'[' | b'{')).unwrap_or(0), w.s.len());
             if let Some(a) = after && key.is_one(0) && a.within(0) == 0 && let Some(n) = joins(a.s) && (secret_name(key.s) || is_authorization(key.s)) {
                 i += 1;
-                if a.s.len() == n {
+                if a.s.len() == n || self.called(t, tokens, i, &a.s[n..], true).is_some() {
                     self.now.next = Next::Listed;
+                    // (=>bcrypt('x') in one word: the function is what comes next)
+                    if a.s.len() > n && self.called(t, tokens, i, &a.s[n..], true) == Some(true) {
+                        around.push((Command { next: Next::Plain, ..self.now }, false));
+                        self.now = Command { next: Next::Secret, ..Default::default() };
+                        i += 1;
+                    } else if a.s.len() > n {
+                        self.now.next = Next::Plain;
+                    }
                 } else {
                     self.value(&a.part(n, a.s.len()), Next::Listed, false, depth);
                 }
@@ -936,7 +945,7 @@ impl Mask {
                 let (at, from) = if a.s.len() > n { (i, n) } else { (i + 1, 0) };
                 // (a list or an object has names of its own)
                 let lists = |v: &Word| v.within(from) == 0 && v.s[from..].starts_with(['{', '[']) && (v.within(from + 1) != 0 || v.s[from + 1..].starts_with(['"', '\'']));
-                if self.language == Language::Code && from == 0 && word(at).is_some_and(|f| wraps(f.s)) {
+                if self.language == Language::Code && from == 0 && word(at).is_some_and(|f| wraps(f.s) || self.called(t, tokens, at + 1, f.s, false).is_some()) {
                     self.now.next = Next::Secret;
                     (i, before, first) = (at, "", false);
                     continue;
@@ -991,6 +1000,20 @@ impl Mask {
                 first = !args && w.within(0) == 0 && (function || first && matches!(w.s, "{" | "!" | "do" | "then" | "else" | "elif" | "if" | "while" | "until"));
             }
         }
+    }
+
+    /// Whether the word that ends in front of token `i` names a function that is called there, `name`; and then whether
+    /// it is one that gets the password itself, as a string. `listed`: a key announced it. Only what is known to be
+    /// code has functions everywhere: `\"password\": Ab3(x9` in a text is a password.
+    fn called(&self, t: Text, tokens: &[Token], i: usize, name: &str, listed: bool) -> Option<bool> {
+        let Some(Token::Word(from, to, ..)) = tokens.get(i.wrapping_sub(1)) else { return None };
+        if !matches!(tokens.get(i), Some(Token::End(b'('))) || t.s.as_bytes().get(*to) != Some(&b'(') || t.s[*from..*to].contains(['\'', '"']) || !plain_call(name) {
+            return None;
+        }
+        let gets = wraps(name);
+        let inside = t.s[to + 1..].trim_start();
+        let code = self.language == Language::Code || listed && (gets || inside.is_empty() || inside.starts_with([')', '\'', '"', '$', '\\']));
+        code.then(|| gets && tokens.get(i + 1).and_then(|x| x.word(t)).is_some_and(|v| quoted(&v)))
     }
 
     /// Leave out a word, or a part of one, that was announced as `next`; false when it is something else. `asks`:
@@ -1538,6 +1561,26 @@ fn logged(line: &str, goes_on: bool) -> String {
     let mut m = Mask::default();
     // (a line break is written as #012 or \n there, and is one to a shell; among the arguments it is a blank)
     let breaks = |i: usize| [("#012", '\n'), ("#011", '\t'), ("\\n", '\n'), ("\\t", '\t')].iter().find(|(e, _)| line[i..].starts_with(e) && e.starts_with('#') == bare).map(|(e, c)| (e.len(), *c));
+    let net = |m: &mut Mask| {
+        // whatever it is taken for: a password of one word that stands out without all of this is left out in any case
+        let mut plain = Mask::default();
+        plain.parts(line, &(0..line.len() as u32).map(|i| (i, i + 1)).collect::<Vec<_>>(), Language::Fish);
+        let mut covered = vec![0i32; line.len() + 1];
+        for (from, to, _) in &m.cuts {
+            covered[*from as usize] += 1;
+            covered[(*to).max(*from) as usize] -= 1;
+        }
+        let mut depth = 0;
+        covered.iter_mut().for_each(|c| {
+            depth += *c;
+            *c = depth;
+        });
+        let word = |s: &str| !s.contains(|c: char| c.is_whitespace() || ";|&<>()".contains(c)) && !s.contains("#012") && !s.contains("\\n");
+        m.cuts.extend(plain.cuts.into_iter().filter(|(from, to, text)| {
+            let (from, to) = (*from as usize, *to as usize);
+            !text.is_empty() && from < to && word(&line[from..to]) && covered[from..to].iter().all(|c| *c == 0)
+        }));
+    };
     if bare {
         // a " that has no second one in its argument is none
         let (mut open, mut escaped, mut its, mut single) = (within.is_some(), false, Vec::new(), std::collections::HashSet::new());
@@ -1578,10 +1621,11 @@ fn logged(line: &str, goes_on: bool) -> String {
             add(c, i, i + c.len_utf8());
         }
         m.parts(&s, &at, Language::Fish);
+        net(&mut m);
         return m.shown(line);
     }
     // what a shell gets behind -c is a line of its own, where they are quotes
-    let line_at = if goes_on { 0 } else { shell_line(line) };
+    let (line_at, language) = if goes_on { (0, Language::Bash) } else { shell_line(line) };
     let pairs = pairs(line, line_at);
     let (mut open, mut before, mut split, mut skip) = (None, ' ', 0, 0);
     // (one that began before the text is a character like others)
@@ -1622,7 +1666,8 @@ fn logged(line: &str, goes_on: bool) -> String {
     // (where the line of the shell begins in what is read)
     let split = at.partition_point(|a| (a.0 as usize) < split);
     m.parts(&s[..split], &at[..split], Language::Shell);
-    m.parts(&s[split..], &at[split..], Language::Bash);
+    m.parts(&s[split..], &at[split..], language);
+    net(&mut m);
     m.shown(line)
 }
 
@@ -1631,26 +1676,48 @@ fn its_end(line: &str, quotes: &[(usize, char, bool)]) -> usize {
     quotes.iter().find(|q| q.1 == '\'' && !q.2).map_or(line.len(), |q| q.0)
 }
 
-/// Where the line begins that a shell gets behind its -c, in a command whose arguments aren't told apart; its end if
-/// there is none. `useradd -s /bin/bash -c Bob` has a comment there.
-fn shell_line(line: &str) -> usize {
-    let (mut shell, mut end, mut before) = (false, 0, "");
+/// Where the line begins that a shell gets behind its -c, or an interpreter as its program, in a command whose
+/// arguments aren't told apart, and what it is; its end if there is none. `useradd -ms /bin/bash -c Bob` has a
+/// comment there.
+fn shell_line(line: &str) -> (usize, Language) {
+    let none = (line.len(), Language::Bash);
+    // who gets it: a shell, su with the name of a user in between, or an interpreter
+    let (mut role, mut named, mut end, mut before) = (b' ', false, 0, "");
     for w in line.split_inclusive(char::is_whitespace).take_while(|w| !w.contains('\\')) {
         end += w.len();
         let w = w.trim_end();
-        if shell && w.starts_with('-') && !w.starts_with("--") && w.contains('c') {
-            return end;
+        if ["useradd", "usermod", "adduser", "chsh"].contains(&base(w)) {
+            return none;
         }
-        let name = base(w);
-        if matches!(name, "sh" | "bash" | "dash" | "zsh" | "ksh" | "su" | "runuser") && !matches!(before, "-s" | "--shell" | "--entrypoint") {
-            shell = true;
-        } else if !w.starts_with('-') && !matches!(before, "-o" | "+o" | "-O") {
-            // (the name of a script; su's user, though, comes in front of it as well)
-            shell &= matches!(before, "su" | "runuser" | "-" | "-l" | "-u" | "-s" | "-g" | "-G" | "-w") || base(before) == "su" || base(before) == "runuser";
+        // a group of short options that ends in one with a value: -s /bin/sh, -euo pipefail
+        let valued = |ends: &[u8]| before.len() > 1 && before.starts_with(['-', '+']) && !before.starts_with("--") && before.bytes().last().is_some_and(|b| ends.contains(&b));
+        if w.starts_with('-') {
+            let gets = !w.starts_with("--") && match role {
+                b'$' | b'u' => w.contains('c'),
+                b'p' => w.ends_with('c'),
+                b'h' => w.ends_with('r'),
+                b'e' => w.ends_with('e'),
+                _ => false,
+            };
+            if gets {
+                return (end, if matches!(role, b'$' | b'u') { Language::Bash } else { Language::Code });
+            }
+        } else if !(valued(b"s") || matches!(before, "--shell" | "--entrypoint") || role == b'$' && valued(b"oO") || role == b'u' && valued(b"ugGw")) {
+            let name = base(w);
+            (role, named) = match name {
+                "sh" | "bash" | "dash" | "zsh" | "ksh" => (b'$', false),
+                "su" | "runuser" => (b'u', false),
+                "php" => (b'h', false),
+                "node" | "nodejs" | "ruby" | "perl" => (b'e', false),
+                n if n.starts_with("python") => (b'p', false),
+                // (what else stands there is the name of a script)
+                _ if role == b'u' && !named => (b'u', true),
+                _ => (b' ', false),
+            };
         }
         before = w;
     }
-    line.len()
+    none
 }
 
 /// The quotes with a backslash in front that belong together among the arguments of a command, up to `end`: two in
@@ -2449,6 +2516,11 @@ pub(crate) mod tests {
             (r#"run(["sshpass"]+["-p", "GEHEIM1"]); x=[["a"],["sshpass", "-p", "GEHEIM2"]]"#, r#"run(["sshpass"]+["-p", (left out)]); x=[["a"],["sshpass", "-p", (left out)]]"#),
             (r"['password' => \Hash::make('GEHEIM1')]", r"['password' => \Hash::make((left out))]"),
             (r"['password'=>Hash::make('GEHEIM1')]", r"['password'=>Hash::make((left out))]"),
+            // the name of a function stays, and so does what isn't the password
+            (r"['password' => \Hash::make($pw), 'a' => \Str::random(16)]", r"['password' => \Hash::make($pw), 'a' => \Str::random(16)]"),
+            (r"$password = \system('ran13');", r"$password = \system('ran13');"),
+            (r"$password = hash('sha256', $x);", r"$password = hash('sha256', $x);"),
+            (r"$password = App::make('ran')->run();", r"$password = App::make('ran')->run();"),
             (r#"password = urllib.parse.quote_plus("GEHEIM1")"#, "password = urllib.parse.quote_plus((left out))"),
             (r#"['password'=>bcrypt('GEHEIM1'),'name'=>'x']"#, r#"['password'=>bcrypt((left out)),'name'=>'x']"#),
             (r#"{"password":str("GEHEIM1"),"x":1}"#, r#"{"password":str((left out)),"x":1}"#),
@@ -2479,6 +2551,16 @@ pub(crate) mod tests {
         assert_eq!(line_without_secrets(&format!("{long}; app --password GEHEIM1; id; {long}; PGPASSWORD=GEHEIM1 psql")), format!("{long}; app --password (left out); id; {long}; PGPASSWORD=(left out) psql"));
         assert_eq!(line_without_secrets(&"\u{fc}".repeat(300_000)).len(), 600_000);
         // cut in the middle of the quotes: what is left of the first word goes
+        // in a text that isn't known to be code a bracket makes no function
+        for (l, want) in [
+            (r#"  "password": GEHEIM1(x9"#, r#"  "password": (left out)(x9"#),
+            (r#"echo '"token": GEHEIM1 (until May)' >> notes"#, r#"echo '"token": (left out) (until May)' >> notes"#),
+            ("'password' => GEHEIM1 (3 attempts)", "'password' => (left out) (3 attempts)"),
+            ("['password' => \\Hash::make('GEHEIM1'), 'n' => 1]", "['password' => \\Hash::make((left out)), 'n' => 1]"),
+            ("['password' => $this->run('/tmp/x')]", "['password' => $this->run('/tmp/x')]"),
+        ] {
+            assert_eq!(line_without_secrets(l), want, "{l}");
+        }
         assert_eq!(line_without_secrets("app --password 'GEHEIM1; id"), "app --password (left out); id");
     }
 
@@ -2506,6 +2588,13 @@ pub(crate) mod tests {
             (r"/usr/bin/echo x\\ --password GEHEIM1 ran", r"/usr/bin/echo x\\ --password (left out) ran"),
             // a comment is no line of a shell, and behind -c its quotes are what it got
             (r"/usr/sbin/useradd -m -s /bin/bash -c Bob Miller -p GEHEIM1 bob", r"/usr/sbin/useradd -m -s /bin/bash -c Bob Miller -p (left out) bob"),
+            (r"/usr/sbin/useradd -ms /bin/bash -c Bob -p $6$GEHEIM1 ran", r"/usr/sbin/useradd -ms /bin/bash -c Bob -p (left out) ran"),
+            (r"/usr/sbin/useradd --shell=/bin/bash -m -c Bob Miller -p $6$GEHEIM1 ran", r"/usr/sbin/useradd --shell=/bin/bash -m -c Bob Miller -p (left out) ran"),
+            (r"/usr/sbin/usermod -s/bin/bash -c Bob -p $6$GEHEIM1 ran", r"/usr/sbin/usermod -s/bin/bash -c Bob -p (left out) ran"),
+            (r#"/usr/bin/su -s /bin/sh www-data -c curl -H \"X-Api-Key: GEHEIM1\" http://h/ran"#, r#"/usr/bin/su -s /bin/sh www-data -c curl -H \"X-Api-Key: (left out)\" http://h/ran"#),
+            (r#"/usr/bin/su --login app -c curl -H \"X-Api-Key: GEHEIM1\" http://h/ran"#, r#"/usr/bin/su --login app -c curl -H \"X-Api-Key: (left out)\" http://h/ran"#),
+            (r#"/usr/bin/bash -euo pipefail -c curl -H \"X-Api-Key: GEHEIM1\" http://h/ran"#, r#"/usr/bin/bash -euo pipefail -c curl -H \"X-Api-Key: (left out)\" http://h/ran"#),
+            (r#"/usr/bin/python3 -c cmds = [[\"useradd\", \"-m\", \"bob\"],[\"mkdir\", \"-p\", \"/home/ran\"]]"#, r#"/usr/bin/python3 -c cmds = [[\"useradd\", \"-m\", \"bob\"],[\"mkdir\", \"-p\", \"/home/ran\"]]"#),
             (r"/usr/sbin/usermod -s /usr/bin/zsh -c Bob O\'Neil -p GEHEIM1 bob", r"/usr/sbin/usermod -s /usr/bin/zsh -c Bob O\'Neil -p (left out) bob"),
             (r"/usr/bin/sh -c mysql -u root -p\'GEHEIM1!\'; echo ran \'x y\'", r"/usr/bin/sh -c mysql -u root -p(left out); echo ran \'x y\'"),
             (r"/usr/bin/bash -o pipefail -c mysqldump -p\'GEHEIM1$\'>/tmp/b.sql; echo ran; echo \'all ok\'", r"/usr/bin/bash -o pipefail -c mysqldump -p(left out)>/tmp/b.sql; echo ran; echo \'all ok\'"),
@@ -2528,6 +2617,8 @@ pub(crate) mod tests {
             (r"x x ; curl -H \'X-Api-Key: GEHEIM1\' http://h/; echo done'", r"x x ; curl -H \'X-Api-Key: (left out)\' http://h/; echo done'"),
             (r"y y ' -H 'X-Api-Key: GEHEIM1' tail", r"y y ' -H 'X-Api-Key: (left out)' tail"),
             (r#"y"}' -H 'X-Api-Key: GEHEIM1' tail"#, r#"y"}' -H 'X-Api-Key: (left out)' tail"#),
+            // (split within quotes of the line itself)
+            (r"mail follows \'; echo \'bob:GEHEIM1\' | chpasswd; systemctl restart ran'", r"mail follows \'; echo (left out) | chpasswd; systemctl restart ran'"),
             (r"-H 'X-Api-Key: GEHEIM1' tail", r"-H 'X-Api-Key: (left out)' tail"),
             (r"x x ; curl -H \'X-Api-Key: GEHEIM1\' http://h/; echo x", r"x x ; curl -H \'X-Api-Key: (left out)\' http://h/; echo x"),
             (r#"x x ","token":"GEHEIM1"}' -H 'X-Api-Key: GEHEIM2' http://h/ran"#, r#"x x ","token":(left out)}' -H 'X-Api-Key: (left out)' http://h/ran"#),

@@ -288,7 +288,7 @@ struct Rules {
     /// Whose password sudo asks for isn't the user's but root's: targetpw, rootpw and runaspw, each by itself.
     roots_password: [Vec<Setting>; 3],
     doas: Vec<DoasRule>,
-    /// The sudo here is sudo-rs. Which rules it passes over is for it to say.
+    /// The sudo here is sudo-rs, and it said more than which lines it passes over: which rules it takes is for it to say.
     rs: bool,
     /// For whom it is set whose a command without a (user) is (runas_default), where that isn't for everybody. `sudo -l`
     /// names the one that is set for root, who asks, and not theirs.
@@ -320,12 +320,36 @@ impl Rules {
         let folder = |p: &str| p.rsplit_once('/').map_or("/", |(d, _)| if d.is_empty() { "/" } else { d }).to_string();
         let file = |p: &str| if is_over(p) || p != main && passed_over(ctx, &folder(p)) && !version.contains("Sudo version") && is_over(&folder(p)) { None } else { ctx.file(p) };
         let mut read = if sudo_here { Sudoers::read(&[main], &file, &|d| if is_over(d) { Vec::new() } else { ctx.list(d) }).unwrap_or_default() } else { Sudoers::default() };
-        // What a sudo reads that isn't the usual one is its own affair: sudo-rs knows no checksums, neither
+        // What a sudo reads that isn't the usual one is its own affair. sudo-rs knows no checksums, neither
         // authenticate, exempt_group, runaspw nor runas_default, and passes over a line of Defaults with anything it
-        // doesn't know. So of its settings only one that stands alone is certain, and any other is said to be unknown
+        // doesn't know; but it says which: `/etc/sudoers.d/x:1:15: unknown setting: 'authenticate'`. Without these it
+        // reads the others as sudo does. Where it says anything else, or nothing at all, of its settings only one that
+        // stands alone is certain
+        let complaints = (sudo_here && version.contains("sudo-rs")).then(|| {
+            let o = ctx.cmd(&["sudo", "-l", "-U", "root"]);
+            let mut lines = Vec::new();
+            for l in o.err.lines().chain(o.out.lines()) {
+                let Some((at, says)) = l.split_once(": ") else { continue };
+                let mut at = at.rsplitn(3, ':');
+                let (Some(Ok(_)), Some(Ok(no)), Some(file)) = (at.next().map(str::parse::<usize>), at.next().map(str::parse::<usize>), at.next()) else { continue };
+                if says.starts_with("unknown setting") || says.starts_with("digest specifications") {
+                    lines.push((file.to_string(), no));
+                } else if read.unread.is_empty() && over.borrow().is_empty() || !says.contains(" cannot be ") && !says.starts_with("cannot open") {
+                    return None;
+                }
+            }
+            o.ok().then_some(lines)
+        });
+        let told = matches!(complaints, Some(Some(_)));
+        for (file, no) in complaints.clone().flatten().unwrap_or_default() {
+            // (in the middle of one that goes on over several lines)
+            if let Some(i) = read.lines.iter().rposition(|l| l.file == file && l.no <= no) {
+                read.lines.remove(i);
+            }
+        }
         const OWN: [&str; 6] = ["authenticate", "exempt_group", "rootpw", "targetpw", "runaspw", "runas_default"];
         let own = |o: &String| OWN.contains(&o.trim_start_matches('!').split('=').next().unwrap_or(""));
-        let knows = !read.lines.iter().any(|l| l.has_digest() || l.defaults().is_some_and(|(_, o)| o.iter().any(own))) || version.contains("Sudo version");
+        let knows = told || !read.lines.iter().any(|l| l.has_digest() || l.defaults().is_some_and(|(_, o)| o.iter().any(own))) || version.contains("Sudo version");
         let certain = |o: &[String]| knows || o.len() == 1 && matches!(o[0].trim_start_matches('!'), "rootpw" | "targetpw");
         let digest = read.lines.iter().find(|l| !knows && l.has_digest()).map(sudoers::Line::place);
         read.lines.retain(|l| knows || !l.has_digest());
@@ -363,18 +387,28 @@ impl Rules {
         // another default target than root: a rule without one of its own isn't about root. For some only, nobody knows
         // (sudo-rs doesn't know it)
         let sets = |l: &&sudoers::Line| l.defaults().is_some_and(|(_, o)| o.iter().any(|o| o.trim_start_matches('!').starts_with("runas_default")));
-        let is_rs = !knows && version.contains("sudo-rs");
+        let is_rs = version.contains("sudo-rs");
         let targets: Vec<Vec<String>> = read.lines.iter().filter(|_| !is_rs).filter(sets).filter_map(|l| match l.defaults_for() {
             None => (!knows).then(|| vec!["+".into()]),
             Some((k, n)) if elsewhere(k, &n) => None,
             Some((k, n)) => Some(if k == ':' { n } else { vec!["+".into()] }),
         }).collect();
         let to_root = targets.is_empty().then(|| is_rs || options.iter().rev().find_map(|o| o.strip_prefix("runas_default=")).is_none_or(|u| u.trim_matches('"') == "root"));
-        let sudo = read.lines.iter().filter_map(|l| Some((format!("at {}", l.place()), l.root_rule_with(to_root, &aliases)?))).collect();
+        let sudo = read.lines.iter().filter_map(|l| Some((format!("at {}", l.place()), l.root_rule_with(to_root, &aliases)?, l))).map(|(place, mut rule, l)| {
+            // (behind a file that isn't there: whether this sudo goes on is for it to say)
+            if !is_rs && read.torn.iter().any(|(f, no)| *f == l.file && *no < l.no) {
+                rule.gives.iter_mut().for_each(|(g, _)| *g = match *g {
+                    Gives::All => Gives::Perhaps,
+                    Gives::Nothing => Gives::Rest,
+                    g => g,
+                });
+            }
+            (place, rule)
+        }).collect();
         let doas = if there("doas") { ctx.file("/etc/doas.conf").unwrap_or_default() } else { String::new() };
         let text = read.lines.iter().map(|l| l.text.as_str()).chain(doas.lines()).map(|l| l.replace('\\', "").to_ascii_lowercase()).collect();
         let from = if sudo_here { directory::elsewhere(ctx, "sudoers") } else { Vec::new() };
-        let rs = sudo_here && !read.lines.is_empty() && version.contains("sudo-rs");
+        let rs = sudo_here && !told && !read.lines.is_empty() && version.contains("sudo-rs");
         // (that sudo passes over its first file is certain: there are no rules then)
         let (none, over) = (read.files.is_empty(), over.into_inner());
         let unread = match (from.is_empty(), read.unread.first().filter(|_| !none)) {
@@ -943,6 +977,7 @@ pub(super) fn keys_guard(ctx: &Ctx) -> Result<(), String> {
         let root = if a.uid != 0 { rules.root(&a) } else if root_may { Root::Yes } else { Root::No };
         match root {
             Root::Perhaps(_) if lets_in_with(ctx, &rules, &a, false).is_ok() && matches!(rules.asked(ctx, &a), Some(Root::Yes)) => return Ok(()),
+            Root::Perhaps(w) if rules.rs => why.push(format!("{}: {w}", a.name)),
             Root::No | Root::Perhaps(_) => {}
             // a key lets it in, and then it can't become root: a robot's account in the group sudo
             Root::NoPassword(w) => why.push(format!("{}: {w}", a.name)),
@@ -965,6 +1000,7 @@ pub(super) fn guard(ctx: &Ctx) -> Result<(), String> {
     for a in accounts(ctx) {
         match rules.root(&a) {
             Root::Perhaps(_) if lets_in(ctx, &rules, &a).is_ok() && matches!(rules.asked(ctx, &a), Some(Root::Yes)) => return Ok(()),
+            Root::Perhaps(w) if rules.rs => why.push(format!("{}: {w}", a.name)),
             Root::No | Root::Perhaps(_) => {}
             Root::NoPassword(w) => why.push(format!("{}: {w}", a.name)),
             Root::Yes => match lets_in(ctx, &rules, &a) {
@@ -1083,7 +1119,7 @@ pub fn leaves_an_admin(ctx: &Ctx, takes: Takes) -> Result<Option<String>, String
         Takes::Login(n) | Takes::Password(n) | Takes::Groups(n, _) => n == a.name,
         Takes::Group(g) => a.groups.contains(g),
     });
-    let sure = |a: &Account| rules.right(ctx, a, rules.rs).is_ok() && way_in(ctx, &rules, a).is_ok();
+    let sure = |a: &Account| way_in(ctx, &rules, a).is_ok() && rules.right(ctx, a, rules.rs).is_ok();
     // the usual cases first: it is no administrator, or not the only one
     if touched.iter().all(|a| a.uid != 0 && matches!(rules.root(a), Root::No)) || left.iter().any(sure) {
         return Ok(None);
