@@ -1130,8 +1130,15 @@ fn places(root: &Root, most: usize) -> Vec<Place> {
         let below = PLACES.iter().any(|(p, depth)| h.strip_prefix(p).is_some_and(|r| r.starts_with('/') && r.matches('/').count() + 2 <= *depth));
         v.push(Place::new(root, h, start(h).into_iter().chain((!below).then(|| (h.clone(), 2)))));
     }
-    // (of a domain's directory what lies in it itself: its homes are places of their own)
-    v.extend(domains.iter().map(|d| Place::new(root, d, std::iter::once((d.clone(), 1)))));
+    // a domain's directory is one place, however many homes it has: first what lies in it and in its directories, two
+    // levels of its homes then, and where programs are started from
+    for (d, its) in &domains {
+        let its: HashSet<&str> = its.iter().map(String::as_str).collect();
+        let below = root.list(d).into_iter().map(|n| format!("{d}/{n}")).filter(|p| std::fs::symlink_metadata(root.p(p)).is_ok_and(|m| m.is_dir()));
+        let (theirs, others): (Vec<String>, Vec<String>) = below.partition(|p| its.contains(p.as_str()));
+        let starts: Vec<_> = theirs.iter().flat_map(|h| start(h)).collect();
+        v.push(Place::new(root, d, [(d.clone(), 1)].into_iter().chain(others.into_iter().map(|p| (p, 1))).chain(theirs.into_iter().map(|h| (h, 2))).chain(starts)));
+    }
     let mut seen = HashSet::new();
     let mut left = most;
     while left > 0 && v.iter().any(Place::more) {
@@ -2100,6 +2107,30 @@ mod tests {
         assert!(cut.is_none() && all.iter().any(|f| f.path.ends_with("/below")) && all.iter().filter(|f| f.path == "/etc/cron.d/evil").count() == 1);
         let (text, note) = bodyfile_of(&root);
         assert!(note.is_none() && text.lines().count() == all.len());
+        let _ = std::fs::remove_dir_all(&root.0);
+    }
+
+    /// A Windows domain's homes are one place: what lies beside them is seen as before, and they take nobody's turn.
+    #[test]
+    fn homes_of_a_domain_are_one_place() {
+        let root = Root(std::env::temp_dir().join(format!("ctrlpanel-domain-places-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&root.0);
+        for i in 0..40 {
+            for f in [".bashrc", "bin/new1", "a", "b", "c", ".config/autostart/x.desktop"] {
+                put(&root, &format!("/home/CORP/u{i}/{f}"), b"");
+            }
+        }
+        (0..300).for_each(|i| put(&root, &format!("/srv/www/{i}"), b""));
+        for f in ["/srv/www/below/shell.php", "/home/CORP/transfer/upd", "/home/CORP/.start.sh"] {
+            put(&root, f, b"");
+        }
+        std::fs::set_permissions(root.p("/home/CORP"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let v = places(&root, MAX_FILES);
+        let files: Vec<&str> = v.iter().flat_map(|p| &p.files).map(|f| f.path.as_str()).collect();
+        for f in ["/srv/www/below/shell.php", "/home/CORP/transfer/upd", "/home/CORP/.start.sh", "/home/CORP/u7/bin/new1", "/home/CORP/u39/.config/autostart/x.desktop"] {
+            assert_eq!(files.iter().filter(|x| **x == f).count(), 1, "{f}");
+        }
+        assert_eq!(v.iter().filter(|p| p.name.starts_with("/home/CORP")).count(), 1);
         let _ = std::fs::remove_dir_all(&root.0);
     }
 

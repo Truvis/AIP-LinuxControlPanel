@@ -5296,6 +5296,8 @@ pub fn undo_lines(engine: &crate::engine::Engine, rec: &Record) -> Vec<String> {
         .filter(|(_, u)| !rec.made_itself(u))
         .map(|(n, u)| match u {
             Undo::File { path, .. } if edited.get(&n) == Some(&Since::Stays) => format!("{path}: take this change's own lines back; what was edited since stays"),
+            Undo::File { path, .. } if edited.get(&n) == Some(&Since::Again) => format!("! {path}: take this change's own lines back; a later change had set the same again, and that goes as well. What else was edited since stays"),
+            Undo::File { path, .. } if edited.get(&n) == Some(&Since::Nearly) => format!("! {path}: lines of this change are gone already: what was edited since stays, and what they had replaced comes back"),
             Undo::File { path, .. } if edited.get(&n) == Some(&Since::Undone) => format!("{path}: nothing of this change is left there, so it stays as it is"),
             Undo::File { path, .. } if edited.get(&n) == Some(&Since::Removed) => format!("! {path} was removed since: it comes back as it was before this change"),
             Undo::File { path, existed, .. } if matches!(edited.get(&n), Some(Since::Lost | Since::Unknown)) => {

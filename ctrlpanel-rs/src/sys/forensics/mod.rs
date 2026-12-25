@@ -30,16 +30,18 @@ pub(crate) struct Homes {
     pub all: Vec<String>,
     /// How many of them are people's.
     pub people: usize,
-    /// The directories in /home that hold those of a Windows domain's accounts, /home/CORP, and are none themselves.
-    pub domains: Vec<String>,
+    /// The directories in /home that hold those of a Windows domain's accounts, /home/CORP, each with these. There can
+    /// be thousands, so that nothing of theirs may be at the cost of the others.
+    pub domains: Vec<(String, Vec<String>)>,
 }
 
 /// The homes to look in: those of people ([`crate::sys::preload::homes`]) and, after them, those of the other
 /// accounts that something was left in, which a name with a dot at its start says. An intruder who came in
 /// through a web server or a database is that account, and types and keeps his keys in /var/www or
-/// /var/lib/postgresql.
+/// /var/lib/postgresql. Those of a domain's accounts come last.
 pub(crate) fn homes(root: &Root) -> Vec<String> {
-    homes_of(root).all
+    let its = homes_of(root);
+    its.all.into_iter().chain(its.domains.into_iter().flat_map(|d| d.1)).collect()
 }
 
 /// [`homes`], told apart.
@@ -51,19 +53,18 @@ pub(crate) fn homes_of(root: &Root) -> Homes {
     let roots = |d: &str| root.stat(d).is_some_and(|m| (m.uid == 0 || m.uid == crate::util::euid()) && m.mode & 0o022 == 0);
     let is_home = |d: &str| [".bashrc", ".profile", ".bash_profile", ".bash_history", ".zshrc", ".ssh"].iter().any(|f| root.stat(&format!("{d}/{f}")).is_some());
     for d in all.clone().into_iter().filter(|d| d.strip_prefix("/home/").is_some_and(|n| !n.contains('/')) && roots(d) && !is_home(d)) {
-        let its: Vec<String> = root.list(&d).into_iter().take(DOMAIN).map(|n| format!("{d}/{n}")).filter(|h| std::fs::symlink_metadata(root.p(h)).is_ok_and(|m| m.is_dir()) && is_home(h)).collect();
+        // (one of them can be in /etc/passwd as well)
+        let its: Vec<String> = root.list(&d).into_iter().take(DOMAIN).map(|n| format!("{d}/{n}")).filter(|h| std::fs::symlink_metadata(root.p(h)).is_ok_and(|m| m.is_dir()) && is_home(h) && !all.contains(h)).collect();
         if !its.is_empty() {
-            // (one of them can be in /etc/passwd as well)
-            all.retain(|h| *h != d && !(h.starts_with(&d) && its.contains(h)));
-            all.extend(its);
-            domains.push(d);
+            all.retain(|h| *h != d);
+            domains.push((d, its));
         }
     }
     let people = all.len();
     for account in crate::sys::users::parse_passwd(&root.read_string("/etc/passwd").unwrap_or_default()) {
         let home = account.4.trim_end_matches('/');
         // (many accounts have / for theirs)
-        if home.starts_with('/') && !all.iter().any(|h| h.trim_end_matches('/') == home) && root.list(home).iter().any(|n| n.starts_with('.')) {
+        if home.starts_with('/') && !all.iter().any(|h| h.trim_end_matches('/') == home) && !domains.iter().any(|d| d.0 == home) && root.list(home).iter().any(|n| n.starts_with('.')) {
             all.push(home.to_string());
         }
     }
@@ -98,7 +99,7 @@ mod tests {
         }
         let v = homes_of(&root);
         let _ = std::fs::remove_dir_all(&root.0);
-        assert_eq!(v.all, ["/home/al", "/home/team", "/root", "/home/CORP/bo", "/var/www", "/var/lib/postgresql"]);
-        assert_eq!((v.people, v.domains), (4, vec!["/home/CORP".to_string()]));
+        assert_eq!(v.all, ["/home/al", "/home/team", "/root", "/var/www", "/var/lib/postgresql"]);
+        assert_eq!((v.people, v.domains), (3, vec![("/home/CORP".to_string(), vec!["/home/CORP/bo".to_string()])]));
     }
 }

@@ -856,6 +856,11 @@ fn holds_key(text: &str) -> bool {
         if !crate::engine::is_private_key(&first[..n]) {
             return false;
         }
+        // Between the first line and the last one of a key no script has anything of its own
+        let within = text[at + n..].find("----").filter(|i| text[at + n + i..].trim_start_matches('-').starts_with("END ")).map_or("", |i| &text[at + n..at + n + i]);
+        if within.split(|c| !base64(c)).any(is_key_part) {
+            return true;
+        }
         // up to the line that ends it, or that begins another one. What stands around the lines of the key and
         // for their ends (quotes, comment signs, \n, a header) is none of its characters, or too short
         let end = (at + n + KEY_START..text.len()).find(|i| text.is_char_boundary(*i)).unwrap_or(text.len());
@@ -867,7 +872,7 @@ fn holds_key(text: &str) -> bool {
         let hex = first[..n].contains("OpenVPN") || body.contains("DEK-Info");
         let part = |s: &str| is_key_part(s) && (hex || !s.bytes().all(|b| b.is_ascii_hexdigit()));
         // (base64 has its = at the end: `sum=9f86...` is a name and a number)
-        let runs: Vec<&str> = flat.split(|c| c == '=' || !base64(c)).filter(|s| s.len() >= 16).collect();
+        let runs: Vec<&str> = flat.split(|c| c == '=' || !base64(c)).filter(|s| s.len() >= 12).collect();
         let mut parts: Vec<&str> = runs.iter().copied().filter(|r| part(r)).collect();
         parts.sort_unstable();
         parts.dedup();
@@ -1507,9 +1512,12 @@ fn pids_of(rows: &[Row]) -> Vec<i32> {
 /// that is copied anyway: a file twice in the archive looks like one that was added.
 fn homes(ctx: &Ctx) -> Vec<(String, u64)> {
     let copied = |h: &str| PLACES.iter().any(|(_, d, ..)| h.strip_prefix(d).is_some_and(|r| r.is_empty() || r.starts_with('/')));
-    let its = super::homes_of(&ctx.root);
-    let (people, mut seen) = (its.people, BTreeSet::new());
-    its.all.iter().enumerate().map(|(i, h)| (h.trim_end_matches('/').to_string(), if i < people { HOME_EACH } else { HOME_OF_SERVICE })).filter(|(h, _)| !copied(h) && seen.insert(h.clone())).collect()
+    let super::Homes { all, people, domains } = super::homes_of(&ctx.root);
+    // (what lies in a domain's directory itself, and at the end, with what is left, its homes)
+    let (dirs, theirs): (Vec<String>, Vec<Vec<String>>) = domains.into_iter().unzip();
+    let (people, mut seen) = (people + dirs.len(), BTreeSet::new());
+    let each = dirs.iter().chain(&all).enumerate().map(|(i, h)| (h, if i < people { HOME_EACH } else { HOME_OF_SERVICE })).chain(theirs.iter().flatten().map(|h| (h, HOME_EACH)));
+    each.map(|(h, most)| (h.trim_end_matches('/').to_string(), most)).filter(|(h, _)| !copied(h) && seen.insert(h.clone())).collect()
 }
 
 /// What the archive ends with: what isn't in it, the links, the log, and the manifest, which can't hold its own
@@ -2026,6 +2034,8 @@ mod tests {
             ("/etc/app/add.py", format!("key = '-----BEGIN EC PRIVATE KEY-----'\nkey += '{}'\nkey += '{}'\n", &BODY[..32], &BODY[32..])),
             ("/etc/app/lines.xml", "<line>-----BEGIN PRIVATE KEY-----</line>\n<line>MC4CAQAwBQYDK2VwBCIEICbs</line>\n<line>ApKecyY5GWvQNax5q3PHerfi</line>\n<line>TtYT6vkpo9OjhA==</line>\n".into()),
             ("/etc/app/iv.sh", "K=\"-----BEGIN RSA PRIVATE KEY-----\\nProc-Type: 4,ENCRYPTED\\nDEK-Info: AES-128-CBC,0A1B2C3D4E5F60718293A4B5C6D7E8F9\\n\\nMIIEmadeupGEHEIM\"\n".into()),
+            ("/etc/app/list.yaml", "key:\n  - \"-----BEGIN NEBULA X25519 PRIVATE KEY-----\"\n  - TzdPINgaHQFbRDNmdhl41aykqTDPBB\n  - ml7eWWCTEty1I=\n".into()),
+            ("/etc/app/parts.sh", "a=-----BEGIN PRIVATE KEY-----\nkeyline1=MC4CAQAwBQYDK2VwBCI\nkeyline2=EICbsApKecyYa5GWvQN\nkeyline3=ax5q3PHerfiTtYT6vkp\nz=-----END PRIVATE KEY-----\n".into()),
             ("/etc/app/three.env", format!("KEY=\"-----BEGIN EC PRIVATE KEY-----\\n{}\\n{}\\n{}\\n-----END EC PRIVATE KEY-----\"\n", &BODY[..24], &BODY[24..48], &BODY[48..])),
             ("/etc/app/short.env", format!("KEY=\"-----BEGIN EC PRIVATE KEY-----\n{}\n{}\n-----END EC PRIVATE KEY-----\"\n", &BODY[..32], &BODY[32..])),
             ("/etc/app/tls.conf", "# -----BEGIN OpenVPN Static key V1-----\n# 6acef03f62675b4b1bbd03e53b187727\n# 6acef03f62675b4b1bbd03e53b187727\n".into()),

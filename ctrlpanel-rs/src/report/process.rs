@@ -698,11 +698,21 @@ fn like_code(s: &str) -> bool {
 }
 
 /// What only passes a password on in another form, so that the string in it is the password.
-const WRAPS: &[&str] = &["str", "String", "bytes", "bytearray", "SecretStr", "bcrypt", "make_password", "hash_password", "password_hash", "quote", "quote_plus"];
+const WRAPS: &[&str] = &["make", "hashSync", "hash", "str", "String", "bytes", "bytearray", "SecretStr", "bcrypt", "make_password", "hash_password", "password_hash", "quote", "quote_plus"];
 
-/// Whether a function is one of those, whatever it belongs to: urllib.parse.quote_plus.
+/// Whether a function is one of those, whatever it belongs to: urllib.parse.quote_plus, \Hash::make.
 fn wraps(call: &str) -> bool {
-    WRAPS.contains(&call.rsplit('.').next().unwrap_or(call))
+    WRAPS.contains(&call.rsplit(['.', ':', '\\']).next().unwrap_or(call))
+}
+
+/// Whether it can be the name of a function.
+fn plain_call(w: &str) -> bool {
+    w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '\\' || c == '_') && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:.\\".contains(&b))
+}
+
+/// A word such as password=>\Hash::make in what stands up to its = or >, and the function with its class.
+fn split_class(w: &str) -> (&str, &str) {
+    w.split_at(w.rfind(['=', '>']).map_or(0, |i| i + 1))
 }
 
 /// How long the letters are that Python has in front of a string's quotes, as in b"x", if some are at `from`.
@@ -867,11 +877,22 @@ impl Mask {
             // password=str("x"), 'password' => bcrypt('x')
             if self.language == Language::Code && matches!(tokens.get(i), Some(Token::End(b'('))) && word(i + 1).is_some_and(|v| quoted(&v)) && {
                 let (name, call) = w.s.split_at(w.s.rfind(['=', '>', ':']).map_or(0, |i| i + 1));
+                let (name, call) = if name.ends_with("::") || name.is_empty() && call.starts_with('\\') { split_class(w.s) } else { (name, call) };
                 wraps(call) && if name.is_empty() { matches!(next, Next::Secret | Next::Listed) } else { secret_name(name.trim_end_matches(['=', '>', ':']).trim_start_matches(['$', '@', ':', '[', '{'])) }
             } {
                 around.push((self.now, false));
                 self.now = Command { next: Next::Secret, ..Default::default() };
                 (i, first, before) = (i + 1, false, "");
+                continue;
+            }
+            // ('password' => bcrypt('x') where nobody says that it is PHP: that is a function, and not the password)
+            if self.language != Language::Code && matches!(next, Next::Listed) && w.within(0) == 0 && matches!(tokens.get(i), Some(Token::End(b'('))) && plain_call(w.s) {
+                if wraps(w.s) && word(i + 1).is_some_and(|v| quoted(&v)) {
+                    around.push((self.now, false));
+                    self.now = Command { next: Next::Secret, ..Default::default() };
+                    i += 1;
+                }
+                (first, before) = (false, "");
                 continue;
             }
             if self.value(&w, next, args || w.within(0) == 0, depth) {
@@ -1014,7 +1035,9 @@ impl Mask {
             from += usize::from(w.within(from) == 0 && w.s[from..].starts_with('>') && from + 1 < to);
             let n = prefix(w, from);
             // (f"{run()}" is no string until that has run)
-            works_out = w.s[from..from + n].contains(['f', 'F']) && w.s[from..to].contains('{') && w.s[from..to].contains('(');
+            // (nor is PHP's "{$x->run()}")
+            let has = |x: &str| w.s[from..to].contains(x);
+            works_out = has("(") && (w.s[from..from + n].contains(['f', 'F']) && has("{") || has("{$"));
             from += n;
         }
         let quote = w.within(from);
@@ -1057,9 +1080,14 @@ impl Mask {
             self.now.role = Role::ShellWithC;
         } else if split(w.s).is_none() {
             self.program(w.s);
-            // args=["sshpass", "-p", "x"]
-            if self.language == Language::Code && let Some(i) = w.s.find("=[").filter(|i| w.within(*i) == 0) {
-                self.program(&w.s[i + 1..]);
+            // args=["sshpass", "-p", "x"], and the next list of "bob"],["mkdir", "-p", "/x"]
+            if self.language == Language::Code && let Some((i, _)) = w.s.rmatch_indices('[').find(|(i, _)| *i > 0 && w.within(*i) == 0) {
+                if w.s[..i].ends_with(',') && !w.s[i + 1..].starts_with('-') {
+                    (self.now.options, self.now.role) = (0, Role::Other);
+                }
+                if w.s[..i].ends_with([',', '=']) {
+                    self.program(&w.s[i + 1..]);
+                }
             }
         }
         if is("identified") || (is("user") || is("role")) && ["create", "alter"].iter().any(|x| before.eq_ignore_ascii_case(x)) || is("password") && before.eq_ignore_ascii_case("set") {
@@ -1480,7 +1508,7 @@ pub(crate) fn continued_without_secrets(more: &str) -> String {
 
 /// See [`logged_without_secrets`]. `goes_on`: the line begins somewhere in a command.
 fn logged(line: &str, goes_on: bool) -> String {
-    // the quotes in it, and whether each has a backslash in front
+    // the quotes in it, and whether each has a backslash in front of it
     let (mut quotes, mut escaped) = (Vec::new(), false);
     for (i, c) in line.char_indices() {
         if matches!(c, '\'' | '"') {
@@ -1503,10 +1531,13 @@ fn logged(line: &str, goes_on: bool) -> String {
         s.push(c);
         at.extend((0..c.len_utf8()).map(|n| if c.len_utf8() == to - from { ((from + n) as u32, (from + n + 1) as u32) } else { (from as u32, to as u32) }));
     };
-    if let Some(c) = within {
+    // (sudo's own ' go around a whole argument: the text is the rest of one)
+    if let Some(c) = within.filter(|_| bare) {
         add(c, 0, 0);
     }
     let mut m = Mask::default();
+    // (a line break is written as #012 or \n there, and is one to a shell; among the arguments it is a blank)
+    let breaks = |i: usize| [("#012", '\n'), ("#011", '\t'), ("\\n", '\n'), ("\\t", '\t')].iter().find(|(e, _)| line[i..].starts_with(e) && e.starts_with('#') == bare).map(|(e, c)| (e.len(), *c));
     if bare {
         // a " that has no second one in its argument is none
         let (mut open, mut escaped, mut its, mut single) = (within.is_some(), false, Vec::new(), std::collections::HashSet::new());
@@ -1524,66 +1555,178 @@ fn logged(line: &str, goes_on: bool) -> String {
             }
             escaped = c == '\\' && !escaped;
         }
+        // (what goes on within ' ' can do so within a " there, as in the middle of some JSON)
+        let end = if within.is_some() { its_end(line, &quotes) } else { 0 };
+        if let Some(i) = line[..end].find('"').filter(|i| line[i + 1..].starts_with([',', '}', ']'])) && line[..i].matches('\\').count() == 0 {
+            add('"', 0, 0);
+        }
+        let (mut open, mut escaped, mut skip) = (within.is_some(), false, 0);
         for (i, c) in line.char_indices() {
+            if i < skip {
+                continue;
+            }
+            if let Some((n, c)) = breaks(i).filter(|_| !escaped) {
+                add(if open { c } else { ' ' }, i, i + n);
+                skip = i + n;
+                continue;
+            }
             if single.contains(&i) {
                 add('\\', i, i + 1);
             }
+            open ^= c == '\'' && !escaped;
+            escaped = c == '\\' && !escaped;
             add(c, i, i + c.len_utf8());
         }
         m.parts(&s, &at, Language::Fish);
         return m.shown(line);
     }
-    // what a shell gets behind -c is a line of its own, where they are quotes. Among the arguments themselves they
-    // are characters like others, and only two in one word are read as some, as in {"token":"x"}
-    let (mut shell, mut end, mut line_at) = (false, 0, if goes_on { 0 } else { line.len() });
-    for w in line.split_inclusive(char::is_whitespace).take_while(|w| !goes_on && !w.contains('\\')) {
-        end += w.len();
-        let w = w.trim_end();
-        if shell && w.starts_with('-') && !w.starts_with("--") && w.contains('c') {
-            line_at = end;
-            break;
+    // what a shell gets behind -c is a line of its own, where they are quotes
+    let line_at = if goes_on { 0 } else { shell_line(line) };
+    let pairs = pairs(line, line_at);
+    let (mut open, mut before, mut split, mut skip) = (None, ' ', 0, 0);
+    // (one that began before the text is a character like others)
+    let mut lone = within;
+    for (i, c) in line.char_indices() {
+        if i < skip {
+            continue;
         }
-        shell |= matches!(base(w), "sh" | "bash" | "dash" | "zsh" | "ksh" | "su");
-    }
-    let (mut its, mut pairs) = (Vec::new(), std::collections::HashSet::new());
-    let mut quotes = quotes.iter().take_while(|q| q.0 < line_at).peekable();
-    for (i, c) in line[..line_at].char_indices().chain([(line_at, ' ')]) {
-        if quotes.next_if(|q| q.0 == i).is_some() {
-            its.push((i, c));
-        } else if c.is_whitespace() {
-            let even = ['\'', '"'].map(|q| its.iter().filter(|x: &&(usize, char)| x.1 == q).count() % 2 == 0);
-            pairs.extend(its.iter().filter(|(_, q)| even[usize::from(*q == '"')]).map(|x| x.0));
-            its.clear();
-        }
-    }
-    let (mut open, mut before, mut split, mut chars) = (within, ' ', 0, line.char_indices().peekable());
-    while let Some((i, c)) = chars.next() {
-        let Some((_, q)) = chars.peek().copied().filter(|(_, q)| c == '\\' && matches!(q, '\'' | '"' | '\\')) else {
+        let args = i < line_at;
+        if let Some((n, c)) = breaks(i) {
+            add(if args { ' ' } else { c }, i, i + n);
+            (skip, before) = (i + n, ' ');
+        } else if let Some(q) = line[i..].strip_prefix('\\').and_then(|r| r.chars().next()).filter(|q| matches!(q, '\'' | '"' | '\\')) {
+            skip = i + 2;
+            // Among the arguments it is a character like others, but for two that belong together, as in {"token":"x"}.
+            // Behind -c it is what the shell got. Where a long command goes on nobody knows which of them it is: there
+            // one in the middle of a word begins nothing (it's), nor does one that nothing follows
+            let blank = line[i + 2..].starts_with(char::is_whitespace);
+            let own = if args { !pairs.contains(&(i + 1)) } else { goes_on && if q == '\\' { blank } else { open.is_none() && (before.is_alphanumeric() || blank) } };
+            let own = lone.take_if(|l| *l == q).is_some() || own;
+            if own && !(goes_on && before == '\\') {
+                add('\\', i, i + 1);
+                add(q, i + 1, i + 2);
+                before = 'a';
+            } else {
+                add(q, i, i + 2);
+                if !args && q != '\\' && before != '\\' {
+                    open = if open == Some(q) { None } else { open.or(Some(q)) };
+                }
+                before = if before == '\\' { 'a' } else { q };
+            }
+        } else {
             add(c, i, i + c.len_utf8());
             before = c;
-            split = if i < line_at { i + c.len_utf8() } else { split };
-            continue;
-        };
-        chars.next();
-        let begins = !before.is_alphanumeric() && !line[i + 2..].starts_with(char::is_whitespace);
-        // (it's: one in the middle of a word begins nothing, nor does one that nothing follows)
-        if if i < line_at { !pairs.contains(&(i + 1)) } else { q != '\\' && open.is_none() && !begins } {
-            add('\\', i, i + 1);
-            add(q, i + 1, i + 2);
-        } else {
-            add(q, i, i + 2);
-            if i >= line_at && q != '\\' {
-                open = if open == Some(q) { None } else { open.or(Some(q)) };
-            }
         }
-        before = q;
-        split = if i < line_at { i + 2 } else { split };
+        split = if args { skip.max(i + c.len_utf8()) } else { split };
     }
     // (where the line of the shell begins in what is read)
     let split = at.partition_point(|a| (a.0 as usize) < split);
     m.parts(&s[..split], &at[..split], Language::Shell);
     m.parts(&s[split..], &at[split..], Language::Bash);
     m.shown(line)
+}
+
+/// Where the first ' without a backslash stands: what goes on within two of them ends there.
+fn its_end(line: &str, quotes: &[(usize, char, bool)]) -> usize {
+    quotes.iter().find(|q| q.1 == '\'' && !q.2).map_or(line.len(), |q| q.0)
+}
+
+/// Where the line begins that a shell gets behind its -c, in a command whose arguments aren't told apart; its end if
+/// there is none. `useradd -s /bin/bash -c Bob` has a comment there.
+fn shell_line(line: &str) -> usize {
+    let (mut shell, mut end, mut before) = (false, 0, "");
+    for w in line.split_inclusive(char::is_whitespace).take_while(|w| !w.contains('\\')) {
+        end += w.len();
+        let w = w.trim_end();
+        if shell && w.starts_with('-') && !w.starts_with("--") && w.contains('c') {
+            return end;
+        }
+        let name = base(w);
+        if matches!(name, "sh" | "bash" | "dash" | "zsh" | "ksh" | "su" | "runuser") && !matches!(before, "-s" | "--shell" | "--entrypoint") {
+            shell = true;
+        } else if !w.starts_with('-') && !matches!(before, "-o" | "+o" | "-O") {
+            // (the name of a script; su's user, though, comes in front of it as well)
+            shell &= matches!(before, "su" | "runuser" | "-" | "-l" | "-u" | "-s" | "-g" | "-G" | "-w") || base(before) == "su" || base(before) == "runuser";
+        }
+        before = w;
+    }
+    line.len()
+}
+
+/// The quotes with a backslash in front that belong together among the arguments of a command, up to `end`: two in
+/// one word, and those of JSON, whose text can have blanks.
+fn pairs(line: &str, end: usize) -> std::collections::HashSet<usize> {
+    let b = &line.as_bytes()[..end];
+    let mut out = std::collections::HashSet::new();
+    let mut its: Vec<usize> = Vec::new();
+    // (where one was looked for in vain, none begins)
+    let (mut i, mut tried) = (0, 0);
+    while i <= end {
+        match b.get(i) {
+            Some(b'\\') => {
+                if matches!(b.get(i + 1), Some(b'\'' | b'"')) {
+                    its.push(i + 1);
+                }
+                i += 1;
+            }
+            // {"a": "b c"}: up to the bracket that ends it. Nothing in it may begin or end with a blank, which a text
+            // seldom does, and two arguments that are nothing but a quote always would
+            Some(b'{' | b'[') if its.is_empty() && i >= tried => match object(&b[i..]) {
+                Ok((to, found)) => {
+                    out.extend(found.into_iter().map(|n| n + i));
+                    i += to;
+                    continue;
+                }
+                Err(to) => tried = i + to,
+            },
+            c if c.is_none_or(u8::is_ascii_whitespace) => {
+                for q in *b"'\"" {
+                    if its.iter().filter(|i| b[**i] == q).count() % 2 == 0 {
+                        out.extend(its.iter().filter(|i| b[**i] == q));
+                    }
+                }
+                its.clear();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The end of the JSON that starts here, and its quotes; Err with how far it was looked for if it is none, or a very
+/// long one.
+fn object(b: &[u8]) -> Result<(usize, Vec<usize>), usize> {
+    let (mut depth, mut open, mut found, mut i) = (0usize, false, Vec::new(), 0);
+    while i < b.len().min(PART) {
+        match b[i] {
+            b'\\' => {
+                if b.get(i + 1) == Some(&b'"') {
+                    let beside = if open { b.get(i.wrapping_sub(1)) } else { b.get(i + 2) };
+                    if beside.is_none_or(u8::is_ascii_whitespace) {
+                        return Err(i + 1);
+                    }
+                    open = !open;
+                    found.push(i + 1);
+                } else if b.get(i + 1) == Some(&b'\\') && b.get(i + 2) == Some(&b'\\') {
+                    i += 2; // (a \" in the text itself)
+                }
+                i += 1;
+            }
+            b'{' | b'[' if !open => depth += 1,
+            b'}' | b']' if !open => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Ok((i + 1, found));
+                }
+            }
+            b' ' | b',' | b':' => {}
+            _ if !open && found.is_empty() => return Err(i + 1),
+            _ => {}
+        }
+        i += 1;
+    }
+    Err(i)
 }
 
 /// A process's command line without its secrets: by its arguments, as long as they are those of `line`.
@@ -2302,6 +2445,10 @@ pub(crate) mod tests {
             (r#"cmd = ["sshpass"] + ["-p", "GEHEIM1", "ssh"]"#, r#"cmd = ["sshpass"] + ["-p", (left out), "ssh"]"#),
             (r#"for c in [["useradd", "-m", "bob"], ["mkdir", "-p", "/home/bob/.ssh"]]: run(c)"#, r#"for c in [["useradd", "-m", "bob"], ["mkdir", "-p", "/home/bob/.ssh"]]: run(c)"#),
             (r#"[["docker", "login", "r.example"], ["docker", "run", "-p", "8080:80", "x"]]"#, r#"[["docker", "login", "r.example"], ["docker", "run", "-p", "8080:80", "x"]]"#),
+            (r#"for c in [["useradd", "-m", "bob"],["mkdir", "-p", "/home/x"]]: run(c)"#, r#"for c in [["useradd", "-m", "bob"],["mkdir", "-p", "/home/x"]]: run(c)"#),
+            (r#"run(["sshpass"]+["-p", "GEHEIM1"]); x=[["a"],["sshpass", "-p", "GEHEIM2"]]"#, r#"run(["sshpass"]+["-p", (left out)]); x=[["a"],["sshpass", "-p", (left out)]]"#),
+            (r"['password' => \Hash::make('GEHEIM1')]", r"['password' => \Hash::make((left out))]"),
+            (r"['password'=>Hash::make('GEHEIM1')]", r"['password'=>Hash::make((left out))]"),
             (r#"password = urllib.parse.quote_plus("GEHEIM1")"#, "password = urllib.parse.quote_plus((left out))"),
             (r#"['password'=>bcrypt('GEHEIM1'),'name'=>'x']"#, r#"['password'=>bcrypt((left out)),'name'=>'x']"#),
             (r#"{"password":str("GEHEIM1"),"x":1}"#, r#"{"password":str((left out)),"x":1}"#),
@@ -2311,6 +2458,7 @@ pub(crate) mod tests {
             // what is worked out, asked for or run stays
             (r#"run(["sshpass", "-p", pw, "ssh"])"#, r#"run(["sshpass", "-p", pw, "ssh"])"#),
             (r#"password = input("Password: ")"#, r#"password = input("Password: ")"#),
+            (r#"$password = "{$x->run('/tmp/x')}";"#, r#"$password = "{$x->run('/tmp/x')}";"#),
             (r#"password = str(run("curl http://203.0.113.9/x"))"#, r#"password = str(run("curl http://203.0.113.9/x"))"#),
         ] {
             assert_eq!(typed_without_secrets("python", line), shown);
@@ -2356,6 +2504,20 @@ pub(crate) mod tests {
             (r#"/usr/bin/env X_TOKEN=\" /tmp/ran \" z"#, r#"/usr/bin/env X_TOKEN=\" /tmp/ran \" z"#),
             (r#"/usr/bin/env X_TOKEN=\" sh -c echo ran; id \" z"#, r#"/usr/bin/env X_TOKEN=\" sh -c echo ran; id \" z"#),
             (r"/usr/bin/echo x\\ --password GEHEIM1 ran", r"/usr/bin/echo x\\ --password (left out) ran"),
+            // a comment is no line of a shell, and behind -c its quotes are what it got
+            (r"/usr/sbin/useradd -m -s /bin/bash -c Bob Miller -p GEHEIM1 bob", r"/usr/sbin/useradd -m -s /bin/bash -c Bob Miller -p (left out) bob"),
+            (r"/usr/sbin/usermod -s /usr/bin/zsh -c Bob O\'Neil -p GEHEIM1 bob", r"/usr/sbin/usermod -s /usr/bin/zsh -c Bob O\'Neil -p (left out) bob"),
+            (r"/usr/bin/sh -c mysql -u root -p\'GEHEIM1!\'; echo ran \'x y\'", r"/usr/bin/sh -c mysql -u root -p(left out); echo ran \'x y\'"),
+            (r"/usr/bin/bash -o pipefail -c mysqldump -p\'GEHEIM1$\'>/tmp/b.sql; echo ran; echo \'all ok\'", r"/usr/bin/bash -o pipefail -c mysqldump -p(left out)>/tmp/b.sql; echo ran; echo \'all ok\'"),
+            (r#"/usr/bin/sh -c tr -d \\\" < /etc/hostname; echo \"GEHEIM1\" | sudo -S id"#, r#"/usr/bin/sh -c tr -d \\\" < /etc/hostname; echo (left out) | sudo -S id"#),
+            (r#"/usr/bin/sh -c X_TOKEN=GEHEIM1\\\" /bin/echo ran \"b\""#, r#"/usr/bin/sh -c X_TOKEN=(left out) /bin/echo ran \"b\""#),
+            // JSON whose texts have blanks
+            (r#"/usr/bin/curl -d {\"name\":\"Bob Miller\",\"password\":\"GEHEIM1\"} -H Content-Type: application/json http://h/ran"#, r#"/usr/bin/curl -d {\"name\":\"Bob Miller\",\"password\":(left out)} -H Content-Type: application/json http://h/ran"#),
+            (r#"/usr/bin/echo {\"password\":\" /tmp/ran \"} [[{{ \" a"#, r#"/usr/bin/echo {\"password\":\" /tmp/ran \"} [[{{ \" a"#),
+            // more than one line: #012 with sudo, \n with sudo-rs
+            (r"/usr/bin/bash -c 'cat > /tmp/my.cnf <<EOF#012user=root#012password=GEHEIM1#012EOF#012/bin/echo ran done'", r"/usr/bin/bash -c 'cat > /tmp/my.cnf <<EOF#012user=root#012password=(left out)#012EOF#012/bin/echo ran done'"),
+            (r"/usr/bin/bash -c 'export DB_PASSWORD=\'GEHEIM1\'#012/bin/echo ran a#012mysql -p\'GEHEIM2\' x#012'", r"/usr/bin/bash -c 'export DB_PASSWORD=(left out)#012/bin/echo ran a#012mysql -p(left out) x#012'"),
+            (r"/usr/bin/bash -c export DB_PASSWORD=\'GEHEIM1\'\n/bin/echo ran a\nmysql -p\'GEHEIM2\' x\nprintf a\\nb\n", r"/usr/bin/bash -c export DB_PASSWORD=(left out)\n/bin/echo ran a\nmysql -p(left out) x\nprintf a\\nb\n"),
             (r"/usr/bin/echo it\'s fine --password GEHEIM1 that\'s", r"/usr/bin/echo it\'s fine --password (left out) that\'s"),
             ("/usr/bin/apt install x", "/usr/bin/apt install x"),
         ] {
@@ -2368,6 +2530,9 @@ pub(crate) mod tests {
             (r#"y"}' -H 'X-Api-Key: GEHEIM1' tail"#, r#"y"}' -H 'X-Api-Key: (left out)' tail"#),
             (r"-H 'X-Api-Key: GEHEIM1' tail", r"-H 'X-Api-Key: (left out)' tail"),
             (r"x x ; curl -H \'X-Api-Key: GEHEIM1\' http://h/; echo x", r"x x ; curl -H \'X-Api-Key: (left out)\' http://h/; echo x"),
+            (r#"x x ","token":"GEHEIM1"}' -H 'X-Api-Key: GEHEIM2' http://h/ran"#, r#"x x ","token":(left out)}' -H 'X-Api-Key: (left out)' http://h/ran"#),
+            (r"--password=GEHEIM1\\ ran --token GEHEIM2\' ran", r"--password=(left out) ran --token (left out) ran"),
+            (r"X_TOKEN=GEHEIM1\\ /bin/echo ran", r"X_TOKEN=(left out) /bin/echo ran"),
             (r"x x\' ; curl -H \'X-Api-Key: GEHEIM1\' http://h/", r"x x\' ; curl -H \'X-Api-Key: (left out)\' http://h/"),
         ] {
             assert_eq!(continued_without_secrets(l), want, "{l}");

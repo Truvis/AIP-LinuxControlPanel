@@ -105,11 +105,12 @@ impl Line {
     /// that isn't a rule. Commands taken away by their path leave the rest. In sudo the last command that
     /// matches decides, so each stands for itself: a later one may bring the password back.
     pub fn root_rule(&self, to_root: bool) -> Option<RootRule> {
-        self.root_rule_with(to_root, &[])
+        self.root_rule_with(Some(to_root), &Aliases::default())
     }
 
-    /// [`Line::root_rule`], where these aliases stand for single programs only ([`Sudoers::plain_aliases`]).
-    pub fn root_rule_with(&self, to_root: bool, plain: &[String]) -> Option<RootRule> {
+    /// [`Line::root_rule`] with what is known of the aliases in it ([`Sudoers::aliases`]). `to_root` None: whose a
+    /// command without a (user) is isn't known.
+    pub fn root_rule_with(&self, to_root: Option<bool>, aliases: &Aliases) -> Option<RootRule> {
         let (who, mut rest) = names(&self.text);
         if self.defaults().is_some() || who.iter().any(|w| w.ends_with("_Alias")) {
             return None;
@@ -120,7 +121,7 @@ impl Line {
             let (hosts, r) = names(rest);
             let mut r = r.trim_start().strip_prefix('=')?.trim_start();
             let every = hosts == ["ALL"];
-            let (mut as_root, mut password, mut sure) = (Some(to_root), None, true);
+            let (mut as_root, mut password, mut sure) = (to_root, None, true);
             loop {
                 // (runas), then options (ROLE=x) and tags (NOPASSWD:), each until it is changed
                 if let Some(q) = r.strip_prefix('(') {
@@ -150,17 +151,17 @@ impl Line {
                 let command = behind_digests(r);
                 let digest = command.len() < r.len();
                 r = command;
-                let end = unescaped(r, |c| c == ',' || c == ':').unwrap_or(r.len());
+                let end = unescaped(r, |c| c == ',' || c == ':' && !aliases.printed).unwrap_or(r.len());
                 let command = r[..end].trim();
                 let name = command.trim_start_matches(|c: char| c == '!' || c.is_whitespace());
                 let all = name == "ALL" && every && as_root == Some(true);
-                let is = if plain.iter().any(|a| a == name) {
+                let is = if aliases.plain.iter().any(|a| a == name) {
                     None
                 } else if command[..command.len() - name.len()].matches('!').count() % 2 == 1 {
                     // (a pattern among its arguments, as in !/usr/bin/passwd root*, takes no more than that program)
                     let program = name.split_whitespace().next().unwrap_or("");
                     let one = program.starts_with('/') && !program.ends_with('/') && !program.contains(['*', '?', '[']);
-                    (!one).then_some(if all { Gives::Nothing } else { Gives::Rest })
+                    (!one).then_some(if all && !digest { Gives::Nothing } else { Gives::Rest })
                 } else if digest && name == "ALL" {
                     (as_root != Some(false)).then_some(Gives::Few)
                 } else if all && sure {
@@ -174,6 +175,10 @@ impl Line {
                     gives.clear();
                 }
                 gives.extend(is.map(|is| (is, password)));
+                // (what an alias takes away that is taken away itself may be given: Cmnd_Alias X = !ALL, and !X)
+                if command.starts_with('!') && aliases.negating.iter().any(|a| a == name) {
+                    gives.push((Gives::Perhaps, password));
+                }
                 match r[end..].chars().next() {
                     Some(',') => r = r[end + 1..].trim_start(),
                     Some(_) => {
@@ -186,6 +191,12 @@ impl Line {
         }
     }
 
+    /// Whether it has a command with a checksum: `sha256:HASH /bin/x`. sudo-rs doesn't know them, and passes over the
+    /// whole line.
+    pub fn has_digest(&self) -> bool {
+        ["sha224", "sha256", "sha384", "sha512"].iter().any(|d| self.text.match_indices(d).any(|(i, _)| self.text[i + d.len()..].trim_start().starts_with(':')))
+    }
+
     /// Whether a rule carries this tag (`NOPASSWD:`, a space before the colon allowed), rather
     /// than a word that only contains it (an alias named NOPASSWD_USERS).
     pub fn tag(&self, tag: &str) -> bool {
@@ -194,6 +205,17 @@ impl Line {
             before.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_') && self.text[i + tag.len()..].trim_start().starts_with(':')
         })
     }
+}
+
+/// What is known of the names in a rule.
+#[derive(Clone, Debug, Default)]
+pub struct Aliases {
+    /// Those that stand for single programs by their path, none of which leads to any other command.
+    pub plain: Vec<String>,
+    /// Those that take commands away, or may.
+    pub negating: Vec<String>,
+    /// The rule is one that `sudo -l` printed: there each is a line of its own, and a colon is one of a command's.
+    pub printed: bool,
 }
 
 /// What sudo would read.
@@ -273,10 +295,10 @@ impl Sudoers {
         }
     }
 
-    /// The aliases of commands that stand for single programs by their path, none of which leads to any other
-    /// command: `Cmnd_Alias PRINT = /usr/bin/lp, /usr/bin/cancel : NET = ...`. sudo takes no name twice.
-    pub fn plain_aliases(&self) -> Vec<String> {
-        let (mut plain, mut seen) = (Vec::new(), Vec::new());
+    /// What is known of the aliases of commands: `Cmnd_Alias PRINT = /usr/bin/lp, /usr/bin/cancel : NET = ...`.
+    /// sudo takes no name twice.
+    pub fn aliases(&self) -> Aliases {
+        let (mut plain, mut negating, mut seen) = (Vec::new(), Vec::new(), Vec::new());
         for l in &self.lines {
             let Some(mut rest) = ["Cmnd_Alias", "Cmd_Alias"].iter().find_map(|k| l.text.strip_prefix(k)).filter(|r| r.starts_with(char::is_whitespace)) else { continue };
             loop {
@@ -287,6 +309,10 @@ impl Sudoers {
                     let end = unescaped(commands, |c| c == ',').unwrap_or(commands.len());
                     let c = commands[..end].trim();
                     one &= is_plain(c);
+                    // (another alias in it may have one)
+                    if c.starts_with('!') || c.starts_with(|c: char| c.is_ascii_uppercase()) {
+                        negating.push(name.clone());
+                    }
                     match commands.get(end + 1..) {
                         Some(r) => commands = r,
                         None => break,
@@ -301,7 +327,7 @@ impl Sudoers {
                 }
             }
         }
-        plain
+        Aliases { plain, negating, printed: false }
     }
 
     /// Every global Defaults line's options, in order.
