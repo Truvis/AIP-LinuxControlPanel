@@ -37,11 +37,11 @@
 <text x="42" y="133" class="h3" text-anchor="start">A release</text>
 <text x="42" y="155" class="m" text-anchor="start">dist/ctrlpanel-x86_64-linux-gnu</text>
 <text x="42" y="170" class="t mu" text-anchor="start">the binary: x86_64, glibc 2.17+</text>
-<text x="42" y="189" class="m" text-anchor="start">ctrlpanel_0.6.3-1_amd64.deb</text>
+<text x="42" y="189" class="m" text-anchor="start">ctrlpanel_0.6.4-1_amd64.deb</text>
 <text x="42" y="204" class="t mu" text-anchor="start">Debian, Ubuntu, Proxmox VE</text>
-<text x="42" y="223" class="m" text-anchor="start">ctrlpanel-0.6.3-1.x86_64.rpm</text>
+<text x="42" y="223" class="m" text-anchor="start">ctrlpanel-0.6.4-1.x86_64.rpm</text>
 <text x="42" y="238" class="t mu" text-anchor="start">RHEL, AlmaLinux, Rocky, Fedora</text>
-<text x="42" y="257" class="m" text-anchor="start">ctrlpanel-rs-0.6.3.tar.gz</text>
+<text x="42" y="257" class="m" text-anchor="start">ctrlpanel-rs-0.6.4.tar.gz</text>
 <text x="42" y="272" class="t mu" text-anchor="start">the source, for the PKGBUILD</text>
 <text x="42" y="291" class="m" text-anchor="start">ctrlpanel.cdx.json</text>
 <text x="42" y="306" class="t mu" text-anchor="start">SBOM: 82 crates in the build</text>
@@ -86,12 +86,12 @@
 <rect x="578" y="182" width="362" height="66" rx="10" class="card"/>
 <rect x="578" y="182" width="5" height="66" rx="2.5" class="bar install"/>
 <text x="596" y="204"><tspan class="h3">.deb</tspan><tspan class="t mu" dx="8">Debian, Ubuntu, Proxmox VE</tspan></text>
-<text x="596" y="223" class="m" text-anchor="start">sudo apt install ./ctrlpanel_0.6.3-1_amd64.deb</text>
+<text x="596" y="223" class="m" text-anchor="start">sudo apt install ./ctrlpanel_0.6.4-1_amd64.deb</text>
 <text x="596" y="240" class="t mu" text-anchor="start">/usr; apt purge also deletes the history</text>
 <rect x="578" y="256" width="362" height="66" rx="10" class="card"/>
 <rect x="578" y="256" width="5" height="66" rx="2.5" class="bar install"/>
 <text x="596" y="278"><tspan class="h3">.rpm</tspan><tspan class="t mu" dx="8">RHEL, AlmaLinux, Rocky, Fedora</tspan></text>
-<text x="596" y="297" class="m" text-anchor="start">sudo dnf install ./ctrlpanel-0.6.3-1.x86_64.rpm</text>
+<text x="596" y="297" class="m" text-anchor="start">sudo dnf install ./ctrlpanel-0.6.4-1.x86_64.rpm</text>
 <text x="596" y="314" class="t mu" text-anchor="start">/usr; dnf remove keeps the history</text>
 <rect x="578" y="330" width="362" height="66" rx="10" class="card"/>
 <rect x="578" y="330" width="5" height="66" rx="2.5" class="bar install"/>
