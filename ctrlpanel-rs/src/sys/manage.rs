@@ -1367,25 +1367,39 @@ mod tests {
         }
     }
 
+    /// A temporary root for the guard of the last administrator, `more` over the usual files, and the SSH
+    /// server's settings there.
+    fn admins(more: &[(&str, &str)]) -> Root {
+        let mut files = vec![("/etc/passwd", PASSWD), ("/etc/group", GROUP), ("/etc/shells", "/bin/sh\n/bin/bash\n/usr/sbin/nologin\n"), ("/etc/login.defs", "UID_MIN 1000\n"), ("/etc/ssh/sshd_config", "UsePAM yes\n"), ("/usr/bin/sudo", ""), ("/etc/sudoers", "root ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\n%admins ALL=(ALL) ALL\n"), ("/bin/bash", ""), ("/bin/sh", "")];
+        files.extend_from_slice(more);
+        let root = tree("admins", &files);
+        for sh in ["/bin/bash", "/bin/sh"] {
+            std::fs::set_permissions(root.p(sh), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        root
+    }
+    const ADMINS_SSHD: &str = "port 22\npermitrootlogin prohibit-password\npubkeyauthentication yes\npasswordauthentication no\nusepam yes\nstrictmodes no\nauthorizedkeysfile .ssh/authorized_keys\n";
+    /// Root's and bob's passwords, alice's: root's is locked.
+    const LOCKED: &str = "root:*:20000::::::\nalice:$6$a$b:20000::::::\nbob:$6$c$d:20000::::::\n";
+
+    /// A key as authorized_keys has it.
+    fn a_key() -> String {
+        format!("ssh-ed25519 {} root@admin\n", crate::sys::sshkeys::b64_encode(&[&[0, 0, 0, 11], &b"ssh-ed25519"[..], &[0, 0, 0, 32], &[7; 32]].concat()))
+    }
+
     /// The last account that can become root isn't deleted, locked, given a shell that lets nobody in,
     /// expired or taken out of its group, and the refusal says why nobody else can. The guide promised
     /// this, and nothing looked.
     #[test]
     fn somebody_can_always_become_root() {
         use crate::sys::aging::{self, Aging};
-        let ssh = "port 22\npermitrootlogin prohibit-password\npubkeyauthentication yes\npasswordauthentication no\nusepam yes\nstrictmodes no\nauthorizedkeysfile .ssh/authorized_keys\n";
-        let key = format!("ssh-ed25519 {} root@admin\n", crate::sys::sshkeys::b64_encode(&[&[0, 0, 0, 11], &b"ssh-ed25519"[..], &[0, 0, 0, 32], &[7; 32]].concat()));
+        let key = a_key();
         // each change with its plan or refusal, and the plan of an expiry in the future
         type Tried = (Vec<(&'static str, Result<Plan, String>)>, Plan);
         // (files on top of the usual ones, an account file's text changed)
         let tried = |shadow: &str, group: &str, more: &[(&str, &str)]| -> Tried {
-            let mut files = vec![("/etc/passwd", PASSWD), ("/etc/group", group), ("/etc/shadow", shadow), ("/etc/shells", "/bin/sh\n/bin/bash\n/usr/sbin/nologin\n"), ("/etc/login.defs", "UID_MIN 1000\n"), ("/etc/ssh/sshd_config", "UsePAM yes\n"), ("/usr/bin/sudo", ""), ("/etc/sudoers", "root ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\n%admins ALL=(ALL) ALL\n"), ("/bin/bash", ""), ("/bin/sh", "")];
-            files.extend_from_slice(more);
-            let root = tree("admins", &files);
-            for sh in ["/bin/bash", "/bin/sh"] {
-                std::fs::set_permissions(root.p(sh), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-            }
-            let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, ssh)]);
+            let root = admins(&[&[("/etc/group", group), ("/etc/shadow", shadow)], more].concat());
+            let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, ADMINS_SSHD)]);
             let age = Aging { last: Some(20_000), max: Some(99_999), ..Default::default() };
             let left = groups_of(&ctx, "alice").into_iter().filter(|g| g == "adm").collect::<Vec<_>>().join(",");
             let plans = vec![
@@ -1417,7 +1431,7 @@ mod tests {
                 assert!(!p.notes.iter().any(|n| n.contains("become root")), "{what}, {how}: {:?}", p.notes);
             }
         };
-        let (locked, open) = ("root:*:20000::::::\nalice:$6$a$b:20000::::::\nbob:$6$c$d:20000::::::\n", "root:$6$r$s:20000::::::\nalice:$6$a$b:20000::::::\nbob:$6$c$d:20000::::::\n");
+        let (locked, open) = (LOCKED, "root:$6$r$s:20000::::::\nalice:$6$a$b:20000::::::\nbob:$6$c$d:20000::::::\n");
         refused("alice alone", &tried(locked, GROUP, &[]), "root: it has no password that works");
         offered("root has a password", &tried(open, GROUP, &[]));
         offered("root has a key", &tried(locked, GROUP, &[("/root/.ssh/authorized_keys", key.as_str())]));
@@ -1427,17 +1441,147 @@ mod tests {
         // no sudo here: nobody loses anything
         let r = tried(locked, GROUP, &[("/etc/sudoers", "# nothing\n")]);
         offered("sudo gives nobody anything", &r);
-        // accounts from a directory may: said, not refused
-        let r = tried(locked, GROUP, &[("/etc/nsswitch.conf", "passwd:         files systemd sss\n")]);
-        for (how, p) in &r.0 {
-            assert!(p.as_ref().unwrap().notes.iter().any(|n| n.starts_with("CHECK FIRST") && n.contains("accounts from sss")), "{how}");
+        // accounts from a directory may: said, not refused. EL 8 and 9 name sss with no SSSD there, and one
+        // whose only domain is this machine's own files knows nobody else
+        let sss = ("/etc/nsswitch.conf", "passwd:     sss files systemd\n");
+        let sssd = |domain: &str| format!("[sssd]\ndomains = corp\n[domain/corp]\nid_provider = {domain}\n");
+        refused("no SSSD behind sss", &tried(locked, GROUP, &[sss]), "root: it has no password");
+        refused("SSSD without a domain", &tried(locked, GROUP, &[sss, ("/etc/sssd/sssd.conf", "[sssd]\nservices = nss\n")]), "root: it has no password");
+        refused("SSSD over the local files", &tried(locked, GROUP, &[sss, ("/etc/sssd/sssd.conf", &sssd("files"))]), "root: it has no password");
+        for more in [("/etc/sssd/sssd.conf", sssd("ldap")), ("/etc/sssd/conf.d/corp.conf", sssd("ipa"))] {
+            for (how, p) in &tried(locked, GROUP, &[sss, (more.0, &more.1)]).0 {
+                assert!(p.as_ref().unwrap().notes.iter().any(|n| n.starts_with("CHECK FIRST") && n.contains("accounts from sss")), "{how}");
+            }
         }
+        // a password that expired so long ago that it can't be changed any more, and one that can
+        refused("bob's is over", &tried("root:*:20000::::::\nalice:$6$a$b:20000::::::\nbob:$6$c$d:18000:0:90:7:30::\n", &two, &[]), "bob: its password expired, and the days");
+        offered("bob's can be changed", &tried("root:*:20000::::::\nalice:$6$a$b:20000::::::\nbob:$6$c$d:18000:0:90:7:::\n", &two, &[]));
+        offered("bob has to change it", &tried("root:*:20000::::::\nalice:$6$a$b:20000::::::\nbob:$6$c$d:0:0:90:7:30::\n", &two, &[]));
         // a group of one's own that sudoers names: deleting it takes the same from everybody in it
         let own = GROUP.replace("sudo:x:27:alice", "sudo:x:27:\nadmins:x:1600:alice");
         refused("a group of their own", &tried(locked, &own, &[]), "root: it has no password");
         let root = tree("admins-group", &[("/etc/passwd", PASSWD), ("/etc/group", &own), ("/etc/shadow", locked), ("/etc/login.defs", "UID_MIN 1000\n"), ("/usr/bin/sudo", ""), ("/etc/sudoers", "%admins ALL=(ALL) ALL\n")]);
         let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
         assert!(delete_group(&ctx, "admins").unwrap_err().contains("nobody could become root") && delete_group(&ctx, "team").is_ok());
+        let _ = std::fs::remove_dir_all(&root.0);
+    }
+
+    /// A right that the files alone don't show (an alias, a rule for this host) is asked of sudo; where it
+    /// doesn't say, and where somebody left may get in with something that isn't looked at here (a
+    /// certificate, a key with a limit), the preview warns: no silence, and no refusal that isn't true.
+    #[test]
+    fn what_isnt_known_about_the_last_admin_is_said() {
+        let may = |who: &str, what: &str| format!("Matching Defaults entries for {who} on web01:\n    env_reset, use_pty\n\nUser {who} may run the following commands on web01:\n    {what}\n");
+        let not = |who: &str| format!("User {who} is not allowed to run sudo on web01.\n");
+        // deleting alice with these files; what sudo says of alice and of bob (empty: nothing)
+        let ssh = |extra: &str| format!("{ADMINS_SSHD}{extra}");
+        let del = |files: &[(&str, &str)], says: [&str; 2], sshd: &str| {
+            let root = admins(&[&[("/etc/shadow", LOCKED)], files].concat());
+            let code = |s: &str| if s.is_empty() { 1 } else { 0 };
+            let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, &ssh(sshd)), ("sudo -l -U alice", code(says[0]), says[0]), ("sudo -l -U bob", code(says[1]), says[1])]);
+            let r = delete_user(&ctx, "alice").map(|p| p.notes.into_iter().find(|n| n.contains("become root")));
+            let _ = std::fs::remove_dir_all(&root.0);
+            r
+        };
+        let sudoers = |rules: &str| format!("root ALL=(ALL:ALL) ALL\n{rules}\n");
+        let all = may("alice", "(ALL : ALL) ALL");
+        for rules in ["User_Alias ADMINS = alice\nADMINS ALL=(ALL:ALL) ALL", "alice web01=(ALL:ALL) ALL", "Host_Alias WEB = web01, web02\nalice WEB=(ALL:ALL) ALL", "Runas_Alias OP = root\nalice ALL=(OP) ALL", "Cmnd_Alias EVERY = ALL\nalice ALL=(ALL) EVERY", "+admins ALL=(ALL) ALL"] {
+            let t = sudoers(rules);
+            let f = [("/etc/sudoers", t.as_str())];
+            // sudo knows: alice is the only one, or bob is one too, or she isn't one
+            assert!(del(&f, [&all, &not("bob")], "").unwrap_err().contains("nobody could become root here afterwards"), "{rules}");
+            if rules.contains("dmins") || rules.contains("ADMINS") {
+                assert_eq!(del(&f, [&all, &may("bob", "(root) NOPASSWD: ALL")], ""), Ok(None), "{rules}");
+            }
+            assert_eq!(del(&f, [&not("alice"), &not("bob")], ""), Ok(None), "{rules}");
+            // it doesn't say (an old sudo, no answer in time)
+            let w = del(&f, ["", ""], "").unwrap().unwrap_or_else(|| panic!("{rules}: silence"));
+            assert!(w.starts_with("CHECK FIRST") && w.contains("whether the sudo rule at /etc/sudoers:"), "{rules}: {w}");
+        }
+        // rules that come from a directory as well
+        let w = del(&[("/etc/nsswitch.conf", "sudoers: files ldap\n"), ("/etc/sudoers", "root ALL=ALL\n")], ["", ""], "").unwrap().unwrap();
+        assert!(w.contains("sudo has rules from ldap as well"), "{w}");
+        // bob is one by the files, with no password: what may let him in all the same is no "nobody"
+        let bob = ("/etc/sudoers", "root ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\nbob ALL=(ALL) NOPASSWD: ALL\n");
+        let shadow = ("/etc/shadow", "root:*:20000::::::\nalice:$6$a$b:20000::::::\nbob:!:20000::::::\n");
+        let key = a_key();
+        let with = |o: &str| format!("{o} {key}");
+        let keys = "/home/bob/.ssh/authorized_keys";
+        let unsure = |files: &[(&str, &str)], sshd: &str, why: &str| {
+            let w = del(&[&[bob, shadow], files].concat(), ["", ""], sshd).unwrap_or_else(|e| panic!("{why}: {e}")).unwrap_or_else(|| panic!("{why}: silence"));
+            assert!(w.starts_with("CHECK FIRST") && w.contains("bob: ") && w.contains(why) && w.contains("root: "), "{why}: {w}");
+        };
+        unsure(&[(keys, &with("from=\"192.0.2.0/24\""))], "", "is limited (from)");
+        unsure(&[(keys, &with("command=\"/bin/x\""))], "", "is limited (command)");
+        unsure(&[(keys, &with("expiry-time=\"99990101\""))], "", "is limited (expiry-time)");
+        unsure(&[], "trustedusercakeys /etc/ssh/ca.pub\n", "sshd takes a certificate as well");
+        unsure(&[], "authorizedkeyscommand /usr/bin/x\n", "(authorizedkeyscommand /usr/bin/x)");
+        unsure(&[(keys, &key)], "revokedkeys /etc/ssh/revoked\n", "RevokedKeys");
+        unsure(&[(keys, &key)], "authenticationmethods publickey,keyboard-interactive\n", "keyboard-interactive as well");
+        unsure(&[(keys, &key)], "allowusers bob@192.0.2.*\n", "from some places only");
+        unsure(&[(keys, &key), ("/etc/ssh/sshd_config", "UsePAM yes\nMatch User bob\n  ForceCommand /bin/x\n")], "", "a Match block sets forcecommand");
+        unsure(&[(keys, &key), ("/etc/pam.d/sshd", "account required pam_custom.so\n")], "", "pam_custom.so");
+        unsure(&[("/etc/pam.d/login", "auth required pam_custom.so\n")], "", "pam_custom.so in /etc/pam.d/login may take something else");
+        // and what keeps him out for certain is still a refusal
+        let refused = |files: &[(&str, &str)], sshd: &str, why: &str| {
+            let e = del(&[&[bob, shadow], files].concat(), ["", ""], sshd).expect_err(why);
+            assert!(e.starts_with("refusing") && e.contains(why), "{why}: {e}");
+        };
+        refused(&[], "", "bob: it has no password that works, and over SSH it has no key");
+        let userdb = "authorizedkeyscommand /usr/bin/userdbctl ssh-authorized-keys %u\n";
+        refused(&[], userdb, "bob: it has no password that works, and over SSH it has no key");
+        unsure(&[("/etc/userdb/bob.user", "{}")], userdb, "(authorizedkeyscommand /usr/bin/userdbctl");
+        refused(&[(keys, &with("expiry-time=\"20200101\""))], "", "it ended on 20200101");
+        refused(&[(keys, &key)], "denyusers bob\n", "DenyUsers or DenyGroups keeps it out");
+        refused(&[(keys, &key)], "allowusers alice\n", "AllowUsers or AllowGroups doesn't let it in");
+        refused(&[(keys, &key)], "pubkeyacceptedalgorithms rsa-sha2-512\n", "of a kind sshd doesn't take here");
+        refused(&[("/etc/pam.d/login", "auth required pam_unix.so\nauth required pam_deny.so\n"), ("/etc/pam.d/sudo", "auth sufficient pam_sss.so\nauth required pam_unix.so\n")], "", "it has no key");
+        unsure(&[("/etc/shadow", "root:*:20000::::::\nalice:$6$a$b:20000::::::\nbob::20000::::::\n")], "", "it has an empty password");
+        // a password sudo asks for that he hasn't got, unless PAM takes something else for it
+        let asked = ("/etc/sudoers", "root ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\nbob ALL=(ALL) ALL\n");
+        refused(&[asked, (keys, &key)], "", "bob: sudo asks for a password, and it has none that works");
+        unsure(&[asked, (keys, &key), ("/etc/pam.d/sudo", "auth sufficient pam_ssh_agent_auth.so\nauth required pam_unix.so\n")], "", "pam_ssh_agent_auth.so in /etc/pam.d/sudo");
+        unsure(&[("/etc/sudoers", "root ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\nbob ALL=(ALL) ALL\nDefaults:bob !authenticate\n"), (keys, &key)], "", "whether sudo asks it for one");
+    }
+
+    /// An administrator with a key and no password, as on a cloud image: a password that has to be changed
+    /// shuts the account, as nobody can give the old one. For the last one that is refused, or said with
+    /// its day; another change of the same account isn't. Taking her out of a group no rule names takes
+    /// nothing.
+    #[test]
+    fn an_admin_with_a_key_only_keeps_getting_in() {
+        use crate::sys::aging::{self, Aging};
+        let key = a_key();
+        let root = admins(&[("/etc/shadow", "root:*:20000::::::\nalice:!:20000:0:99999:7:::\nbob:$6$c$d:20000::::::\n"), ("/etc/sudoers", "root ALL=(ALL:ALL) ALL\nalice ALL=(ALL) NOPASSWD: ALL\n"), ("/home/alice/.ssh/authorized_keys", &key)]);
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, ADMINS_SSHD)]);
+        let cur = Aging { last: Some(20_000), min: Some(0), max: Some(99_999), warn: Some(7), ..Default::default() };
+        let plan = |who: &str, new: &Aging, force: bool| aging::plan(&ctx, who, &cur, new, force, 20_200, "root");
+        let says = |p: &Plan, what: &str| p.notes.iter().any(|n| n.contains(what));
+        for (new, force) in [(cur.clone(), true), (Aging { max: Some(90), ..cur.clone() }, false), (Aging { max: Some(90), inactive: Some(400), ..cur.clone() }, false)] {
+            assert!(plan("alice", &new, force).unwrap_err().contains("nobody could become root here afterwards"), "{new:?} {force}");
+        }
+        let later = plan("alice", &Aging { max: Some(300), ..cur.clone() }, false).unwrap();
+        assert!(says(&later, "from 2025-08-01 on nobody could") && says(&later, "from 2025-08-01 on each login, by SSH key too, asks for the old one"), "{:?}", later.notes);
+        assert!(!says(&plan("alice", &Aging { warn: Some(14), ..cur.clone() }, false).unwrap(), "become root"));
+        // bob has a password, and can change it
+        assert!(!says(&plan("bob", &Aging { max: Some(90), ..cur.clone() }, true).unwrap(), "asks for the old one"));
+        assert!(set_groups(&ctx, "alice", "sudo").unwrap().notes.iter().all(|n| !n.contains("become root")));
+        let _ = std::fs::remove_dir_all(&root.0);
+    }
+
+    /// Thousands of local accounts, as on a mail server: the account files are read once, not once for each.
+    #[test]
+    fn the_guard_is_quick_with_many_accounts() {
+        let some = |f: &dyn Fn(usize) -> String| (0..8000).map(f).collect::<String>();
+        let root = admins(&[
+            ("/etc/passwd", &format!("{PASSWD}{}", some(&|i| format!("u{i}:x:{0}:{0}::/home/u{i}:/bin/bash\n", 2000 + i)))),
+            ("/etc/group", &format!("{GROUP}mail:x:1900:{}\n{}", some(&|i| format!("u{i},")), some(&|i| format!("u{i}:x:{}:\n", 2000 + i)))),
+            ("/etc/shadow", &format!("{LOCKED}{}", some(&|i| format!("u{i}:!:20000::::::\n")))),
+        ]);
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, ADMINS_SSHD)]);
+        let from = std::time::Instant::now();
+        assert!(delete_user(&ctx, "alice").unwrap_err().contains("nobody could become root") && delete_user(&ctx, "u77").is_ok() && delete_group(&ctx, "mail").is_ok());
+        assert!(from.elapsed().as_secs() < 5, "{:?}", from.elapsed());
         let _ = std::fs::remove_dir_all(&root.0);
     }
 

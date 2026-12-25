@@ -152,6 +152,23 @@ fn nsswitch(text: &str) -> BTreeMap<String, Vec<String>> {
     m
 }
 
+/// The sources that nsswitch.conf names for `db` (passwd, or sudo's own sudoers) and that may know somebody
+/// this machine's files don't.
+pub fn elsewhere(ctx: &Ctx, db: &str) -> Vec<String> {
+    let mut v = nsswitch(&ctx.file(NSSWITCH).unwrap_or_default()).remove(db).unwrap_or_default();
+    v.retain(|s| !matches!(s.as_str(), "files" | "compat" | "systemd" | "altfiles" | "db" | "extrausers") && (s != "sss" || sssd_answers(ctx)));
+    v
+}
+
+/// Whether SSSD has a domain to answer from, other than one of this machine's own accounts. The
+/// nsswitch.conf that comes with glibc on EL 8 and 9 names sss first, with no SSSD there. One whose
+/// configuration can't be read may have.
+pub fn sssd_answers(ctx: &Ctx) -> bool {
+    let files: Vec<Option<String>> = [vec![SSSD_CONF.to_string()], ctx.glob("/etc/sssd/conf.d/*.conf")].concat().iter().filter(|f| ctx.exists(f)).map(|f| ctx.file(f)).collect();
+    let own = |p: &str| matches!(p, "" | "files" | "none");
+    files.iter().any(Option::is_none) || domains(&files.into_iter().flatten().collect::<Vec<_>>()).iter().any(|d| d.enabled && !(d.id_provider == "files" && own(&d.auth_provider)))
+}
+
 /// An ini file's sections: name to (key, value) pairs, in order. Comments start with # or ;.
 fn ini(text: &str) -> Vec<(String, Vec<(String, String)>)> {
     let mut out: Vec<(String, Vec<(String, String)>)> = Vec::new();

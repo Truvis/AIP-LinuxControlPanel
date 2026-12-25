@@ -6,7 +6,7 @@ Every change to the system is previewed first and can be rolled back from Securi
 
 ## Dashboard
 
-The machine at a glance: what it runs, its load, memory, network, disks and temperatures, who is logged in, and the latest changes and errors. A click on a box opens the section behind it.
+The machine at a glance: what it runs, its load, memory, network, disks and temperatures, who is logged in, and the latest changes and errors. A click on a box opens the section behind it; in System, a click on the line of the failed units, the hardening, the updates or the SSH failures does.
 
 **Why.** Most trouble shows here first: a failed unit, a full disk, a load well above the number of cores, memory with stalls beside it. "Hardening" is the share of the security checks that pass.
 
@@ -170,7 +170,7 @@ Where this machine's log messages go: into the journal, into files through a sys
 
 **Look for.** "volatile" storage, a journal with no size limit on a small disk, and a missing copy on another machine: logs that exist only here can be erased here.
 
-**Do.** `j` `s` `a` `r` open the configuration of journald, syslog, auditd and logrotate in the editor, with a check before it is saved. Sending logs away is set up in Forwarding.
+**Do.** `j` `s` `a` `r` open the configuration of journald, syslog, auditd and logrotate in the editor. The files of syslog and logrotate are checked, and one that fails is put back; journald and auditd have no checker, so read twice what you wrote. Sending logs away is set up in Forwarding.
 
 **More.** journald.conf(5), logrotate(8), SP 800-92, T1070.002
 
@@ -478,7 +478,7 @@ How much each interface sent and received over the last hour, 6 hours, day, 7 da
 
 Your own rules on what the monitor (Usage) measures: too much traffic, errors and drops, a lost link, a gateway, a name server or an internet that doesn't answer, a program with a new destination.
 
-**Why.** Nobody looks at a graph all day. An alert goes to the journal and to a command you choose.
+**Why.** Nobody looks at a graph all day. An alert goes to the journal (`journalctl -t ctrlpanel-netmon`) and to the list under `l`. To be told elsewhere, forward the journal (Logs › Forwarding).
 
 **Do.** `a` adds a rule, `e` changes one, `x` removes one, `l` shows what has fired, `E` opens the file. They are checked at every sample, once a minute, while monitoring is on (`m`).
 
@@ -676,7 +676,7 @@ The accounts, their groups, shells and passwords: people by default, `a` for all
 
 **Do.** `n` adds an account, `p` sets a password, `e` its expiry, `g` its groups, `s` its shell, `L` `U` lock and unlock it, `x` deletes it, `F` clears failed logins that locked it.
 
-**Careful.** Locking a password doesn't stop SSH keys: use the expiry, or take the key away. When an account is the last one here that can become root, and root itself can't log in either, the panel refuses to delete, lock or expire it, to take away its login shell or to take it out of its groups, and says why nobody else can. Where accounts come from a directory as well, it warns.
+**Careful.** Locking a password doesn't stop SSH keys: use the expiry, or take the key away. When an account is the last one here that can become root, and root itself can't log in either, the panel refuses to delete, lock or expire it, to take away its login shell or to take it out of its groups, and says why nobody else can. For an account without a password, "change at login" and days that run out count as well: nobody can give the old password, so its keys stop working too. Where the panel can't tell for certain whether somebody is left (accounts from a directory, a sudo rule sudo doesn't explain, a certificate, a key with a limit), it warns in red instead of refusing: read that before you apply.
 
 **More.** passwd(5), shadow(5), usermod(8), T1136.001, T1078.003
 

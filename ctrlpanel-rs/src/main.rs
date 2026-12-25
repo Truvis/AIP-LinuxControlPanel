@@ -1055,6 +1055,7 @@ fn print_preview(engine: &Engine, plan: &Plan) {
             Pk::Add => "32",
             Pk::Del => "31",
             Pk::Cmd => "36",
+            Pk::Warn if l.text.starts_with("! CHECK FIRST") => "31;1",
             Pk::Warn => "33",
             Pk::Ctx => "2",
             Pk::Info => "0",

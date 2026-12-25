@@ -7,11 +7,12 @@
 
 Started with SIGHUP ignored, as nohup does, nothing tells the panel but its terminal: it must end
 by itself, not read the end of the file for ever; and so must a loop left running in the shell of
-its terminal panel (F12). Nothing is changed; needs no pyte.
+its terminal panel (F12). With the signal, as over SSH, half an archive of evidence goes with it (as
+root only). Nothing else is changed; needs no pyte.
 
   python3 term_gone.py [path to ctrlpanel]
 """
-import fcntl, os, pty, select, signal, struct, sys, termios, time
+import fcntl, glob, os, pty, select, signal, struct, sys, termios, time
 
 CP = sys.argv[1] if len(sys.argv) > 1 else "/work/ctrlpanel"
 passed = failed = 0
@@ -93,6 +94,36 @@ for p in shells:
     check("the panel gone, a loop in that shell ends", ok, f"still there, {stat(p)}")
     if not ok:
         os.kill(int(p), signal.SIGKILL)
+
+if os.geteuid() == 0:
+    # something that takes a while to collect, in a folder of which everything is taken
+    slow = "/tmp/.term_gone"
+    os.makedirs(slow, exist_ok=True)
+    for i in range(40):
+        open(f"{slow}/{i}", "wb").write(os.urandom(8 << 20))
+    parts = lambda: set(glob.glob("/var/lib/ctrlpanel/evidence/*.part"))
+    before = parts()
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    pid, fd = start()
+    pump(fd, 4)
+    # Investigate, its first step (Evidence), the form, and collect
+    for k in (b"@", b"\r", b"n", b"\r"):
+        os.write(fd, k)
+        pump(fd, 1.5)
+    until = time.time() + 60
+    while parts() == before and time.time() < until:
+        pump(fd, 0.2)
+    check("an archive is being written", parts() != before)
+    os.close(fd)
+    ok = ended(pid, 40)
+    check("the terminal closed, the panel ends", ok, f"still there, {stat(pid)}")
+    if not ok:
+        os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    check("and leaves no half archive", parts() == before, str(parts() - before))
+    for i in range(40):
+        os.remove(f"{slow}/{i}")
+    os.rmdir(slow)
 
 print(f"term_gone: {passed} passed, {failed} failed")
 sys.exit(failed > 0)

@@ -1338,10 +1338,13 @@ pub fn note_addresses<'a>(lines: impl IntoIterator<Item = &'a Line<'a>>, area: R
         let cells = cells_of(l);
         let hang = hang(l, w);
         let rows = breaks(&cells, w, hang);
-        for (at, url) in crate::refs::in_line(&text) {
-            for (n, &(from, to)) in rows.iter().enumerate() {
+        // only the rows on screen, and what starts before their end: a line can be of any length
+        let shown = skip.saturating_sub(top).min(rows.len())..rows.len().min(end - top);
+        let within = rows[shown.clone()].last().map_or(0, |r| r.1);
+        for (at, url) in crate::refs::in_line(&text, within) {
+            for (n, &(from, to)) in rows.iter().enumerate().take(shown.end).skip(shown.start) {
                 let (a, b) = (at.max(from), (at + url.len()).min(to));
-                if a < b && (skip..end).contains(&(top + n)) {
+                if a < b {
                     let x = if n > 0 { hang } else { 0 } + cells[from..a].iter().map(|c| c.2).sum::<usize>();
                     crate::refs::drawn_at(area.x + x as u16, area.y + (top + n - skip) as u16, cells[a..b].iter().map(|c| c.0).collect(), url);
                 }

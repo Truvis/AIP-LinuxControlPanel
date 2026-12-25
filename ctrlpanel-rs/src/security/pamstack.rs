@@ -155,7 +155,7 @@ fn open(ctx: &Ctx, name: &str) -> Option<(String, Option<String>)> {
 
 /// Whether libpam finds a module: a path is its file, a name one in the module directory. Yes where
 /// it isn't known which directory that is.
-fn there(ctx: &Ctx, module: &str) -> bool {
+pub(super) fn there(ctx: &Ctx, module: &str) -> bool {
     let is_file = |p: String| ctx.root.p(&p).is_file();
     if module.starts_with('/') {
         return is_file(module.into());
@@ -363,27 +363,27 @@ pub fn judge(ctx: &Ctx, name: &str) -> Option<Verdict> {
     })
 }
 
-/// The account rules of a service, those of the files it includes in their place: control, module,
-/// arguments. A file that can't be read, or that isn't there, leaves its rules out.
-pub(super) fn account_rules(ctx: &Ctx, name: &str) -> Vec<(String, String, Vec<String>)> {
-    fn walk(ctx: &Ctx, name: &str, depth: usize, left: &mut usize, out: &mut Vec<(String, String, Vec<String>)>) {
+/// The rules of one type (account, auth) of a service, those of the files it includes in their place:
+/// control, module, arguments. A file that can't be read, or that isn't there, leaves its rules out.
+pub(super) fn rules_of(ctx: &Ctx, name: &str, of: &str) -> Vec<(String, String, Vec<String>)> {
+    fn walk(ctx: &Ctx, name: &str, of: &str, depth: usize, left: &mut usize, out: &mut Vec<(String, String, Vec<String>)>) {
         let Some((_, Some(text))) = open(ctx, name) else { return };
         for (typ, ctl, module, args) in pam_lines_all(&text) {
             *left = left.saturating_sub(1);
             if *left == 0 {
                 return;
             }
-            if typ == "@include" || (typ == "account" && (ctl == "include" || ctl == "substack")) {
+            if typ == "@include" || (typ == of && (ctl == "include" || ctl == "substack")) {
                 if depth + 1 < MAX_LEVEL {
-                    walk(ctx, &module, depth + 1, left, out);
+                    walk(ctx, &module, of, depth + 1, left, out);
                 }
-            } else if typ == "account" && !module.is_empty() {
+            } else if typ == of && !module.is_empty() {
                 out.push((ctl, module, args));
             }
         }
     }
     let mut v = Vec::new();
-    walk(ctx, name, 0, &mut MAX_RULES.clone(), &mut v);
+    walk(ctx, name, of, 0, &mut MAX_RULES.clone(), &mut v);
     v
 }
 

@@ -92,22 +92,21 @@ impl Line {
         Some((global, out.map(|(n, o)| if (n - o.len()) % 2 == 1 { format!("!{o}") } else { o.to_string() }).collect()))
     }
 
-    /// What a rule says about running any command as root on every host, `to_root` when a command
-    /// without a (user) runs as root; None when it says nothing about that (one command, another
-    /// user's, another host's) and for a line that isn't a rule. Commands taken away by their
-    /// path leave the rest; taken away by a pattern or an alias, it isn't known what is left.
+    /// What a rule says about running any command as root, `to_root` when a command without a (user)
+    /// runs as root; None when it says nothing about that (one command, another user's) and for a line
+    /// that isn't a rule. Commands taken away by their path leave the rest.
     pub fn root_rule(&self, to_root: bool) -> Option<RootRule> {
         let (who, mut rest) = names(&self.text);
         if self.defaults().is_some() || who.iter().any(|w| w.ends_with("_Alias")) {
             return None;
         }
-        let mut is: Option<(bool, bool)> = None;
+        let mut is: Option<(Gives, bool)> = None;
         // HOSTS = COMMANDS, and again after each colon
         loop {
             let (hosts, r) = names(rest);
             let mut r = r.trim_start().strip_prefix('=')?.trim_start();
             let every = hosts == ["ALL"];
-            let (mut as_root, mut password, mut sure) = (to_root, true, true);
+            let (mut as_root, mut password, mut sure) = (Some(to_root), true, true);
             loop {
                 // (runas), then options (ROLE=x) and tags (NOPASSWD:), each until it is changed
                 if let Some(q) = r.strip_prefix('(') {
@@ -132,12 +131,15 @@ impl Line {
                 let end = unescaped(r, |c| c == ',' || c == ':').unwrap_or(r.len());
                 let command = r[..end].trim();
                 let name = command.trim_start_matches(|c: char| c == '!' || c.is_whitespace());
+                let all = name == "ALL" && every && as_root == Some(true);
                 if command[..command.len() - name.len()].matches('!').count() % 2 == 1 {
                     if !name.starts_with('/') || name.ends_with('/') || name.contains(['*', '?', '[']) {
-                        is = Some((false, true));
+                        is = Some((if all { Gives::Nothing } else { Gives::Rest }, true));
                     }
-                } else if name == "ALL" && every && as_root && sure {
-                    is = Some((true, password));
+                } else if all && sure {
+                    is = Some((Gives::All, password));
+                } else if as_root != Some(false) && any_command(name) && is.is_none_or(|i| i.0 == Gives::Nothing) {
+                    is = Some((Gives::Perhaps, true));
                 }
                 match r[end..].chars().next() {
                     Some(',') => r = r[end + 1..].trim_start(),
@@ -284,14 +286,27 @@ fn unescaped(s: &str, ends: impl Fn(char) -> bool) -> Option<usize> {
     })
 }
 
+/// What a rule gives of any command as root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gives {
+    /// All of it, on every host.
+    All,
+    /// Nothing: it takes it away again.
+    Nothing,
+    /// All but some commands, named by a pattern or an alias: it isn't known what is left.
+    Rest,
+    /// Something that may come to the same: an alias, a rule for some hosts, a shell, a pattern.
+    Perhaps,
+}
+
 /// What a rule says about running any command as root (see [`Line::root_rule`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootRule {
     /// The rule's users as written, a ! in front of a negated one: names, %groups, #IDs, ALL,
     /// aliases.
     pub who: Vec<String>,
-    /// It gives them that; false when it takes it away again.
-    pub gives: bool,
+    /// What it gives them.
+    pub gives: Gives,
     /// sudo asks for a password first.
     pub password: bool,
 }
@@ -301,14 +316,27 @@ pub struct RootRule {
 const TAGS: [&str; 14] = ["EXEC", "FOLLOW", "NOFOLLOW", "INTERCEPT", "NOINTERCEPT", "LOG_INPUT", "NOLOG_INPUT", "LOG_OUTPUT", "NOLOG_OUTPUT", "MAIL", "NOMAIL", "SETENV", "NOSETENV", "PASSWD"];
 
 /// Whether a runas list `(users:groups)` lets a command run as root, the last entry that says so
-/// deciding; an alias taken away may be root.
-fn runs_as_root(list: &str) -> bool {
+/// deciding; None when an alias, a group or a netgroup in it may name root.
+fn runs_as_root(list: &str) -> Option<bool> {
     let users = unescaped(list, |c| c == ':').map_or(list, |i| &list[..i]);
-    names(users).0.iter().fold(false, |root, u| match u.as_str() {
-        "ALL" | "root" | "#0" => true,
-        u if u.starts_with('!') => root && u[1..].starts_with(|c: char| !c.is_ascii_uppercase()) && !matches!(u, "!root" | "!#0"),
-        _ => root,
-    })
+    let mut root = Some(false);
+    for u in names(users).0 {
+        let (is, u) = u.strip_prefix('!').map_or((true, u.as_str()), |u| (false, u));
+        if matches!(u, "ALL" | "root" | "#0") {
+            root = Some(is);
+        } else if u.starts_with(|c: char| c.is_ascii_uppercase() || c == '%' || c == '+') && root != Some(is) {
+            root = None;
+        }
+    }
+    root
+}
+
+/// Whether a command in a rule may be any command, or lead to one: ALL, an alias, a pattern, a folder,
+/// a shell or su. Any other program is one command, whatever can be done with it.
+fn any_command(command: &str) -> bool {
+    let program = command.split_whitespace().next().unwrap_or("");
+    let shell = |p: &str| matches!(p.rsplit('/').next(), Some("sh" | "bash" | "dash" | "zsh" | "ksh" | "mksh" | "fish" | "csh" | "tcsh" | "su"));
+    !program.is_empty() && (!program.starts_with('/') || program.ends_with('/') || program.contains(['*', '?', '[']) || shell(program))
 }
 
 /// `l` without its comment, and whether it had one. A # starts a comment unless a number follows
@@ -518,22 +546,37 @@ mod tests {
     #[test]
     fn rules_about_root() {
         let r = |t: &str| Line { file: "f".into(), no: 1, text: t.into() }.root_rule(true).map(|r| (r.who.join(" "), r.gives, r.password));
-        let rule = |who: &str, gives: bool, password: bool| Some((who.to_string(), gives, password));
+        use Gives::*;
+        let rule = |who: &str, gives: Gives, password: bool| Some((who.to_string(), gives, password));
         for (t, want) in [
-            ("root\tALL=(ALL:ALL) ALL", rule("root", true, true)),
-            ("%sudo , !!bob, !ann ALL = ALL", rule("%sudo bob !ann", true, true)),
-            ("\"a b\",c\\ d ALL=(ALL)NOPASSWD:SETENV : ALL", rule("a b c d", true, false)),
-            ("a ALL=NOPASSWD: /bin/x, ALL", rule("a", true, false)),
-            ("a ALL=NOPASSWD: ALL, PASSWD: /bin/x", rule("a", true, false)),
+            ("root\tALL=(ALL:ALL) ALL", rule("root", All, true)),
+            ("%sudo , !!bob, !ann ALL = ALL", rule("%sudo bob !ann", All, true)),
+            ("\"a b\",c\\ d ALL=(ALL)NOPASSWD:SETENV : ALL", rule("a b c d", All, false)),
+            ("a ALL=NOPASSWD: /bin/x, ALL", rule("a", All, false)),
+            ("a ALL=NOPASSWD: ALL, PASSWD: /bin/x", rule("a", All, false)),
             ("a ALL=(bob) /bin/x, ALL", None),
-            ("a ALL=(bob) /bin/x\\, y, (root:adm) ALL", rule("a", true, true)),
-            ("a web=(ALL) ALL : db = /bin/x : ALL=ALL", rule("a", true, true)),
-            ("a ALL=ALL, ! ALL", rule("a", false, true)),
-            ("a ALL=ALL, !!/bin/su, !!!/bin/su", rule("a", true, true)),
+            ("a ALL=(bob) /bin/x\\, y, (root:adm) ALL", rule("a", All, true)),
+            ("a web=(ALL) ALL : db = /bin/x : ALL=ALL", rule("a", All, true)),
+            ("a ALL=ALL, ! ALL", rule("a", Nothing, true)),
+            ("a ALL=ALL, !!/bin/su, !!!/bin/su", rule("a", All, true)),
             ("a ALL=/bin/x ALL", None),
             ("a ALL=() ALL", None),
             ("a ALL=sha256:abc ALL", None),
-            ("a ALL, !web = ALL", None),
+            // what isn't resolved is said, not left out: the host, the alias, the user, what is left
+            ("a ALL, !web = ALL", rule("a", Perhaps, true)),
+            ("a web01=(ALL:ALL) NOPASSWD: ALL", rule("a", Perhaps, true)),
+            ("a ALL=(OP) ALL", rule("a", Perhaps, true)),
+            ("a ALL=(%admins, bob) ALL", rule("a", Perhaps, true)),
+            ("a ALL=(ALL, !OP) ALL", rule("a", Perhaps, true)),
+            ("a ALL=(OP, !root) ALL", None),
+            ("a ALL=EVERY", rule("a", Perhaps, true)),
+            ("a ALL=/usr/bin/", rule("a", Perhaps, true)),
+            ("a ALL=(root) /bin/ls, /usr/bin/su -", rule("a", Perhaps, true)),
+            ("a ALL=(bob) /bin/bash", None),
+            ("a ALL=NOEXEC: ALL", rule("a", Perhaps, true)),
+            ("a ALL=ALL, /bin/sh", rule("a", All, true)),
+            ("a ALL=ALL, !SHELLS", rule("a", Rest, true)),
+            ("a web=!ALL", rule("a", Rest, true)),
             ("User_Alias A = ALL", None),
             ("Defaults:a !authenticate", None),
             // not rules at all, and cut short

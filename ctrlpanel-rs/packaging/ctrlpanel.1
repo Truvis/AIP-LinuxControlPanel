@@ -679,6 +679,10 @@ It has no password until one is set with
 Delete an account; its home directory and files stay.
 Root, system accounts and the user running sudo are refused, and so is the last account that can
 become root where root itself can't log in.
+Where it can't be told for certain whether somebody is left (accounts from a directory, a certificate, a
+key with a limit), the preview warns instead: look at it with
+.B \-\-dry\-run
+first.
 .TP
 \fBuser groups\fP \fINAME\fP \fIG\fP,...|\fBnone\fP
 Set its supplementary groups; refused when nobody could become root afterwards.
