@@ -231,8 +231,8 @@ fn shell_umasks(ctx: &Ctx) -> Vec<Shell> {
     let mut look = |file: String, lines: std::ops::Range<usize>, late: bool| {
         let text = ctx.file(&file).filter(|t| t.contains("umask")).unwrap_or_default();
         // RHEL 9's `[ `umask` -eq 0 ] && umask 022` is for where there is none
-        let none_yet = |n: usize| text.lines().nth(n).is_some_and(|l| l.matches("umask").count() > 1 && l.contains(" -eq 0 "));
-        found.extend(super::script::umasks(&text).into_iter().filter(|u| lines.contains(&(u.line - 1)) && !none_yet(u.line - 1)).map(|set| Shell { file: file.clone(), set, late }));
+        let none_yet: std::collections::HashSet<usize> = text.lines().enumerate().filter(|(_, l)| l.contains(" -eq 0 ") && l.matches("umask").count() > 1).map(|(n, _)| n).collect();
+        found.extend(super::script::umasks(&text).into_iter().filter(|u| lines.contains(&(u.line - 1)) && !none_yet.contains(&(u.line - 1))).map(|set| Shell { file: file.clone(), set, late }));
     };
     // /etc/bashrc is for the shells that aren't a login's, and ~/.bashrc reads it after /etc/profile: what counts
     // there for both is what comes last in it

@@ -245,6 +245,13 @@ fn written_out(b: &[u8]) -> Option<u8> {
     u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok().filter(|b| *b < 32 || *b == b'\\' || *b > 126)
 }
 
+/// [`plain_name`], where the point is what is unusual about it: what can't be seen or told from a blank is written
+/// out too, such as a space that doesn't break or one without a width.
+fn spelled_out(name: &[u8]) -> String {
+    let plain = plain_name(name);
+    plain.chars().map(|c| if c.is_ascii() || c.is_alphanumeric() { c.to_string() } else { c.encode_utf8(&mut [0; 4]).bytes().map(|b| format!("\\x{b:02x}")).collect() }).collect()
+}
+
 /// A name as it is shown: a byte that is no letter in any language, and what a terminal would act on, as \xff,
 /// so that two names that differ look different, and [`on_disk`] finds the file again.
 pub(super) fn plain_name(name: &[u8]) -> String {
@@ -783,7 +790,7 @@ pub fn examine(ctx: &Ctx, path: &str) -> Result<Facts, String> {
     // the name it has, not the way it was typed: \xe2\x80\xae is plain text
     let name = real.file_name().unwrap_or_default().as_bytes();
     if !name.is_ascii() || name.ends_with(b" ") || name.starts_with(b" ") || name.iter().any(u8::is_ascii_control) {
-        f.notes.push(Note { level: Level::Review, what: format!("its name has unusual characters: \"{}\"", plain_name(name)), why: "a name made to be overlooked or mistaken for another (T1036.006)".into() });
+        f.notes.push(Note { level: Level::Review, what: format!("its name has unusual characters: \"{}\"", spelled_out(name)), why: "a name made to be overlooked or mistaken for another (T1036.006)".into() });
     }
     if name.starts_with(b".") && within(&["/tmp/", "/var/tmp/", "/dev/", "/usr/", "/bin/", "/lib", "/etc/"]) && !packaged {
         f.notes.push(Note { level: Level::Review, what: if temporary { "a hidden name in a temporary directory" } else { "a hidden name in a system directory" }.into(), why: "ls doesn't show it (T1564.001)".into() });
@@ -1253,6 +1260,7 @@ mod tests {
     /// row: also one that looks like the way the other is written.
     #[test]
     fn every_name_in_the_list_can_be_examined() {
+        assert_eq!([&b"ls\xe2\x80\x8b"[..], b"ls\xc2\xa0", b"gr\xc3\xbcn", b"a b "].map(spelled_out), ["ls\\xe2\\x80\\x8b", "ls\\xc2\\xa0", "gr\u{fc}n", "a b "]);
         use std::os::unix::fs::PermissionsExt;
         let (root, _) = tree("odd-names");
         std::fs::create_dir_all(root.p("/var/tmp")).unwrap();

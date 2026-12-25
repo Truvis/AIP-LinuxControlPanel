@@ -471,6 +471,10 @@ fn limiting(options: &str) -> Option<Not> {
     if let Some((_, v)) = options.iter().find(|(k, v)| k == "expiry-time" && v.get(..8).is_some_and(|d| d.bytes().all(|b| b.is_ascii_digit()) && d < now.as_str())) {
         return Some(Cant(format!("is limited (expiry-time): it ended on {v}")));
     }
+    // cloud-init's own on root's key: it says which account to take, and ends
+    if options.iter().any(|(k, v)| k == "command" && v.starts_with("echo ") && v.contains("Please login as the user")) {
+        return Some(Cant("only says which other account to take (command)".into()));
+    }
     options.into_iter().find(|(k, _)| !HARMLESS.contains(&k.as_str())).map(|(k, _)| Unsure(format!("is limited ({k})")))
 }
 
@@ -636,7 +640,7 @@ fn lets_in(ctx: &Ctx, rules: &Rules, a: &Account) -> Result<(), Not> {
 
 /// The same; without `passwords`, only with a key.
 fn lets_in_with(ctx: &Ctx, rules: &Rules, a: &Account, passwords: bool) -> Result<(), Not> {
-    let s = ctx.sshd().as_ref().map_err(|e| if no_server(ctx, e) { Cant("there is no SSH server".into()) } else { Unsure(format!("the SSH server's settings can't be read ({e})")) })?;
+    let s = ctx.sshd().as_ref().map_err(|e| if no_server(ctx, e) && ctx.exists(&format!("{}/.ssh/authorized_keys", a.home)) { Unsure("OpenSSH isn't here, and whether another server takes its key isn't known".into()) } else if no_server(ctx, e) { Cant("there is no SSH server".into()) } else { Unsure(format!("the SSH server's settings can't be read ({e})")) })?;
     let get = |k: &str| s.values.get(k).map_or("", String::as_str);
     let off = |k: &str| get(k).eq_ignore_ascii_case("no");
     let blocks = blocks(ctx, a);
@@ -918,7 +922,7 @@ fn way_in(ctx: &Ctx, rules: &Rules, a: &Account) -> Result<(), Not> {
     }
     lets_in_with(ctx, rules, a, false).map_err(|e| {
         // (what it says of passwords is about this question, which leaves them out, not about sshd)
-        match e.map(|w| format!("it has no password that works, and over SSH {}", w.trim_end_matches(", and password logins are off"))) {
+        match e.map(|w| format!("it has no password that works, and over SSH {}", w.replacen(", and password logins are off", "", 1))) {
             Cant(why) => unless(rules.login_otherwise.get_or_init(|| passes_otherwise(ctx, &["login"])), why),
             e => e,
         }

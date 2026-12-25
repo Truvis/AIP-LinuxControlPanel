@@ -233,8 +233,10 @@ pub fn take_back(path: &str, before: Option<&[u8]>, after: Option<&[u8]>, now: &
     let lines = |t: Option<&'_ [u8]>| t.map(|t| t.split(|c| *c == b'\n').map(<[u8]>::to_vec).collect::<Vec<_>>()).unwrap_or_default();
     let (b, a, n) = (lines(before), lines(after), lines(Some(now)));
     let [b, a, n] = [&b, &a, &n].map(|v| v.iter().map(Vec::as_slice).collect::<Vec<Line>>());
-    // (each line with its section: `enabled=1` in another one is another line)
-    let (at, own) = (same(&placed(&a), &placed(&n))?, hunks(&placed(&a), &placed(&b))?);
+    // (each line with its section: `enabled=1` in another one is another line. A blank line or a comment is the
+    // same one below another section: at the end of smb.conf it goes to whichever share is the last)
+    let [pb, pa, pn] = [&b, &a, &n].map(|v| placed(v).into_iter().map(|(s, l)| if frame(l) && !header(l) { (&b""[..], l) } else { (s, l) }).collect::<Vec<Placed>>());
+    let (at, own) = (same(&pa, &pn)?, hunks(&pa, &pb)?);
 
     // what the change did is still so: each line it added is there as often as it left it, and none that it
     // removed is back. What isn't may be as it was before the change; then the rest of it is taken back
@@ -433,6 +435,15 @@ mod tests {
             ("a line of a block", "x.sh", some("a\n"), "a\nif b\nthen\n c\n d\nfi\n".into(), "a\nif b\nthen\n c\nfi\n".into(), "a\n".into()),
         ] {
             assert_eq!(left(path, before.as_deref(), Some(&after), &now), then, "{why}");
+        }
+        // a share taken out, and another one added at the end since: the one comes back, and the other stays
+        let share = |n: &str| format!("\n# BEGIN {n}\n[{n}]\n\tpath = /srv/{n}\n\tread only = yes\n# END {n}\n");
+        let conf = |shares: &str| format!("[global]\n\tworkgroup = A\n{shares}");
+        let (one, two, three) = (share("a"), share("b"), share("c"));
+        for (one, by) in [(one.as_str(), three.as_str()), ("", three.as_str()), ("", "\n[hand]\n\tpath = /x\n")] {
+            let now = conf(&format!("{one}\n{by}"));
+            let got = left("/etc/samba/smb.conf", Some(&conf(&format!("{one}{two}"))), Some(&conf(&format!("{one}\n"))), &now);
+            assert_eq!(got.replace("\n\n", "\n"), conf(&format!("{one}{two}{by}")).replace("\n\n", "\n"), "{one} {by}");
         }
     }
 

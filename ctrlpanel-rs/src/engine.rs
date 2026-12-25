@@ -1766,8 +1766,9 @@ impl Engine {
         }
         match (edits::take_back(path, before.as_deref(), left.as_deref(), now.unwrap_or_default()), now) {
             (Some(text), Some(_)) => Back::Own(text),
-            // the change only added to it, and all of it is gone: it doesn't come back for that
-            (Some(text), None) if text.as_ref().is_none_or(Vec::is_empty) => Back::Own(None),
+            // the change only added to it, and all of it is gone: it doesn't come back for that. One of the
+            // system's own that was there before does
+            (Some(text), None) if text.as_ref().is_none_or(Vec::is_empty) && (before.is_none() || path.contains("ctrlpanel") || path.ends_with("authorized_keys")) => Back::Own(None),
             _ => Back::Over,
         }
     }
@@ -2665,6 +2666,11 @@ mod tests {
         root.remove(F).unwrap();
         let (text, said, shown) = back(&e, &rec, F);
         assert!(text.as_deref() == Some("A 0\n") && said.contains("was removed after this change") && shown.starts_with("! /etc/x.conf was removed since"), "{said} {shown}");
+        // the same where the change had only added a line to it
+        let rec = write("Add B", "A 0\nB 1\n");
+        root.remove(F).unwrap();
+        let (text, said, _) = back(&e, &rec, F);
+        assert!(text.as_deref() == Some("A 0\n") && said.contains("is there again"), "{said}");
         // recorded by an older version
         for (before, after) in [(Some("A 0\n"), None), (None, None)] {
             match before {

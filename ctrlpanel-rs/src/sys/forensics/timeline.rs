@@ -718,7 +718,7 @@ fn journal_event(source: Source, e: &Fields) -> Option<Event> {
     } else {
         let (program, (msg, more)) = (first(&["SYSLOG_IDENTIFIER", "_COMM"])?.0, field(e, "MESSAGE"));
         // one that was cut always counts: what makes it an event can be in the rest
-        let cut = || (more > 0).then(|| Event::new(at, source, "", format!("{program}: {msg}"), "journal"));
+        let cut = || (more > 0).then(|| Event::new(at, source, "", format!("{program}: {}", crate::report::process::line_without_secrets(&msg)), "journal"));
         (message(at, &program, &msg, "journal").or_else(cut)?, more)
     };
     if more == 0 {

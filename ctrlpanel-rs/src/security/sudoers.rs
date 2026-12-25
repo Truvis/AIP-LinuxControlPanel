@@ -134,7 +134,9 @@ impl Line {
                 let name = command.trim_start_matches(|c: char| c == '!' || c.is_whitespace());
                 let all = name == "ALL" && every && as_root == Some(true);
                 let is = if command[..command.len() - name.len()].matches('!').count() % 2 == 1 {
-                    let one = name.starts_with('/') && !name.ends_with('/') && !name.contains(['*', '?', '[']);
+                    // (a pattern among its arguments, as in !/usr/bin/passwd root*, takes no more than that program)
+                    let program = name.split_whitespace().next().unwrap_or("");
+                    let one = program.starts_with('/') && !program.ends_with('/') && !program.contains(['*', '?', '[']);
                     (!one).then_some(if all { Gives::Nothing } else { Gives::Rest })
                 } else if all && sure {
                     Some(Gives::All)

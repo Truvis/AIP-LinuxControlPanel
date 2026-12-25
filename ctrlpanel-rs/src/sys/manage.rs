@@ -1532,6 +1532,9 @@ mod tests {
             touched("no key", &[], Some(""), Refuses(ROOT));
             touched("no OpenSSH", &[], None, Refuses("root: it has no password that works, and over SSH there is no SSH server"));
             touched("other ways of sshd's", &[], Some("hostbasedauthentication yes\ngssapiauthentication yes\n"), Refuses(ROOT));
+            // cloud-init's key for root only says which account to take
+            let clouds = ("/root/.ssh/authorized_keys", format!("no-port-forwarding,no-agent-forwarding,no-X11-forwarding,command=\"echo 'Please login as the user \\\"alice\\\" rather than the user \\\"root\\\".';echo;sleep 10;exit 142\" {}", a_key()));
+            touched("a cloud's key for root", &[&hers(""), &clouds], Some("permitrootlogin prohibit-password\n"), Refuses("only says which other account to take"));
             // what isn't certain of her own login says nothing of the others
             touched("a limited key", &[&hers("from=\"192.0.2.7\" ")], Some(""), Refuses(ROOT));
             touched("a second factor", &[&hers("")], Some("authenticationmethods publickey,keyboard-interactive\n"), Refuses(ROOT));
@@ -1575,6 +1578,9 @@ mod tests {
         left("his key", &[&his("")], "", Nothing);
         // what may let him in all the same
         left("a place", &[&his("from=\"192.0.2.0/24\" ")], "", Warns("is limited (from)"));
+        row("another SSH server", "delete", &[&bob, &no_password, &his("")], None, none, Warns("whether another server takes its key isn't known"));
+        row("another SSH server, and no key", "delete", &[&bob, &no_password], None, none, Refuses("there is no SSH server"));
+        left("a program with these arguments less", &[&sudoers("bob ALL=(ALL) NOPASSWD: ALL, !/usr/bin/passwd root*, !/usr/bin/su *"), &his("")], "", Nothing);
         left("a command", &[&his("command=\"/bin/x\" ")], "", Warns("is limited (command)"));
         left("an end", &[&his("expiry-time=\"99990101\" ")], "", Warns("is limited (expiry-time)"));
         left("a certificate", &[], "trustedusercakeys /etc/ssh/ca.pub\n", Warns("sshd takes a certificate as well"));
@@ -1617,7 +1623,7 @@ mod tests {
         left("a code besides", &[&pam(&format!("auth required pam_unix.so\n{code}"))], ask, Refuses(BOB));
         left("a code besides, and a key", &[&his(""), &pam(&format!("{code}\nauth required pam_unix.so"))], "authenticationmethods publickey,keyboard-interactive\n", Refuses("(AuthenticationMethods publickey,keyboard-interactive), and it has no password that works"));
         for stack in ["auth sufficient pam_yubico.so\nauth required pam_unix.so", "auth [success=1 default=ignore] pam_yubico.so\nauth requisite pam_unix.so\nauth required pam_permit.so"] {
-            left(stack, &[&pam(stack)], ask, Warns("bob: it has no password that works, and over SSH it has no key, and password logins are off, but pam_yubico.so in /etc/pam.d/sshd may take something else. Nobody else can (root: "));
+            left(stack, &[&pam(stack)], ask, Warns("bob: it has no password that works, and over SSH it has no key, but pam_yubico.so in /etc/pam.d/sshd may take something else. Nobody else can (root: "));
             left(stack, &[&pam(stack)], "kbdinteractiveauthentication no\n", Refuses(BOB));
         }
         // sudo asks him for a password that he hasn't got, unless PAM takes something else for it

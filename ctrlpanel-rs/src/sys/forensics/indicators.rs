@@ -322,10 +322,25 @@ fn spaced_paths(line: &str) -> Vec<&str> {
 /// or commas without a space behind them) or of a `list`.
 fn by_itself(before: &str, behind: &str, list: bool) -> bool {
     let marks = |c: char| "`* ".contains(c) || QUOTES.contains(&c) || list && "[]{}".contains(c);
-    let (l, r) = (before.trim_end_matches(marks), behind.trim_start_matches(marks));
+    // (sixteen of them at most, so that a line of nothing else costs no more than its length)
+    let l = (0..16).try_fold(before, |l, _| l.strip_suffix(marks).ok_or(l)).unwrap_or_else(|l| l);
+    let r = (0..16).try_fold(behind, |r, _| r.strip_prefix(marks).ok_or(r)).unwrap_or_else(|r| r);
     let close = |marks: &str, next: &str| list || marks.chars().all(|c| QUOTES.contains(&c)) && !next.starts_with(' ');
     (matches!(l, "" | "-" | "+") || l.ends_with(['|', '\t']) || l.ends_with([',', ';']) && close(&before[l.len()..], ""))
         && (r.is_empty() || r.starts_with(['|', '\t', '#']) || r.strip_prefix([',', ';']).is_some_and(|next| close(&behind[..behind.len() - r.len()], next)))
+}
+
+/// Whether a line is a row of a table with each of its cells in quotes: "a", "b", "c".
+fn is_quoted_row(line: &str) -> bool {
+    let (mut rest, mut cells) = (line.trim().trim_end_matches([',', ';']), 0);
+    while let Some((_, r)) = rest.strip_prefix('"').and_then(|r| r.split_once('"')) {
+        cells += 1;
+        rest = match r.trim_start() {
+            "" => return cells > 1,
+            r => r.strip_prefix([',', ';']).unwrap_or("").trim_start(),
+        };
+    }
+    false
 }
 
 /// How a list of quoted values starts.
@@ -351,8 +366,10 @@ fn is_value(before: &str, behind: &str, array: bool) -> bool {
     }
     let Some(q) = quote else { return false };
     let next = |r: &str| r.trim_start().is_empty() || r.trim_start().starts_with(q);
+    // the first argument of a call: connect(("evil.example", 80))
+    let call = before.strip_suffix('(').is_some_and(|b| b.ends_with(|c: char| c == '(' || c == '_' || c.is_ascii_alphanumeric())) && r.starts_with([',', ')']);
     // (a key of JSON has the same quotes as its value; those of a text in it are others)
-    ["=", " LIKE", " MATCHES"].iter().any(|o| l.ends_with(o))
+    call || ["=", " LIKE", " MATCHES"].iter().any(|o| l.ends_with(o))
         || before.ends_with(':')
         || l.strip_suffix(':').is_some_and(|k| k.trim_end().ends_with(q)) && (ends || r.starts_with([',', '}', ']']))
         || array && (ARRAYS.iter().any(|a| l.ends_with(a)) || l.strip_suffix(',').is_some_and(|l| l.trim_end().ends_with(q))) && (r.starts_with([']', ')']) || r.strip_prefix(',').is_some_and(next))
@@ -391,6 +408,9 @@ const FILE_LABELS: &[&str] = &["file", "files", "filename", "filenames"];
 /// What can stand for the number of a port.
 const SERVICES: &[&str] = &["http", "https", "ssh", "telnet", "ftp", "smtp", "smtps", "imap", "imaps", "dns", "domain", "ldap", "ldaps", "irc", "rdp", "tcp", "udp", "any"];
 
+/// Settings of a unit that name other units.
+const UNIT_KEYS: &[&str] = &["After", "Before", "Wants", "WantedBy", "Requires", "RequiredBy", "Requisite", "BindsTo", "PartOf", "Upholds", "Conflicts", "Also", "OnFailure", "OnSuccess"];
+
 fn is_one_of(list: &[&str], w: &str) -> bool {
     list.contains(&w.trim_start_matches(['[', '*', '-']).trim_end_matches([':', '=', '.', ']', '*']).to_ascii_lowercase().as_str())
 }
@@ -412,7 +432,8 @@ struct How {
     meant: bool,
     /// It comes after "domain", "ip" or the like.
     named: bool,
-    /// And after "file", whatever its ending.
+    /// And after "file:", or in quotes after "file", whatever its ending. ("the file ld.so.preload" and "files
+    /// (e.g. x)" are words of a sentence.)
     file: bool,
     /// It comes after "version" or the like.
     version: bool,
@@ -459,6 +480,7 @@ impl Wanted {
         // "evil.example, evil.run; 5.2.3.4" is a list, and a sentence has more than a word between two commas
         let list = line.split([',', ';']).all(|part| part.split(apart).filter(|w| says(w) && !is_label(w) && !is_one_of(FILE_LABELS, w)).nth(1).is_none());
         let array = ARRAYS.iter().any(|a| line.match_indices(a).any(|(i, _)| line[i + a.len()..].trim_start().starts_with(QUOTES)));
+        let row = is_quoted_row(line);
         let mut before = "";
         for w in line.split(apart).filter(|w| !w.is_empty()) {
             let at = w.as_ptr() as usize - line.as_ptr() as usize;
@@ -467,7 +489,7 @@ impl Wanted {
             let key = behind.strip_prefix(QUOTES).is_some_and(|r| r.trim_start().starts_with(':'));
             let mark = |c: char| c == '`' || QUOTES.contains(&c);
             let meant = !key && (front.ends_with(mark) && behind.starts_with(mark) || before.ends_with(':'));
-            let alone = !key && (one || by_itself(front, behind, list) || is_value(front, behind, array));
+            let alone = !key && (one || by_itself(front, behind, list || row) || is_value(front, behind, array));
             let bare = without_marks(w);
             // in brackets: whoever wrote it says that it is an address
             let part = |i: usize| bare[i + 2..].starts_with(|c: char| c.is_ascii_alphanumeric());
@@ -482,12 +504,12 @@ impl Wanted {
             if colons {
                 plain = plain.replace("[::]", "::");
             }
-            let how = How { sure, alone, only, meant, file: !key && is_one_of(FILE_LABELS, before), version: is_one_of(VERSION, before), named: !key && is_label(before), ..How::default() };
+            let how = How { sure, alone, only, meant, file: !key && is_one_of(FILE_LABELS, before) && (meant || sure || before.trim_end_matches('*').ends_with(':')), version: is_one_of(VERSION, before), named: !key && is_label(before), ..How::default() };
             let mut here = Wanted::default();
             let word = unwrapped(&plain);
             here.word(word, how);
             // (a heading, or a line of a file in base64, isn't what somebody wants to be told of)
-            if here.list.is_empty() && here.ordinary.is_empty() && (only && says(&word) || sure && word.contains(['.', ':'])) {
+            if here.list.is_empty() && here.ordinary.is_empty() && (only && one && says(&word) || sure && word.contains(['.', ':'])) {
                 here.leave(word, NOTHING);
             }
             self.add_all(here);
@@ -584,6 +606,8 @@ impl Wanted {
                     }
                     how.version |= is_one_of(VERSION, label);
                     how.named |= is_label(label);
+                    // (a report shows the unit, and After=network.target is in everybody's)
+                    how.alone &= !UNIT_KEYS.contains(&label);
                     w = &w[i + 1..];
                 }
                 // ./stage2, and tools/stage2.sh: no host is in front, and a name is at the end
@@ -836,9 +860,13 @@ fn on_every_system(p: &str) -> bool {
         "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/media", "/mnt", "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var",
         "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64", "/usr/libexec", "/usr/include", "/usr/share", "/usr/share/doc", "/usr/src", "/usr/local", "/usr/local/bin", "/usr/local/sbin", "/usr/local/lib", "/usr/local/etc", "/usr/local/share", "/lib/modules", "/usr/lib/modules", "/var/log", "/var/log/journal", "/var/log/audit", "/var/tmp", "/var/lib", "/var/run", "/var/spool", "/var/spool/cron", "/var/cache", "/var/mail", "/var/www", "/var/www/html", "/run/user", "/run/systemd", "/dev/shm",
         "/etc/apt", "/etc/cron.d", "/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly", "/etc/default", "/etc/init.d", "/etc/ld.so.conf.d", "/etc/modprobe.d", "/etc/pam.d", "/etc/profile.d", "/etc/skel", "/etc/ssh", "/etc/ssl", "/etc/sudoers.d", "/etc/sysctl.d", "/etc/systemd", "/etc/systemd/system", "/etc/udev/rules.d", "/lib/systemd/system", "/usr/lib/systemd/system", "/root/.ssh",
+        "/tmp/.X11-unix", "/tmp/.ICE-unix", "/tmp/.XIM-unix", "/tmp/.font-unix", "/tmp/.Test-unix", "/var/log/apt", "/var/log/nginx", "/var/log/apache2", "/var/log/httpd",
     ];
     const THESE: &[&str] = &[
         "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow", "/etc/hosts", "/etc/hostname", "/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/fstab", "/etc/mtab", "/etc/crontab", "/etc/sudoers", "/etc/profile", "/etc/environment", "/etc/machine-id", "/etc/localtime", "/etc/os-release", "/etc/issue", "/etc/motd", "/etc/shells", "/etc/services", "/etc/login.defs", "/etc/ld.so.conf", "/etc/ld.so.cache", "/etc/bashrc", "/etc/bash.bashrc", "/etc/sysctl.conf", "/etc/ssh/sshd_config", "/etc/ssh/ssh_config",
+        "/etc/passwd-", "/etc/shadow-", "/etc/group-", "/etc/gshadow-", "/etc/subuid", "/etc/subgid", "/etc/hosts.allow", "/etc/hosts.deny", "/etc/timezone", "/etc/modules", "/etc/rc.local", "/etc/rc.d/rc.local", "/etc/apt/sources.list", "/etc/ssh/ssh_host_rsa_key", "/etc/ssh/ssh_host_ecdsa_key", "/etc/ssh/ssh_host_ed25519_key",
+        "/etc/pam.d/common-auth", "/etc/pam.d/common-account", "/etc/pam.d/common-password", "/etc/pam.d/common-session", "/etc/pam.d/system-auth", "/etc/pam.d/password-auth", "/etc/pam.d/sshd", "/etc/pam.d/login", "/etc/pam.d/su", "/etc/pam.d/sudo",
+        "/var/log/faillog", "/var/log/maillog", "/var/log/mail.log", "/var/log/boot.log", "/var/log/dpkg.log", "/var/log/dnf.log", "/var/log/yum.log", "/var/log/apt/history.log", "/var/log/apt/term.log", "/var/log/audit/audit.log", "/var/log/nginx/access.log", "/var/log/nginx/error.log", "/var/log/apache2/access.log", "/var/log/apache2/error.log", "/var/log/httpd/access_log", "/var/log/httpd/error_log", "/run/sshd.pid", "/var/run/sshd.pid", "/run/crond.pid", "/var/run/crond.pid",
         "/var/log/syslog", "/var/log/messages", "/var/log/auth.log", "/var/log/secure", "/var/log/wtmp", "/var/log/btmp", "/var/log/lastlog", "/var/log/kern.log", "/var/log/cron", "/var/log/dmesg", "/var/run/utmp", "/run/utmp", "/var/run/docker.sock", "/run/docker.sock",
     ];
     const DEVICES: &[&str] = &["null", "zero", "full", "random", "urandom", "console", "stdin", "stdout", "stderr", "fd", "ptmx", "pts", "tcp", "udp", "mem", "kmem", "kmsg", "log", "mapper", "disk", "net", "fuse", "kvm", "input", "cdrom", "watchdog"];
@@ -1328,7 +1356,10 @@ impl Place {
 
     /// Whether this one is, of those in such a directory.
     fn is_text(&self, p: &Path) -> bool {
-        self.look != Look::Home || p.file_name().is_some_and(|n| n.as_bytes().starts_with(b"."))
+        let name = p.file_name().map_or(&b""[..], |n| n.as_bytes());
+        // SELinux's labels and its policy name every path that a report ever had, and start nothing
+        let labels = self.name == "/etc" && (name.starts_with(b"file_contexts") || name.starts_with(b"policy.")) && p.strip_prefix(&self.dir).is_ok_and(|p| p.starts_with("selinux"));
+        !labels && (self.look != Look::Home || name.starts_with(b"."))
     }
 
     /// Take `n` bytes from its share, if it has them.
@@ -1626,8 +1657,8 @@ impl<'s> Lines<'s> {
         let sql = history && [&b".mysql"[..], b".maria", b".psql", b".redis"].iter().any(|k| name.starts_with(k));
         let (log, at) = (place.look == Look::Logs, shown(search.root, p));
         let logins = match () {
-            () if log && (name.starts_with(b"wtmp") || name.starts_with(b"btmp")) => Some(format!("a login record names it: `last -f {at}` shows who and when")),
-            () if log && name.starts_with(b"lastlog") => Some("a login record names it: `lastlog` shows who and when".into()),
+            () if log && (name.starts_with(b"wtmp") || name.starts_with(b"btmp")) => Some("a login record names it: Timeline, or `ctrlpanel investigate timeline`, shows who and when".into()),
+            () if log && name.starts_with(b"lastlog") => Some("a login record names it: an account's last login came from there".into()),
             () => None,
         };
         Lines { search, log, history, sql, passwords: super::evidence::password_file(&at), logins, line: 0, searches: 0, here: BTreeMap::new() }
@@ -2488,6 +2519,18 @@ mod tests {
             ("- **File:** `payload.dat`", &["payload.dat"], &[]),
             ("Files: payload.dat, loader.dat", &["loader.dat", "payload.dat"], &[]),
             ("File name: payload.dat", &[], &["payload.dat"]),
+            // what every system names, in the words of a report
+            ("The rootkit is loaded by the file ld.so.preload and empties the file hosts.deny.", &[], &[]),
+            ("It drops a malicious file, e.g. /tmp/x1/a.sh, and encrypts files (e.g. databases).", &["/tmp/x1/a.sh"], &[]),
+            ("It cleans /etc/hosts.deny, /etc/pam.d/common-auth and /var/log/faillog, and leaves /tmp/.X11-unix/.x.", &["/tmp/.X11-unix/.x"], &["/etc/hosts.deny", "/etc/pam.d/common-auth", "/var/log/faillog"]),
+            ("After=network.target", &[], &["network.target"]),
+            ("WantedBy=multi-user.target", &[], &["multi-user.target"]),
+            ("ExecStart=/opt/x/kworker.sh", &["/opt/x/kworker.sh"], &[]),
+            // cells in quotes with a blank between them, and a call in code
+            ("\"2026-05-01 12:00:00\", \"1265001\", \"evil.live\", \"payload.dat\", \"botnet_cc\"", &["evil.live", "payload.dat"], &[]),
+            ("\"it asks evil.live\", \"x\"", &[], &["evil.live"]),
+            ("s.connect((\"evil.live\", 4444))", &["evil.live"], &[]),
+            ("the usual logs (\"access.log\", \"error.log\") are emptied", &[], &["access.log", "error.log"]),
         ];
         assert!(table.len() >= 40);
         for (line, want, left) in table {
@@ -2515,15 +2558,16 @@ mod tests {
         put("/opt/app/tool.py", b"import asyncio, os.path\nasyncio.run(main())\n");
         put("/usr/local/bin/backup.sh", b"#!/bin/sh\ntar -C /chroot/bin/backup.sh\n");
         put("/root/.bashrc", b"x\n");
+        put("/etc/selinux/targeted/contexts/files/file_contexts.bin", b"\x8a\xff\x7c\xf9\x05\0\0\0\x10\0\0\0/etc/ld.so.preload\0/opt/kdev/x\0");
         let report = "Overview\n\nThe dropper was saved as ~/run.sh, later as $HOME/bin/backup.sh, and cleans \"access.log\", 'error.log' and \u{201c}cron.log\u{201d}.\n\
             It replaces 'cron.service' and \"sshd.service\"; the loader calls 'asyncio.run' and \"os.path\".\n\
-            {\"host.name\": \"web01\",\n  \"host.name\": {\n\"log\":{\"text\":\"It cleans \\\"access.log\\\" afterwards\"}}\nC2: 203.0.113.250 and evil-bank[.]com\n";
+            {\"host.name\": \"web01\",\n  \"host.name\": {\n\"log\":{\"text\":\"It cleans \\\"access.log\\\" afterwards\"}}\nC2: 203.0.113.250 and evil-bank[.]com, started by /etc/ld.so.preload\n";
         let s = sweep(&Ctx::fake(root.clone(), Family::Other, &[]), parse(report));
         // and the same machine once it was hit
         put("/etc/cron.d/x", b"* * * * * al /home/al/run.sh\n");
         let hit = sweep(&Ctx::fake(root.clone(), Family::Other, &[]), parse(report));
         let _ = std::fs::remove_dir_all(&root.0);
-        assert!(s.matches.is_empty() && s.indicators.len() == 4, "{:?} {:?}", s.matches, s.indicators);
+        assert!(s.matches.is_empty() && s.indicators.len() == 5, "{:?} {:?}", s.matches, s.indicators);
         assert_eq!(s.not_looked_for.iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>(), ["access.log", "asyncio.run", "cron.log", "cron.service", "error.log", "host.name", "os.path", "sshd.service"]);
         assert_eq!(places(&hit), ["/etc/cron.d/x:1"]);
     }
@@ -3006,8 +3050,8 @@ mod tests {
         let s = sweep(&Ctx::fake(root.clone(), Family::Other, &[]), parse("198.51.100.77"));
         let _ = std::fs::remove_dir_all(&root.0);
         assert_eq!(s.matches.iter().map(|m| (m.place.as_str(), m.what.as_str())).collect::<Vec<_>>(), [
-            ("/var/log/btmp-20261201", "a login record names it: `last -f /var/log/btmp-20261201` shows who and when"),
-            ("/var/log/wtmp", "a login record names it: `last -f /var/log/wtmp` shows who and when"),
+            ("/var/log/btmp-20261201", "a login record names it: Timeline, or `ctrlpanel investigate timeline`, shows who and when"),
+            ("/var/log/wtmp", "a login record names it: Timeline, or `ctrlpanel investigate timeline`, shows who and when"),
             ("/var/log/wtmp.txt:1", "al came from 198.51.100.77"),
         ]);
     }
