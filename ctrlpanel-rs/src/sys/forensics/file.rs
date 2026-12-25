@@ -1245,7 +1245,8 @@ mod tests {
             chown(root.p(&p), Some(uid), Some(uid))?;
             std::fs::set_permissions(root.p(&p), std::fs::Permissions::from_mode(0o755))
         };
-        if make("/tmp/bo".into(), 1001).is_err() {
+        // (two, as one of them can be the account that runs this)
+        if make("/tmp/x0".into(), 100_000).is_err() || make("/tmp/bo".into(), 1001).is_err() {
             eprintln!("skipped: giving files to other accounts needs root");
             let _ = std::fs::remove_dir_all(&root.0);
             return;
