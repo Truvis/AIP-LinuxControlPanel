@@ -717,8 +717,10 @@ fn evidence_never_panics() {
         let _ = timeline::stamp(r.next() as i64);
         let _ = timeline::syslog_events(&t, "x", 1_798_137_971);
         let _ = timeline::wtmpdb_events(&t, 1_798_137_971);
-        let _ = timeline::journal_event(&t);
-        let _ = timeline::journal_event(&format!("{{\"__REALTIME_TIMESTAMP\":\"{k}\",\"MESSAGE\":{},\"SYSLOG_IDENTIFIER\":\"sshd\"}}", serde_json::to_string(&t).unwrap()));
+        for l in [bytes.len() as u64, r.next()] {
+            let entry = [format!("__REALTIME_TIMESTAMP={k}\nSYSLOG_IDENTIFIER=sshd\nMESSAGE\n").as_bytes(), &l.to_le_bytes(), &bytes, b"\n\n", t.as_bytes(), b"\n\n"].concat();
+            let _ = timeline::journal_events(timeline::Source::Login, &mut &entry[..]);
+        }
         for f in [Family::Debian, Family::Rhel, Family::Arch] {
             let _ = timeline::package_events(f, &t, "x", 1_798_137_971);
         }
