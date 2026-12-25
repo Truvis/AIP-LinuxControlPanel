@@ -100,6 +100,11 @@ pub const TROUBLE_NOW: usize = 1;
 pub const NETWORK: usize = 5;
 /// Network's Traffic tab.
 pub const NET_TRAFFIC: usize = 6;
+/// Network's Live rates tab.
+pub const NET_LIVE: usize = 15;
+/// Logs' place in `all`, and its Journal tab.
+pub const LOGS: usize = 4;
+pub const LOG_JOURNAL: usize = 4;
 /// Settings' place in `all`: the last fixed section.
 pub const SETTINGS: usize = 16;
 /// Investigate's place in `all`.

@@ -143,6 +143,19 @@ mod tests {
         assert!(listed(mac, "(\"apparmor\", _) => vec", "\n").contains(&"d".to_string()));
     }
 
+    /// Two promises the guide made that nothing kept: that a journald or auditd file is checked before it is
+    /// saved, and that an alert runs a command.
+    #[test]
+    fn the_guide_promises_what_is_there() {
+        let overview = text("Logs", "Overview");
+        for (says, file, checked) in [("journald and auditd have no checker", "/etc/systemd/journald.conf", false), ("journald and auditd have no checker", "/etc/audit/auditd.conf", false), ("syslog and logrotate are checked", "/etc/rsyslog.conf", true), ("syslog and logrotate are checked", "/etc/logrotate.conf", true)] {
+            assert!(overview.contains(says), "{overview}");
+            assert_eq!(crate::sys::confedit::handling(file, |_| true).check.is_some(), checked, "{file}");
+        }
+        let alerts = text("Network", "Alerts");
+        assert!(alerts.contains("journalctl -t ctrlpanel-netmon") && !crate::sys::netmon::DEFAULT_RULES.contains("command"), "{alerts}");
+    }
+
     /// Every page of every section has a guide that says something and names at least one reference,
     /// the guide has no page the panel lacks, and every address in it is one a click opens.
     #[test]

@@ -6,7 +6,7 @@ Every change to the system is previewed first and can be rolled back from Securi
 
 ## Dashboard
 
-The machine at a glance: what it runs, its load, memory, network, disks and temperatures, who is logged in, and the latest changes and errors. A click on a box opens the section behind it.
+The machine at a glance: what it runs, its load, memory, network, disks and temperatures, who is logged in, and the latest changes and errors. A click on a box opens the section behind it; in System, a click on the line of the failed units, the hardening, the updates or the SSH failures does.
 
 **Why.** Most trouble shows here first: a failed unit, a full disk, a load well above the number of cores, memory with stalls beside it. "Hardening" is the share of the security checks that pass.
 
@@ -170,7 +170,7 @@ Where this machine's log messages go: into the journal, into files through a sys
 
 **Look for.** "volatile" storage, a journal with no size limit on a small disk, and a missing copy on another machine: logs that exist only here can be erased here.
 
-**Do.** `j` `s` `a` `r` open the configuration of journald, syslog, auditd and logrotate in the editor, with a check before it is saved. Sending logs away is set up in Forwarding.
+**Do.** `j` `s` `a` `r` open the configuration of journald, syslog, auditd and logrotate in the editor. The files of syslog and logrotate are checked, and one that fails is put back; journald and auditd have no checker, so read twice what you wrote. Sending logs away is set up in Forwarding.
 
 **More.** journald.conf(5), logrotate(8), SP 800-92, T1070.002
 
@@ -478,7 +478,7 @@ How much each interface sent and received over the last hour, 6 hours, day, 7 da
 
 Your own rules on what the monitor (Usage) measures: too much traffic, errors and drops, a lost link, a gateway, a name server or an internet that doesn't answer, a program with a new destination.
 
-**Why.** Nobody looks at a graph all day. An alert goes to the journal and to a command you choose.
+**Why.** Nobody looks at a graph all day. An alert goes to the journal (`journalctl -t ctrlpanel-netmon`) and to the list under `l`. To be told elsewhere, forward the journal (Logs › Forwarding).
 
 **Do.** `a` adds a rule, `e` changes one, `x` removes one, `l` shows what has fired, `E` opens the file. They are checked at every sample, once a minute, while monitoring is on (`m`).
 
