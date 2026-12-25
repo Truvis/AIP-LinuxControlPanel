@@ -655,5 +655,5 @@ Shipping these to a SIEM, and watching the state directory with auditd, is in
 While a change is applied or rolled back, a hang-up (SSH dropping) or SIGTERM lets it finish and
 be recorded, then ends the program; Ctrl-C stops it before the next step and undoes what was
 done. kill -9 or a power cut leaves it listed as interrupted, and rolling it back undoes the
-finished steps. Output into a pipe that closes early ends with SIGPIPE (exit 141 in a shell),
-as with other tools.
+finished steps. The panel ends with status 129 when its terminal is gone. Output into a pipe that
+closes early ends with SIGPIPE (exit 141 in a shell), as with other tools.
