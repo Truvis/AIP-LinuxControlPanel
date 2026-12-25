@@ -837,7 +837,7 @@ fn read(root: &Root, user: &str, f: &File, most: u64) -> std::io::Result<(Vec<Co
         .map(|(line, at, c)| {
             let (level, why) = if shell { judge(&c) } else { (Level::Info, String::new()) };
             let c = start_of(&c);
-            let text = if matches!(f.kind, "mysql" | "psql" | "redis") { sql_without_secrets(c) } else { crate::report::process::line_without_secrets(&sanitize(c)) };
+            let text = if matches!(f.kind, "mysql" | "psql" | "redis") { sql_without_secrets(c) } else { crate::report::process::typed_without_secrets(f.kind, &sanitize(c)) };
             Command { user: user.to_string(), file: f.path.clone(), line: if before > 0 { 0 } else { line + skipped }, at, text: crate::util::ellipsize(&text, TEXT_MAX), level, why }
         })
         .collect();
