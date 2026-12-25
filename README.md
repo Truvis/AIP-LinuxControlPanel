@@ -24,6 +24,8 @@ how it works. The full reference (every key, command, check and limit) is
 ## Contents
 
 - [Quick start](#quick-start)
+  - [The package by hand](#the-package-by-hand)
+  - [From source](#from-source)
 - [Install step by step](#install-step-by-step)
 - [Why this exists](#why-this-exists)
 - [What you get](#what-you-get)
@@ -46,7 +48,68 @@ how it works. The full reference (every key, command, check and limit) is
 
 ## Quick start
 
-**From a release**: prebuilt, for x86-64 with glibc 2.17 or newer. Take the package for your system:
+**One line** installs the newest release on x86-64 with glibc 2.17 or newer, which is nearly every
+server and PC. Nothing is compiled:
+
+```bash
+(curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh || wget -qO- https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh) | sh
+```
+
+Then `sudo ctrlpanel`. Run the line as your normal user: it uses `sudo` only for the installing
+itself (as root it needs none). It takes the .deb with apt on Debian, Ubuntu and Proxmox VE, the
+.rpm with dnf on RHEL, AlmaLinux, Rocky and Fedora, and on Arch and any other distribution the
+binary with its man page and completions under `/usr/local`. Each download is checked against the
+release's `SHA256SUMS` before it is used. Releases aren't signed, so that finds a damaged download,
+not a release somebody else replaced.
+
+**Upgrade** with the same line. It says "installed already" when there is nothing newer, and an
+install under `/usr/local` is upgraded there.
+
+**Other ways to install.** Options go after `sh -s --`:
+
+```bash
+# try it: download, check, open the panel, and delete it again. Installs nothing
+curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh | sh -s -- --run
+```
+
+```bash
+# the same for one command: a read-only audit
+curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh | sh -s -- --run audit
+```
+
+```bash
+# for yourself alone, under ~/.local, without root
+curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh | sh -s -- --user
+```
+
+```bash
+# remove it. The change history in /var/lib/ctrlpanel stays
+curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh | sh -s -- --uninstall
+```
+
+| You want | Way |
+|---|---|
+| to read the script before it runs | `curl -fsSLO https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh && less get.sh && sh get.sh` |
+| a certain version, or to go back to an older one | `--version X.Y.Z` |
+| `/usr/local` instead of the package | `--local` |
+| to install the package yourself | [below](#the-package-by-hand) |
+| ARM and other architectures, Alpine and other musl systems, or your own build | [from source](#from-source), one line too |
+| a machine without internet access | download the package elsewhere and copy it over, or [just the binary](ctrlpanel-rs/docs/DEPLOY.md#just-the-binary) |
+| many machines | [Ansible, cloud-init, Proxmox, SSH](ctrlpanel-rs/docs/DEPLOY.md#many-machines) |
+| a pacman package | [the PKGBUILD](ctrlpanel-rs/docs/DEPLOY.md#arch-and-cachyos) |
+
+**Ways to run it:**
+
+| Command | What it does |
+|---|---|
+| `sudo ctrlpanel` | the panel, with everything |
+| `ctrlpanel` | the panel without root: read-only. `y` in its Root needed box starts it again as root |
+| `sudo ctrlpanel --dry-run` | the panel, where every change stops at its preview |
+| `ssh -t HOST sudo ctrlpanel` | the panel on another machine; `-t` gives it a terminal |
+| `sudo ctrlpanel audit`, `ctrlpanel --help` | one job in the shell, for scripts too: [Command line](ctrlpanel-rs/README.md#command-line) |
+| `sudo ctrlpanel autostart on USER` | opens the panel whenever USER logs in over SSH (`autostart off` stops it) |
+
+### The package by hand
 
 ```bash
 # Debian, Ubuntu, Proxmox VE
@@ -69,14 +132,15 @@ tar xzf ctrlpanel-rs-0.6.5.tar.gz
 sudo sh ctrlpanel-rs/packaging/install.sh --bin ./ctrlpanel-x86_64-linux-gnu
 ```
 
-Then `sudo ctrlpanel`. A system without curl can download with `wget ADDRESS`, or `sudo apt install curl` first.
-**Upgrade** by installing the newer version the same way; the
-[releases page](https://github.com/Truvis/AIP-LinuxControlPanel/releases) has every version.
-Releases aren't signed. To check a download against the release's checksums, fetch its
-`SHA256SUMS` into the same folder and run `sha256sum --ignore-missing -c SHA256SUMS`. More, and removal:
+A system without curl can download with `wget ADDRESS`. **Upgrade** by installing the newer version
+the same way; the [releases page](https://github.com/Truvis/AIP-LinuxControlPanel/releases) has every
+version. To check a download, fetch the release's `SHA256SUMS` into the same folder and run
+`sha256sum --ignore-missing -c SHA256SUMS`. More, and removal:
 [Deploying ctrlpanel](ctrlpanel-rs/docs/DEPLOY.md#install-pick-one-way).
 
-**From source**, one line. It works out your distribution, installs whatever is missing (git,
+### From source
+
+One line as well. It works out your distribution, installs whatever is missing (git,
 curl, a C compiler, CA certificates, and Rust 1.88 or newer through rustup when the machine has
 no Rust that new), clones this repository, builds ctrlpanel and installs it with its man page
 and shell completions:

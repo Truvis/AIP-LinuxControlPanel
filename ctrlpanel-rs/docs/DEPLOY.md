@@ -20,7 +20,14 @@ a SIEM, and take it off again. Every command, option and key is in [OPTIONS.md](
 
 ## Quick start
 
-From a [release](https://github.com/Truvis/AIP-LinuxControlPanel/releases), prebuilt for x86-64:
+From a [release](https://github.com/Truvis/AIP-LinuxControlPanel/releases), prebuilt for x86-64, in one
+line ([get.sh](#getsh)):
+
+```bash
+(curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh || wget -qO- https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh) | sh
+```
+
+Or the package by hand:
 
 ```bash
 # Debian, Ubuntu, Proxmox VE
@@ -136,6 +143,8 @@ refuse a binary that doesn't match.
 
 | Way | For | Files go to | Upgrade | Remove |
 |---|---|---|---|---|
+| [get.sh](#getsh), one line | any distribution on x86-64 with glibc | `/usr` as a package, `/usr/local` where there is no apt or dnf, `--user` for `~/.local` | the same line | `--uninstall` (keeps the history) |
+| [get.sh --run](#getsh) | a look, or one audit, without installing | nowhere: a temporary folder, deleted at the end | | |
 | [install.sh](#installsh) | any distribution | `/usr/local` (or `--prefix`, or `--user` for `~/.local`) | run it again | `--uninstall` (keeps the history), `--purge` |
 | [.deb](#deb-and-rpm) | Debian, Ubuntu, Proxmox VE | `/usr` | `apt install ./newer.deb` | `apt remove` (keeps), `apt purge` |
 | [.rpm](#deb-and-rpm) | RHEL, AlmaLinux, Rocky, Fedora | `/usr` | `dnf install ./newer.rpm` | `dnf remove` (keeps the history) |
@@ -147,6 +156,46 @@ refuse a binary that doesn't match.
 All of them install the same three things: the binary, its man page, and completions for
 bash, zsh and fish. The man page and completions are also built into the binary
 (`ctrlpanel manpage`, `ctrlpanel completions bash|zsh|fish`), so they always match it.
+
+### get.sh
+
+```bash
+(curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh || wget -qO- https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh) | sh
+```
+
+Options go after `sh -s --`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh | sh -s -- --run              # open the panel without installing it
+curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh | sh -s -- --run audit --json # one command without installing
+curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh | sh -s -- --user             # ~/.local, just you, no root
+curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh | sh -s -- --local            # /usr/local, not the package
+curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh | sh -s -- --version X.Y.Z    # a certain release, or back to it
+curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh | sh -s -- --dry-run          # what it would run
+curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh | sh -s -- --uninstall        # remove; keep /var/lib/ctrlpanel
+```
+
+What it does, in order: refuses anything but Linux on x86_64 with glibc, and names the line that builds
+from source instead; makes a temporary folder in which programs run (`/tmp`, or your home folder where
+`/tmp` is mounted noexec); reads the newest version from the release's `SHA256SUMS`, and downloads
+that version's file; compares its checksum and stops if it doesn't match or isn't listed; then runs
+`apt-get install`, `dnf install` or [install.sh](#installsh) through sudo or doas; and checks that the
+installed program says the version it should. A ctrlpanel that is there is upgraded where it is, so a
+package and a copy in `/usr/local` don't end up side by side. The script does nothing before it has
+arrived whole, so a download cut short changes nothing.
+
+`--run` hands everything after it to ctrlpanel, with its exit status and its output unchanged (the
+script's own lines go to standard error). Changes made that way are recorded in `/var/lib/ctrlpanel`
+like any other, so they can be rolled back later, also by an installed ctrlpanel. Only what needs the
+program to stay (the network monitor, opening at SSH logins) wants it installed.
+
+`CTRLPANEL_RELEASES` takes the files from another place with the same layout, for machines that reach
+only a mirror of yours: `latest/download/FILE` and `download/vX.Y.Z/FILE`. Set it for the `sh` that
+runs the script: `... | CTRLPANEL_RELEASES=https://mirror.example.internal/ctrlpanel sh`.
+
+Tested on Debian 12 and 13, Ubuntu 24.04 and 26.04, AlmaLinux 8, 9 and 10, Fedora 44 and Arch with
+[tests/e2e/e2e-get.sh](../tests/e2e/e2e-get.sh): install, upgrade, back to the version before, run once, as
+an ordinary user, with `/tmp` mounted noexec, and remove.
 
 ### install.sh
 
@@ -161,7 +210,8 @@ sudo sh packaging/install.sh --purge              # remove and delete the histor
 
 What it does, in order: refuses anything but Linux; finds the binary (`dist/`, or
 `target/release/` after a build, or `--bin FILE`); checks it against SHA256SUMS and stops if it
-doesn't match; runs it once (`--version`) and, if that fails, shows the loader's error (a glibc
+doesn't match; runs it once (`--version`), from a copy elsewhere if the file isn't executable or lies
+on a noexec mount, and, if that fails, shows the loader's error (a glibc
 that is too old, musl, another architecture); for each file, adds it to
 `PREFIX/share/ctrlpanel/installed-files` and then replaces it atomically (a copy, then a rename
 in the same directory), so an install cut short can still be uninstalled; removes files an
@@ -402,6 +452,14 @@ release, with a `file://` address in place of the web server; cloud-init itself 
 images you build (Packer, a golden template), install the package in the image instead.
 
 ### Plain SSH
+
+Where the machines reach GitHub, the one line on each (`-t` gives sudo a terminal for its password):
+
+```bash
+for h in web01 db01; do ssh -t "$h" 'curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh | sh'; done
+```
+
+Where they don't, send the files:
 
 ```bash
 for h in web01 db01; do

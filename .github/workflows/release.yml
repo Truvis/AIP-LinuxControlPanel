@@ -139,7 +139,14 @@ jobs:
           version=${TAG#v}
           files=https://github.com/$GH_REPO/releases/download/$TAG
           cat > "$RUNNER_TEMP/notes.md" <<EOF
-          Install or update, on x86-64 with glibc 2.17 or newer:
+          Install or update, on x86-64 with glibc 2.17 or newer. In one line, on any distribution (it takes the
+          newest release and checks it):
+
+          \`\`\`
+          curl -fsSL https://raw.githubusercontent.com/$GH_REPO/main/ctrlpanel-rs/packaging/get.sh | sh
+          \`\`\`
+
+          Or by hand:
 
           \`\`\`
           # Debian, Ubuntu, Proxmox VE

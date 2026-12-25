@@ -105,7 +105,8 @@ manifest=$data/ctrlpanel/installed-files
 state=/var/lib/ctrlpanel
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/ctrlpanel-install.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+copy="" # a second one, when nothing runs from the first (see "runs" below)
+trap 'rm -rf "$tmp" ${copy:+"$copy"}' EXIT
 # A signal ends the script through exit (128 + the signal number), so the EXIT trap above
 # still removes the temporary directory.
 trap 'exit 129' HUP
@@ -240,17 +241,26 @@ else
     say "note: no SHA256SUMS next to $name, so it wasn't checked"
 fi
 
-# A file downloaded with a browser or curl isn't executable: use a copy that is.
-if [ ! -x "$bin" ]; then
-    cp "$bin" "$tmp/ctrlpanel"
-    chmod 0755 "$tmp/ctrlpanel"
-    bin=$tmp/ctrlpanel
-fi
-
-runs=0
 # The binary must run on this machine (architecture, glibc); its --version also names what is
 # being installed.
-if new=$("$bin" --version 2>"$tmp/err"); then runs=1; fi
+runs=0
+try() { new=$("$1" --version 2>"$tmp/err"); }
+if [ -x "$bin" ] && try "$bin"; then runs=1
+else
+    # A file downloaded with a browser or curl isn't executable, and nothing runs from a
+    # directory mounted noexec, as /tmp often is on a hardened server: try a copy that is
+    # executable, in the first of these directories where it runs.
+    for d in "" "${HOME:-/var/tmp}" /var/tmp; do
+        at=$tmp
+        if [ -n "$d" ]; then
+            [ -z "$copy" ] || rm -rf "$copy"
+            copy=$(mktemp -d "$d/.ctrlpanel-install.XXXXXX" 2>/dev/null) || { copy=""; continue; }
+            at=$copy
+        fi
+        if ! cp "$bin" "$at/ctrlpanel" || ! chmod 0755 "$at/ctrlpanel"; then continue; fi
+        if try "$at/ctrlpanel"; then runs=1 bin=$at/ctrlpanel; break; fi
+    done
+fi
 if [ "$runs" = 0 ]; then
     why=$(head -n 1 "$tmp/err")
     if [ -n "$destdir" ]; then

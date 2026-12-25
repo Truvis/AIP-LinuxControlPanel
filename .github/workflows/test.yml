@@ -89,3 +89,5 @@ jobs:
         with:
           persist-credentials: false
       - run: sh packaging/check-scripts.sh
+      - name: The one-line install, against a made-up release
+        run: sh tests/e2e/e2e-get.sh
