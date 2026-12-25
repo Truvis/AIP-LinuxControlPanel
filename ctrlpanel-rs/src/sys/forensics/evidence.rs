@@ -789,8 +789,8 @@ const PASSWORDS: &[&str] = &[
 ];
 /// The directories whose files are passwords or private keys.
 const SECRET_DIRS: &[&str] = &["/etc/ssl/private/", "/etc/pki/tls/private/", "/etc/letsencrypt/accounts/", "/etc/letsencrypt/keys/", "/etc/wireguard/", "/etc/NetworkManager/system-connections/"];
-/// How the hash in a line such as shadow(5)'s or .htpasswd's starts (crypt(5)).
-const HASHES: &[&str] = &["$1$", "$2a$", "$2b$", "$2y$", "$5$", "$6$", "$7$", "$y$", "$gy$", "$apr1$", "$argon2"];
+/// What stands between the first two $ of a hash in a line such as shadow(5)'s or .htpasswd's (crypt(5)).
+const HASHES: &[&str] = &["1", "2a", "2b", "2y", "5", "6", "7", "y", "gy", "apr1", "argon2i", "argon2d", "argon2id"];
 
 /// Whether this is a file for passwords by its path. A name counts where programs look for them, not in a
 /// temporary directory, where anybody can choose it.
@@ -839,10 +839,13 @@ fn base64(c: char) -> bool {
     c.is_ascii_alphanumeric() || "+/=".contains(c)
 }
 
+/// How much of a text behind the line that begins a key is searched for the key itself.
+const KEY_START: usize = 4 << 10;
+
 /// Whether a private key stands in the text: the line that begins one ([`crate::engine::is_private_key`]),
 /// and the key behind it, or at least the line that ends one. The first line alone is a mention, as in a
 /// script that looks for keys, and a comment with it must not keep a script out of the archive. In the
-/// middle of a line, as in JSON or between a script's quotes, it takes a whole line of the key.
+/// middle of a line, as in JSON, between a program's quotes or behind a comment sign, it takes the key.
 fn holds_key(text: &str) -> bool {
     let line = |at: usize| text[at..].char_indices().nth(100).map_or(&text[at..], |(i, _)| &text[at..at + i]);
     let ends = text.rmatch_indices("-----END ").find(|(i, _)| crate::engine::is_private_key(line(*i))).map_or(0, |(i, _)| i);
@@ -853,19 +856,35 @@ fn holds_key(text: &str) -> bool {
         if !crate::engine::is_private_key(&first[..n]) {
             return false;
         }
-        let mut body = &text[at + n..];
-        while let Some(b) = body.strip_prefix("\\n").or_else(|| body.strip_prefix("\\r")).or_else(|| body.strip_prefix(char::is_whitespace)) {
-            body = b;
+        // up to the line that ends it, or that begins another one. What stands around the lines of the key and
+        // for their ends (quotes, comment signs, \n, a header) is none of its characters, or too short
+        let end = (at + n + KEY_START..text.len()).find(|i| text.is_char_boundary(*i)).unwrap_or(text.len());
+        let body = text[at + n..end].split("----").next().unwrap_or("");
+        if body.split(|c| !base64(c)).any(is_key_part) {
+            return true;
         }
-        let key = body.split(|c| !base64(c)).next().unwrap_or("");
         if !before.is_empty() && !before.ends_with('\n') {
-            return key.len() >= 40;
+            return false;
         }
+        let body = body.trim_start();
+        let key = body.split(|c| !base64(c)).next().unwrap_or("");
         // "Proc-Type: 4,ENCRYPTED", "Comment: ..."
         let header = body.split([':', '\n']).next().is_some_and(|n| body[n.len()..].starts_with(": ") && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
         at < ends || header || !key.is_empty() && body[key.len()..].chars().next().is_none_or(|c| c.is_whitespace() || c == '\\')
     };
-    text.trim_start().starts_with("PuTTY-User-Key-File-") || text.match_indices("BEGIN ").any(|(i, _)| text[..i].trim_end_matches(' ').ends_with("----") && key(i))
+    // the same in base64 once more, as in a kubeconfig: "-----BEGIN ", and PRIVATE KEY from its first, second or third
+    // byte on
+    let encoded = |at: usize| ["UFJJVkFURSBLRV", "QUklWQVRFIEtFW", "BSSVZBVEUgS0VZ"].iter().any(|k| line(at).contains(k));
+    text.trim_start().starts_with("PuTTY-User-Key-File-") || text.match_indices("LS0tLS1CRUdJTi").any(|(i, _)| encoded(i)) || text.match_indices("BEGIN ").any(|(i, _)| text[..i].trim_end_matches(' ').ends_with("----") && key(i))
+}
+
+/// Whether these characters of base64 or of a hexadecimal number, with others around them, are a line of a key, or
+/// most of one, and no word, no path and no ruler.
+fn is_key_part(s: &str) -> bool {
+    let has = |is: fn(&u8) -> bool| s.as_bytes().iter().any(is);
+    let (digit, n) = (has(u8::is_ascii_digit), s.bytes().filter(u8::is_ascii_alphanumeric).count());
+    let mixed = digit && has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase);
+    n >= 24 && mixed || (n >= 40 || n >= 32 && digit) && !s.contains('/')
 }
 
 /// Whether one of WireGuard's keys stands in the text, as systemd-networkd and wg(8) write them: a name, and 32
@@ -879,18 +898,23 @@ fn holds_wireguard_key(text: &str, netplan: bool) -> bool {
 }
 
 /// Whether a password hash stands in the text, as in shadow(5), an .htpasswd, or a setting such as cloud-init's
-/// `passwd: $6$...`: one of the marks at the start of a word, a salt, and a hash as long as hashes are.
+/// `passwd: $6$...`: at the start of a word one of the marks, then a salt, and a hash as long as hashes are.
 fn holds_hash(text: &str) -> bool {
-    text.match_indices('$').any(|(i, _)| {
-        let word = &text[i..];
-        if text[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || "$./".contains(c)) || !HASHES.iter().any(|k| word.starts_with(k)) {
-            return false;
+    let long = |s: &str| s.bytes().take_while(|b| b.is_ascii_alphanumeric() || b"./+".contains(b)).count() >= 20;
+    let mut at = 0;
+    while let Some(i) = text[at..].find('$').map(|i| at + i) {
+        // the word from here on, which is read once: how many parts came since a mark, and whether one may start
+        at = text[i..].find(|c: char| !(c.is_ascii_alphanumeric() || "$./+=,-_".contains(c))).map_or(text.len(), |n| i + n);
+        let (mut since, mut starts) = (None, !text[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || "./".contains(c)));
+        for part in text[i + 1..at].split('$') {
+            if since.is_some_and(|n| n > 0) && long(part) {
+                return true;
+            }
+            since = if starts && HASHES.contains(&part) { Some(0) } else { since.map(|n| n + 1) };
+            starts = part.ends_with(['+', '=', ',', '-', '_']);
         }
-        let end = word.char_indices().take(512).find(|(_, c)| !(c.is_ascii_alphanumeric() || "$./+=,-_".contains(*c))).map_or(word.len(), |(n, _)| n);
-        let mut parts = word[..end].rsplit('$');
-        let hash = parts.next().and_then(|h| h.split(['=', ',', '-', '_']).next()).unwrap_or("");
-        hash.len() >= 20 && parts.count() >= 3
-    })
+    }
+    false
 }
 
 /// Whether it is what credentials= of an SMB mount names (mount.cifs(8)), wherever fstab(5) has it: a name
@@ -1483,6 +1507,14 @@ fn lists(a: &mut Archive, began: u64) -> io::Result<()> {
     a.put(&[0u8; 1024])
 }
 
+/// Why a program failed, as far as it says so: what it printed as its answer is no reason.
+fn failure(o: &crate::util::Output) -> String {
+    if o.err.trim().is_empty() {
+        return format!("it ended with exit status {}", o.code);
+    }
+    crate::util::Output { code: o.code, out: String::new(), err: o.err.clone() }.reason()
+}
+
 /// One program's answer into the archive, with the command at its top in the log only: the member is what
 /// it printed and nothing else, but for the passwords on command lines.
 fn command(ctx: &Ctx, a: &mut Archive, name: &str, argv: &'static [&'static str]) -> io::Result<()> {
@@ -1494,17 +1526,18 @@ fn command(ctx: &Ctx, a: &mut Archive, name: &str, argv: &'static [&'static str]
     }
     let t = now_epoch();
     let Some(o) = ask(ctx, |c| c.cmd(argv))? else { a.miss(&what, BROKE); return Ok(()) };
+    let why = failure(&o);
     if o.out.trim().is_empty() && !o.ok() {
-        a.step(t, &format!("ran `{what}`"), &format!("failed: {}", o.reason()));
-        a.miss(&what, o.reason());
+        a.step(t, &format!("ran `{what}`"), &format!("failed: {why}"));
+        a.miss(&what, why);
         return Ok(());
     }
     let mask = !a.secrets && WITH_COMMAND_LINES.contains(&argv[0]);
     let out = if mask { o.out.lines().map(|l| crate::report::process::line_without_secrets(l) + "\n").collect() } else { o.out.clone() };
     a.text(name, out.as_bytes())?;
-    a.step(t, &format!("ran `{what}`"), &format!("{}{}", fmt_bytes(out.len() as u64), if o.ok() { String::new() } else { format!(", but it ended with an error: {}", o.reason()) }));
+    a.step(t, &format!("ran `{what}`"), &format!("{}{}", fmt_bytes(out.len() as u64), if o.ok() { String::new() } else { format!(", but it failed: {why}") }));
     if !o.ok() {
-        a.miss(&what, format!("its answer may be incomplete: {}", o.reason()));
+        a.miss(&what, format!("its answer may be incomplete: {why}"));
     }
     if o.out.len() >= OUTPUT_MAX {
         a.miss(&what, format!("only the first {} of its answer", fmt_bytes(OUTPUT_MAX as u64)));
@@ -1799,6 +1832,9 @@ mod tests {
     /// A hash of the length that $6$ has, and a key of WireGuard's.
     const HASH: &str = "$6$rounds=4096$salt$GEHEIMaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const WIREGUARD: &str = "GEHEIMaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=";
+    /// A line as keys have them, made up; and the start of a key in base64 once more.
+    const BODY: &str = "MIIEmadeupGEHEIM0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJK/";
+    const ENCODED: &str = "LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQpNSUlFR0VIRUlN";
     const KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
 
     #[test]
@@ -1928,6 +1964,8 @@ mod tests {
             ("/etc/openvpn/ta.key", "-----BEGIN OpenVPN Static key V1-----\n6acef03f62675b4b1bbd03e53b187727\n"),
             ("/etc/openvpn/tb.key", "#\n# 2048 bit OpenVPN static key\n#\n-----BEGIN OpenVPN Static key V1-----\n6acef03f62675b4b1bbd03e53b187727\n"),
         ];
+        // a made-up key, each line of it between these two
+        let lines = |before: &str, behind: &str| ["-----BEGIN RSA PRIVATE KEY-----", BODY, BODY, "-----END RSA PRIVATE KEY-----"].iter().map(|l| format!("{before}{l}{behind}\n")).collect::<String>();
         let by_content = [
             ("/etc/cloud/cloud.cfg.d/99-installer.cfg", format!("users:\n- name: al\n  passwd: {HASH}\n")),
             ("/etc/cloud/a.cfg", format!("  hashed_passwd: \"{HASH}\"\n")),
@@ -1947,6 +1985,22 @@ mod tests {
             ("/etc/app/cloud.json", format!("{{\"private_key\": \"-----BEGIN PRIVATE KEY-----\\n{}\\n-----END PRIVATE KEY-----\\n\"}}", "GEHE".repeat(16))),
             ("/tmp/deploy.sh", format!("#!/bin/sh\nK=\"-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----\"\n", "GEHE".repeat(16))),
             ("/etc/cloud/keys.cfg", format!("ssh_keys:\n  rsa_private: |\n{}", KEY.lines().map(|l| format!("    {l}\n")).collect::<String>())),
+            // the same key commented out, put together in a program, with other ends of lines, encrypted, in short lines
+            ("/etc/app/commented.conf", lines("# ", "")),
+            ("/etc/app/commented.lua", lines("--   ", "")),
+            ("/etc/app/concat.py", lines("    \"", "\\n\"")),
+            ("/etc/app/concat.php", lines("  . '", "' . PHP_EOL")),
+            ("/etc/app/echo.sh", lines("echo \"", "\" >> k.pem")),
+            ("/etc/app/list.json", lines("  \"", "\",")),
+            ("/etc/app/esc.json", format!("{{\"k\": \"{}\"}}", lines("", "\\\\n").replace('\n', ""))),
+            ("/etc/app/unicode.json", format!("{{\"k\": \"{}\"}}", lines("", "\\u000a").replace('\n', ""))),
+            ("/etc/app/go.on", lines("", " \\").replacen("-----BEGIN", "key = -----BEGIN", 1)),
+            ("/etc/app/one-line.env", format!("KEY=\"{}\"\n", lines("", " ").replace('\n', ""))),
+            ("/etc/app/encrypted.sh", format!("K='{}'\n", lines("", "").replacen("-----\n", "-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B2C3D4E5F60718293A4B5C6D7E8F9\n\n", 1))),
+            ("/etc/app/pgp.sh", format!("K='-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\n{BODY}\n-----END PGP PRIVATE KEY BLOCK-----'\n")),
+            ("/etc/app/short.env", format!("KEY=\"-----BEGIN EC PRIVATE KEY-----\n{}\n{}\n-----END EC PRIVATE KEY-----\"\n", &BODY[..32], &BODY[32..])),
+            ("/etc/app/tls.conf", "# -----BEGIN OpenVPN Static key V1-----\n# 6acef03f62675b4b1bbd03e53b187727\n# 6acef03f62675b4b1bbd03e53b187727\n".into()),
+            ("/etc/kubernetes/admin.conf", format!("    client-key-data: {ENCODED}\n")),
         ];
         let out = [
             ("/etc/shadow-", "root:$y$hash:1::::::\n"),
@@ -1978,6 +2032,8 @@ mod tests {
             // a mention of a key or of a hash is none, and a public key isn't secret
             ("/tmp/run.sh", "#!/bin/sh\n# PRIVATE KEY-----\n# -----BEGIN PRIVATE KEY-----\nid\n# -----END PRIVATE KEY-----\n"),
             ("/root/.bashrc", "alias ll='ls -l' # -----BEGIN RSA PRIVATE KEY-----\ngrep -l -- '-----BEGIN PRIVATE KEY-----' /etc/*\n"),
+            ("/usr/local/lib/keys.py", "if '-----BEGIN PRIVATE KEY-----' in text:\n    raise PrivateKeyInThePublicPlaceError\n    open('/usr/share/doc/a/very/long/path/to/a/file')\n# ================================================\n"),
+            ("/usr/local/bin/cut-keys", &format!("sed '/-----BEGIN RSA PRIVATE KEY-----/,/-----END RSA PRIVATE KEY-----/d' {BODY}\n")),
             ("/tmp/hash.sh", "#!/bin/sh\na:$1$\ncase $h in $6$*) echo sha512 ;; esac\necho $1$2a$3\n"),
             ("/etc/systemd/network/wg2.netdev", &format!("[WireGuardPeer]\nPublicKey={WIREGUARD}\nPrivateKeyFile=/etc/wg.key\n")),
             ("/etc/netplan/60-wg.yaml", &format!("public: {WIREGUARD}\nkey: /etc/wg.key\n")),
@@ -2264,13 +2320,35 @@ mod tests {
     fn half_an_answer_is_said_to_be_one() {
         let t = Tree::new("half");
         let lsof = COMMANDS.iter().find(|(n, _)| n.ends_with("lsof.txt")).unwrap();
-        for (code, out, there, said) in [(0, "init 1\n", true, false), (124, "init 1\n", true, true), (1, "", false, true)] {
+        for (code, out, there, said) in [(0, "init 1\n", true, false), (3, "COMMAND PID\n", true, true), (1, "", false, true)] {
             let _ = std::fs::remove_file(t.0.p("/out/evidence-x.tar.gz"));
             let mut a = t.archive();
             command(&Ctx::fake(t.0.clone(), Family::Debian, &[("lsof -nPw", code, out)]), &mut a, lsof.0, lsof.1).unwrap();
             let missed = a.missed.clone();
             assert_eq!((t.end(a).join(lsof.0).exists(), why(&missed, "lsof -nPw").len()), (there, usize::from(said)), "{code}: {missed:?}");
-            assert!(code != 124 || missed[0].1.contains("may be incomplete"), "{missed:?}");
+            // (what it printed is its answer, and no reason)
+            assert!(!said || missed[0].1.ends_with(&format!("it ended with exit status {code}")) && missed[0].1.contains("may be incomplete") == there, "{missed:?}");
+        }
+        // what it wrote as an error is one
+        let o = crate::util::Output { code: 1, out: "COMMAND PID\n".into(), err: "lsof: no such device\n".into() };
+        assert_eq!(failure(&o), "lsof: no such device");
+    }
+
+    /// Whoever fills the temporary directories with files made for it doesn't hold the collection up: each is read
+    /// once, however many marks of a hash or of a key are in it.
+    #[test]
+    fn a_file_full_of_marks_costs_no_more_than_its_length() {
+        let cost = |s: &str| {
+            let began = crate::report::process::tests::spent();
+            assert!(!holds_hash(s) && !holds_key(s), "{s:.40}");
+            crate::report::process::tests::spent() - began
+        };
+        let fill = |p: &str| format!("x {}", p.repeat((256 << 10) / p.len()));
+        let plain = (0..3).map(|_| cost(&fill("some words $ BEGIN "))).fold(f64::MAX, f64::min);
+        for p in [",$6$", "$6$a,", "$$", "$6$aaaaaaaaaaaaaaaaaa ", "$argon2id$v=19", "----BEGIN PRIVATE KEY----", "-----BEGIN ", "BEGIN ", "---- BEGIN ", "LS0tLS1CRUdJTi", "-----END PRIVATE KEY-----", "----BEGIN PRIVATE KEY---- a"] {
+            let s = fill(p);
+            let took = (0..3).map(|_| cost(&s)).fold(f64::MAX, f64::min);
+            assert!(took < plain * 40.0, "{p}: {took} s, and {plain} s for plain text");
         }
     }
 
