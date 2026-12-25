@@ -310,7 +310,7 @@ fn a_umask_nobody_gets_is_no_pass() {
     let root = tree("umask-pass", &[("/etc/login.defs", "UMASK 027\n"), ("/etc/pam.d/postlogin", "session optional pam_umask.so silent\n")]);
     let run = || evaluate(&Ctx::fake(root.clone(), Family::Rhel, &[]), &check("acct-umask"));
     assert_eq!(run().status, Status::Pass);
-    let profile = "    umask 002\n    umask 022\nfor i in /etc/profile.d/*.sh; do . \"$i\"; done\n";
+    let profile = "if a; then\n    umask 002\nelse\n    umask 022\nfi\nfor i in /etc/profile.d/*.sh; do . \"$i\"; done\n";
     root.write_atomic("/etc/profile", profile.as_bytes(), 0o644, None).unwrap();
     let f = run();
     assert!(f.status == Status::Fail && f.detail.contains("people get 002 or 022") && f.items[0].contains("/etc/profile sets a umask of its own"), "{f:?}");
@@ -321,8 +321,27 @@ fn a_umask_nobody_gets_is_no_pass() {
     assert_eq!(run().status, Status::Pass);
     root.write_atomic("/etc/profile", format!("{profile}umask 022\n").as_bytes(), 0o644, None).unwrap();
     let f = run();
-    assert!(f.status == Status::Fail && f.detail.contains("people get 022") && f.items[0].starts_with("/etc/profile:4 sets"), "{f:?}");
-    assert!(plan_fix(&Ctx::fake(root.clone(), Family::Rhel, &[]), &[&check("acct-umask")]).unwrap_err().contains("/etc/profile:4"));
+    assert!(f.status == Status::Fail && f.detail.contains("people get 022") && f.items[0].starts_with("/etc/profile:7 sets"), "{f:?}");
+    assert!(plan_fix(&Ctx::fake(root.clone(), Family::Rhel, &[]), &[&check("acct-umask")]).unwrap_err().contains("/etc/profile:7"));
+    // root's own at the end is no pass for the others, whether the panel's file is there or not
+    let run_with = |last: &str, own: Option<&str>| {
+        root.write_atomic("/etc/profile", format!("{profile}{last}").as_bytes(), 0o644, None).unwrap();
+        match own {
+            Some(t) => root.write_atomic(pro::UMASK_SHELLS, t.as_bytes(), 0o644, None).unwrap(),
+            None => drop(root.remove(pro::UMASK_SHELLS)),
+        }
+        run()
+    };
+    let roots = "if [ \"$(id -u)\" = 0 ]; then\n    umask 077\nfi\n";
+    let f = run_with(roots, None);
+    assert!(f.status == Status::Fail && f.detail.contains("people get 002 or 022 or 077") && f.items[0].contains("it depends: /etc/profile:8 sets 077"), "{f:?}");
+    assert_eq!(run_with(&roots.replace("077", "022"), Some("umask 027\n")).status, Status::Fail);
+    let refused = plan_fix(&Ctx::fake(root.clone(), Family::Rhel, &[]), &[&check("acct-umask")]).unwrap_err();
+    assert!(refused.contains("it depends: /etc/profile:8 sets 022") && refused.ends_with("change it there"), "everybody else has it already: {refused}");
+    assert_eq!(run_with(roots, Some("umask 027\n")).status, Status::Pass);
+    // the panel's own file with an old value
+    let f = run_with("", Some("umask 022\n"));
+    assert!(f.status == Status::Fail && f.detail.contains("people get 022") && f.items[0].contains("the panel's own file"), "{f:?}");
     // an administrator's own file that is as strict isn't in the way of /etc/login.defs
     root.write_atomic("/etc/profile", format!("{profile}umask 077\n").as_bytes(), 0o644, None).unwrap();
     root.write_atomic("/etc/login.defs", b"UMASK 022\n", 0o644, None).unwrap();

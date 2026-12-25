@@ -1358,6 +1358,39 @@ mod tests {
         // one that is read before it is won over
         c.root.write_atomic("/etc/profile.d/50-site.sh", b"umask 022\n", 0o644, None).unwrap();
         assert_eq!(row(&c, "login.UMASK").from, pro::UMASK_SHELLS);
+        // root's own at the end, one in a function, and one in parentheses: people still get theirs, and it can be set
+        let root = format!("{PROFILE}if [ \"$(id -u)\" = 0 ]; then\n    umask 077\nfi\n");
+        for (file, text, value, at) in [
+            ("/etc/profile", root.as_str(), "027 or 077", "/etc/profile:11"),
+            ("/etc/profile.d/zz-site.sh", "f() { umask 022; }\n", "022 or 027", "/etc/profile.d/zz-site.sh:1"),
+            ("/etc/profile.d/zz-site.sh", "(umask 077; mkdir -p ~/.x)\n", "027", pro::UMASK_SHELLS),
+        ] {
+            let was = c.root.read_string(file);
+            c.root.write_atomic(file, text.as_bytes(), 0o644, None).unwrap();
+            let r = row(&c, "login.UMASK");
+            assert_eq!((r.value.as_deref(), r.from.as_str(), r.held.as_str()), (Some(value), at, ""));
+            assert_eq!(r.note.starts_with(&format!("it depends: {at} sets ")), at != pro::UMASK_SHELLS, "{}", r.note);
+            let p = plan(&c, &r, Some("0037")).unwrap();
+            assert_eq!(paths(&p), ["/etc/login.defs", pro::UMASK_SHELLS]);
+            assert_eq!(p.notes.iter().any(|n| n.starts_with(&format!("it depends: {at} sets 022 "))), value == "022 or 027", "{:?}", p.notes);
+            match was {
+                Some(t) => c.root.write_atomic(file, t.as_bytes(), 0o644, None).unwrap(),
+                None => c.root.remove(file).unwrap(),
+            }
+        }
+        // the panel's own file alone: whatever it was made for is gone, and it still has the last word
+        let c = system("umask-pam", Family::Debian, &[defs, ("/etc/pam.d/common-session", "session optional pam_umask.so\n"), ("/etc/profile", "for i in /etc/profile.d/*.sh; do . $i; done\n"), (pro::UMASK_SHELLS, "umask 027\n")], &[]);
+        let r = row(&c, "login.UMASK");
+        assert!(r.value.as_deref() == Some("027") && r.from == pro::UMASK_SHELLS && r.note.contains("(UMASK 022)"), "{r:?}");
+        let p = plan(&c, &r, Some("077")).unwrap();
+        assert!(paths(&p) == ["/etc/login.defs", pro::UMASK_SHELLS] && text(&p).ends_with("\numask 077\n"), "{:?}", p.steps);
+        assert_eq!(paths(&plan(&c, &r, None).unwrap()), ["/etc/login.defs", pro::UMASK_SHELLS], "taken back, the file goes");
+        // a script for some only, before it: the others have the session's, and the panel's file is for both
+        c.root.write_atomic(pro::UMASK_SHELLS, b"", 0o644, None).unwrap();
+        c.root.write_atomic("/etc/profile.d/50-site.sh", b"[ $UID = 0 ] && umask 077\n", 0o644, None).unwrap();
+        let r = row(&c, "login.UMASK");
+        assert!(r.value.as_deref() == Some("022 or 077") && r.note.starts_with("it depends: /etc/profile.d/50-site.sh sets ") && r.held.is_empty(), "{r:?}");
+        assert_eq!(paths(&plan(&c, &r, Some("077")).unwrap()), ["/etc/login.defs", pro::UMASK_SHELLS]);
         let c = system("umask-pam", Family::Rhel, &[defs, ("/etc/pam.d/postlogin", "session optional pam_umask.so silent\n"), ("/etc/bashrc", "    [ `umask` -eq 0 ] && umask 022\n")], &[]);
         let r = row(&c, "login.UMASK");
         assert_eq!((r.from.as_str(), r.note.as_str()), ("/etc/login.defs", ""));
