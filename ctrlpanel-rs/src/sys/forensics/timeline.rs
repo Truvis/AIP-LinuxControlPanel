@@ -684,9 +684,13 @@ pub struct Answer {
 /// or [`SHORT`] bytes once the long ones have taken their [`ROOM`]; that there is more of it is said.
 pub fn journal_events(source: Source, out: &mut dyn Read) -> Answer {
     let mut out = BufReader::with_capacity(1 << 16, out);
-    let (mut a, mut long) = (Answer::default(), 0);
+    let hasher = std::hash::RandomState::new();
+    let (mut a, mut long, mut seen) = (Answer::default(), 0, HashSet::new());
     while let Some(e) = entry(&mut out, if long < ROOM { crate::sys::suspect::JUDGED } else { SHORT }) {
-        long += e.values().map(|v| v.0.len().saturating_sub(SHORT)).sum::<usize>();
+        // (a job with a long command writes the same message each time, every minute of a month: it takes a quarter)
+        let more = e.values().map(|v| v.0.len().saturating_sub(SHORT)).sum::<usize>();
+        let new = more > 0 && seen.insert(std::hash::BuildHasher::hash_one(&hasher, e.get("MESSAGE").map_or(&[][..], |v| &v.0)));
+        long += if new || more > 4 * SHORT { more } else { more / 4 };
         a.n += 1;
         a.oldest = journal_time(&e).or(a.oldest);
         a.events.extend(journal_event(source, &e));
@@ -1967,6 +1971,11 @@ mod tests {
         let n = 2 * (ROOM as u64).div_ceil(judged);
         let a = all((0..n).map(|i| entry(100 - i as i64, "sshd", "", b'x', judged, true)).chain([entry(-300, "sudo", &format!("{sudo}first"), b'x', 0, true)]).collect());
         assert!(a.n as u64 == n + 1 && a.events[n as usize].what == "sudo as root: /bin/first", "{}", a.n);
+        // a job with a long command, every minute of a month: the oldest run is judged as the newest is
+        let job = format!("(root) CMD (/usr/local/bin/job --list={})", "a,".repeat(1000));
+        let jobs = |n: i64| (0..n).map(|i| format!("__REALTIME_TIMESTAMP={}000000\nSYSLOG_IDENTIFIER=CROND\nMESSAGE={job}\n\n", 9_000_000 - 60 * i)).collect::<String>();
+        let runs = journal_events(Source::Job, &mut jobs(43_200).as_bytes());
+        assert!(runs.events.len() == 43_200 && runs.events[43_199].what == runs.events[0].what && runs.events[0].level == Level::Info, "{}", runs.events[43_199].what);
         assert!(a.events[1].what.contains("cut here, ") && a.events[n as usize - 1].what.ends_with(" (126.8 KiB of this message weren't read)"), "{}", a.events[n as usize - 1].what);
     }
 

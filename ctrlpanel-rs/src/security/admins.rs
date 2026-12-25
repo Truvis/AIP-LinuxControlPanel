@@ -258,10 +258,11 @@ struct Rules {
     text: Vec<String>,
     /// Why sudo may have rules that aren't in `sudo`.
     unread: Option<String>,
-    /// sudo asks for a password (not with `Defaults !authenticate`).
-    asks: bool,
-    /// Some accounts aren't asked for one (`Defaults:NAME !authenticate`, exempt_group).
-    asks_some: bool,
+    /// What Defaults say of asking for a password, in their order: about whom (None: everybody), and whether sudo
+    /// does. Those for some hosts, commands or targets are about somebody who can't be told here.
+    asks: Vec<(Option<Vec<String>>, bool)>,
+    /// The group that is never asked for one (exempt_group).
+    exempt: Option<String>,
     /// Whose password sudo asks for isn't the user's (targetpw, rootpw, runaspw): root's.
     roots_password: bool,
     doas: Vec<DoasRule>,
@@ -283,18 +284,42 @@ impl Rules {
         let read = if sudo_here { Sudoers::of(ctx).unwrap_or_default() } else { Sudoers::default() };
         let options = read.options();
         let last = |on: &str| options.iter().rev().find(|o| o.trim_start_matches('!') == on).is_some_and(|o| !o.starts_with('!'));
-        let asks = options.iter().rev().find(|o| o.ends_with("authenticate")).is_none_or(|o| o == "authenticate");
+        let authenticate = |l: &sudoers::Line| {
+            let (global, options) = l.defaults()?;
+            let on = options.iter().rev().find(|o| o.trim_start_matches('!') == "authenticate")? == "authenticate";
+            Some((if global { None } else { l.defaults_for().or_else(|| Some(vec!["+".into()])) }, on))
+        };
+        let asks = read.lines.iter().filter_map(authenticate).collect();
+        let exempt = options.iter().rev().find_map(|o| sudoers::exempts(o)).map(str::to_string);
         // another default target than root: a rule without one of its own isn't about root
         let to_root = options.iter().rev().find_map(|o| o.strip_prefix("runas_default=")).is_none_or(|u| u.trim_matches('"') == "root");
-        let asks_some = read.lines.iter().filter_map(sudoers::Line::defaults).any(|(global, o)| o.iter().any(|o| sudoers::exempts(o).is_some() || !global && o == "!authenticate"));
-        let sudo = read.lines.iter().filter_map(|l| Some((format!("at {}", l.place()), l.root_rule(to_root)?))).collect();
+        let plain = read.plain_aliases();
+        let sudo = read.lines.iter().filter_map(|l| Some((format!("at {}", l.place()), l.root_rule_with(to_root, &plain)?))).collect();
         let doas = if there("doas") { ctx.file("/etc/doas.conf").unwrap_or_default() } else { String::new() };
         let text = read.lines.iter().map(|l| l.text.as_str()).chain(doas.lines()).map(|l| l.replace('\\', "").to_ascii_lowercase()).collect();
         let from = if sudo_here { directory::elsewhere(ctx, "sudoers") } else { Vec::new() };
         let unread = if from.is_empty() { read.unread.first().map(|f| format!("{f}, which sudoers includes, can't be read")) } else { Some(format!("sudo has rules from {} as well", from.join(", "))) };
         let shadow = ctx.file("/etc/shadow").unwrap_or_default();
         let root_has_password = shadow.lines().find_map(|l| l.strip_prefix("root:")).is_some_and(|r| crate::sys::users::password_state(r.split(':').next().unwrap_or("")) == "set");
-        Rules { sudo, text, unread, asks, asks_some, roots_password: ["targetpw", "rootpw", "runaspw"].into_iter().any(last), doas: doas_rules(&doas), root_has_password, since: OnceCell::new(), sudo_otherwise: OnceCell::new(), login_otherwise: OnceCell::new(), sshd_otherwise: OnceCell::new() }
+        Rules { sudo, text, unread, asks, exempt, roots_password: ["targetpw", "rootpw", "runaspw"].into_iter().any(last), doas: doas_rules(&doas), root_has_password, since: OnceCell::new(), sudo_otherwise: OnceCell::new(), login_otherwise: OnceCell::new(), sshd_otherwise: OnceCell::new() }
+    }
+
+    /// Whether sudo asks `a` for a password where the rule says nothing else: the last Defaults about it decide
+    /// (sudoers(5), Defaults). None where that hangs on an alias, a host or a command.
+    fn asks(&self, a: &Account) -> Option<bool> {
+        if self.exempt.as_ref().is_some_and(|g| a.groups.contains(g)) {
+            return Some(false);
+        }
+        let mut is = Some(true);
+        for (who, on) in &self.asks {
+            match who.as_ref().map_or(Some(true), |w| a.listed(w)) {
+                Some(true) => is = Some(*on),
+                // it can only change the answer to its own
+                None if is != Some(*on) => is = None,
+                _ => {}
+            }
+        }
+        is
     }
 
     /// Whether `a` becomes root.
@@ -351,11 +376,11 @@ impl Rules {
         // what may come of sudo's rules: nothing, or root, and whether it asks for a password then. One that
         // is certain to be about every command decides over those before it, and one that isn't resolved
         // leaves what they give possible
-        let (mut may, mut open) = (vec![None], "");
+        let (mut may, mut open, usually) = (vec![None], "", self.asks(a));
         for (place, r) in sudo {
             let named = a.listed(&r.who);
             for &(gives, password) in r.gives.iter().filter(|_| named != Some(false)) {
-                let is = (!matches!(gives, Gives::Nothing | Gives::Rest)).then_some(password && self.asks);
+                let is = (!matches!(gives, Gives::Nothing | Gives::Rest)).then_some(password && usually != Some(false));
                 match gives {
                     Gives::All | Gives::Nothing if named == Some(true) => may = vec![is],
                     // any other command stays free
@@ -382,7 +407,7 @@ impl Rules {
             Some(false) => Root::Yes,
             Some(true) if self.roots_password => if self.root_has_password { Root::Yes } else { Root::NoPassword("sudo asks for root's password, and there is none that works") },
             Some(true) if a.has_password() => Root::Yes,
-            Some(true) if self.asks_some => Root::Perhaps("it has no password that works, and whether sudo asks it for one isn't known here (Defaults for some users, exempt_group)".into()),
+            Some(true) if usually.is_none() => Root::Perhaps("it has no password that works, and whether sudo asks it for one isn't known here (Defaults for some users, hosts or commands)".into()),
             Some(true) => Root::NoPassword("sudo asks for a password, and it has none that works"),
         }).collect();
         if each.iter().all(|r| matches!(r, Root::Yes)) || doas.is_some_and(|d| d.nopass || a.has_password()) {
@@ -920,7 +945,15 @@ fn way_in(ctx: &Ctx, rules: &Rules, a: &Account) -> Result<(), Not> {
     if a.has_password() {
         return Ok(());
     }
-    lets_in_with(ctx, rules, a, false).map_err(|e| {
+    let another = |w: &str| {
+        let key = ctx.exists(&format!("{}/.ssh/authorized_keys", a.home));
+        let server = ["dropbear", "tinysshd"].into_iter().find(|s| key && crate::sys::logging::running(ctx, &[s]))?;
+        Some(format!("{w}, but another SSH server runs here ({server}), and whether that takes its key isn't known"))
+    };
+    lets_in_with(ctx, rules, a, false).map_err(|e| match e {
+        Cant(w) => another(&w).map_or(Cant(w), Unsure),
+        e => e,
+    }).map_err(|e| {
         // (what it says of passwords is about this question, which leaves them out, not about sshd)
         match e.map(|w| format!("it has no password that works, and over SSH {}", w.replacen(", and password logins are off", "", 1))) {
             Cant(why) => unless(rules.login_otherwise.get_or_init(|| passes_otherwise(ctx, &["login"])), why),

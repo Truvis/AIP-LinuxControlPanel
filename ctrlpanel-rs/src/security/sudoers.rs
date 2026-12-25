@@ -92,11 +92,21 @@ impl Line {
         Some((global, out.map(|(n, o)| if (n - o.len()) % 2 == 1 { format!("!{o}") } else { o.to_string() }).collect()))
     }
 
+    /// Whom a Defaults line for some users is about, as written: `Defaults:bob, %ops`. None for any other line.
+    pub fn defaults_for(&self) -> Option<Vec<String>> {
+        self.text.strip_prefix("Defaults:").map(|r| names(r).0)
+    }
+
     /// What a rule says about running any command as root, `to_root` when a command without a (user)
     /// runs as root; None when it says nothing about that (one command, another user's) and for a line
     /// that isn't a rule. Commands taken away by their path leave the rest. In sudo the last command that
     /// matches decides, so each stands for itself: a later one may bring the password back.
     pub fn root_rule(&self, to_root: bool) -> Option<RootRule> {
+        self.root_rule_with(to_root, &[])
+    }
+
+    /// [`Line::root_rule`], where these aliases stand for single programs only ([`Sudoers::plain_aliases`]).
+    pub fn root_rule_with(&self, to_root: bool, plain: &[String]) -> Option<RootRule> {
         let (who, mut rest) = names(&self.text);
         if self.defaults().is_some() || who.iter().any(|w| w.ends_with("_Alias")) {
             return None;
@@ -133,7 +143,9 @@ impl Line {
                 let command = r[..end].trim();
                 let name = command.trim_start_matches(|c: char| c == '!' || c.is_whitespace());
                 let all = name == "ALL" && every && as_root == Some(true);
-                let is = if command[..command.len() - name.len()].matches('!').count() % 2 == 1 {
+                let is = if plain.iter().any(|a| a == name) {
+                    None
+                } else if command[..command.len() - name.len()].matches('!').count() % 2 == 1 {
                     // (a pattern among its arguments, as in !/usr/bin/passwd root*, takes no more than that program)
                     let program = name.split_whitespace().next().unwrap_or("");
                     let one = program.starts_with('/') && !program.ends_with('/') && !program.contains(['*', '?', '[']);
@@ -246,6 +258,36 @@ impl Sudoers {
                 }
             }
         }
+    }
+
+    /// The aliases of commands that stand for single programs by their path, none of which leads to any other
+    /// command: `Cmnd_Alias PRINT = /usr/bin/lp, /usr/bin/cancel : NET = ...`. sudo takes no name twice.
+    pub fn plain_aliases(&self) -> Vec<String> {
+        let (mut plain, mut seen) = (Vec::new(), Vec::new());
+        for l in &self.lines {
+            let Some(mut rest) = ["Cmnd_Alias", "Cmd_Alias"].iter().find_map(|k| l.text.strip_prefix(k)).filter(|r| r.starts_with(char::is_whitespace)) else { continue };
+            loop {
+                let end = unescaped(rest, |c| c == ':').unwrap_or(rest.len());
+                let (name, commands) = rest[..end].split_once('=').unwrap_or((&rest[..end], ""));
+                let (name, mut commands, mut one) = (name.trim().to_string(), commands, true);
+                loop {
+                    let end = unescaped(commands, |c| c == ',').unwrap_or(commands.len());
+                    let c = commands[..end].trim();
+                    one &= c.starts_with('/') && leads_to(c).is_none();
+                    match commands.get(end + 1..) {
+                        Some(r) => commands = r,
+                        None => break,
+                    }
+                }
+                if seen.contains(&name) { plain.retain(|p| *p != name) } else if one { plain.push(name.clone()) }
+                seen.push(name);
+                match rest.get(end + 1..) {
+                    Some(r) => rest = r,
+                    None => break,
+                }
+            }
+        }
+        plain
     }
 
     /// Every global Defaults line's options, in order.

@@ -692,10 +692,13 @@ fn like_code(s: &str) -> bool {
     let call = |s: &str| {
         let s = s.trim_start();
         let name = s.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | ':' | '$')).unwrap_or(s.len());
-        name > 0 && s[name..].trim_start().starts_with(['(', '=', '{'])
+        name > 0 && s[name..].trim_start().starts_with('(')
     };
     s.contains("%x") || s.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| matches!(w, "qx" | "system" | "exec")) || s.split([';', '\n']).skip(1).any(call)
 }
+
+/// What only passes a password on in another form, so that the string in it is the password.
+const WRAPS: &[&str] = &["str", "String", "bytes", "bytearray", "SecretStr", "bcrypt", "make_password", "hash_password", "password_hash", "quote", "quote_plus"];
 
 /// How long the letters are that Python has in front of a string's quotes, as in b"x", if some are at `from`.
 fn prefix(w: &Word, from: usize) -> usize {
@@ -839,6 +842,16 @@ impl Mask {
             }
             let after = word(i).filter(|_| !args);
             let next = std::mem::take(&mut self.now.next);
+            // password=str("x"), 'password' => bcrypt('x')
+            if self.language == Language::Code && matches!(tokens.get(i), Some(Token::End(b'('))) && word(i + 1).is_some_and(|v| quoted(&v)) && {
+                let (name, call) = w.s.split_once('=').unwrap_or(("", w.s));
+                WRAPS.contains(&call) && (matches!(next, Next::Secret | Next::Listed) || secret_name(name.trim_start_matches(['$', '@', ':'])))
+            } {
+                around.push((self.now, false));
+                self.now = Command { next: Next::Secret, ..Default::default() };
+                (i, first, before) = (i + 1, false, "");
+                continue;
+            }
             if self.value(&w, next, args || w.within(0) == 0, depth) {
                 (before, first) = ("", false);
                 continue;
@@ -861,8 +874,9 @@ impl Mask {
                 (i, first, before) = (i + 1, false, "");
                 continue;
             }
-            // "password" : "x"
-            if let Some(a) = after && w.is_one(0) && a.within(0) == 0 && let Some(n) = joins(a.s) && (secret_name(w.s) || is_authorization(w.s)) {
+            // "password" : "x", ['password' => 'x'
+            let key = w.part((0..w.s.len()).find(|i| w.within(*i) != 0 || !matches!(w.s.as_bytes()[*i], b'[' | b'{')).unwrap_or(0), w.s.len());
+            if let Some(a) = after && key.is_one(0) && a.within(0) == 0 && let Some(n) = joins(a.s) && (secret_name(key.s) || is_authorization(key.s)) {
                 i += 1;
                 if a.s.len() == n {
                     self.now.next = Next::Listed;
@@ -879,6 +893,11 @@ impl Mask {
                 let (at, from) = if a.s.len() > n { (i, n) } else { (i + 1, 0) };
                 // (a list or an object has names of its own)
                 let lists = |v: &Word| v.within(from) == 0 && v.s[from..].starts_with(['{', '[']) && (v.within(from + 1) != 0 || v.s[from + 1..].starts_with(['"', '\'']));
+                if self.language == Language::Code && from == 0 && word(at).is_some_and(|f| WRAPS.contains(&f.s)) {
+                    self.now.next = Next::Secret;
+                    (i, before, first) = (at, "", false);
+                    continue;
+                }
                 let value = word(at).filter(|v| !lists(v));
                 if let Some(v) = value.filter(|v| quoted(&v.part(from, v.s.len())) || self.language == Language::Code && prefix(v, from) > 0) {
                     let (to, rest) = v.value_in_list(from, &|i| v.within(i) == 0);
@@ -937,7 +956,12 @@ impl Mask {
             Next::Secret | Next::Login(_) if asks && w.s.starts_with('-') => return false,
             // (IDENTIFIED BY PASSWORD 'x')
             Next::Secret if self.now.account && w.s.eq_ignore_ascii_case("password") => return false,
-            Next::Secret => self.hide(w, 0, to, depth),
+            Next::Secret => {
+                // (in a list the comma behind it isn't part of it)
+                let item = w.within(0) != 0 && w.within(to.saturating_sub(1)) == 0 && w.s.ends_with([',', ']']);
+                let end = if item { w.value_in_list(0, &|i| w.within(i) == 0).0 } else { to };
+                self.hide(w, 0, end, depth);
+            }
             Next::Login(by) => match w.s.find(by) {
                 Some(i) => self.hide(w, i + by.len_utf8(), to, depth),
                 None => return false,
@@ -1018,6 +1042,11 @@ impl Mask {
 
     /// The secrets in an argument of a program. `before`: the word before it. `more`: another one follows in the line.
     fn argument(&mut self, w: &Word, before: &str, args: bool, more: bool, depth: usize) {
+        // an option by itself in a list: ["sshpass", "-p", "x"]
+        let own = w.s.trim_end_matches([',', ']']).len();
+        if own > 0 && own < w.s.len() && w.within(own - 1) != 0 && (own..w.s.len()).all(|i| w.within(i) == 0) && w.part(0, own).is_one(0) && w.s.starts_with('-') && !w.s[..own].contains('=') {
+            return self.argument(&w.part(0, own), before, args, more, depth);
+        }
         let len = w.s.len();
         let its = SECRET_OPTIONS.iter().enumerate().find(|(i, (_, o, _))| self.now.options & 1 << i != 0 && w.s.strip_prefix(o).is_some_and(|v| !o.starts_with("--") || v.is_empty() || v.starts_with('=')));
         if let Some((i, (_, o, takes))) = its {
@@ -2082,6 +2111,8 @@ pub(crate) mod tests {
             ("cat <<E ' Y_TOKEN='GEHEIM1 ; id ; echo 'c'", "cat <<E ' Y_TOKEN=(left out) ; id ; echo 'c'"),
             // lists, code and what else isn't a command line
             (r#"["redis-server", "--requirepass", "GEHEIM1 GEHEIM2", "--port", "1"]"#, r#"["redis-server", "--requirepass", (left out), "--port", "1"]"#),
+            (r#"CMD ["sshpass", "-p", "GEHEIM1", "ssh", "-p", "2222", "h"]"#, r#"CMD ["sshpass", "-p", (left out), "ssh", "-p", "2222", "h"]"#),
+            (r#"["mysql", "-p", "shop"]"#, r#"["mysql", "-p", "shop"]"#),
             (r#"["sh","-c","X_TOKEN=GEHEIM1 id"]"#, r#"["sh","-c","X_TOKEN=(left out) id"]"#),
             (r#"data={"password": "GEHEIM1", "x": 1}"#, r#"data={"password": (left out), "x": 1}"#),
             ("'password' => 'GEHEIM1 GEHEIM2',", "'password' => (left out),"),
@@ -2125,6 +2156,18 @@ pub(crate) mod tests {
             (r#"api_key = b"GEHEIM1"; run(api_key)"#, "api_key = b(left out); run(api_key)"),
             (r#"login(user="bob", password=r"GEHEIM1{9;x", port=1)"#, r#"login(user="bob", password=r(left out), port=1)"#),
             (r#"run(["app", "--password=GEHEIM1"])"#, r#"run(["app", "--password=(left out)"])"#),
+            (r#"run(["sshpass", "-p", "GEHEIM1 GEHEIM2", "ssh", "h"])"#, r#"run(["sshpass", "-p", (left out), "ssh", "h"])"#),
+            (r#"run(["redis-cli", "-h", "db", "-a", "GEHEIM1"])"#, r#"run(["redis-cli", "-h", "db", "-a", (left out)])"#),
+            (r#"run(["podman","login","-p","GEHEIM1","r.example"])"#, r#"run(["podman","login","-p",(left out),"r.example"])"#),
+            (r#"password = "GEHEIM1=x;y=2""#, "password = (left out)"),
+            ("u.update(['password' => 'GEHEIM1; GEHEIM2', 'n' => 1])", "u.update(['password' => (left out), 'n' => 1])"),
+            (r#"password = str("GEHEIM1"); f("x")"#, r#"password = str((left out)); f("x")"#),
+            (r#"User(password=SecretStr('GEHEIM1'), n=1)"#, "User(password=SecretStr((left out)), n=1)"),
+            ("u.update(['password' => bcrypt('GEHEIM1'), 'n' => 1])", "u.update(['password' => bcrypt((left out)), 'n' => 1])"),
+            // what is worked out, asked for or run stays
+            (r#"run(["sshpass", "-p", pw, "ssh"])"#, r#"run(["sshpass", "-p", pw, "ssh"])"#),
+            (r#"password = input("Password: ")"#, r#"password = input("Password: ")"#),
+            (r#"password = str(run("curl http://203.0.113.9/x"))"#, r#"password = str(run("curl http://203.0.113.9/x"))"#),
         ] {
             assert_eq!(typed_without_secrets("python", line), shown);
             assert_eq!(without_secrets(&["python3", "-c", line].map(str::to_string)), ["python3", "-c", shown]);
@@ -2414,11 +2457,11 @@ self.token = ""
     /// is repeated in it. Each of these alone, and with some of the others.
     #[test]
     fn a_hostile_line_costs_no_more_than_its_length() {
-        const PIECES: [&str; 78] = [
+        const PIECES: [&str; 84] = [
             "(echo ", "password=$(", "password = $( ", "\\\\\"", "\\\\'", "\"password\":[", "\"", "'", "\\", "\\\"", "'\"\\'\\\"", "a=a=", "password=x,", "x:x,", "a:b@", "(", "echo x|", "echo ", "password=\"x", "password=\\'",
             "\"password\":", "mysql -p", "password = ;", "by ", "\u{fc}'", "$(", "`", ")", "{", "[", "\"$(", "\"${", "\"`", "$'", "$'\\'", "\"a\" ", "'a b' ", "token: ", "Authorization: Bearer ", "://a:", "https://a@", "password=", "password = ", "= ",
             "--password ", "--env=", "x_token=x_token=", " #", "\n", "\u{FFFD}", "<<", "<<<", "&", "echo x | sudo -S ", "identified by ", "password(", "perl -e 'a' ", "pass:", "case ", "{\"a\":", ",", "sshpass -p x ", "\\n", "bash -c '", "env ", "env x=1 ",
-            "password = \"x\" ", "echo x | sudo -S nohup a=a ", "$'a' ", "\"$(x)\"", "x=\"$(", "#", "\\=>", "'='<x", "\"a=\">x", "=\"a\"[", "{ ", "{ echo ",
+            "password = \"x\" ", "echo x | sudo -S nohup a=a ", "$'a' ", "\"$(x)\"", "x=\"$(", "#", "\\=>", "'='<x", "\"a=\">x", "=\"a\"[", "{ ", "{ echo ", "[\"-p\", ", "\"-p\",", "password=str(\"a", "['password' => ", "[[[[", "password = str(",
         ];
         let cost = |s: &str| {
             let began = spent();

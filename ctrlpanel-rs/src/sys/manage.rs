@@ -1630,7 +1630,27 @@ mod tests {
         let asked = sudoers("bob ALL=(ALL) ALL");
         left("asked for a password", &[&asked, &his("")], "", Refuses("bob: sudo asks for a password, and it has none that works"));
         left("an agent", &[&asked, &his(""), &("/etc/pam.d/sudo", "auth sufficient pam_ssh_agent_auth.so\nauth required pam_unix.so\n".into())], "", Warns("pam_ssh_agent_auth.so in /etc/pam.d/sudo"));
-        left("defaults for him", &[&sudoers("bob ALL=(ALL) ALL\nDefaults:bob !authenticate"), &his("")], "", Warns("whether sudo asks it for one"));
+        for (defaults, says) in [
+            ("Defaults:bob !authenticate", Nothing),
+            ("Defaults:%sudo, bob !authenticate\nDefaults:alice authenticate", Nothing),
+            ("Defaults !authenticate\nDefaults:bob authenticate", Refuses("bob: sudo asks for a password, and it has none that works")),
+            ("Defaults:bob !authenticate\nDefaults authenticate", Refuses("bob: sudo asks for a password, and it has none that works")),
+            ("Defaults:alice !authenticate", Refuses("bob: sudo asks for a password, and it has none that works")),
+            ("Defaults@web01 !authenticate", Warns("whether sudo asks it for one")),
+            ("User_Alias OPS = bob\nDefaults:OPS !authenticate", Warns("whether sudo asks it for one")),
+        ] {
+            left(defaults, &[&sudoers(&format!("bob ALL=(ALL) ALL\n{defaults}")), &his("")], "", says);
+        }
+        // single programs by an alias give nobody everything
+        let print = "Cmnd_Alias PRINT = /usr/bin/lpadmin, /usr/bin/cancel : NET = /usr/sbin/ip\nALL ALL=(root) NOPASSWD: PRINT, NET";
+        left("programs by an alias", &[&sudoers(print), &his("")], "", Refuses(ROOT));
+        for more in ["Cmnd_Alias PRINT = /usr/bin/lpadmin, /bin/bash\nbob ALL=(root) NOPASSWD: PRINT", "Cmnd_Alias PRINT = /usr/bin/\nbob ALL=(root) NOPASSWD: PRINT", "Cmnd_Alias PRINT = NET : NET = ALL\nbob ALL=(root) NOPASSWD: PRINT", "Cmnd_Alias PRINT = /usr/bin/lpadmin, !/usr/bin/x\nbob ALL=(root) NOPASSWD: PRINT"] {
+            left(more, &[&sudoers(more), &his("")], "", Warns("whether the sudo rule at /etc/sudoers:4 lets it"));
+        }
+        // sshd lets him not in, but it isn't the only server
+        let dropbear = ("/proc/77/comm", "dropbear\n".to_string());
+        left("another SSH server beside", &[&his(""), &dropbear], "allowgroups sftponly\n", Warns("another SSH server runs here (dropbear)"));
+        left("another one, and no key", &[&dropbear], "allowgroups sftponly\n", Refuses("doesn't let it in"));
 
         // ----- the right to it, where the files leave it open: sudo is asked, and what it doesn't say is said
         for rules in ["User_Alias ADMINS = alice\nADMINS ALL=(ALL:ALL) ALL", "alice web01=(ALL:ALL) ALL", "Host_Alias WEB = web01, web02\nalice WEB=(ALL:ALL) ALL", "Runas_Alias OP = root\nalice ALL=(OP) ALL", "Cmnd_Alias EVERY = ALL\nalice ALL=(ALL) EVERY", "+admins ALL=(ALL) ALL", "%Adm ALL=(ALL) ALL", "Alice ALL=(ALL) ALL"] {

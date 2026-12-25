@@ -706,7 +706,7 @@ fn login_defs_edits_in_place() {
     assert_eq!(evaluate(&ctx, &check("acct-pass-warn-age")).status, Status::Fail);
     let plan = plan_fix(&ctx, &[&check("acct-pass-max-days"), &check("acct-umask"), &check("acct-pass-min-days")]).unwrap();
     let Some(Step::Write { content, .. }) = plan.steps.first() else { panic!() };
-    assert_eq!(content, "# comment PASS_MAX_DAYS 1\nPASS_MAX_DAYS\t365\nPASS_MIN_DAYS\t1\nUMASK\t027\n");
+    assert_eq!(content, "# comment PASS_MAX_DAYS 1\nPASS_MAX_DAYS\t365\nPASS_MIN_DAYS\t1\nUMASK\t\t027\n", "with the blanks that were there");
     assert_eq!(plan.steps.len(), 1);
     // a key set twice: the last line counts, and the fix leaves one
     root.write_atomic("/etc/login.defs", b"PASS_MAX_DAYS 365\nUMASK 022\nPASS_MAX_DAYS 99999\n", 0o644, None).unwrap();
@@ -714,7 +714,7 @@ fn login_defs_edits_in_place() {
     assert_eq!(evaluate(&ctx, &check("acct-pass-max-days")).status, Status::Fail);
     let plan = plan_fix(&ctx, &[&check("acct-pass-max-days")]).unwrap();
     let Some(Step::Write { content, .. }) = plan.steps.first() else { panic!() };
-    assert_eq!(content, "PASS_MAX_DAYS\t365\nUMASK 022\n");
+    assert_eq!(content, "PASS_MAX_DAYS 365\nUMASK 022\n");
     let _ = std::fs::remove_dir_all(&root.0);
 }
 

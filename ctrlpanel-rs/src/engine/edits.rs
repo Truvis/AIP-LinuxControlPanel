@@ -138,6 +138,12 @@ fn placed<'a>(v: &[Line<'a>]) -> Vec<Placed<'a>> {
     v.iter().map(&mut of).collect()
 }
 
+/// [`placed`] for telling where lines went: a blank line or a comment is the same one below another section. At the
+/// end of smb.conf it goes to whichever share is the last.
+fn loosely<'a>(v: &[Line<'a>]) -> Vec<Placed<'a>> {
+    placed(v).into_iter().map(|(s, l)| if frame(l) && !header(l) { (&b""[..], l) } else { (s, l) }).collect()
+}
+
 /// How often each line that sets something stands in each section.
 type Settings<'a> = HashMap<Placed<'a>, usize>;
 
@@ -180,8 +186,8 @@ fn own_dropin(path: &str) -> bool {
 /// it added that are simply gone, and lines it removed that are there again. None where one of them may have been
 /// edited or moved.
 fn without_undone<'a>(path: &str, b: &[Line<'a>], a: &[Line<'a>], n: &[Line<'a>]) -> Option<(Vec<Line<'a>>, Vec<Line<'a>>)> {
+    let (at, own) = (same(&loosely(a), &loosely(n))?, hunks(&loosely(a), &loosely(b))?);
     let ([old, left, is], [b, a, n]) = ([settings(b), settings(a), settings(n)], [placed(b), placed(a), placed(n)]);
-    let (at, own) = (same(&a, &n)?, hunks(&a, &b)?);
     let undone = |l: &Placed| count(&old, l) != count(&left, l) && count(&is, l) == count(&old, l);
     // what the change replaced and isn't there again: it wouldn't come back in anything's place
     let replaced: HashSet<_> = old.keys().filter(|l| count(&old, l) > count(&left, l) && !undone(l)).map(|l| name(path, l)).collect();
@@ -200,10 +206,12 @@ fn without_undone<'a>(path: &str, b: &[Line<'a>], a: &[Line<'a>], n: &[Line<'a>]
             }
             again.insert(i);
         }
+        // the comments that stood there before are back: it was taken back, and no section got another name
+        let as_before = b[back.clone()].iter().any(|l| !l.1.trim_ascii().is_empty()) && b[back.clone()].iter().all(|l| frame(l.1) && n.iter().any(|x| x.1 == l.1));
         for i in was.filter(|i| undone(&a[*i])) {
             let its = name(path, &a[i]);
             // somebody edited it, or gave its section another name
-            if at[i].is_some() || theirs.contains(&its) || replaced.contains(&its) || lines.contains(a[i].1) && !headers.contains(a[i].0) {
+            if at[i].is_some() || theirs.contains(&its) || replaced.contains(&its) || !as_before && lines.contains(a[i].1) && !headers.contains(a[i].0) {
                 return None;
             }
             // without a name to go by: nothing has taken its place, and it took nobody's
@@ -233,10 +241,8 @@ pub fn take_back(path: &str, before: Option<&[u8]>, after: Option<&[u8]>, now: &
     let lines = |t: Option<&'_ [u8]>| t.map(|t| t.split(|c| *c == b'\n').map(<[u8]>::to_vec).collect::<Vec<_>>()).unwrap_or_default();
     let (b, a, n) = (lines(before), lines(after), lines(Some(now)));
     let [b, a, n] = [&b, &a, &n].map(|v| v.iter().map(Vec::as_slice).collect::<Vec<Line>>());
-    // (each line with its section: `enabled=1` in another one is another line. A blank line or a comment is the
-    // same one below another section: at the end of smb.conf it goes to whichever share is the last)
-    let [pb, pa, pn] = [&b, &a, &n].map(|v| placed(v).into_iter().map(|(s, l)| if frame(l) && !header(l) { (&b""[..], l) } else { (s, l) }).collect::<Vec<Placed>>());
-    let (at, own) = (same(&pa, &pn)?, hunks(&pa, &pb)?);
+    // (each line with its section: `enabled=1` in another one is another line)
+    let (at, own) = (same(&loosely(&a), &loosely(&n))?, hunks(&loosely(&a), &loosely(&b))?);
 
     // what the change did is still so: each line it added is there as often as it left it, and none that it
     // removed is back. What isn't may be as it was before the change; then the rest of it is taken back
@@ -432,6 +438,7 @@ mod tests {
             ("a mount", "/etc/fstab", some("UUID=1 / ext4\n"), "UUID=1 / ext4\nUUID=2 /b ext4\n".into(), "UUID=1 / ext4\nUUID=3 /c ext4\n".into(), "UUID=1 / ext4\nUUID=3 /c ext4\n".into()),
             ("an export", "/etc/exports.d/ctrlpanel.exports", None, "/a *(ro)\n".into(), "/b *(ro)\n".into(), "/b *(ro)\n".into()),
             ("a cron job, and nothing in its place", "/etc/crontab", some("0 1 * * * root /a\n"), "0 1 * * * root /a\n0 2 * * * root /b\n0 3 * * * root /c\n".into(), "0 9 * * * root /z\n0 1 * * * root /a\n0 3 * * * root /c\n".into(), "0 9 * * * root /z\n0 1 * * * root /a\n".into()),
+            ("two repositories by their comments, and the first off again: both have a line that is the same", "/etc/pacman.conf", some("[core]\nInclude = /m\n#[multi]\n#Include = /m\n#[test]\n#Include = /m\n"), "[core]\nInclude = /m\n[multi]\nInclude = /m\n#[test]\n#Include = /m\n".into(), "[core]\nInclude = /m\n#[multi]\n#Include = /m\n[test]\nInclude = /m\n".into(), "[core]\nInclude = /m\n#[multi]\n#Include = /m\n[test]\nInclude = /m\n".into()),
             ("a line of a block", "x.sh", some("a\n"), "a\nif b\nthen\n c\n d\nfi\n".into(), "a\nif b\nthen\n c\nfi\n".into(), "a\n".into()),
         ] {
             assert_eq!(left(path, before.as_deref(), Some(&after), &now), then, "{why}");

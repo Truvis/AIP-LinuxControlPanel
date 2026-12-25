@@ -860,7 +860,14 @@ fn holds_key(text: &str) -> bool {
         // for their ends (quotes, comment signs, \n, a header) is none of its characters, or too short
         let end = (at + n + KEY_START..text.len()).find(|i| text.is_char_boundary(*i)).unwrap_or(text.len());
         let body = text[at + n..end].split("----").next().unwrap_or("");
-        if body.split(|c| !base64(c)).any(is_key_part) {
+        // (OpenVPN's is written in hexadecimal digits, where in a script such a number is a checksum or an ID)
+        let hex = first[..n].contains("OpenVPN");
+        let part = |s: &str| is_key_part(s) && (hex || !s.bytes().all(|b| b.is_ascii_hexdigit()));
+        // (the n of a \n between two pieces is none itself)
+        let runs: Vec<&str> = body.split(|c| !base64(c)).filter(|s| s.len() > 2).collect();
+        // a key has 60 characters at the least, in one piece or in pieces that follow each other: a single name of
+        // 24 to 40 with a digit in it is none
+        if runs.iter().any(|r| part(r) && (hex || r.len() >= 40)) || runs.windows(2).any(|w| (part(w[0]) || part(w[1])) && w.iter().all(|r| r.len() >= 16)) {
             return true;
         }
         if !before.is_empty() && !before.ends_with('\n') {
@@ -1998,6 +2005,7 @@ mod tests {
             ("/etc/app/one-line.env", format!("KEY=\"{}\"\n", lines("", " ").replace('\n', ""))),
             ("/etc/app/encrypted.sh", format!("K='{}'\n", lines("", "").replacen("-----\n", "-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B2C3D4E5F60718293A4B5C6D7E8F9\n\n", 1))),
             ("/etc/app/pgp.sh", format!("K='-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\n{BODY}\n-----END PGP PRIVATE KEY BLOCK-----'\n")),
+            ("/etc/app/three.env", format!("KEY=\"-----BEGIN EC PRIVATE KEY-----\\n{}\\n{}\\n{}\\n-----END EC PRIVATE KEY-----\"\n", &BODY[..24], &BODY[24..48], &BODY[48..])),
             ("/etc/app/short.env", format!("KEY=\"-----BEGIN EC PRIVATE KEY-----\n{}\n{}\n-----END EC PRIVATE KEY-----\"\n", &BODY[..32], &BODY[32..])),
             ("/etc/app/tls.conf", "# -----BEGIN OpenVPN Static key V1-----\n# 6acef03f62675b4b1bbd03e53b187727\n# 6acef03f62675b4b1bbd03e53b187727\n".into()),
             ("/etc/kubernetes/admin.conf", format!("    client-key-data: {ENCODED}\n")),
