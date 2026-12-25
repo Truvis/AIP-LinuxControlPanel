@@ -18,6 +18,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 
 # LABEL names the run in the report; BIN is the binary's path inside the target; a UID, if any,
 # comes before the --.
@@ -252,12 +253,20 @@ CASES = [
 ]
 
 
+# After how many seconds a case counts as hung. The sweep reads what is in /usr/local, /etc, /opt, /srv and
+# more: a machine that builds software has hundreds of thousands of files there, and on a slow disk that
+# isn't cached a build without optimisation takes minutes over them.
+def limit(args):
+    return 900 if args[:2] == ["investigate", "sweep"] else 180
+
+
 # Run ctrlpanel ARGS in the target, as UID if one was given: systemd-nspawn takes --user= (put
 # right after the program's name), nsenter its own -S and -G, and anything else goes through
 # setpriv (real and effective ids, no supplementary groups). stdin is /dev/null, so no case can
 # wait for input. Returns (exit code, stdout, stderr), or (None, "", "TIMEOUT") once TIMEOUT
-# seconds have passed (subprocess kills it).
-def run(args, timeout=180):
+# seconds (by itself those of limit()) have passed (subprocess kills it).
+def run(args, timeout=None):
+    timeout = timeout or limit(args)
     argv = list(EXEC)
     if uid is not None:
         if NSPAWN:
@@ -318,11 +327,15 @@ before = history_count()
 for kind, args in CASES:
     # the arguments as printed: long ones cut to 12 characters, a newline shown as \n
     shown = " ".join(a if len(a) < 40 else a[:12] + "…" for a in args).replace("\n", "\\n") or "(no arguments)"
+    since = time.monotonic()
     code, out, err = run(args + ["--dry-run"] if kind == GONE else args)
     both = out + err
     if code is None:
-        bad(f"{kind:12} {shown}: hung (killed after 180 s)")
+        bad(f"{kind:12} {shown}: hung (killed after {limit(args)} s)")
         continue
+    took = time.monotonic() - since
+    if took > 20:
+        print(f"  slow  {kind:12} {shown}: {took:.0f} s")
     # Rust's panic message ("thread 'main' panicked at ...", with a note about RUST_BACKTRACE): a
     # crash, whatever the exit code
     if "panicked" in both or "RUST_BACKTRACE" in both:
