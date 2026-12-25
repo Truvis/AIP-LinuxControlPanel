@@ -1064,7 +1064,7 @@ pub fn parse_dnf_log(text: &str) -> Vec<Change> {
 /// dnf 5 writes what rpm calls back (libdnf5/rpm/transaction.cpp): `2026-12-06T10:00:01+0000 [77] INFO RPM
 /// callback install start "nginx-1:1.24.0-1.fc44.x86_64" total 278884`, and `uninstall start` for one that
 /// goes. Only together do they say which it was: a package of the same name that came in the same
-/// transaction took the place of the one that goes.
+/// transaction took the place of the one that goes, each of one (glibc is there for two architectures).
 pub fn dnf_changes(text: &str) -> Vec<(&str, Change)> {
     let mut out: Vec<(&str, Change)> = Vec::new();
     // where dnf 5's current transaction begins in `out`
@@ -1087,7 +1087,7 @@ pub fn dnf_changes(text: &str) -> Vec<(&str, Change)> {
             } else if rest.starts_with("uninstall start")
                 && let Some(old) = change(t, "removed", nevra)
             {
-                match out[begun..].iter_mut().find(|(_, c)| c.name == old.name && c.action != "removed") {
+                match out[begun..].iter_mut().find(|(_, c)| c.name == old.name && c.action == "installed") {
                     Some((_, new)) => {
                         new.action = match by_version(&new.version, &old.version) {
                             Ordering::Less => "downgraded",

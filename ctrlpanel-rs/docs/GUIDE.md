@@ -1228,7 +1228,7 @@ What people typed, from the histories of bash, zsh, fish and the database consol
 
 **Do.** Enter shows a command with those before and after it, `o` shows every command in place of the notable ones.
 
-**Careful.** A history is written when the shell ends, its owner can edit it, and most shells note no time. An empty one proves nothing. Of a very large one only the newest part is read, which the list says: filler can hide what was typed before it. These are people's own words: read them only with a reason, and within your rules.
+**Careful.** A history is written when the shell ends, its owner can edit it, and most shells note no time. An empty one proves nothing. Of a very large one only the newest part is read, which the list says: filler can hide what was typed before it. A single line of more than 128 KB is always listed, because only its start and its end are judged. These are people's own words: read them only with a reason, and within your rules.
 
 **More.** bash(1), T1059.004, T1070.003, T1552.003
 
