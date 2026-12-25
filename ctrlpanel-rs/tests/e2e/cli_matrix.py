@@ -344,7 +344,7 @@ for kind, args in CASES:
         good = code in (0, 2) or (nonroot and code == 1 and bool(err.strip())) or cant
         # a sweep that found nothing but couldn't look everywhere says so: large directories here, and as a
         # user everybody else's processes and files
-        if args[:2] == ["investigate", "sweep"] and code == 3:
+        if args[:2] in (["investigate", "sweep"], ["investigate", "files"]) and code == 3:
             good = "Left out:" in both or '"left_out"' in out
         # --json output must parse as JSON
         if good and "--json" in args and code in (0, 2, 3):

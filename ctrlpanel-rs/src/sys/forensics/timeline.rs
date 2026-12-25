@@ -884,6 +884,7 @@ pub fn package_events(family: Family, text: &str, file: &str, now: i64) -> Vec<E
 /// A file's facts, for its events and for the body file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stat {
+    /// Each name as [`super::file::plain_name`] writes it.
     pub path: String,
     pub inode: u64,
     /// The whole st_mode, with the file's type.
@@ -953,7 +954,7 @@ impl Place {
                 continue;
             };
             let Some((e, m)) = e.ok().and_then(|e| e.metadata().ok().map(|m| (e, m))) else { continue };
-            let path = format!("{}/{}", dir.trim_end_matches('/'), e.file_name().to_string_lossy());
+            let path = format!("{}/{}", dir.trim_end_matches('/'), super::file::plain_name(e.file_name().as_encoded_bytes()));
             if m.is_dir() && *depth > 1 {
                 self.todo.push_back((e.path(), path.clone(), *depth - 1));
             }
@@ -998,10 +999,10 @@ fn unfinished(v: &[Place]) -> Option<String> {
     (!names.is_empty()).then(|| format!("only {} files were looked at, and these places weren't read to their end: {}", v.iter().map(|p| p.files.len()).sum::<usize>(), ellipsize(&names.join(", "), 300)))
 }
 
-/// Every file of [`PLACES`] and of the homes, once; and whether there were more than [`MAX_FILES`].
-pub fn walk(root: &Root) -> (Vec<Stat>, bool) {
+/// Every file of [`PLACES`] and of the homes, once; and what to say where there were too many.
+pub fn walk(root: &Root) -> (Vec<Stat>, Option<String>) {
     let v = places(root, MAX_FILES);
-    let cut = v.iter().any(Place::more);
+    let cut = unfinished(&v);
     (v.into_iter().flat_map(|p| p.files).collect(), cut)
 }
 
@@ -1796,7 +1797,7 @@ mod tests {
         let mut p = Place::new(&root, "/var/tmp", std::iter::once((deep, 1)));
         assert_eq!((p.turn(&mut HashSet::new(), 10), p.files.len(), p.more()), (12, 4, true));
         let (all, cut) = walk(&root);
-        assert!(!cut && all.iter().any(|f| f.path.ends_with("/below")) && all.iter().filter(|f| f.path == "/etc/cron.d/evil").count() == 1);
+        assert!(cut.is_none() && all.iter().any(|f| f.path.ends_with("/below")) && all.iter().filter(|f| f.path == "/etc/cron.d/evil").count() == 1);
         let (text, note) = bodyfile_of(&root);
         assert!(note.is_none() && text.lines().count() == all.len());
         let _ = std::fs::remove_dir_all(&root.0);

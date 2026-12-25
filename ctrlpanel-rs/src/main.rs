@@ -167,14 +167,16 @@ USAGE
   ctrlpanel investigate bodyfile              every file's times for mactime (The Sleuth Kit)
   ctrlpanel investigate commands [--all] [--json]
                                               commands in the shell histories that deserve a look, or all
-  ctrlpanel investigate files [--json]        files that deserve a look by where they are
+  ctrlpanel investigate files [--json]        files that deserve a look by where they are; exit 3 when there
+                                              is no alert and a part was left out
   ctrlpanel investigate file PATH [--json]    one file in depth: content, checksums, all its times, package,
                                               who uses it, what starts it, telling text inside
   ctrlpanel investigate sweep FILE|-|INDICATOR... [--json]
                                               look for the checksums, addresses, domains, paths and file
                                               names of a report (also hxxp://evil[.]example, 203.0.113[.]9:80);
-                                              nothing is sent anywhere (a path to look for: sweep path /tmp/x);
-                                              exit 3 when nothing was found and a part was left out
+                                              nothing is sent anywhere (paths to look for, as they stand:
+                                              sweep path /tmp/x '/tmp/a b'); exit 0: no alert, but there can be
+                                              finds to review; 3: no alert, and a part was left out
   ctrlpanel investigate collect [DIR] [case ID] [by NAME] [why TEXT] [files off] [secrets on] [--json]
                                               copy the evidence into one archive, what disappears first
                                               first, with checksums and a log of every step (default DIR:
@@ -673,7 +675,7 @@ EXIT STATUS
   shares                      a risk, or a mounted share that doesn't answer
   controls aide check         a file added, removed or changed
   investigate                 commands, files, file, sweep: an alert; verify: an archive that was changed
-3 investigate sweep: no alert, but not everything could be looked at (its last line says what)
+3 investigate sweep, files: no alert, but not everything was looked at (the last line says what)
 
 Changes are recorded in /var/lib/ctrlpanel/changes and the journal (journalctl -t ctrlpanel).
 One change runs at a time. A change cut off part-way (killed, power lost) is listed as interrupted
@@ -786,9 +788,19 @@ fn main() -> ExitCode {
     }
     let mut o = Opts { dry: false, yes: false, json: false, fail_only: false, failed: false, markdown: false, now: false, all: false, boot: false, wake: false, http: false };
     let mut pos: Vec<String> = Vec::new();
-    // env::args() panics on an argument that isn't valid Unicode: such an argument ends the
-    // program with a panic message rather than a usage error.
-    let mut args = std::env::args().skip(1);
+    // env::args() panics on an argument that isn't valid Unicode, as a file's name can be: such an argument
+    // is refused with a sentence, and the names that the lists of Investigate print can be typed.
+    let mut given: Vec<String> = Vec::new();
+    for a in std::env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(a) => given.push(a),
+            Err(a) => {
+                eprintln!("an argument that isn't text (UTF-8): {}; `investigate file` takes a name with such a byte written as \\xff", util::sanitize(&a.to_string_lossy()));
+                return ExitCode::from(1);
+            }
+        }
+    }
+    let mut args = given.into_iter();
     while let Some(a) = args.next() {
         match a.as_str() {
             // everything after -- is an argument, even if it starts with - (the -.mount unit)
@@ -828,7 +840,7 @@ fn main() -> ExitCode {
     // No legitimate unit, item or entry name contains control characters; refusing them keeps
     // pasted junk and escape sequences out of plans and out of the messages that echo arguments.
     if let Some(a) = pos.iter().find(|a| a.chars().any(char::is_control)) {
-        eprintln!("arguments can't contain control characters (newlines, tabs, escape sequences): {}", util::sanitize(a));
+        eprintln!("arguments can't contain control characters (newlines, tabs, escape sequences): {}{}", util::sanitize(a), if pos.first().is_some_and(|p| p == "investigate") { "; a name with one is written as `investigate files` prints it, \\x0a for a newline" } else { "" });
         return ExitCode::from(1);
     }
     // An option the command doesn't have is refused, not left out: a script that asks for --json and

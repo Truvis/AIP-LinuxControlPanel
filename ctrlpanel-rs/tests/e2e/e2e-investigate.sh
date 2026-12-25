@@ -22,7 +22,7 @@ inv() { "$CP" investigate "$@" > $O 2>$X/err; rc=$?; }
 j() { python3 -c 'import json,sys; d=json.load(open("/var/lib/inv-test/out")); sys.exit(not ('"$1"'))' 2>>$X/err; }
 
 echo "== before: an ordinary system"
-inv files --json; t "no alert among an ordinary system's files" j 'not [x for x in d if x["level"]=="alert"]'
+inv files --json; t "no alert among an ordinary system's files" j 'not [x for x in d["files"] if x["level"]=="alert"]'
 inv commands --json; t "no alert among its commands" j 'not [x for x in d["commands"] if x["level"]=="alert"]'
 sleep 1.1; t0=$(date '+%Y-%m-%d %H:%M:%S'); sleep 1.1
 
@@ -63,9 +63,9 @@ t "a password on a command line is left out" sh -c '! grep -q S3cretWord /var/li
 
 echo "== the files"
 inv files --json
-t "the setuid program of no package is an alert" j '[x for x in d if x["path"]=="/usr/local/bin/helper-inv" and x["level"]=="alert"]'
-t "the hidden program in /tmp" j '[x for x in d if x["path"]=="/tmp/.kworkerd"]'
-t "the running program whose file is gone" j '[x for x in d if x["path"]=="/proc/'"$pid"'/exe"]'
+t "the setuid program of no package is an alert" j '[x for x in d["files"] if x["path"]=="/usr/local/bin/helper-inv" and x["level"]=="alert"]'
+t "the hidden program in /tmp" j '[x for x in d["files"] if x["path"]=="/tmp/.kworkerd"]'
+t "the running program whose file is gone" j '[x for x in d["files"] if x["path"]=="/proc/'"$pid"'/exe"]'
 a0=$(stat -c %X /tmp/.kworkerd); sleep 1.1
 inv file /tmp/.kworkerd --json; t "the job that starts it, an alert" j 'd["started_by"] and [n for n in d["notes"] if n["level"]=="alert" and "apt-compat2" in n["what"]]'
 t "its date was set back" j '[n for n in d["notes"] if "T1070.006" in n["why"]+n["what"]]'
@@ -75,6 +75,28 @@ touch -a -d '2024-02-02 00:00:00' /tmp/.kworkerd; a0=$(stat -c %X /tmp/.kworkerd
 inv file /var/tmp/holiday.jpg --json; t "a program called .jpg" j '[n for n in d["notes"] if n["level"]=="alert" and "T1036" in n["why"]]'
 inv file /proc/$pid/exe --json; t "a deleted program is still examined" j 'd["sums"]["sha256"]=="'"$(sha256sum /proc/$pid/exe | cut -c1-64)"'"'
 inv file "$(command -v ls)" --json; t "nothing stands out about ls, and its package is named" j 'not [n for n in d["notes"] if n["level"]!="info"] and "none" not in d["package"]'
+# names that aren't text have a row each, and are examined as they are printed; as they are, they are refused
+for n in 377 376; do cp /usr/bin/getent "/var/tmp/$(printf 'inv\'$n)"; done; chmod 755 /var/tmp/inv*
+inv files --json; t "two names that aren't text are two files" j 'all([x for x in d["files"] if x["path"]=="/var/tmp/inv"+c] for c in ("\\xff","\\xfe"))'
+inv file '/var/tmp/inv\xff' --json; t "each is examined by the name in the list" j 'd["path"]=="/var/tmp/inv\\xff" and d["size"]>1000'
+"$CP" investigate file "/var/tmp/$(printf 'inv\377')" > $O 2>&1; t "typed as it is, it is refused in a sentence" sh -c "test $? -eq 1 && grep -q 'xff' $O && ! grep -q panicked $O"
+# one account's files don't crowd out the others
+su svcadm -s /bin/sh -c 'mkdir /tmp/inv-many && cd /tmp/inv-many && i=0; while [ $i -lt 230 ]; do : > f$i; i=$((i + 1)); done; chmod 755 f*'
+inv files --json; t "230 files of one account: 200 rows, and the others are still there" j 'len([x for x in d["files"] if "/inv-many/" in x["path"]])<=200 and [x for x in d["files"] if x["path"]=="/tmp/.kworkerd"] and "svcadm" in str(d["left_out"])'
+rm -rf /tmp/inv-many
+if command -v dpkg-divert >/dev/null; then
+    dpkg-divert --local --rename --add /usr/bin/tac >/dev/null 2>&1; cp /usr/bin/getent /usr/bin/tac
+    inv files --json; t "a program in place of a diverted one, and not the package's own" j '[x for x in d["files"] if x["path"]=="/usr/bin/tac"] and not [x for x in d["files"] if x["path"]=="/usr/bin/tac.distrib"]'
+    inv sweep path /usr/bin/tac /usr/bin/tac.distrib --json; t "the sweep says the same" j '[m["level"] for m in d["matches"] if m["place"]=="/usr/bin/tac"]==["alert"] and [m["level"] for m in d["matches"] if m["place"]=="/usr/bin/tac.distrib"]==["review"]'
+    rm /usr/bin/tac; dpkg-divert --local --rename --remove /usr/bin/tac >/dev/null 2>&1
+fi
+# another program at a package's name, in a namespace of its own: the report doesn't call it the package's
+cp /bin/bash /var/tmp/inv-imp; (sleep 7200 | setsid unshare -m sh -c 'mount --bind /var/tmp/inv-imp /usr/bin/paste && exec /usr/bin/paste -c "read -r x"') >/dev/null 2>&1 &
+sleep 1; p2=$(pgrep -f '^/usr/bin/paste -c' | head -1)
+if [ -n "$p2" ]; then
+    "$CP" report process "$p2" > $O 2>&1; t "a program mounted over another: no package, and no match" sh -c "grep -q 'none: it runs from another file system' $O && ! grep -q 'matches the package' $O"
+    kill "$p2"
+fi
 
 echo "== the indicators"
 inv sweep "$sum" 'hxxp://203.0.113[.]9:8080/stage2' 198.51.100.77 --json
@@ -83,6 +105,18 @@ t "the address is found inside the script" j '[m for m in d["matches"] if "203.0
 t "the one that isn't here isn't found" j 'not [m for m in d["matches"] if "198.51.100.77" in m["indicator"]["value"] and "sweep" not in m["what"]]'
 t "exit status 2" test $rc -eq 2
 printf 'nothing on this line\n192.0.2.200\n' | "$CP" investigate sweep - > $O 2>&1; t "nothing found: exit status 0, from standard input" test $? -eq 0
+# places that hold libraries, a zero byte, a link to another disk, a name that a package has, and a long list
+mkdir -p /usr/lib/inv-mod /usr/share/inv-mod; printf 'inert' > /usr/lib/inv-mod/evilx.ko; cp /usr/lib/inv-mod/evilx.ko /usr/share/inv-mod/evilx.ko
+isum=$(sha256sum /usr/lib/inv-mod/evilx.ko | cut -c1-64); inv sweep "$isum" evilx.ko --json
+t "a library directory is searched, by checksum and by name" j 'len([m for m in d["matches"] if m["place"] in ("/usr/lib/inv-mod/evilx.ko","/usr/share/inv-mod/evilx.ko")])==4'
+t "and the places are named" j '"/usr/lib," in str(d["looked"]) and "/var/lib" in str(d["looked"])'
+mkdir -p /inv-disk; printf '<?php // t.inv-host.net\n' > /inv-disk/i.php; ln -s /inv-disk /srv/inv; printf '# \0\n* * * * * root true s.inv-host.net\n' > /etc/cron.d/inv-zero
+inv sweep 't.inv-host.net' 's.inv-host.net' --json; t "behind a link, and in a file with a zero byte" j '[m for m in d["matches"] if m["place"]=="/inv-disk/i.php:1"] and [m for m in d["matches"] if m["place"].startswith("/etc/cron.d/inv-zero")]'
+inv sweep path /usr/bin/getent /etc/passwd --json; t "a package's file is a find to review, with the package's name: exit status 0 or 3" j 'any(m["level"]=="review" and "the package" in m["what"] for m in d["matches"]) and not any(m["level"]=="alert" for m in d["matches"]) and "/etc/passwd" in str(d["not_looked_for"])'
+t "without an alert" sh -c "test $rc -eq 0 -o $rc -eq 3"
+python3 -c 'import hashlib; print("\n".join(hashlib.sha256(b"%d" % i).hexdigest() for i in range(66000)))' > $X/list; echo "$isum" >> $X/list
+"$CP" investigate sweep - < $X/list > $O 2>&1; t "a list of 4 MB through a pipe is read to its end" test $? -eq 2
+rm -rf /usr/lib/inv-mod /usr/share/inv-mod /srv/inv /inv-disk /etc/cron.d/inv-zero
 
 echo "== the evidence"
 mkdir -p $X/ev; cat /home/svcadm/.bash_history > $X/hist.before
@@ -164,7 +198,7 @@ for s in "SIGINT start" "SIGTERM start" "SIGINT files" "SIGTERM files"; do pytho
 t "the history wasn't touched" cmp /home/svcadm/.bash_history $X/hist.before
 
 echo "== cleaning up"
-kill "$pid" "$held" 2>/dev/null; userdel -r svcadm 2>/dev/null; userdel -r invlink 2>/dev/null; rm -rf /tmp/inv* /root/.ssh/inv-deploy /usr/local/bin/held-inv /tmp/.kworkerd /etc/cron.d/apt-compat2 /usr/local/bin/helper-inv /var/tmp/holiday.jpg $X/un $X/ev
+kill "$pid" "$held" 2>/dev/null; userdel -r svcadm 2>/dev/null; userdel -r invlink 2>/dev/null; rm -rf /tmp/inv* /var/tmp/inv* /root/.ssh/inv-deploy /usr/local/bin/held-inv /tmp/.kworkerd /etc/cron.d/apt-compat2 /usr/local/bin/helper-inv /var/tmp/holiday.jpg $X/un $X/ev
 if [ -n "$k0" ]; then printf '%s\n' "$k0" > /root/.ssh/authorized_keys; else rm -f /root/.ssh/authorized_keys; fi
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

