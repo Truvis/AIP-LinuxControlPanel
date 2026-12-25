@@ -882,7 +882,7 @@ Every change made with the panel: when, by whom, what exactly, and whether it st
 
 **Why.** It answers "what did we change last week?", and takes a change back without guessing what was there before.
 
-**Do.** Enter shows what a rollback would do and does it when you confirm. Where a file was edited since, only this change's own lines go and the later edits stay. Where the two can't be told apart, the list says so in yellow: the old version then replaces the file, and the edited one is kept with the change's backups.
+**Do.** Enter shows what a rollback would do and does it when you confirm. Where a file was edited since, only this change's own lines go and the later edits stay, as long as those lines are still as the change left them. Where one of them was edited, moved, doubled or taken out, or the record is an older version's that didn't note them, the list says so in yellow: the old version then replaces the file, and the edited one is kept with the change's backups.
 
 **Careful.** The backups can hold secrets, so the history is readable by root only.
 

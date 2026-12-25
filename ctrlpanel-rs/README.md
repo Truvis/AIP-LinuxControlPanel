@@ -185,10 +185,10 @@ A change is a plan of steps. The engine runs it like this:
    confirmed is listed as undone by its safety timer, not as applied.
 4. **Roll back** any time from Security › history (`z`) or with `ctrlpanel rollback <id|latest>`.
    File backups are restored, modes, owners and sysctls reset, undo commands run, and reloads run
-   again. A file edited since keeps the later edits, and only this change's own lines go; where they
-   can't be told apart, the preview says so, the backup replaces the file and the edited version is
-   kept with the change. Steps that are one-way by nature
-   are marked in the preview, and a change made only of such steps can't be "rolled back":
+   again. A file edited since keeps the later edits, and only this change's own lines go, while those are
+   as the change left them; where one was edited, moved, doubled or taken out since, the preview
+   says so, the backup replaces the file and the edited version is kept with the change. Steps that
+   are one-way by nature are marked in the preview, and a change made only of such steps can't be "rolled back":
    package upgrades, clean-up deletions, signals, and `kexec_load_disabled=1`.
 
 Lockout protection:

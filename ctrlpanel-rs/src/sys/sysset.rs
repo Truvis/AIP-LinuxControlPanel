@@ -321,10 +321,17 @@ fn too_new(ctx: &Ctx, i: &Item, value: Option<&str>) -> bool {
         ("AllowSuspend" | "AllowHibernation", _) => 240,
         // `yes` is no value of the older ones, which ignore the line
         ("DNSOverTLS", Some("yes")) => 243,
+        // an address with a port, an interface or a name is no address to the older ones
+        ("DNS", Some(v)) if !v.split_whitespace().all(bare) => 246,
         ("RuntimeWatchdogSec", Some("default")) => 250,
         _ => return false,
     };
     (1..first).contains(&systemd_version(ctx))
+}
+
+/// Whether a DNS server is an address and nothing more: all that systemd takes before 246.
+fn bare(w: &str) -> bool {
+    w.parse::<std::net::IpAddr>().is_ok()
 }
 
 /// Settings whose lines add up across the files, and are taken back by an empty one (resolved.conf(5),
@@ -514,6 +521,12 @@ fn read_systemd(ctx: &Ctx, i: &Item, (name, section): (&str, &str), r: &mut Row)
                 r.note = "there is no watchdog device here (/dev/watchdog0): nothing restarts the machine".into();
             }
             return Some((v, f));
+        }
+        // of a list it skips only the words it doesn't know
+        ("DNS", Some((v, f))) if too_new(ctx, i, Some(&v)) => {
+            let (known, lost): (Vec<&str>, Vec<&str>) = v.split_whitespace().partition(|w| bare(w));
+            r.note = format!("systemd {version} here takes only bare addresses and ignores {}", lost.join(" "));
+            return Some((if known.is_empty() { "not set".into() } else { known.join(" ") }, f));
         }
         (_, Some((v, f))) if too_new(ctx, i, Some(&spelled(i.takes, v.clone()))) => {
             r.note = format!("{f} says {v}, which systemd {version} doesn't know here and ignores");
@@ -726,6 +739,13 @@ fn needs_forwarding(ctx: &Ctx) -> Option<&'static str> {
     (!files.is_empty() && !files.iter().any(reads_journal)).then_some("syslog-ng")
 }
 
+/// The safety timer's command that makes the SSH server read its old configuration again. The counter of quick
+/// restarts is cleared first, that of a socket that starts it too: refused, the server would stay stopped. One
+/// that doesn't run isn't started by `verb`, and keeps its failed mark.
+fn read_again(unit: &str, verb: &str) -> String {
+    format!("systemctl is-active --quiet {u} && systemctl reset-failed {u} $(systemctl show -p TriggeredBy --value {u}) 2>/dev/null; systemctl {verb} {u}", u = super::keep::word(unit))
+}
+
 /// The plan that sets a setting; `value` None goes back to the default.
 pub fn plan(ctx: &Ctx, row: &Row, value: Option<&str>) -> Result<Plan, String> {
     let i = row.item();
@@ -869,11 +889,9 @@ pub fn plan(ctx: &Ctx, row: &Row, value: Option<&str>) -> Result<Plan, String> {
         if i.place == Place::Crypto {
             super::keep::commands(&mut p, "crypto-policy", &[format!("update-crypto-policies --set {}", super::keep::word(now))], &title, systemd);
         } else if let Some(touched) = touched {
-            // the counter of quick restarts is cleared first, that of a socket that starts it too: refused, the
-            // server would stay stopped
             let unit = crate::security::ssh_unit(ctx);
             let verb = crate::security::ssh_apply_verb(ctx, &unit);
-            super::keep::files(&mut p, i.key, &[touched], &[format!("systemctl reset-failed {u} $(systemctl show -p TriggeredBy --value {u}) 2>/dev/null; systemctl {verb} {u}", u = super::keep::word(&unit))], &title, systemd);
+            super::keep::files(&mut p, i.key, &[touched], &[read_again(&unit, verb)], &title, systemd);
         }
         p.notes.extend(new.as_deref().and_then(|v| keeps_out(i, v)).map(str::to_string));
         p.notes.push("log in from a second terminal before you keep it: not kept within 180 seconds, it is undone".into());
@@ -1023,6 +1041,8 @@ mod tests {
             assert!(set(&c, "sshd.LoginGraceTime", v).unwrap_err().contains("nobody logs in within"));
         }
         assert!(set(&c, "sshd.LoginGraceTime", "0").is_ok());
+        // the timer that undoes it: a server that had failed before stays among the failed units
+        assert!(read_again("ssh.service", "try-restart").starts_with("systemctl is-active --quiet ssh.service && systemctl reset-failed ssh.service "));
         // taken back, another file's value applies, and that isn't known to be harmless
         c.root.write_atomic(crate::security::SSHD_DROPIN, b"MaxSessions 7\n", 0o600, None).unwrap();
         assert!(plan(&c, &row(&c, "sshd.MaxSessions"), None).unwrap().keep.is_some());
@@ -1168,6 +1188,16 @@ mod tests {
         let r = row(&c, "resolved.DNSOverTLS");
         assert!(r.value.as_deref() == Some("no") && r.note.contains("ignores"), "{r:?}");
         assert!(plan(&c, &r, Some("yes")).unwrap_err().contains("systemd 239") && plan(&c, &r, Some("opportunistic")).is_ok());
+        // a server with a name, a port or an interface was written after an empty DNS=, and no server was left
+        for v in ["9.9.9.9#dns.quad9.net", "192.0.2.1 9.9.9.9:53", "fe80::1%eth0", "[fe80::1]:53"] {
+            assert!(set(&c, "resolved.DNS", v).unwrap_err().contains("systemd 239"), "{v}");
+        }
+        assert!(set(&c, "resolved.DNS", "9.9.9.9 2620:fe::fe").is_ok());
+        for (conf, value) in [("DNS=9.9.9.9#dns.quad9.net 192.0.2.1", "192.0.2.1"), ("DNS=9.9.9.9#dns.quad9.net", "not set")] {
+            c.root.write_atomic("/etc/systemd/resolved.conf", format!("[Resolve]\n{conf}\n").as_bytes(), 0o644, None).unwrap();
+            let r = row(&c, "resolved.DNS");
+            assert!(r.value.as_deref() == Some(value) && r.note.ends_with("ignores 9.9.9.9#dns.quad9.net") && r.from.ends_with("resolved.conf"), "{r:?}");
+        }
         // daemon-reload doesn't take this one over there
         assert!(set(&c, "system.RuntimeWatchdogSec", "30s").unwrap().notes.iter().any(|n| n.contains("next start of the machine")));
         c.root.write_atomic("/etc/systemd/system.conf", b"[Manager]\nRuntimeWatchdogSec=30s\n", 0o644, None).unwrap();
@@ -1177,6 +1207,7 @@ mod tests {
         assert_eq!(row(&c, "dnf.reboot").value.as_deref(), Some("when-needed"));
         let c = at("el9", "systemd 252 (252-46.el9)\n");
         assert!(row(&c, "sleep.AllowSuspend").value.is_some() && row(&c, "resolved.DNSOverTLS").value.as_deref() == Some("yes"));
+        assert!(set(&c, "resolved.DNS", "9.9.9.9#dns.quad9.net").is_ok());
         assert!(!set(&c, "system.RuntimeWatchdogSec", "30s").unwrap().notes.iter().any(|n| n.contains("next start")));
         let _ = std::fs::remove_dir_all(&at("el8", "").root.0);
         let _ = std::fs::remove_dir_all(&c.root.0);
@@ -1275,14 +1306,18 @@ mod tests {
         // Debian 13, Ubuntu, EL 9: the session applies it
         let c = system("umask-pam", Family::Debian, &[defs, ("/etc/pam.d/common-session", "session optional\tpam_umask.so\n")], &[]);
         let r = row(&c, "login.UMASK");
-        assert_eq!((r.from.as_str(), r.note.as_str()), ("/etc/login.defs", ""));
-        assert_eq!(paths(&plan(&c, &r, Some("027")).unwrap()), ["/etc/login.defs"]);
+        assert_eq!((r.from.as_str(), r.value.as_deref()), ("/etc/login.defs", Some("022")));
+        let p = plan(&c, &r, Some("027")).unwrap();
+        assert_eq!(paths(&p), ["/etc/login.defs"]);
+        assert!(r.note.contains("may get 002") && p.notes.iter().any(|n| n.contains("may get 007")), "{} {:?}", r.note, p.notes);
         // Debian 12: nothing does
         let c = system("umask-pam", Family::Debian, &[("/etc/login.defs", "UMASK 027\n"), ("/etc/pam.d/common-session", "session required pam_unix.so\n")], &[("pam-auth-update", "")]);
         let r = row(&c, "login.UMASK");
         assert!(r.value.as_deref() == Some("022") && r.note.contains("only useradd reads it"), "{r:?}");
         let p = plan(&c, &r, Some("027")).unwrap();
         assert_eq!(paths(&p), ["/etc/login.defs", "/usr/share/pam-configs/ctrlpanel-umask", "pam-auth-update --enable ctrlpanel-umask", "grep -q pam_umask.so /etc/pam.d/common-session"]);
+        // Debian 11's has no --disable, skips it and says that all is well
+        assert!(p.steps.iter().any(|s| matches!(s, Step::Run { undo: Some(u), .. } if u.join(" ").contains("--package --remove") && u.last().is_some_and(|p| p == "ctrlpanel-umask"))), "{:?}", p.steps);
         // no tool for it: refused, with what to do
         let c = system("umask-pam", Family::Arch, &[defs, ("/etc/pam.d/system-login", "session required pam_unix.so\n")], &[]);
         assert!(set(&c, "login.UMASK", "027").unwrap_err().contains("isn't in /etc/pam.d/system-login"));
@@ -1290,7 +1325,7 @@ mod tests {
         let c = system("umask-pam", Family::Rhel, &[defs, ("/etc/pam.d/postlogin", "session optional pam_umask.so umask=077\n")], &[]);
         assert!(row(&c, "login.UMASK").value.as_deref() == Some("077") && set(&c, "login.UMASK", "027").unwrap_err().contains("change it there"));
         // RHEL 8: the shell's start-up files have the last word, and EL 9's only where there is none yet
-        const PROFILE: &str = "if [ $UID -gt 199 ]; then\n    umask 002\nelse\n    umask 022\nfi\n";
+        const PROFILE: &str = "# /etc/profile.d/ is for changes\nif [ $UID -gt 199 ]; then\n    umask 002\nelse\n    umask 022\nfi\nfor i in /etc/profile.d/*.sh /etc/profile.d/sh.local ; do\n    . \"$i\"\ndone\n";
         let c = system("umask-pam", Family::Rhel, &[defs, ("/etc/pam.d/postlogin", "session optional pam_umask.so silent\n"), ("/etc/profile", PROFILE)], &[]);
         let r = row(&c, "login.UMASK");
         assert!(r.value.as_deref() == Some("002 or 022") && r.from == "/etc/profile" && !r.changed(), "{r:?}");
@@ -1301,8 +1336,38 @@ mod tests {
         let r = row(&c, "login.UMASK");
         assert_eq!((r.value.as_deref(), r.from.as_str()), (Some("027"), pro::UMASK_SHELLS));
         assert_eq!(paths(&plan(&c, &r, None).unwrap()), ["/etc/login.defs", pro::UMASK_SHELLS], "taken back, the file goes");
+        // read after the panel's file, or by a profile that doesn't read it at all: people get that one
+        let bashrc = "for i in /etc/profile.d/*.sh; do . \"$i\"; done\numask 022\n";
+        for (file, text, at) in [
+            ("/etc/profile", format!("{PROFILE}umask 022\n"), "/etc/profile:10"),
+            ("/etc/profile.d/zz-site.sh", "# ours\numask 022 # yes\n".into(), "/etc/profile.d/zz-site.sh:2"),
+            ("/etc/profile.d/sh.local", "umask 022\n".into(), "/etc/profile.d/sh.local:1"),
+            ("/etc/bashrc", bashrc.into(), "/etc/bashrc:2"),
+            ("/etc/profile", "umask 022\n".into(), "/etc/profile:1"),
+        ] {
+            let was = c.root.read_string(file);
+            c.root.write_atomic(file, text.as_bytes(), 0o644, None).unwrap();
+            let r = row(&c, "login.UMASK");
+            assert_eq!((r.value.as_deref(), r.from.as_str()), (Some("022"), at));
+            assert!(plan(&c, &r, Some("077")).unwrap_err().contains(&format!("{at} sets a umask of its own")), "{at}");
+            match was {
+                Some(t) => c.root.write_atomic(file, t.as_bytes(), 0o644, None).unwrap(),
+                None => c.root.remove(file).unwrap(),
+            }
+        }
+        // one that is read before it is won over
+        c.root.write_atomic("/etc/profile.d/50-site.sh", b"umask 022\n", 0o644, None).unwrap();
+        assert_eq!(row(&c, "login.UMASK").from, pro::UMASK_SHELLS);
         let c = system("umask-pam", Family::Rhel, &[defs, ("/etc/pam.d/postlogin", "session optional pam_umask.so silent\n"), ("/etc/bashrc", "    [ `umask` -eq 0 ] && umask 022\n")], &[]);
-        assert_eq!(row(&c, "login.UMASK").from, "/etc/login.defs");
+        let r = row(&c, "login.UMASK");
+        assert_eq!((r.from.as_str(), r.note.as_str()), ("/etc/login.defs", ""));
+        // the group's part, where the module's line says so
+        c.root.write_atomic("/etc/pam.d/postlogin", b"session optional pam_umask.so silent usergroups\n", 0o644, None).unwrap();
+        for (v, note) in [("027", "gets 007"), ("0022", "gets 0002"), ("007", ""), ("\u{fc}\u{fc}27", "")] {
+            c.root.write_atomic("/etc/login.defs", format!("UMASK {v}\n").as_bytes(), 0o644, None).unwrap();
+            let r = row(&c, "login.UMASK");
+            assert!(if note.is_empty() { r.note.is_empty() } else { r.note.contains(note) }, "{v}: {}", r.note);
+        }
         let _ = std::fs::remove_dir_all(&c.root.0);
     }
 

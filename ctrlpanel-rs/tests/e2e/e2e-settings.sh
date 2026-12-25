@@ -70,9 +70,10 @@ while read -r name new <&3; do
     # the program itself says so
     key=${name#*.}
     case $name in
-        # what a login shell of somebody gets, not what the file says
+        # what a login shell of somebody gets, not what the file says (Arch's su has a stack of its own, without
+        # pam_umask: only a console or SSH login gets it there)
         login.UMASK)
-            id setadm >/dev/null 2>&1 && grep -q pam_umask /etc/pam.d/common-session /etc/pam.d/postlogin /etc/pam.d/system-login 2>/dev/null && { got=$(su -l setadm -c umask </dev/null 2>/dev/null); case $got in *27|*07) ;; *) bad "UMASK $new, and setadm's shell has $got"; continue ;; esac; } ;;
+            id setadm >/dev/null 2>&1 && grep -q pam_umask /etc/pam.d/common-session /etc/pam.d/postlogin 2>/dev/null && { got=$(su -l setadm -c umask </dev/null 2>/dev/null); case $got in *27|*07) ;; *) bad "UMASK $new, and setadm's shell has $got"; continue ;; esac; } ;;
         resolved.DNS) systemctl is-active --quiet systemd-resolved && { resolvectl dns 2>/dev/null | grep -q "^Global: $new\$" || { bad "systemd-resolved has $(resolvectl dns 2>&1 | head -n1)"; continue; }; } ;;
         sshd.*)
             sshd=$(command -v sshd || echo /usr/sbin/sshd)
@@ -180,7 +181,22 @@ if [ -n "$(value logind.HandleLidSwitch)" ]; then
     "$CP" settings set logind.HandleLidSwitch ignore --yes > /tmp/set.out 2>&1; one=$(latest)
     sed -i 's/ignore/lock/' $f
     if ! "$CP" rollback "$one" --yes > /tmp/set.out 2>&1 && [ ! -e $f ] && grep -q '^HandleLidSwitch=lock$' "/var/lib/ctrlpanel/changes/$one"/*.later && grep -q '! .*was edited since' /tmp/set.out; then ok "an edit that is lost is told, and kept"; else bad "an edit that is lost is told, and kept"; fi
+    # a setting somebody added to the file that is lost with it is kept as well, and one that was doubled isn't guessed
+    "$CP" settings set logind.HandleLidSwitch ignore --yes > /tmp/set.out 2>&1; one=$(latest)
+    printf 'IdleActionSec=25min\nHandleLidSwitch=ignore\n' >> $f
+    if ! "$CP" rollback "$one" --yes > /tmp/set.out 2>&1 && [ ! -e $f ] && grep -q '^IdleActionSec=25min$' "/var/lib/ctrlpanel/changes/$one"/*.later; then ok "a line that is there twice: the file goes, and is kept"; else bad "a line that is there twice: the file goes, and is kept"; fi
     rmdir /etc/systemd/logind.conf.d 2>/dev/null
+fi
+
+# a key that root gave somebody and that was edited since goes with the rollback: it let its owner in, after
+# "rolled back"
+if id setadm >/dev/null 2>&1; then
+    f=/home/setadm/.ssh/authorized_keys; cp -p $f /tmp/set.auth
+    rm -f /tmp/set.key2*; ssh-keygen -q -t ed25519 -N '' -C contractor@x -f /tmp/set.key2; blob=$(cut -d' ' -f2 /tmp/set.key2.pub)
+    "$CP" sshkey add setadm "$(cat /tmp/set.key2.pub)" --yes > /tmp/set.out 2>&1; one=$("$CP" history --json | sed -n 's/^    "id": "\(.*\)",$/\1/p' | head -n1)
+    sed -i "s|^ssh-ed25519 $blob|from=\"10.0.0.0/8\" &|" $f; grep -q "^from.*$blob" $f || bad "the key wasn't edited"
+    if ! "$CP" rollback "$one" --yes > /tmp/set.out 2>&1 && ! grep -q "$blob" $f && cmp -s $f /tmp/set.auth && grep -q "$blob" "/var/lib/ctrlpanel/changes/$one"/*.later; then ok "a key that was edited since is gone after the rollback"; else bad "a key that was edited since is gone after the rollback"; fi
+    rm -f /tmp/set.key2* /tmp/set.auth
 fi
 
 # ten restarts of the journal in a row and their rollbacks: systemd refuses the sixth within ten seconds, and
@@ -216,6 +232,18 @@ if [ -n "$(value pwquality.minlen)" ]; then
     cat /tmp/set.pam > "$f"; rm -f /tmp/set.pam
 fi
 
+# a umask that the shells read after anything the panel writes: that one is shown, and not written past
+if [ -n "$(value login.UMASK)" ]; then
+    cp -p /etc/profile /tmp/set.profile; echo 'umask 022' >> /etc/profile
+    [ "$(value login.UMASK)" = 022 ] && ! "$CP" settings set login.UMASK 077 --yes > /tmp/set.out 2>&1 && grep -q '/etc/profile:[0-9]* sets' /tmp/set.out && ok "a umask at the end of /etc/profile is shown, and not written past" || bad "a umask at the end of /etc/profile is shown, and not written past"
+    cp -p /tmp/set.profile /etc/profile; rm -f /tmp/set.profile
+fi
+
+# a name after a server's address is a word that systemd before 246 (RHEL 8) skips, and no server was left
+if [ -n "$(value resolved.DNS)" ] && [ "$(systemctl --version | sed -n '1s/^systemd \([0-9]*\).*/\1/p')" -lt 246 ]; then
+    ! "$CP" settings set resolved.DNS '9.9.9.9#dns.quad9.net' --yes > /tmp/set.out 2>&1 && grep -q "doesn't know" /tmp/set.out && ok "a DNS server with a name is refused here" || bad "a DNS server with a name is refused here"
+fi
+
 # not kept: the safety timer or the panel undoes it
 if [ -n "$(value sshd.PermitRootLogin)" ]; then
     old=$(value sshd.PasswordAuthentication); new=$([ "$old" = yes ] && echo no || echo yes)
@@ -234,6 +262,20 @@ if systemctl cat ssh.socket >/dev/null 2>&1 && [ -n "$(value sshd.MaxAuthTries)"
     [ "$sact" = active ] && systemctl start ssh.service || systemctl stop ssh.service 2>/dev/null
     [ "$act" = active ] && systemctl start ssh.socket || systemctl stop ssh.socket
     [ "$sact" = active ] && [ "$(systemctl is-active ssh.service)" != active ] && systemctl start ssh.service
+    sleep 1
+fi
+
+# an SSH server that has failed stays among the failed units: a change doesn't start it, and wiped its mark
+if [ -n "$(value sshd.LogLevel)" ]; then
+    u=$(for u in ssh sshd; do [ "$(systemctl show -p LoadState --value $u.service)" = loaded ] && echo $u && break; done)
+    sact=$(systemctl is-active $u.service) act=$(systemctl is-active $u.socket)
+    mkdir -p /run/systemd/system/$u.service.d; printf '[Service]\nExecStartPre=\nExecStart=\nExecStart=/bin/false\nRestart=no\nType=simple\n' > /run/systemd/system/$u.service.d/set.conf
+    systemctl daemon-reload; systemctl stop $u.socket 2>/dev/null; systemctl restart $u.service 2>/dev/null; sleep 1
+    [ "$(systemctl is-active $u.service)" = failed ] || bad "$u.service didn't fail: $(systemctl is-active $u.service)"
+    "$CP" settings set sshd.LogLevel VERBOSE --yes > /tmp/set.out 2>&1; "$CP" rollback latest --yes >> /tmp/set.out 2>&1
+    [ "$(systemctl is-active $u.service)" = failed ] && ok "$u.service had failed, and still says so" || bad "$u.service had failed, and is $(systemctl is-active $u.service) now"
+    rm -rf /run/systemd/system/$u.service.d; systemctl daemon-reload; systemctl reset-failed $u.service 2>/dev/null
+    [ "$act" = active ] && systemctl start $u.socket; [ "$sact" = active ] && systemctl start $u.service
     sleep 1
 fi
 

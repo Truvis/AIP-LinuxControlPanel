@@ -47,7 +47,7 @@ Check ids come from `ctrlpanel checks`, for example `ssh-root-login`, `kernel-kp
 | Command | What it does | Options | Root |
 |---|---|---|---|
 | `history` | Recorded changes, newest first: applied, rolled back, interrupted, being applied now; a guarded change (firewall, SSH or network stop) also confirmed, waiting for confirmation, or undone by its safety timer | `--json` | yes (the backups can hold secrets) |
-| `rollback ID` | Undo one change. A file edited since keeps the later edits; where they can't be told from this change's lines, the preview says so, the old version replaces the file and the edited one is kept with the change | `--yes`, `--dry-run` | yes |
+| `rollback ID` | Undo one change. A file edited since keeps the later edits while this change's lines are still as it left them; where one was edited, moved, doubled or taken out, or an older version made the change and didn't note them, the preview says so, the old version replaces the file and the edited one is kept with the change | `--yes`, `--dry-run` | yes |
 | `rollback latest` | Undo the newest change that can still be undone | `--yes`, `--dry-run` | yes |
 
 ### System profiles
@@ -601,7 +601,7 @@ The commands ctrlpanel runs get `LC_ALL=C.UTF-8`, `SYSTEMD_COLORS=0`, `PAGER=cat
 | `/var/lib/ctrlpanel/changes/ID/manifest.json` | the undo manifest of one change, saved before each step |
 | `/var/lib/ctrlpanel/changes/ID/N.orig` | the original of each file the change replaced (can hold secrets) |
 | `/var/lib/ctrlpanel/changes/ID/N.after` | the file as the change left it, so that a rollback can tell later edits from this change's; not of private keys and passwords |
-| `/var/lib/ctrlpanel/changes/ID/N.later` | a file with later edits as it was when a rollback replaced or removed it |
+| `/var/lib/ctrlpanel/changes/ID/N.later` | a file with later edits, or with what may be some, as it was when a rollback replaced or removed it |
 | `/var/lib/ctrlpanel/changes.log` | one JSON line per applied, kept, failed or rolled back change |
 | `/var/lib/ctrlpanel/lock` | held while a change is applied or rolled back; a second ctrlpanel waits 15 seconds, then refuses |
 | `ctrlpanel-fw-revert-*`, `ctrlpanel-startup-revert-*`, `ctrlpanel-keep-*` | transient systemd timers that undo a firewall change, a stopped SSH server or network service, or a change to an interface, to NAT or to sshd's or PAM's configuration, unless it is kept |

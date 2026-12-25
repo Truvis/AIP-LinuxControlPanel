@@ -310,11 +310,23 @@ fn a_umask_nobody_gets_is_no_pass() {
     let root = tree("umask-pass", &[("/etc/login.defs", "UMASK 027\n"), ("/etc/pam.d/postlogin", "session optional pam_umask.so silent\n")]);
     let run = || evaluate(&Ctx::fake(root.clone(), Family::Rhel, &[]), &check("acct-umask"));
     assert_eq!(run().status, Status::Pass);
-    root.write_atomic("/etc/profile", b"    umask 002\n    umask 022\n", 0o644, None).unwrap();
+    let profile = "    umask 002\n    umask 022\nfor i in /etc/profile.d/*.sh; do . \"$i\"; done\n";
+    root.write_atomic("/etc/profile", profile.as_bytes(), 0o644, None).unwrap();
     let f = run();
     assert!(f.status == Status::Fail && f.detail.contains("people get 002 or 022") && f.items[0].contains("/etc/profile sets a umask of its own"), "{f:?}");
     let ctx = Ctx::fake(root.clone(), Family::Rhel, &[]);
     assert!(plan_fix(&ctx, &[&check("acct-umask")]).unwrap().steps.iter().any(|s| matches!(s, Step::Write { path, content, .. } if path == pro::UMASK_SHELLS && content.ends_with("umask 027\n"))));
+    // the panel's file is there, and a line below the loop that reads it wins over it
+    root.write_atomic(pro::UMASK_SHELLS, b"umask 027\n", 0o644, None).unwrap();
+    assert_eq!(run().status, Status::Pass);
+    root.write_atomic("/etc/profile", format!("{profile}umask 022\n").as_bytes(), 0o644, None).unwrap();
+    let f = run();
+    assert!(f.status == Status::Fail && f.detail.contains("people get 022") && f.items[0].starts_with("/etc/profile:4 sets"), "{f:?}");
+    assert!(plan_fix(&Ctx::fake(root.clone(), Family::Rhel, &[]), &[&check("acct-umask")]).unwrap_err().contains("/etc/profile:4"));
+    // an administrator's own file that is as strict isn't in the way of /etc/login.defs
+    root.write_atomic("/etc/profile", format!("{profile}umask 077\n").as_bytes(), 0o644, None).unwrap();
+    root.write_atomic("/etc/login.defs", b"UMASK 022\n", 0o644, None).unwrap();
+    assert!(plan_fix(&Ctx::fake(root.clone(), Family::Rhel, &[]), &[&check("acct-umask")]).is_ok());
     let _ = std::fs::remove_dir_all(&root.0);
 }
 
@@ -968,12 +980,14 @@ fn faillock_and_pwquality() {
             ("/etc/security/faillock.conf", "# deny = 3\n"),
         ],
     );
-    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("pam-auth-update --enable faillock faillock_notify", 0, "")]);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("pam-auth-update", 0, "")]);
     let f = evaluate(&ctx, &check("acct-faillock"));
     assert_eq!(f.status, Status::Fail);
     let plan = plan_fix(&ctx, &[&check("acct-faillock")]).unwrap();
     let text = format!("{plan:?}");
     assert!(text.contains("unlock_time = 900") && text.contains("deny = 3") && text.contains("pam-configs/faillock_notify") && text.contains("--enable"), "{text}");
+    // taken back in a way that Debian 11's pam-auth-update knows as well
+    assert!(text.contains("--package --remove") && !text.contains("--disable"), "{text}");
     // on the stack with deny=4 on the line but the default unlock time: only that is wrong
     let root2 = tree("pam2", &[("/etc/pam.d/system-auth", "auth required pam_faillock.so preauth deny=4 even_deny_root\nauth sufficient pam_unix.so\nauth [default=die] pam_faillock.so authfail\n")]);
     let ctx2 = Ctx::fake(root2.clone(), Family::Rhel, &[]);
@@ -1125,7 +1139,7 @@ fn aide_shipped_timer() {
 #[test]
 fn usbguard_and_faillock_fix_order() {
     let root = tree("usbg2", &[("/sys/bus/usb/devices/usb1", ""), ("/etc/pam.d/common-auth", "auth required pam_unix.so\n")]);
-    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("pam-auth-update --enable faillock faillock_notify", 0, "")]);
+    let ctx = Ctx::fake(root.clone(), Family::Debian, &[("pam-auth-update", 0, "")]);
     let p = plan_fix(&ctx, &[&check("dev-usbguard")]).unwrap();
     let steps: Vec<String> = p.steps.iter().map(|s| format!("{s:?}")).collect();
     // the last step that mentions it (the mask step's undo also says unmask)

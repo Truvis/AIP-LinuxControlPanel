@@ -566,7 +566,7 @@ fn start(plan: &mut Plan, unit: &str, now: systemd::Now) -> String {
 const PAM_OFF: &str = "pam-auth-update --package --remove \"$1\" && { grep -qxF -- \"$1\" /var/lib/pam/seen || echo \"$1\" >> /var/lib/pam/seen; }";
 
 /// Turn a PAM profile on (pam-auth-update): the step, and the command the keep timer undoes it with.
-fn pam_on(plan: &mut Plan, profile: &str) -> String {
+pub(crate) fn pam_on(plan: &mut Plan, profile: &str) -> String {
     let undo = crate::engine::owned(&["sh", "-c", PAM_OFF, "sh", profile]);
     let back = keep::line(&undo);
     plan.steps.push(Step::Run { argv: crate::engine::owned(&["pam-auth-update", "--enable", profile]), undo: Some(undo) });

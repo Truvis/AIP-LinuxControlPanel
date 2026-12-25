@@ -197,7 +197,8 @@ pub struct Umask {
     pub from: String,
     /// Why that isn't what /etc/login.defs says, or needn't be.
     pub note: String,
-    /// It stands on a PAM module's line, which wins over any file.
+    /// It stands where nothing the panel writes wins over it: on a PAM module's line, or in a start-up file of
+    /// the shells that comes after the panel's.
     pub fixed: bool,
 }
 
@@ -212,42 +213,97 @@ fn no_pam_umask(ctx: &Ctx) -> Option<&'static str> {
     if here.iter().any(has) { None } else { here.first().copied() }
 }
 
-/// The umasks that /etc/profile and /etc/bashrc give whatever was set before them (RHEL 8: `umask 002`), and
-/// which of the two does. RHEL 9's `[ `umask` -eq 0 ] && umask 022` isn't one.
-fn shell_umasks(ctx: &Ctx) -> Option<(Vec<String>, &'static str)> {
-    ["/etc/profile", "/etc/bashrc"].into_iter().find_map(|f| {
-        let mut v: Vec<String> = ctx.file(f)?.lines().filter_map(|l| l.trim().strip_prefix("umask ")).map(|v| v.split(['#', ';']).next().unwrap_or("").trim().to_string()).filter(|v| (3..=4).contains(&v.len()) && v.chars().all(|c| c.is_digit(8))).collect();
+/// The umasks that the shells' start-up files give whatever was set before them (RHEL 8: `umask 002`), and
+/// where: the last one read before [`UMASK_SHELLS`], and the last one read after it. RHEL 9's
+/// `[ `umask` -eq 0 ] && umask 022` isn't one.
+fn shell_umasks(ctx: &Ctx) -> [Option<(String, String)>; 2] {
+    const DIR: &str = "/etc/profile.d";
+    // the line of a file that reads the directory; without one, nothing in there counts
+    let reads = |f: &str| ctx.file(f).unwrap_or_default().lines().enumerate().filter(|(_, l)| l.contains(DIR) && !l.trim_start().starts_with('#')).last().map(|(n, _)| n);
+    let value = |l: &str| l.trim().strip_prefix("umask ").map(|v| v.split(['#', ';']).next().unwrap_or("").trim().to_string()).filter(|v| (3..=4).contains(&v.len()) && v.chars().all(|c| c.is_digit(8)));
+    let mut found = [None, None];
+    let mut look = |file: String, lines: std::ops::Range<usize>, late: bool| {
+        let (at, mut v): (Vec<usize>, Vec<String>) = ctx.file(&file).unwrap_or_default().lines().enumerate().filter(|(n, _)| lines.contains(n)).filter_map(|(n, l)| Some((n + 1, value(l)?))).unzip();
         v.dedup();
-        (!v.is_empty()).then_some((v, f))
-    })
+        if let Some(n) = at.last() {
+            found[usize::from(late)] = Some((v.join(" or "), if late { format!("{file}:{n}") } else { file }));
+        }
+    };
+    // in the order they are read. /etc/bashrc is for the shells that aren't a login's, and ~/.bashrc reads it
+    // after /etc/profile: what counts there for both is what comes last in it
+    let (in_profile, in_bashrc) = (reads("/etc/profile"), reads("/etc/bashrc"));
+    look("/etc/bashrc".into(), 0..in_bashrc.unwrap_or(0), false);
+    look("/etc/profile".into(), 0..in_profile.unwrap_or(0), false);
+    if in_profile.is_some() {
+        for f in ctx.list(DIR).into_iter().filter(|n| n.ends_with(".sh")).map(|n| format!("{DIR}/{n}")).filter(|f| f != UMASK_SHELLS) {
+            let late = f.as_str() > UMASK_SHELLS;
+            look(f, 0..usize::MAX, late);
+        }
+        if ctx.file("/etc/profile").is_some_and(|t| t.contains("sh.local")) {
+            look(format!("{DIR}/sh.local"), 0..usize::MAX, true);
+        }
+    }
+    look("/etc/profile".into(), in_profile.unwrap_or(0)..usize::MAX, true);
+    look("/etc/bashrc".into(), in_bashrc.unwrap_or(0)..usize::MAX, true);
+    found
 }
 
-/// The umask a login gets: from pam_umask's own line, from /etc/profile after it, or from UMASK in
+/// What pam_umask makes of `value` for an account with a group of its own, where that is something else: the
+/// group gets the owner's rights, so 027 becomes 007. An option on its line says so. Without one that depends on
+/// how the module was built, which no file here tells: Ubuntu's goes by USERGROUPS_ENAB, Debian 13's does it
+/// in any case, Debian 12's and everybody else's don't.
+fn own_groups(ctx: &Ctx, value: &str) -> Option<String> {
+    let digits: Vec<char> = value.chars().collect();
+    let [.., owner, group, _] = digits.as_slice() else { return None };
+    if owner == group || !digits.iter().all(|c| c.is_digit(8)) {
+        return None;
+    }
+    let theirs: String = digits.iter().enumerate().map(|(n, c)| if n + 2 == digits.len() { owner } else { c }).collect();
+    let line = |option: &str| on_session_line(ctx, option).is_some();
+    if line("usergroups") {
+        return Some(format!("an account with a group of its own gets {theirs}: usergroups on pam_umask's line gives the group the owner's rights"));
+    }
+    let off = line("nousergroups") && super::login_defs_value(ctx, "USERGROUPS_ENAB").as_deref() == Some("no");
+    (ctx.family == Family::Debian && !off).then(|| format!("an account with a group of its own, as useradd makes them, may get {theirs}: pam_umask gives the group the owner's rights on Ubuntu, unless USERGROUPS_ENAB in /etc/login.defs is no, and on Debian from 13 on, unless its line has nousergroups"))
+}
+
+/// An option on pam_umask's line in the session stack, and the file that line is in.
+fn on_session_line(ctx: &Ctx, option: &str) -> Option<(String, &'static str)> {
+    let line = |f: &str| pam_lines(&ctx.file(f).unwrap_or_default()).into_iter().find(|l| l.typ == "session" && l.module == "pam_umask.so");
+    SESSION_STACKS.into_iter().filter(|f| ctx.exists(f)).find_map(|f| Some((pam_arg(&line(f)?, option)?.to_string(), f)))
+}
+
+/// The umask a login gets: from pam_umask's own line, from the shells' start-up files after it, or from UMASK in
 /// /etc/login.defs where a session applies that at all.
 pub fn umask(ctx: &Ctx) -> Umask {
     let set = super::login_defs_value(ctx, "UMASK").unwrap_or_else(|| "022".into());
-    let line = SESSION_STACKS.into_iter().filter(|f| ctx.exists(f)).find_map(|f| pam_lines(&ctx.file(f).unwrap_or_default()).into_iter().find(|l| l.typ == "session" && l.module == "pam_umask.so").and_then(|l| Some((pam_arg(&l, "umask")?.to_string(), f))));
-    if let Some((v, f)) = shell_umasks(ctx) {
+    let [early, late] = shell_umasks(ctx);
+    if let Some((v, at)) = late {
+        return Umask { value: v, note: format!("{at} sets a umask of its own at every login, after /etc/login.defs (UMASK {set}) and after any file the panel could write: change it there"), from: at, fixed: true };
+    }
+    if let Some((v, f)) = early {
         let own = ctx.file(UMASK_SHELLS).and_then(|t| t.lines().rev().find_map(|l| l.strip_prefix("umask ").map(|v| v.trim().to_string())));
         return match own {
             Some(v) => Umask { value: v, from: UMASK_SHELLS.into(), ..Default::default() },
-            None => Umask { value: v.join(" or "), from: f.into(), note: format!("{f} sets a umask of its own at every login, after /etc/login.defs (UMASK {set}): a value set here goes into {UMASK_SHELLS} as well, which is read later"), fixed: false },
+            None => Umask { value: v, note: format!("{f} sets a umask of its own at every login, after /etc/login.defs (UMASK {set}): a value set here goes into {UMASK_SHELLS} as well, which is read later"), from: f, fixed: false },
         };
     }
-    if let Some((v, f)) = line {
+    if let Some((v, f)) = on_session_line(ctx, "umask") {
         return Umask { value: v, from: f.into(), note: format!("set on pam_umask's line in {f}, which wins over /etc/login.defs: change it there"), fixed: true };
     }
     if let Some(f) = no_pam_umask(ctx) {
         return Umask { value: "022".into(), from: String::new(), note: format!("no session applies UMASK of /etc/login.defs ({set}) here, only useradd reads it: pam_umask isn't in {f}"), fixed: false };
     }
     let from = if super::login_defs_value(ctx, "UMASK").is_some() { "/etc/login.defs" } else { "" };
-    Umask { value: set, from: from.into(), ..Default::default() }
+    Umask { note: own_groups(ctx, &set).unwrap_or_default(), value: set, from: from.into(), fixed: false }
 }
 
 /// What a new UMASK in /etc/login.defs needs besides, so that sessions get it: pam_umask in the session stack,
 /// and a file for the shells whose /etc/profile sets another one after it.
 pub fn umask_steps(ctx: &Ctx, value: &str, plan: &mut Plan) -> Result<(), String> {
-    if let Umask { fixed: true, note, .. } = umask(ctx) {
+    // (one that is as strict stands in nobody's way)
+    let strict = |v: &str| u32::from_str_radix(value, 8).is_ok_and(|m| super::Want::UmaskAtLeast(m).ok(v));
+    if let Umask { fixed: true, value: now, note, .. } = umask(ctx) && !strict(&now) {
         return Err(note);
     }
     if let Some(f) = no_pam_umask(ctx) {
@@ -256,14 +312,16 @@ pub fn umask_steps(ctx: &Ctx, value: &str, plan: &mut Plan) -> Result<(), String
         }
         let name = UMASK_PROFILE.rsplit('/').next().unwrap_or("");
         plan.steps.push(Step::Write { path: UMASK_PROFILE.into(), content: "Name: Set the umask from /etc/login.defs\nDefault: yes\nPriority: 0\nSession-Type: Additional\nSession:\n\toptional\tpam_umask.so\n".into(), mode: 0o644 });
-        plan.steps.push(Step::run_undo(&["pam-auth-update", "--enable", name], &["pam-auth-update", "--disable", name]));
+        let _ = crate::sys::directory::pam_on(plan, name);
         // it leaves a file alone that somebody edited by hand
         plan.steps.push(Step::check(&["grep", "-q", "pam_umask.so", f]));
         plan.notes.push(format!("no session applies UMASK here yet, only useradd reads it: this adds pam_umask to {f}, with pam-auth-update"));
     }
-    if let Some((_, f)) = shell_umasks(ctx) {
-        let content = format!("# Managed by ctrlpanel: {f} sets a umask of its own at every login, after\n# UMASK of /etc/login.defs, and reads this file later.\numask {value}\n");
+    if let [Some((_, f)), _] = shell_umasks(ctx) {
+        let content = format!("# Managed by ctrlpanel: {f} sets a umask of its own at every login, after\n# UMASK of /etc/login.defs, and this file is read later.\numask {value}\n");
         plan.steps.push(Step::Write { path: UMASK_SHELLS.into(), content, mode: 0o644 });
+    } else {
+        plan.notes.extend(own_groups(ctx, value));
     }
     plan.notes.push("applies to the next login; files that are there keep their rights".into());
     Ok(())
@@ -355,18 +413,12 @@ pub fn faillock_fix(ctx: &Ctx, c: &Check, _: &Finding) -> Result<Plan, String> {
     if !in_stack {
         match ctx.family {
             Family::Debian if ctx.have("pam-auth-update") => {
-                let mut names = Vec::new();
-                for (path, content) in FAILLOCK_PROFILES {
-                    if !ctx.exists(path) {
-                        plan.steps.push(Step::Write { path: path.into(), content: content.into(), mode: 0o644 });
-                    }
-                    names.push(path.rsplit('/').next().unwrap_or(""));
+                for (path, content) in FAILLOCK_PROFILES.into_iter().filter(|(p, _)| !ctx.exists(p)) {
+                    plan.steps.push(Step::Write { path: path.into(), content: content.into(), mode: 0o644 });
                 }
-                let mut on = vec!["pam-auth-update", "--enable"];
-                on.extend(&names);
-                let mut off = vec!["pam-auth-update", "--disable"];
-                off.extend(&names);
-                plan.steps.push(Step::run_undo(&on, &off));
+                for (path, _) in FAILLOCK_PROFILES {
+                    let _ = crate::sys::directory::pam_on(&mut plan, path.rsplit('/').next().unwrap_or(""));
+                }
                 // pam-auth-update leaves a hand-edited common-auth alone (and says so): then
                 // nothing changed, and the plan is rolled back
                 plan.steps.push(Step::check(&["grep", "-q", "pam_faillock.so", "/etc/pam.d/common-auth"]));
