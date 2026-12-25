@@ -2071,7 +2071,7 @@ fn sudo_grants(text: &str) -> (HashSet<String>, HashSet<String>) {
     let (mut users, mut groups) = (HashSet::new(), HashSet::new());
     for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let line = sudoers::Line { file: String::new(), no: 0, text: l.to_string() };
-        for who in line.root_rule(true).filter(|r| r.gives == sudoers::Gives::All).map(|r| r.who).unwrap_or_default() {
+        for who in line.root_rule(true).filter(sudoers::RootRule::gives_all).map(|r| r.who).unwrap_or_default() {
             match who.strip_prefix('%') {
                 Some(g) if g.starts_with(['#', ':']) => {}
                 Some(g) => drop(groups.insert(g.to_string())),

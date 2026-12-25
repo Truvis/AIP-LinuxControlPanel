@@ -155,7 +155,7 @@ fn open(ctx: &Ctx, name: &str) -> Option<(String, Option<String>)> {
 
 /// Whether libpam finds a module: a path is its file, a name one in the module directory. Yes where
 /// it isn't known which directory that is.
-pub(super) fn there(ctx: &Ctx, module: &str) -> bool {
+fn there(ctx: &Ctx, module: &str) -> bool {
     let is_file = |p: String| ctx.root.p(&p).is_file();
     if module.starts_with('/') {
         return is_file(module.into());
@@ -209,8 +209,9 @@ fn load(ctx: &Ctx, path: &str, text: &str, depth: usize, level: usize, left: &mu
 /// they are among those a module goes by (see [`never_refuses`]). One that checks says auth_err,
 /// and whatever other failure its own rule names: which it is depends on the account and the
 /// moment (user_unknown for a local account asked of pam_sss, maxtries at the third wrong password,
-/// authinfo_unavail while a server is down), and those the rule doesn't name are treated alike.
-fn answers(h: &Handler, module: &str, args: &[String], there: bool, some: bool) -> Vec<(Answer, String)> {
+/// authinfo_unavail while a server is down), and those the rule doesn't name are treated alike. A module
+/// that `takes` names may say yes as well.
+fn answers(h: &Handler, module: &str, args: &[String], there: bool, some: bool, takes: &dyn Fn(&str) -> bool) -> Vec<(Answer, String)> {
     if !there {
         return vec![(MODULE_UNKNOWN, String::new())];
     }
@@ -233,6 +234,9 @@ fn answers(h: &Handler, module: &str, args: &[String], there: bool, some: bool) 
             let failure = |v: &Answer| ![SUCCESS, NEW_AUTHTOK_REQD, IGNORE, MODULE_UNKNOWN, AUTH_ERR].contains(v) && !NOT_FAILURES.contains(&VALUES[*v]);
             let mut v = one(AUTH_ERR);
             v.extend((0..h.actions.len()).filter(|a| failure(a) && h.actions[*a] != h.actions[AUTH_ERR]).map(|a| (a, String::new())));
+            if takes(module) {
+                v.extend(one(SUCCESS));
+            }
             v
         }
     }
@@ -244,7 +248,7 @@ const MAX_STATES: usize = 50_000;
 
 /// Walk the stack (_pam_dispatch_aux) with every answer its modules may give. Some: one way through
 /// it ends in success, with the rule that said yes last and why. Err: too many ways.
-fn walk(stack: &[Handler], some: bool) -> Result<Option<String>, String> {
+fn walk(stack: &[Handler], some: bool, takes: &dyn Fn(&str) -> bool) -> Result<Option<String>, String> {
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     enum So {
         Undefined,
@@ -291,7 +295,7 @@ fn walk(stack: &[Handler], some: bool) -> Result<Option<String>, String> {
                 continue;
             }
             Kind::Fails => (vec![(PERM_DENIED, String::new())], "", ""),
-            Kind::Module { module, args, text, there } => (answers(h, module, args, *there, some), text.as_str(), module.rsplit('/').next().unwrap_or("")),
+            Kind::Module { module, args, text, there } => (answers(h, module, args, *there, some, takes), text.as_str(), module.rsplit('/').next().unwrap_or("")),
         };
         // (the first is tried first: the plain failure, before a rarer one)
         for (says, why) in says.into_iter().rev().filter(|(a, _)| *a != INCOMPLETE) {
@@ -343,6 +347,12 @@ fn walk(stack: &[Handler], some: bool) -> Result<Option<String>, String> {
 /// What the auth stack of the service `name` makes of somebody without credentials. None when
 /// there is no such service.
 pub fn judge(ctx: &Ctx, name: &str) -> Option<Verdict> {
+    judge_with(ctx, name, &|_| false)
+}
+
+/// The same of somebody who has nothing but what the modules that `takes` names ask for (a code, a key in
+/// an agent): a second factor lets nobody in by itself.
+pub(super) fn judge_with(ctx: &Ctx, name: &str, takes: &dyn Fn(&str) -> bool) -> Option<Verdict> {
     let (path, text) = open(ctx, name)?;
     let mut stack = Vec::new();
     let read = match &text {
@@ -354,7 +364,7 @@ pub fn judge(ctx: &Ctx, name: &str) -> Option<Verdict> {
     Some(match read {
         Err(Halt::Unknown(e)) => Verdict::Unknown(e),
         Err(Halt::Aborts) => Verdict::Refuses,
-        Ok(()) => match (walk(&stack, false), walk(&stack, true)) {
+        Ok(()) => match (walk(&stack, false, takes), walk(&stack, true, takes)) {
             (Ok(Some(why)), _) => Verdict::LetsIn(why),
             (_, Ok(Some(why))) => Verdict::LetsInSome(why),
             (Err(e), _) | (_, Err(e)) => Verdict::Unknown(format!("{path}: {e}")),

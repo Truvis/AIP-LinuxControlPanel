@@ -209,9 +209,10 @@ Lockout protection:
   with a password while password logins are on. A key counts only where sshd would use it (no
   limit by address or date, a kind and size it takes, a file and folders others can't change), and
   the account only where nothing stops it afterwards: an expired password, a missing shell, PAM's
-  account rules. What isn't resolved (aliases, netgroups, rules for one host, whether it can
-  answer a second factor) doesn't count, and the refusal says what stands in the way. Membership in wheel or
-  sudo counts only where the rules grant that group: Arch ships its `%wheel` line commented out.
+  account rules. What isn't resolved (a rule by an alias or a netgroup, or for one host, that
+  `sudo -l -U` doesn't explain either, whether it can answer a second factor) doesn't count, and
+  the refusal says what stands in the way. Membership in wheel or sudo counts only where the
+  rules grant that group: Arch ships its `%wheel` line commented out.
   Adding an admin account says the same in its preview.
 - The **firewall** fix starts a transient systemd timer before enabling ufw or firewalld. You get
   180 seconds to confirm. If you don't, or your session drops, the timer turns the firewall off

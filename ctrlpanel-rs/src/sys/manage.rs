@@ -216,8 +216,7 @@ pub fn set_groups(ctx: &Ctx, name: &str, groups: &str) -> Result<Plan, String> {
     if want == have {
         return Err("nothing changes".into());
     }
-    let gone: Vec<String> = have.difference(&want).cloned().collect();
-    let warning = leaves_an_admin(ctx, Takes::Groups(name, &gone))?;
+    let warning = leaves_an_admin(ctx, Takes::Groups(name, &want.iter().cloned().collect::<Vec<_>>()))?;
     let mut plan = Plan::new(format!("Groups of {name}: {}", if want.is_empty() { "none".into() } else { want.iter().cloned().collect::<Vec<_>>().join(", ") }), "users");
     for g in want.difference(&have) {
         plan.steps.push(Step::run_undo(&["gpasswd", "--add", name, g], &["gpasswd", "--delete", name, g]));
@@ -1460,88 +1459,222 @@ mod tests {
         // a group of one's own that sudoers names: deleting it takes the same from everybody in it
         let own = GROUP.replace("sudo:x:27:alice", "sudo:x:27:\nadmins:x:1600:alice");
         refused("a group of their own", &tried(locked, &own, &[]), "root: it has no password");
-        let root = tree("admins-group", &[("/etc/passwd", PASSWD), ("/etc/group", &own), ("/etc/shadow", locked), ("/etc/login.defs", "UID_MIN 1000\n"), ("/usr/bin/sudo", ""), ("/etc/sudoers", "%admins ALL=(ALL) ALL\n")]);
+        let root = admins(&[("/etc/group", &own), ("/etc/shadow", locked)]);
         let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
         assert!(delete_group(&ctx, "admins").unwrap_err().contains("nobody could become root") && delete_group(&ctx, "team").is_ok());
         let _ = std::fs::remove_dir_all(&root.0);
     }
 
-    /// A right that the files alone don't show (an alias, a rule for this host) is asked of sudo; where it
-    /// doesn't say, and where somebody left may get in with something that isn't looked at here (a
-    /// certificate, a key with a limit), the preview warns: no silence, and no refusal that isn't true.
+    /// The guard of the last administrator: a change, and what it says to it, for each case that somebody
+    /// found it wrong in. The account that is touched counts by its right alone, as nothing here shows every
+    /// way in; one that is left needs a right and a way in, and what isn't known of either is said.
     #[test]
-    fn what_isnt_known_about_the_last_admin_is_said() {
+    fn the_last_administrators_truth_table() {
+        enum Says {
+            Nothing,
+            /// In the preview, in red.
+            Warns(&'static str),
+            Refuses(&'static str),
+        }
+        use Says::*;
+        type File = (&'static str, String);
         let may = |who: &str, what: &str| format!("Matching Defaults entries for {who} on web01:\n    env_reset, use_pty\n\nUser {who} may run the following commands on web01:\n    {what}\n");
         let not = |who: &str| format!("User {who} is not allowed to run sudo on web01.\n");
-        // deleting alice with these files; what sudo says of alice and of bob (empty: nothing)
-        let ssh = |extra: &str| format!("{ADMINS_SSHD}{extra}");
-        let del = |files: &[(&str, &str)], says: [&str; 2], sshd: &str| {
-            let root = admins(&[&[("/etc/shadow", LOCKED)], files].concat());
-            let code = |s: &str| if s.is_empty() { 1 } else { 0 };
-            let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, &ssh(sshd)), ("sudo -l -U alice", code(says[0]), says[0]), ("sudo -l -U bob", code(says[1]), says[1])]);
-            let r = delete_user(&ctx, "alice").map(|p| p.notes.into_iter().find(|n| n.contains("become root")));
-            let _ = std::fs::remove_dir_all(&root.0);
-            r
-        };
-        let sudoers = |rules: &str| format!("root ALL=(ALL:ALL) ALL\n{rules}\n");
-        let all = may("alice", "(ALL : ALL) ALL");
-        for rules in ["User_Alias ADMINS = alice\nADMINS ALL=(ALL:ALL) ALL", "alice web01=(ALL:ALL) ALL", "Host_Alias WEB = web01, web02\nalice WEB=(ALL:ALL) ALL", "Runas_Alias OP = root\nalice ALL=(OP) ALL", "Cmnd_Alias EVERY = ALL\nalice ALL=(ALL) EVERY", "+admins ALL=(ALL) ALL"] {
-            let t = sudoers(rules);
-            let f = [("/etc/sudoers", t.as_str())];
-            // sudo knows: alice is the only one, or bob is one too, or she isn't one
-            assert!(del(&f, [&all, &not("bob")], "").unwrap_err().contains("nobody could become root here afterwards"), "{rules}");
-            if rules.contains("dmins") || rules.contains("ADMINS") {
-                assert_eq!(del(&f, [&all, &may("bob", "(root) NOPASSWD: ALL")], ""), Ok(None), "{rules}");
+        let wrong = std::cell::RefCell::new(Vec::new());
+        let root = admins(&[("/etc/shadow", LOCKED)]);
+        // a change with these files for the usual ones, sshd's settings before those (None: there is no
+        // sshd), and what sudo says of alice and of bob (empty: it doesn't answer)
+        let row = |what: &str, change: &str, files: &[&File], sshd: Option<&str>, sudo: [&str; 2], says: Says| {
+            let usual: Vec<_> = files.iter().map(|(p, t)| {
+                let (p, was) = (root.p(p), root.read_string(p));
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, t).unwrap();
+                (p, was)
+            }).collect();
+            let own = ADMINS_SSHD.lines().filter(|l| !sshd.unwrap_or("").lines().any(|x| x.split(' ').next() == l.split(' ').next())).map(|l| format!("{l}\n")).collect::<String>();
+            let settings = format!("{}{own}", sshd.unwrap_or(""));
+            let mut cmds: Vec<_> = [("sudo -l -U alice", sudo[0]), ("sudo -l -U bob", sudo[1])].map(|(c, says)| (c, i32::from(says.is_empty()), says)).into();
+            cmds.extend(sshd.map(|_| ("sshd -T", 0, settings.as_str())));
+            let ctx = Ctx::fake(root.clone(), Family::Debian, &cmds);
+            let r = match change {
+                "delete" => delete_user(&ctx, "alice"),
+                "nologin" => set_shell(&ctx, "alice", "/usr/sbin/nologin"),
+                "lock" => lock_plan(&ctx, "alice", true),
+                "no groups" => set_groups(&ctx, "alice", ""),
+                "leave adm" => set_groups(&ctx, "alice", "sudo"),
+                _ => set_groups(&ctx, "alice", "team"),
+            };
+            for (p, was) in usual.into_iter().rev() {
+                was.map_or_else(|| std::fs::remove_file(&p), |t| std::fs::write(&p, t)).unwrap();
             }
-            assert_eq!(del(&f, [&not("alice"), &not("bob")], ""), Ok(None), "{rules}");
-            // it doesn't say (an old sudo, no answer in time)
-            let w = del(&f, ["", ""], "").unwrap().unwrap_or_else(|| panic!("{rules}: silence"));
-            assert!(w.starts_with("CHECK FIRST") && w.contains("whether the sudo rule at /etc/sudoers:"), "{rules}: {w}");
+            let r = r.map(|p| p.notes.into_iter().find(|n| n.contains("become root")));
+            match (says, &r) {
+                (Nothing, Ok(None)) => {}
+                (Warns(w), Ok(Some(n))) if n.starts_with("CHECK FIRST") && n.contains(w) => {}
+                (Refuses(w), Err(e)) if e.starts_with("refusing: nobody could become root here afterwards (") && e.contains(w) => {}
+                _ => wrong.borrow_mut().push(format!("{what}, {change}: {r:?}")),
+            }
+        };
+        let hashes = |alice: &str, bob: &str| ("/etc/shadow", format!("root:*:20000::::::\nalice:{alice}:20000::::::\nbob:{bob}:20000::::::\n"));
+        let sudoers = |rules: &str| ("/etc/sudoers", format!("root ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\n{rules}\n"));
+        let conf = |block: &str| ("/etc/ssh/sshd_config", format!("UsePAM yes\n{block}\n"));
+        let pam = |stack: &str| ("/etc/pam.d/sshd", format!("{stack}\n"));
+        let near = |set: &str| conf(&format!("Match Address 192.0.2.0/24\n  {set}"));
+        let hers = |options: &str| ("/home/alice/.ssh/authorized_keys", format!("{options}{}", a_key()));
+        let his = |options: &str| ("/home/bob/.ssh/authorized_keys", format!("{options}{}", a_key()));
+        const ROOT: &str = "root: it has no password that works, and over SSH it has no key";
+
+        // ----- the account that is touched: alice has no password, and sudo asks her for none
+        let (free, keyless) = (sudoers("alice ALL=(ALL) NOPASSWD: ALL"), hashes("!", "$6$c$d"));
+        for change in ["delete", "nologin"] {
+            let touched = |what: &str, files: &[&File], sshd: Option<&str>, says: Says| row(what, change, &[&[&free, &keyless], files].concat(), sshd, ["", ""], says);
+            // how she logs in isn't seen, which proves nothing
+            touched("no key", &[], Some(""), Refuses(ROOT));
+            touched("no OpenSSH", &[], None, Refuses("root: it has no password that works, and over SSH there is no SSH server"));
+            touched("other ways of sshd's", &[], Some("hostbasedauthentication yes\ngssapiauthentication yes\n"), Refuses(ROOT));
+            // what isn't certain of her own login says nothing of the others
+            touched("a limited key", &[&hers("from=\"192.0.2.7\" ")], Some(""), Refuses(ROOT));
+            touched("a second factor", &[&hers("")], Some("authenticationmethods publickey,keyboard-interactive\n"), Refuses(ROOT));
+            touched("RevokedKeys", &[&hers("")], Some("revokedkeys /etc/ssh/revoked\n"), Refuses(ROOT));
+            touched("access.conf", &[&hers(""), &pam("account required pam_access.so"), &("/etc/security/access.conf", "-:bob:ALL\n".into())], Some(""), Refuses(ROOT));
+            // shut for certain already: it takes nothing
+            touched("her days are over", &[&("/etc/shadow", "root:*:20000::::::\nalice:!:18000:0:90:7:30::\n".into())], Some(""), Nothing);
+            touched("no such shell", &[&("/etc/passwd", PASSWD.replace("alice:/bin/bash", "alice:/bin/gone"))], Some(""), Nothing);
+            touched("DenyUsers", &[&hers("")], Some("denyusers alice\n"), Nothing);
+            touched("DenyUsers, and a password", &[&hashes("$6$a$b", "!")], Some("denyusers alice\n"), Refuses(ROOT));
+            touched("DenyUsers, and a token at the console", &[&("/etc/pam.d/login", "auth sufficient pam_u2f.so\nauth required pam_unix.so\n".into())], Some("denyusers alice\n"), Warns("root: it has no password"));
+            touched("DenyUsers from one place", &[], Some("denyusers alice@192.0.2.1\n"), Refuses(ROOT));
+            // (a list of others says less: a cloud's agent opens its account without sshd)
+            touched("AllowUsers for others", &[], Some("allowusers bob\n"), Refuses("root: it has no password that works, and over SSH AllowUsers or AllowGroups doesn't let it in"));
+            // no right to it, or one that isn't known
+            touched("sudo asks for a password", &[&sudoers(""), &hers("")], Some(""), Nothing);
+            touched("a rule for a host", &[&sudoers("alice web01=(ALL) NOPASSWD: ALL")], Some(""), Warns("Whether somebody can now isn't known here: alice: whether the sudo rule at /etc/sudoers:3"));
         }
-        // rules that come from a directory as well
-        let w = del(&[("/etc/nsswitch.conf", "sudoers: files ldap\n"), ("/etc/sudoers", "root ALL=ALL\n")], ["", ""], "").unwrap().unwrap();
-        assert!(w.contains("sudo has rules from ldap as well"), "{w}");
-        // bob is one by the files, with no password: what may let him in all the same is no "nobody"
-        let bob = ("/etc/sudoers", "root ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\nbob ALL=(ALL) NOPASSWD: ALL\n");
-        let shadow = ("/etc/shadow", "root:*:20000::::::\nalice:$6$a$b:20000::::::\nbob:!:20000::::::\n");
-        let key = a_key();
-        let with = |o: &str| format!("{o} {key}");
-        let keys = "/home/bob/.ssh/authorized_keys";
-        let unsure = |files: &[(&str, &str)], sshd: &str, why: &str| {
-            let w = del(&[&[bob, shadow], files].concat(), ["", ""], sshd).unwrap_or_else(|e| panic!("{why}: {e}")).unwrap_or_else(|| panic!("{why}: silence"));
-            assert!(w.starts_with("CHECK FIRST") && w.contains("bob: ") && w.contains(why) && w.contains("root: "), "{why}: {w}");
-        };
-        unsure(&[(keys, &with("from=\"192.0.2.0/24\""))], "", "is limited (from)");
-        unsure(&[(keys, &with("command=\"/bin/x\""))], "", "is limited (command)");
-        unsure(&[(keys, &with("expiry-time=\"99990101\""))], "", "is limited (expiry-time)");
-        unsure(&[], "trustedusercakeys /etc/ssh/ca.pub\n", "sshd takes a certificate as well");
-        unsure(&[], "authorizedkeyscommand /usr/bin/x\n", "(authorizedkeyscommand /usr/bin/x)");
-        unsure(&[(keys, &key)], "revokedkeys /etc/ssh/revoked\n", "RevokedKeys");
-        unsure(&[(keys, &key)], "authenticationmethods publickey,keyboard-interactive\n", "keyboard-interactive as well");
-        unsure(&[(keys, &key)], "allowusers bob@192.0.2.*\n", "from some places only");
-        unsure(&[(keys, &key), ("/etc/ssh/sshd_config", "UsePAM yes\nMatch User bob\n  ForceCommand /bin/x\n")], "", "a Match block sets forcecommand");
-        unsure(&[(keys, &key), ("/etc/pam.d/sshd", "account required pam_custom.so\n")], "", "pam_custom.so");
-        unsure(&[("/etc/pam.d/login", "auth required pam_custom.so\n")], "", "pam_custom.so in /etc/pam.d/login may take something else");
-        // and what keeps him out for certain is still a refusal
-        let refused = |files: &[(&str, &str)], sshd: &str, why: &str| {
-            let e = del(&[&[bob, shadow], files].concat(), ["", ""], sshd).expect_err(why);
-            assert!(e.starts_with("refusing") && e.contains(why), "{why}: {e}");
-        };
-        refused(&[], "", "bob: it has no password that works, and over SSH it has no key");
+        // a lock and a group take what they take, and nothing else
+        let ssh = Some("");
+        let none = ["", ""];
+        row("no password to lock", "lock", &[&free, &hashes("*", "$6$c$d")], ssh, none, Nothing);
+        row("her password was the way in", "lock", &[&free], ssh, none, Refuses("alice: it has no password that works, and over SSH it has no key"));
+        row("a limited key as well", "lock", &[&free, &hers("from=\"192.0.2.7\" ")], ssh, none, Warns("alice: it has no password that works, and over SSH its key in /home/alice/.ssh/authorized_keys is limited (from)"));
+        row("the right is her own", "no groups", &[&free, &keyless], ssh, none, Nothing);
+        row("the right is a group's", "no groups", &[&sudoers("%sudo ALL=(ALL) NOPASSWD: ALL"), &keyless], ssh, none, Refuses(ROOT));
+        // the groups she gets count as well
+        row("another group's right", "sudo to team", &[&sudoers("%team ALL=(ALL) ALL")], ssh, none, Nothing);
+        row("no right there", "sudo to team", &[], ssh, none, Refuses(ROOT));
+        // adm isn't %admin's, and who may log in by a group is read, not guessed
+        let alias = sudoers("User_Alias ADMINS = alice\nADMINS ALL=(ALL) NOPASSWD: ALL\n%admin ALL=(ALL) ALL");
+        row("%admin", "leave adm", &[&alias], ssh, none, Nothing);
+        row("AllowGroups sudo", "leave adm", &[&alias, &keyless, &hers("from=\"192.0.2.7\" ")], Some("allowgroups sudo\n"), none, Nothing);
+        row("AllowGroups adm", "leave adm", &[&free, &keyless, &hers("")], Some("allowgroups adm\n"), none, Refuses("alice: it has no password that works, and over SSH AllowUsers or AllowGroups doesn't let it in"));
+        let adm = ("/etc/sudoers", "User_Alias ADMINS = %adm, !bob\nADMINS ALL=(ALL) ALL\n".to_string());
+        row("a rule about adm", "leave adm", &[&adm], ssh, [&may("alice", "(ALL) ALL"), &not("bob")], Warns("alice: whether the sudo rule at /etc/sudoers:2"));
+
+        // ----- those who are left: bob is one by the files, and has no password
+        let (bob, no_password) = (sudoers("bob ALL=(ALL) NOPASSWD: ALL"), hashes("$6$a$b", "!"));
+        let left = |what: &str, files: &[&File], sshd: &str, says: Says| row(what, "delete", &[&[&bob, &no_password], files].concat(), Some(sshd), none, says);
+        left("his key", &[&his("")], "", Nothing);
+        // what may let him in all the same
+        left("a place", &[&his("from=\"192.0.2.0/24\" ")], "", Warns("is limited (from)"));
+        left("a command", &[&his("command=\"/bin/x\" ")], "", Warns("is limited (command)"));
+        left("an end", &[&his("expiry-time=\"99990101\" ")], "", Warns("is limited (expiry-time)"));
+        left("a certificate", &[], "trustedusercakeys /etc/ssh/ca.pub\n", Warns("sshd takes a certificate as well"));
+        left("a program that knows keys", &[], "authorizedkeyscommand /usr/bin/x\n", Warns("(authorizedkeyscommand /usr/bin/x)"));
         let userdb = "authorizedkeyscommand /usr/bin/userdbctl ssh-authorized-keys %u\n";
-        refused(&[], userdb, "bob: it has no password that works, and over SSH it has no key");
-        unsure(&[("/etc/userdb/bob.user", "{}")], userdb, "(authorizedkeyscommand /usr/bin/userdbctl");
-        refused(&[(keys, &with("expiry-time=\"20200101\""))], "", "it ended on 20200101");
-        refused(&[(keys, &key)], "denyusers bob\n", "DenyUsers or DenyGroups keeps it out");
-        refused(&[(keys, &key)], "allowusers alice\n", "AllowUsers or AllowGroups doesn't let it in");
-        refused(&[(keys, &key)], "pubkeyacceptedalgorithms rsa-sha2-512\n", "of a kind sshd doesn't take here");
-        refused(&[("/etc/pam.d/login", "auth required pam_unix.so\nauth required pam_deny.so\n"), ("/etc/pam.d/sudo", "auth sufficient pam_sss.so\nauth required pam_unix.so\n")], "", "it has no key");
-        unsure(&[("/etc/shadow", "root:*:20000::::::\nalice:$6$a$b:20000::::::\nbob::20000::::::\n")], "", "it has an empty password");
-        // a password sudo asks for that he hasn't got, unless PAM takes something else for it
-        let asked = ("/etc/sudoers", "root ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\nbob ALL=(ALL) ALL\n");
-        refused(&[asked, (keys, &key)], "", "bob: sudo asks for a password, and it has none that works");
-        unsure(&[asked, (keys, &key), ("/etc/pam.d/sudo", "auth sufficient pam_ssh_agent_auth.so\nauth required pam_unix.so\n")], "", "pam_ssh_agent_auth.so in /etc/pam.d/sudo");
-        unsure(&[("/etc/sudoers", "root ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\nbob ALL=(ALL) ALL\nDefaults:bob !authenticate\n"), (keys, &key)], "", "whether sudo asks it for one");
+        left("a user record", &[&("/etc/userdb/bob.user", "{}".into())], userdb, Warns("(authorizedkeyscommand /usr/bin/userdbctl"));
+        left("RevokedKeys", &[&his("")], "revokedkeys /etc/ssh/revoked\n", Warns("RevokedKeys"));
+        left("a code", &[&his(""), &pam("auth required pam_google_authenticator.so")], "authenticationmethods publickey,keyboard-interactive\n", Warns("keyboard-interactive as well"));
+        left("AllowUsers from one place", &[&his("")], "allowusers bob@192.0.2.*\n", Warns("from some places only"));
+        left("a command for some", &[&his(""), &near("ForceCommand /bin/x")], "", Warns("a Match block sets forcecommand"));
+        left("an account rule", &[&his(""), &pam("account required pam_custom.so")], "", Warns("pam_custom.so"));
+        left("a module at the console", &[&("/etc/pam.d/login", "auth required pam_custom.so\n".into())], "", Warns("pam_custom.so in /etc/pam.d/login may take something else"));
+        left("an empty password", &[&hashes("$6$a$b", "")], "", Warns("it has an empty password"));
+        // what keeps him out for certain
+        const BOB: &str = "bob: it has no password that works, and over SSH it has no key";
+        left("no key", &[], "", Refuses(BOB));
+        left("no user record", &[], userdb, Refuses(BOB));
+        left("a key that ended", &[&his("expiry-time=\"20200101\" ")], "", Refuses("it ended on 20200101"));
+        left("DenyUsers", &[&his("")], "denyusers bob\n", Refuses("DenyUsers or DenyGroups keeps it out"));
+        left("AllowUsers", &[&his("")], "allowusers alice\n", Refuses("AllowUsers or AllowGroups doesn't let it in"));
+        left("the kind of key", &[&his("")], "pubkeyacceptedalgorithms rsa-sha2-512\n", Refuses("of a kind sshd doesn't take here"));
+        left("no such shell", &[&hashes("$6$a$b", "$6$c$d"), &("/etc/passwd", PASSWD.replace("bob:/bin/sh", "bob:/bin/gone"))], "", Refuses("bob: its shell /bin/gone isn't there"));
+        left("the usual stacks", &[&("/etc/pam.d/login", "auth required pam_unix.so\nauth required pam_deny.so\n".into()), &("/etc/pam.d/sudo", "auth sufficient pam_sss.so\nauth required pam_unix.so\n".into())], "", Refuses(BOB));
+        // a Match block counts where it can give what is missing, and only there
+        let elsewhere = near("AuthorizedKeysFile /etc/ssh/keys/%u");
+        left("a key elsewhere", &[&elsewhere, &("/etc/ssh/keys/bob", a_key())], "", Warns("it has no key; /etc/ssh/sshd_config:3: a Match block sets authorizedkeysfile"));
+        left("no key there either", &[&elsewhere, &("/etc/ssh/keys/carol", a_key())], "", Refuses(BOB));
+        left("a certificate there", &[&near("TrustedUserCAKeys /etc/ssh/ca.pub")], "", Warns("a Match block sets trustedusercakeys"));
+        left("keys taken there", &[&his(""), &near("PubkeyAuthentication yes")], "pubkeyauthentication no\n", Warns("a Match block sets pubkeyauthentication yes"));
+        left("fewer methods there", &[&his(""), &near("AuthenticationMethods publickey")], "authenticationmethods publickey,password\n", Warns("a Match block sets authenticationmethods publickey"));
+        left("any method there", &[&his(""), &near("AuthenticationMethods any")], "authenticationmethods publickey,password\n", Warns("a Match block sets authenticationmethods any"));
+        left("AllowUsers there", &[&his(""), &near("AllowUsers alice bob")], "allowusers alice\n", Warns("a Match block sets allowusers alice bob"));
+        left("another AllowUsers there", &[&his(""), &near("AllowUsers carol")], "allowusers alice\n", Refuses("AllowUsers or AllowGroups doesn't let it in"));
+        left("AllowUsers there, and denied", &[&his(""), &near("AllowUsers bob")], "denyusers bob\n", Refuses("DenyUsers or DenyGroups keeps it out"));
+        left("methods there", &[&near("AuthenticationMethods publickey")], "", Refuses(BOB));
+        left("a terminal there", &[&near("PermitTTY yes")], "", Refuses(BOB));
+        left("root from there, with no key", &[&near("PermitRootLogin yes")], "permitrootlogin no\n", Refuses(ROOT));
+        // and a module of PAM's where its yes is enough: no second factor, and nothing sshd doesn't ask for
+        let (ask, code) = ("kbdinteractiveauthentication yes\n", "auth required pam_google_authenticator.so");
+        left("a code besides", &[&pam(&format!("auth required pam_unix.so\n{code}"))], ask, Refuses(BOB));
+        left("a code besides, and a key", &[&his(""), &pam(&format!("{code}\nauth required pam_unix.so"))], "authenticationmethods publickey,keyboard-interactive\n", Refuses("(AuthenticationMethods publickey,keyboard-interactive), and it has no password that works"));
+        for stack in ["auth sufficient pam_yubico.so\nauth required pam_unix.so", "auth [success=1 default=ignore] pam_yubico.so\nauth requisite pam_unix.so\nauth required pam_permit.so"] {
+            left(stack, &[&pam(stack)], ask, Warns("bob: it has no password that works, and over SSH it has no key, and password logins are off, but pam_yubico.so in /etc/pam.d/sshd may take something else. Nobody else can (root: "));
+            left(stack, &[&pam(stack)], "kbdinteractiveauthentication no\n", Refuses(BOB));
+        }
+        // sudo asks him for a password that he hasn't got, unless PAM takes something else for it
+        let asked = sudoers("bob ALL=(ALL) ALL");
+        left("asked for a password", &[&asked, &his("")], "", Refuses("bob: sudo asks for a password, and it has none that works"));
+        left("an agent", &[&asked, &his(""), &("/etc/pam.d/sudo", "auth sufficient pam_ssh_agent_auth.so\nauth required pam_unix.so\n".into())], "", Warns("pam_ssh_agent_auth.so in /etc/pam.d/sudo"));
+        left("defaults for him", &[&sudoers("bob ALL=(ALL) ALL\nDefaults:bob !authenticate"), &his("")], "", Warns("whether sudo asks it for one"));
+
+        // ----- the right to it, where the files leave it open: sudo is asked, and what it doesn't say is said
+        for rules in ["User_Alias ADMINS = alice\nADMINS ALL=(ALL:ALL) ALL", "alice web01=(ALL:ALL) ALL", "Host_Alias WEB = web01, web02\nalice WEB=(ALL:ALL) ALL", "Runas_Alias OP = root\nalice ALL=(OP) ALL", "Cmnd_Alias EVERY = ALL\nalice ALL=(ALL) EVERY", "+admins ALL=(ALL) ALL", "%Adm ALL=(ALL) ALL", "Alice ALL=(ALL) ALL"] {
+            let f = ("/etc/sudoers", format!("root ALL=(ALL:ALL) ALL\n{rules}\n"));
+            let all = may("alice", "(ALL : ALL) ALL");
+            row(rules, "delete", &[&f], ssh, [&all, &not("bob")], Refuses(ROOT));
+            if !rules.contains("lice ") {
+                row(rules, "delete", &[&f], ssh, [&all, &may("bob", "(root) NOPASSWD: ALL")], Nothing);
+            }
+            row(rules, "delete", &[&f], ssh, [&not("alice"), &not("bob")], Nothing);
+            row(rules, "delete", &[&f], ssh, none, Warns("whether the sudo rule at /etc/sudoers:"));
+        }
+        row("a directory's rules", "delete", &[&("/etc/nsswitch.conf", "sudoers: files ldap\n".into()), &("/etc/sudoers", "root ALL=ALL\n".into())], ssh, none, Warns("sudo has rules from ldap as well"));
+        // one that may be about anybody says nothing of those it isn't about
+        let menu = ("/etc/sudoers", "User_Alias ADMINS = alice\nADMINS ALL=(ALL) ALL\n".to_string());
+        row("an alias he isn't in", "delete", &[&menu, &no_password], ssh, [&may("alice", "(ALL) ALL"), &not("bob")], Refuses("(root: it has no password that works, and over SSH it has no key). First"));
+        // the last rule about him decides, so one by an alias may bring the password back
+        const OPEN: &str = "bob: whether the sudo rule at /etc/sudoers:5 lets it isn't known here";
+        for (what, first, then, listed, says) in [
+            ("a password again", "NOPASSWD: ALL", "ADMINS ALL=(ALL) ALL", "(ALL) NOPASSWD: ALL\n    (ALL) ALL", Refuses("bob: sudo asks for a password, and it has none that works")),
+            ("a password again, or not", "NOPASSWD: ALL", "ADMINS ALL=(ALL) ALL", "", Warns(OPEN)),
+            ("none any more", "ALL", "ADMINS ALL=(ALL) NOPASSWD: ALL", "(ALL) ALL\n    (ALL) NOPASSWD: ALL", Nothing),
+            ("none any more, or not", "ALL", "ADMINS ALL=(ALL) NOPASSWD: ALL", "", Warns(OPEN)),
+            ("none in both", "NOPASSWD: ALL", "ADMINS ALL=(ALL) NOPASSWD: ALL", "", Nothing),
+            ("some commands, the others stay", "NOPASSWD: ALL", "bob ALL=(root) /usr/local/bin/*, /bin/bash, sudoedit /etc/motd", "", Nothing),
+            ("within one rule", "NOPASSWD: ALL, PASSWD: SHELLS", "", "(ALL) NOPASSWD: ALL, PASSWD: /bin/sh, /bin/bash", Nothing),
+        ] {
+            let rules = sudoers(&format!("bob ALL=(ALL) {first}\nUser_Alias ADMINS = bob, carol\n{then}"));
+            let listed = if listed.is_empty() { String::new() } else { may("bob", listed) };
+            row(what, "delete", &[&rules, &no_password, &his("")], ssh, ["", &listed], says);
+        }
+        let _ = std::fs::remove_dir_all(&root.0);
+        assert!(wrong.borrow().is_empty(), "{:#?}", wrong.borrow());
+    }
+
+    /// Accounts that a rule may be about are all asked about, not the first twenty.
+    #[test]
+    fn sudo_is_asked_about_each_account() {
+        let some = |f: &dyn Fn(usize) -> String| (0..25).map(f).collect::<String>();
+        let root = admins(&[
+            ("/etc/passwd", &format!("{PASSWD}{}", some(&|i| format!("w{i}:x:{0}:{0}::/home/w{i}:/bin/bash\n", 2000 + i)))),
+            ("/etc/shadow", &format!("{LOCKED}{}", some(&|i| format!("w{i}:$6$a$b:20000::::::\n")))),
+            ("/etc/sudoers", "Cmnd_Alias MENU = /usr/bin/menu\n%sudo ALL=(ALL) ALL\nALL ALL=(root) NOPASSWD: MENU\n"),
+        ]);
+        let names: Vec<String> = ["alice", "bob"].map(String::from).into_iter().chain((0..25).map(|i| format!("w{i}"))).collect();
+        let says: Vec<(String, String)> = names.iter().map(|n| (format!("sudo -l -U {n}"), format!("User {n} may run the following commands on web01:\n{}    (root) NOPASSWD: /usr/bin/menu\n", if n == "alice" { "    (ALL) ALL\n" } else { "" }))).collect();
+        let cmds: Vec<(&str, i32, &str)> = says.iter().map(|(c, o)| (c.as_str(), 0, o.as_str())).chain([("sshd -T", 0, ADMINS_SSHD)]).collect();
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &cmds);
+        assert!(delete_user(&ctx, "alice").unwrap_err().contains("nobody could become root here afterwards (root: ") && delete_user(&ctx, "w3").is_ok());
+        let _ = std::fs::remove_dir_all(&root.0);
     }
 
     /// An administrator with a key and no password, as on a cloud image: a password that has to be changed

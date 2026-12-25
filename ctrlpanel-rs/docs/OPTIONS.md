@@ -240,9 +240,10 @@ changes that aren't applied, ifupdown interfaces are locked.
 Account changes go through useradd, userdel, usermod, gpasswd, groupadd and groupdel, after the
 account files (`/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`, `/etc/subuid`,
 `/etc/subgid`) are saved, so a rollback puts them back exactly.
-A change after which nobody could become root any more is refused. Where that can't be told for
-certain (accounts from a directory, a certificate, a key with a limit), the preview warns with
-`CHECK FIRST` instead: look at it with `--dry-run` before you use `--yes`.
+A change after which nobody could become root any more is refused, also where nothing here shows how
+the account that it is about logs in. Where it can't be told for certain whether somebody is left
+(accounts from a directory, a certificate, a key with a limit), the preview warns with `CHECK FIRST`
+instead: look at it with `--dry-run` before you use `--yes`.
 
 | Command | What it does | Options | Root |
 |---|---|---|---|
