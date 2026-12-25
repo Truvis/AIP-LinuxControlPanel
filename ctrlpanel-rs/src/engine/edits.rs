@@ -195,7 +195,9 @@ fn without_undone<'a>(path: &str, b: &[Line<'a>], a: &[Line<'a>], n: &[Line<'a>]
     let block = n.iter().position(|(_, l)| !frame(l) && !l[0].is_ascii_whitespace() && !plain(l)).unwrap_or(n.len());
     let since = || n.iter().enumerate().filter(|(_, l)| !frame(l.1) && count(&is, l) > count(&left, l) && !undone(l));
     let theirs: HashSet<_> = since().flat_map(|(i, (s, l))| names(path, &(s, if i < block { l.trim_ascii_start() } else { l }))).collect();
-    let (lines, headers): (HashSet<Line>, HashSet<Line>) = (since().map(|(_, l)| l.1).collect(), n.iter().map(|l| l.0).collect());
+    // (a section that stood there as a comment is one that was switched on, not one with another name)
+    let dormant: HashSet<Line> = a.iter().filter_map(|l| l.1.trim_ascii().strip_prefix(b"#")).map(<[u8]>::trim_ascii).filter(|l| header(l)).collect();
+    let (lines, headers): (HashSet<Line>, HashSet<Line>) = (since().filter(|(_, l)| !dormant.contains(l.0)).map(|(_, l)| l.1).collect(), n.iter().map(|l| l.0).collect());
     // (a line that is there again may stand elsewhere: that has to make no difference)
     let loose = n.iter().all(|(_, l)| plain(l));
     let (mut again, mut gone) = (HashSet::new(), HashSet::new());
@@ -439,6 +441,7 @@ mod tests {
             ("an export", "/etc/exports.d/ctrlpanel.exports", None, "/a *(ro)\n".into(), "/b *(ro)\n".into(), "/b *(ro)\n".into()),
             ("a cron job, and nothing in its place", "/etc/crontab", some("0 1 * * * root /a\n"), "0 1 * * * root /a\n0 2 * * * root /b\n0 3 * * * root /c\n".into(), "0 9 * * * root /z\n0 1 * * * root /a\n0 3 * * * root /c\n".into(), "0 9 * * * root /z\n0 1 * * * root /a\n".into()),
             ("two repositories by their comments, and the first off again: both have a line that is the same", "/etc/pacman.conf", some("[core]\nInclude = /m\n#[multi]\n#Include = /m\n#[test]\n#Include = /m\n"), "[core]\nInclude = /m\n[multi]\nInclude = /m\n#[test]\n#Include = /m\n".into(), "[core]\nInclude = /m\n#[multi]\n#Include = /m\n[test]\nInclude = /m\n".into(), "[core]\nInclude = /m\n#[multi]\n#Include = /m\n[test]\nInclude = /m\n".into()),
+            ("a repository added and removed again, after another was switched on", "/etc/pacman.conf", some("[core]\nInclude = /m\n#[test]\n#Include = /m\n"), "[core]\nInclude = /m\n#[test]\n#Include = /m\n[multi]\nInclude = /m\n".into(), "[core]\nInclude = /m\n[test]\nInclude = /m\n".into(), "[core]\nInclude = /m\n[test]\nInclude = /m\n".into()),
             ("a line of a block", "x.sh", some("a\n"), "a\nif b\nthen\n c\n d\nfi\n".into(), "a\nif b\nthen\n c\nfi\n".into(), "a\n".into()),
         ] {
             assert_eq!(left(path, before.as_deref(), Some(&after), &now), then, "{why}");

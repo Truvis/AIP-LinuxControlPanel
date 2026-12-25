@@ -860,14 +860,20 @@ fn holds_key(text: &str) -> bool {
         // for their ends (quotes, comment signs, \n, a header) is none of its characters, or too short
         let end = (at + n + KEY_START..text.len()).find(|i| text.is_char_boundary(*i)).unwrap_or(text.len());
         let body = text[at + n..end].split("----").next().unwrap_or("");
-        // (OpenVPN's is written in hexadecimal digits, where in a script such a number is a checksum or an ID)
-        let hex = first[..n].contains("OpenVPN");
+        // (JSON may write / and + otherwise)
+        let flat = body.replace("\\/", "/").replace("\\u002B", "+").replace("\\u002b", "+").replace("\\u002F", "/").replace("\\u002f", "/");
+        // OpenVPN's is written in hexadecimal digits, and an encrypted one says what it is encrypted with; anywhere
+        // else such a number is a checksum or an ID
+        let hex = first[..n].contains("OpenVPN") || body.contains("DEK-Info");
         let part = |s: &str| is_key_part(s) && (hex || !s.bytes().all(|b| b.is_ascii_hexdigit()));
-        // (the n of a \n between two pieces is none itself)
-        let runs: Vec<&str> = body.split(|c| !base64(c)).filter(|s| s.len() > 2).collect();
-        // a key has 60 characters at the least, in one piece or in pieces that follow each other: a single name of
-        // 24 to 40 with a digit in it is none
-        if runs.iter().any(|r| part(r) && (hex || r.len() >= 40)) || runs.windows(2).any(|w| (part(w[0]) || part(w[1])) && w.iter().all(|r| r.len() >= 16)) {
+        // (base64 has its = at the end: `sum=9f86...` is a name and a number)
+        let runs: Vec<&str> = flat.split(|c| c == '=' || !base64(c)).filter(|s| s.len() >= 16).collect();
+        let mut parts: Vec<&str> = runs.iter().copied().filter(|r| part(r)).collect();
+        parts.sort_unstable();
+        parts.dedup();
+        // a long name with a digit in it is no key where it stands alone: checkEveryKeyOfThisServer2. When in doubt
+        // it is one
+        if parts.len() > 1 || parts.iter().any(|p| hex || p.len() >= 40 || !is_name(p)) || runs.windows(2).any(|w| w.iter().any(|r| part(r))) {
             return true;
         }
         if !before.is_empty() && !before.ends_with('\n') {
@@ -892,6 +898,14 @@ fn is_key_part(s: &str) -> bool {
     let (digit, n) = (has(u8::is_ascii_digit), s.bytes().filter(u8::is_ascii_alphanumeric).count());
     let mixed = digit && has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase);
     n >= 24 && mixed || (n >= 40 || n >= 32 && digit) && !s.contains('/')
+}
+
+/// Whether so many letters and digits read as words that follow each other, as in the name of a function: in a key a
+/// letter is as often as not of another kind than the one before it.
+fn is_name(s: &str) -> bool {
+    let kind = |b: u8| if b.is_ascii_digit() { 0 } else { 1 + u8::from(b.is_ascii_lowercase()) };
+    let turns = s.as_bytes().windows(2).filter(|w| kind(w[0]) != kind(w[1]) && !(w[0].is_ascii_uppercase() && w[1].is_ascii_lowercase())).count();
+    s.bytes().all(|b| b.is_ascii_alphanumeric()) && turns <= s.len() / 4
 }
 
 /// Whether one of WireGuard's keys stands in the text, as systemd-networkd and wg(8) write them: a name, and 32
@@ -1493,9 +1507,9 @@ fn pids_of(rows: &[Row]) -> Vec<i32> {
 /// that is copied anyway: a file twice in the archive looks like one that was added.
 fn homes(ctx: &Ctx) -> Vec<(String, u64)> {
     let copied = |h: &str| PLACES.iter().any(|(_, d, ..)| h.strip_prefix(d).is_some_and(|r| r.is_empty() || r.starts_with('/')));
-    let people = crate::sys::preload::homes(&ctx.root).len();
-    let mut seen = BTreeSet::new();
-    super::homes(&ctx.root).iter().enumerate().map(|(i, h)| (h.trim_end_matches('/').to_string(), if i < people { HOME_EACH } else { HOME_OF_SERVICE })).filter(|(h, _)| !copied(h) && seen.insert(h.clone())).collect()
+    let its = super::homes_of(&ctx.root);
+    let (people, mut seen) = (its.people, BTreeSet::new());
+    its.all.iter().enumerate().map(|(i, h)| (h.trim_end_matches('/').to_string(), if i < people { HOME_EACH } else { HOME_OF_SERVICE })).filter(|(h, _)| !copied(h) && seen.insert(h.clone())).collect()
 }
 
 /// What the archive ends with: what isn't in it, the links, the log, and the manifest, which can't hold its own
@@ -2005,6 +2019,13 @@ mod tests {
             ("/etc/app/one-line.env", format!("KEY=\"{}\"\n", lines("", " ").replace('\n', ""))),
             ("/etc/app/encrypted.sh", format!("K='{}'\n", lines("", "").replacen("-----\n", "-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B2C3D4E5F60718293A4B5C6D7E8F9\n\n", 1))),
             ("/etc/app/pgp.sh", format!("K='-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\n{BODY}\n-----END PGP PRIVATE KEY BLOCK-----'\n")),
+            ("/etc/app/assigned.sh", format!("grep -- '-----BEGIN PRIVATE KEY-----' $1\nK={BODY}==\n")),
+            // as PHP and .NET write one of 64 characters to JSON, and in short lines with words between them
+            ("/etc/app/php.json", r#"{"key": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEICbs\/ApKecyY\/5GWvQNax5q3PHerfiTtYT6vk\/po9Ojh\n-----END PRIVATE KEY-----\n"}"#.into()),
+            ("/etc/app/net.json", r#"{"key": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEICbs\u002BApKecyY\u002B5GWvQNax5q3PHerfiTtYT6vk\u002Bpo9Ojh\n-----END PRIVATE KEY-----\n"}"#.into()),
+            ("/etc/app/add.py", format!("key = '-----BEGIN EC PRIVATE KEY-----'\nkey += '{}'\nkey += '{}'\n", &BODY[..32], &BODY[32..])),
+            ("/etc/app/lines.xml", "<line>-----BEGIN PRIVATE KEY-----</line>\n<line>MC4CAQAwBQYDK2VwBCIEICbs</line>\n<line>ApKecyY5GWvQNax5q3PHerfi</line>\n<line>TtYT6vkpo9OjhA==</line>\n".into()),
+            ("/etc/app/iv.sh", "K=\"-----BEGIN RSA PRIVATE KEY-----\\nProc-Type: 4,ENCRYPTED\\nDEK-Info: AES-128-CBC,0A1B2C3D4E5F60718293A4B5C6D7E8F9\\n\\nMIIEmadeupGEHEIM\"\n".into()),
             ("/etc/app/three.env", format!("KEY=\"-----BEGIN EC PRIVATE KEY-----\\n{}\\n{}\\n{}\\n-----END EC PRIVATE KEY-----\"\n", &BODY[..24], &BODY[24..48], &BODY[48..])),
             ("/etc/app/short.env", format!("KEY=\"-----BEGIN EC PRIVATE KEY-----\n{}\n{}\n-----END EC PRIVATE KEY-----\"\n", &BODY[..32], &BODY[32..])),
             ("/etc/app/tls.conf", "# -----BEGIN OpenVPN Static key V1-----\n# 6acef03f62675b4b1bbd03e53b187727\n# 6acef03f62675b4b1bbd03e53b187727\n".into()),
@@ -2042,6 +2063,10 @@ mod tests {
             ("/root/.bashrc", "alias ll='ls -l' # -----BEGIN RSA PRIVATE KEY-----\ngrep -l -- '-----BEGIN PRIVATE KEY-----' /etc/*\n"),
             ("/usr/local/lib/keys.py", "if '-----BEGIN PRIVATE KEY-----' in text:\n    raise PrivateKeyInThePublicPlaceError\n    open('/usr/share/doc/a/very/long/path/to/a/file')\n# ================================================\n"),
             ("/usr/local/bin/cut-keys", &format!("sed '/-----BEGIN RSA PRIVATE KEY-----/,/-----END RSA PRIVATE KEY-----/d' {BODY}\n")),
+            // a script that looks for keys, with a checksum, an ID or a long name a few lines on
+            ("/usr/local/bin/find-keys", "#!/bin/sh\ngrep -rl -- '-----BEGIN PRIVATE KEY-----' /srv\nsum=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\nid=3f2504e04f8911d39a0c0305e82c3301\n"),
+            ("/usr/local/bin/find-keys-3", "#!/bin/sh\ngrep -rl -- '-----BEGIN PRIVATE KEY-----' /srv\nid 3f2504e0-4f89-11d3-9a0c-0305e82c3301\necho '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08  x' | sha256sum -c\n"),
+            ("/usr/local/bin/find-keys-2", "#!/bin/sh\ngrep -rl -- '-----BEGIN PRIVATE KEY-----' /srv\ncheckEveryKeyOfThisServer2 now\n"),
             ("/tmp/hash.sh", "#!/bin/sh\na:$1$\ncase $h in $6$*) echo sha512 ;; esac\necho $1$2a$3\n"),
             ("/etc/systemd/network/wg2.netdev", &format!("[WireGuardPeer]\nPublicKey={WIREGUARD}\nPrivateKeyFile=/etc/wg.key\n")),
             ("/etc/netplan/60-wg.yaml", &format!("public: {WIREGUARD}\nkey: /etc/wg.key\n")),

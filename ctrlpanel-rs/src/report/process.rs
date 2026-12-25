@@ -700,6 +700,11 @@ fn like_code(s: &str) -> bool {
 /// What only passes a password on in another form, so that the string in it is the password.
 const WRAPS: &[&str] = &["str", "String", "bytes", "bytearray", "SecretStr", "bcrypt", "make_password", "hash_password", "password_hash", "quote", "quote_plus"];
 
+/// Whether a function is one of those, whatever it belongs to: urllib.parse.quote_plus.
+fn wraps(call: &str) -> bool {
+    WRAPS.contains(&call.rsplit('.').next().unwrap_or(call))
+}
+
 /// How long the letters are that Python has in front of a string's quotes, as in b"x", if some are at `from`.
 fn prefix(w: &Word, from: usize) -> usize {
     let n = w.s[from..].bytes().take(2).take_while(|b| b"bBrRfFuU".contains(b)).count();
@@ -777,6 +782,19 @@ impl Mask {
         out + &line[at..]
     }
 
+    /// The secrets of a line that can be long, part by part. `at`: where its bytes stand in what is shown.
+    fn parts(&mut self, line: &str, at: &[(u32, u32)], language: Language) {
+        let mut from = 0;
+        while from < line.len() {
+            // up to the last blank of a part, or at least up to a character's end
+            let most = (from + PART..line.len()).find(|i| line.is_char_boundary(*i)).unwrap_or(line.len());
+            let to = if most == line.len() { most } else { line[from..most].rfind(' ').map_or(most, |i| from + i + 1) };
+            // (which quotes are open behind the first part isn't known)
+            self.text(Text { s: &line[from..to], at: &at[from..to] }, language, if from == 0 { 0 } else { DEPTH }, Command::default());
+            from = to;
+        }
+    }
+
     /// The secrets of a text of its own, `depth` quotes deep. `now`: what is known of the command it starts with. What
     /// is known of its last one comes back.
     fn text(&mut self, t: Text, language: Language, depth: usize, now: Command) -> Command {
@@ -842,10 +860,14 @@ impl Mask {
             }
             let after = word(i).filter(|_| !args);
             let next = std::mem::take(&mut self.now.next);
+            // (a list with another program: [["useradd", "bob"], ["mkdir", "-p", "/x"]]; ["-p", "x"] goes on with the one before)
+            if self.language == Language::Code && w.within(0) == 0 && w.s.starts_with('[') && !w.s.trim_start_matches('[').starts_with('-') {
+                (self.now.options, self.now.role) = (0, Role::Other);
+            }
             // password=str("x"), 'password' => bcrypt('x')
             if self.language == Language::Code && matches!(tokens.get(i), Some(Token::End(b'('))) && word(i + 1).is_some_and(|v| quoted(&v)) && {
-                let (name, call) = w.s.split_once('=').unwrap_or(("", w.s));
-                WRAPS.contains(&call) && (matches!(next, Next::Secret | Next::Listed) || secret_name(name.trim_start_matches(['$', '@', ':'])))
+                let (name, call) = w.s.split_at(w.s.rfind(['=', '>', ':']).map_or(0, |i| i + 1));
+                wraps(call) && if name.is_empty() { matches!(next, Next::Secret | Next::Listed) } else { secret_name(name.trim_end_matches(['=', '>', ':']).trim_start_matches(['$', '@', ':', '[', '{'])) }
             } {
                 around.push((self.now, false));
                 self.now = Command { next: Next::Secret, ..Default::default() };
@@ -893,7 +915,7 @@ impl Mask {
                 let (at, from) = if a.s.len() > n { (i, n) } else { (i + 1, 0) };
                 // (a list or an object has names of its own)
                 let lists = |v: &Word| v.within(from) == 0 && v.s[from..].starts_with(['{', '[']) && (v.within(from + 1) != 0 || v.s[from + 1..].starts_with(['"', '\'']));
-                if self.language == Language::Code && from == 0 && word(at).is_some_and(|f| WRAPS.contains(&f.s)) {
+                if self.language == Language::Code && from == 0 && word(at).is_some_and(|f| wraps(f.s)) {
                     self.now.next = Next::Secret;
                     (i, before, first) = (at, "", false);
                     continue;
@@ -938,10 +960,13 @@ impl Mask {
                 if first && ["command", "exec"].iter().any(|k| name.to_ascii_lowercase().contains(k)) && w.s[name.len()..].contains('/') && split(w.s).is_none() {
                     self.program(w.s[name.len()..].trim_start_matches(['-', '@', '+', '!', ':']));
                     first = self.now.options == 0 && self.now.role == Role::Other;
+                } else if self.language == Language::Code && w.s[name.len()..].starts_with('[') {
+                    first = false; // (a list's first word was the program)
                 }
             } else {
                 // ({ starts one behind the brackets of a function too; anywhere else it is a word like others)
-                let function = w.s == "{" && i > 1 && matches!(tokens[i - 2], Token::End(b')'));
+                let named = || i > 1 && (word(i - 2).is_some_and(|b| matches!(b.s, "time" | "coproc")) || i > 2 && word(i - 3).is_some_and(|b| b.s == "function"));
+                let function = w.s == "{" && (i > 1 && matches!(tokens[i - 2], Token::End(b')')) || self.language != Language::Code && named());
                 first = !args && w.within(0) == 0 && (function || first && matches!(w.s, "{" | "!" | "do" | "then" | "else" | "elif" | "if" | "while" | "until"));
             }
         }
@@ -958,7 +983,8 @@ impl Mask {
             Next::Secret if self.now.account && w.s.eq_ignore_ascii_case("password") => return false,
             Next::Secret => {
                 // (in a list the comma behind it isn't part of it)
-                let item = w.within(0) != 0 && w.within(to.saturating_sub(1)) == 0 && w.s.ends_with([',', ']']);
+                let own = w.s.trim_end_matches([',', ']']).len();
+                let item = own < to && w.within(0) != 0 && w.part(0, own).is_one(0) && w.within(own) == 0;
                 let end = if item { w.value_in_list(0, &|i| w.within(i) == 0).0 } else { to };
                 self.hide(w, 0, end, depth);
             }
@@ -1031,6 +1057,10 @@ impl Mask {
             self.now.role = Role::ShellWithC;
         } else if split(w.s).is_none() {
             self.program(w.s);
+            // args=["sshpass", "-p", "x"]
+            if self.language == Language::Code && let Some(i) = w.s.find("=[").filter(|i| w.within(*i) == 0) {
+                self.program(&w.s[i + 1..]);
+            }
         }
         if is("identified") || (is("user") || is("role")) && ["create", "alter"].iter().any(|x| before.eq_ignore_ascii_case(x)) || is("password") && before.eq_ignore_ascii_case("set") {
             self.now.account = true;
@@ -1430,23 +1460,130 @@ pub(crate) fn typed_without_secrets(kind: &str, line: &str) -> String {
         _ => Language::Shell,
     };
     let mut m = Mask::default();
-    let mut from = 0;
-    while from < line.len() {
-        // up to the last blank of a part, or at least up to a character's end
-        let most = (from + PART..line.len()).find(|i| line.is_char_boundary(*i)).unwrap_or(line.len());
-        let to = if most == line.len() { most } else { line[from..most].rfind(' ').map_or(most, |i| from + i + 1) };
-        let at: Vec<(u32, u32)> = (from as u32..to as u32).map(|i| (i, i + 1)).collect();
-        // (which quotes are open behind the first part isn't known)
-        m.text(Text { s: &line[from..to], at: &at }, language, if from == 0 { 0 } else { DEPTH }, Command::default());
-        from = to;
-    }
+    m.parts(line, &(0..line.len() as u32).map(|i| (i, i + 1)).collect::<Vec<_>>(), language);
     m.shown(line)
 }
 
-/// [`line_without_secrets`] for a command as sudo logs it: an argument with a blank in it stands between quotes, and a
-/// quote or a backslash of its own has a backslash in front (new_logline in lib/eventlog/eventlog.c). fish reads it so.
+/// [`line_without_secrets`] for a command as sudo logs it.
+///
+/// sudo puts an argument with a blank in it between two ', and a backslash in front of a ' or a backslash of its own
+/// (new_logline in lib/eventlog/eventlog.c); a " is a character like others there. fish reads it so. sudo-rs has no
+/// quotes: its arguments follow each other as they are, with a backslash in front of each ', " and backslash.
 pub(crate) fn logged_without_secrets(command: &str) -> String {
-    typed_without_secrets("fish", command)
+    logged(command, false)
+}
+
+/// The same for the rest of a command that was too long for one message. It can start within quotes.
+pub(crate) fn continued_without_secrets(more: &str) -> String {
+    logged(more, true)
+}
+
+/// See [`logged_without_secrets`]. `goes_on`: the line begins somewhere in a command.
+fn logged(line: &str, goes_on: bool) -> String {
+    // the quotes in it, and whether each has a backslash in front
+    let (mut quotes, mut escaped) = (Vec::new(), false);
+    for (i, c) in line.char_indices() {
+        if matches!(c, '\'' | '"') {
+            quotes.push((i, c, escaped));
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    // (where sudo has quotes, they stand without one)
+    let bare = quotes.iter().any(|q| !q.2);
+    // whether it starts within quotes: then its first one ends some
+    let its: Vec<_> = quotes.iter().filter(|q| q.2 != bare && (!bare || q.1 == '\'')).collect();
+    let within = its.first().filter(|_| goes_on).and_then(|(i, c, _)| {
+        let begins = line[..*i].trim_end_matches('\\').chars().next_back().is_none_or(|b| b.is_whitespace() || "=(:[{,".contains(b));
+        let ends = line[i + 1..].chars().next().is_none_or(|b| b.is_whitespace() || ";|&),]}".contains(b));
+        (ends && (!begins || its.iter().filter(|q| q.1 == *c).count() % 2 == 1)).then_some(*c)
+    });
+    // the line as a shell reads it, and where each byte of it stands in the log
+    let (mut s, mut at): (String, Vec<(u32, u32)>) = (String::with_capacity(line.len() + 16), Vec::with_capacity(line.len() + 16));
+    let mut add = |c: char, from: usize, to: usize| {
+        s.push(c);
+        at.extend((0..c.len_utf8()).map(|n| if c.len_utf8() == to - from { ((from + n) as u32, (from + n + 1) as u32) } else { (from as u32, to as u32) }));
+    };
+    if let Some(c) = within {
+        add(c, 0, 0);
+    }
+    let mut m = Mask::default();
+    if bare {
+        // a " that has no second one in its argument is none
+        let (mut open, mut escaped, mut its, mut single) = (within.is_some(), false, Vec::new(), std::collections::HashSet::new());
+        for (i, c) in line.char_indices().chain([(line.len(), ' ')]) {
+            match c {
+                '\'' if !escaped => open = !open,
+                '"' if !open => its.push(i),
+                c if c.is_whitespace() && (!open || i == line.len()) => {
+                    if its.len() % 2 == 1 {
+                        single.extend(its.iter().copied());
+                    }
+                    its.clear();
+                }
+                _ => {}
+            }
+            escaped = c == '\\' && !escaped;
+        }
+        for (i, c) in line.char_indices() {
+            if single.contains(&i) {
+                add('\\', i, i + 1);
+            }
+            add(c, i, i + c.len_utf8());
+        }
+        m.parts(&s, &at, Language::Fish);
+        return m.shown(line);
+    }
+    // what a shell gets behind -c is a line of its own, where they are quotes. Among the arguments themselves they
+    // are characters like others, and only two in one word are read as some, as in {"token":"x"}
+    let (mut shell, mut end, mut line_at) = (false, 0, if goes_on { 0 } else { line.len() });
+    for w in line.split_inclusive(char::is_whitespace).take_while(|w| !goes_on && !w.contains('\\')) {
+        end += w.len();
+        let w = w.trim_end();
+        if shell && w.starts_with('-') && !w.starts_with("--") && w.contains('c') {
+            line_at = end;
+            break;
+        }
+        shell |= matches!(base(w), "sh" | "bash" | "dash" | "zsh" | "ksh" | "su");
+    }
+    let (mut its, mut pairs) = (Vec::new(), std::collections::HashSet::new());
+    let mut quotes = quotes.iter().take_while(|q| q.0 < line_at).peekable();
+    for (i, c) in line[..line_at].char_indices().chain([(line_at, ' ')]) {
+        if quotes.next_if(|q| q.0 == i).is_some() {
+            its.push((i, c));
+        } else if c.is_whitespace() {
+            let even = ['\'', '"'].map(|q| its.iter().filter(|x: &&(usize, char)| x.1 == q).count() % 2 == 0);
+            pairs.extend(its.iter().filter(|(_, q)| even[usize::from(*q == '"')]).map(|x| x.0));
+            its.clear();
+        }
+    }
+    let (mut open, mut before, mut split, mut chars) = (within, ' ', 0, line.char_indices().peekable());
+    while let Some((i, c)) = chars.next() {
+        let Some((_, q)) = chars.peek().copied().filter(|(_, q)| c == '\\' && matches!(q, '\'' | '"' | '\\')) else {
+            add(c, i, i + c.len_utf8());
+            before = c;
+            split = if i < line_at { i + c.len_utf8() } else { split };
+            continue;
+        };
+        chars.next();
+        let begins = !before.is_alphanumeric() && !line[i + 2..].starts_with(char::is_whitespace);
+        // (it's: one in the middle of a word begins nothing, nor does one that nothing follows)
+        if if i < line_at { !pairs.contains(&(i + 1)) } else { q != '\\' && open.is_none() && !begins } {
+            add('\\', i, i + 1);
+            add(q, i + 1, i + 2);
+        } else {
+            add(q, i, i + 2);
+            if i >= line_at && q != '\\' {
+                open = if open == Some(q) { None } else { open.or(Some(q)) };
+            }
+        }
+        before = q;
+        split = if i < line_at { i + 2 } else { split };
+    }
+    // (where the line of the shell begins in what is read)
+    let split = at.partition_point(|a| (a.0 as usize) < split);
+    m.parts(&s[..split], &at[..split], Language::Shell);
+    m.parts(&s[split..], &at[split..], Language::Bash);
+    m.shown(line)
 }
 
 /// A process's command line without its secrets: by its arguments, as long as they are those of `line`.
@@ -2161,6 +2298,13 @@ pub(crate) mod tests {
             (r#"run(["podman","login","-p","GEHEIM1","r.example"])"#, r#"run(["podman","login","-p",(left out),"r.example"])"#),
             (r#"password = "GEHEIM1=x;y=2""#, "password = (left out)"),
             ("u.update(['password' => 'GEHEIM1; GEHEIM2', 'n' => 1])", "u.update(['password' => (left out), 'n' => 1])"),
+            (r#"run(args=["sshpass", "-p", "GEHEIM1", "ssh", "h"])"#, r#"run(args=["sshpass", "-p", (left out), "ssh", "h"])"#),
+            (r#"cmd = ["sshpass"] + ["-p", "GEHEIM1", "ssh"]"#, r#"cmd = ["sshpass"] + ["-p", (left out), "ssh"]"#),
+            (r#"for c in [["useradd", "-m", "bob"], ["mkdir", "-p", "/home/bob/.ssh"]]: run(c)"#, r#"for c in [["useradd", "-m", "bob"], ["mkdir", "-p", "/home/bob/.ssh"]]: run(c)"#),
+            (r#"[["docker", "login", "r.example"], ["docker", "run", "-p", "8080:80", "x"]]"#, r#"[["docker", "login", "r.example"], ["docker", "run", "-p", "8080:80", "x"]]"#),
+            (r#"password = urllib.parse.quote_plus("GEHEIM1")"#, "password = urllib.parse.quote_plus((left out))"),
+            (r#"['password'=>bcrypt('GEHEIM1'),'name'=>'x']"#, r#"['password'=>bcrypt((left out)),'name'=>'x']"#),
+            (r#"{"password":str("GEHEIM1"),"x":1}"#, r#"{"password":str((left out)),"x":1}"#),
             (r#"password = str("GEHEIM1"); f("x")"#, r#"password = str((left out)); f("x")"#),
             (r#"User(password=SecretStr('GEHEIM1'), n=1)"#, "User(password=SecretStr((left out)), n=1)"),
             ("u.update(['password' => bcrypt('GEHEIM1'), 'n' => 1])", "u.update(['password' => bcrypt((left out)), 'n' => 1])"),
@@ -2188,6 +2332,49 @@ pub(crate) mod tests {
         assert_eq!(line_without_secrets(&"\u{fc}".repeat(300_000)).len(), 600_000);
         // cut in the middle of the quotes: what is left of the first word goes
         assert_eq!(line_without_secrets("app --password 'GEHEIM1; id"), "app --password (left out); id");
+    }
+
+    /// What sudo and sudo-rs write to the log of the same commands, as they are on Ubuntu 24.04 and 26.04.
+    #[test]
+    fn commands_from_sudos_log() {
+        for (l, want) in [
+            // sudo
+            (r"/usr/bin/sh -c 'echo \'bob:GEHEIM1\' | chpasswd; id'", r"/usr/bin/sh -c 'echo (left out) | chpasswd; id'"),
+            (r#"/usr/bin/curl -H 'X-Api-Key: GEHEIM1' -d '{"token": "GEHEIM2"}' http://h/"#, r#"/usr/bin/curl -H 'X-Api-Key: (left out)' -d '{"token": (left out)}' http://h/"#),
+            (r#"/usr/bin/curl -d {"password":"GEHEIM1"} http://h/"#, r#"/usr/bin/curl -d {"password":(left out)} http://h/"#),
+            (r#"/usr/bin/env X_TOKEN=GEHEIM1" sh -c 'echo ran; id' " z"#, r#"/usr/bin/env X_TOKEN=(left out) sh -c 'echo ran; id' " z"#),
+            (r#"/usr/bin/echo it\'s 'a "b" c' x\\y " z"#, r#"/usr/bin/echo it\'s 'a "b" c' x\\y " z"#),
+            // sudo-rs
+            (r"/usr/bin/sh -c echo \'bob:GEHEIM1\' | chpasswd; id", r"/usr/bin/sh -c echo (left out) | chpasswd; id"),
+            (r"/usr/bin/sh -c echo bob:GEHEIM1 | chpasswd", r"/usr/bin/sh -c echo (left out) | chpasswd"),
+            (r#"/usr/bin/bash -ec curl -H \"X-Api-Key: GEHEIM1\" -H \'Authorization: Bearer GEHEIM2\' http://h/; id"#, r#"/usr/bin/bash -ec curl -H \"X-Api-Key: (left out)\" -H \'Authorization: (left out)\' http://h/; id"#),
+            (r#"/usr/bin/curl -d {\"password\": \"GEHEIM1\"} http://h/"#, r#"/usr/bin/curl -d {\"password\": (left out)} http://h/"#),
+            (r#"/usr/bin/echo {\"password\":\"GEHEIM1\"} it\'s a \"b\" c x\\y \" z"#, r#"/usr/bin/echo {\"password\":(left out)} it\'s a \"b\" c x\\y \" z"#),
+            // quotes and backslashes that are arguments hide nothing that ran
+            (r"/usr/bin/echo --password \' ran \'", r"/usr/bin/echo --password \' ran \'"),
+            (r"/usr/bin/echo --password \\ ran a b", r"/usr/bin/echo --password \\ ran a b"),
+            (r#"/usr/bin/env X_TOKEN=\" /tmp/ran \" z"#, r#"/usr/bin/env X_TOKEN=\" /tmp/ran \" z"#),
+            (r#"/usr/bin/env X_TOKEN=\" sh -c echo ran; id \" z"#, r#"/usr/bin/env X_TOKEN=\" sh -c echo ran; id \" z"#),
+            (r"/usr/bin/echo x\\ --password GEHEIM1 ran", r"/usr/bin/echo x\\ --password (left out) ran"),
+            (r"/usr/bin/echo it\'s fine --password GEHEIM1 that\'s", r"/usr/bin/echo it\'s fine --password (left out) that\'s"),
+            ("/usr/bin/apt install x", "/usr/bin/apt install x"),
+        ] {
+            assert_eq!(logged_without_secrets(l), want, "{l}");
+        }
+        // the rest of a long one, from within quotes, from outside, and from the middle of them to the middle
+        for (l, want) in [
+            (r"x x ; curl -H \'X-Api-Key: GEHEIM1\' http://h/; echo done'", r"x x ; curl -H \'X-Api-Key: (left out)\' http://h/; echo done'"),
+            (r"y y ' -H 'X-Api-Key: GEHEIM1' tail", r"y y ' -H 'X-Api-Key: (left out)' tail"),
+            (r#"y"}' -H 'X-Api-Key: GEHEIM1' tail"#, r#"y"}' -H 'X-Api-Key: (left out)' tail"#),
+            (r"-H 'X-Api-Key: GEHEIM1' tail", r"-H 'X-Api-Key: (left out)' tail"),
+            (r"x x ; curl -H \'X-Api-Key: GEHEIM1\' http://h/; echo x", r"x x ; curl -H \'X-Api-Key: (left out)\' http://h/; echo x"),
+            (r"x x\' ; curl -H \'X-Api-Key: GEHEIM1\' http://h/", r"x x\' ; curl -H \'X-Api-Key: (left out)\' http://h/"),
+        ] {
+            assert_eq!(continued_without_secrets(l), want, "{l}");
+        }
+        for l in ["'", "\"", "\\'", "\\\"", "\\", "' \"", "\\' \\\"", "é'é", "é\\'é \\'", "-c \\'", "sh -c \\'"] {
+            assert_eq!([logged_without_secrets(l), continued_without_secrets(l)], [l, l]);
+        }
     }
 
     /// Ordinary lines stay as they are, to the last letter: -p is a port, a directory or a mode for most

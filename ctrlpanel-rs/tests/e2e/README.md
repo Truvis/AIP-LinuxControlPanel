@@ -196,10 +196,8 @@ its own way, so passwords in such commands stood in the time line; and a sweep o
 slow disk takes three minutes on GitHub's machines, where a warm one takes twenty seconds.
 
 Each round of changes was then reviewed independently, five times in all, until what the reviews found was
-small: 72, 57, 35, 30 and 10 findings, most of them reproduced on a real system before they were fixed. Left as
-they are: a site under an ending such as `.live` in SQL's `VALUES (...)`, which is named as not looked for; a
-password in code that comes out of a function call; and a rollback that puts a whole file back (with a warning,
-and the edited one kept) where a section was written by hand right behind the one it brings back.
+small: 72, 57, 35, 30 and 10 findings, most of them reproduced on a real system before they were fixed. Eleven
+small ones were open when 0.6.4 went out; the section above says what became of them.
 
 Not run in this pass: the disks, RAID, btrfs, SMART, iSCSI and share suites in guests of their own (their code
 didn't change since the third review; the rollback they share with everything else did, and is covered above),

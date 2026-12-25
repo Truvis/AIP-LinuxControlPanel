@@ -405,7 +405,7 @@ fn sudo_event(at: i64, msg: &str, from: &str) -> Option<Event> {
     let clean = crate::report::process::logged_without_secrets;
     let ev = |who: &str, what: String| Event::new(at, Source::Privilege, who, what, from);
     let rest = |who: &str, more: &str| {
-        let e = judged(ev(who, format!("sudo, the rest of that command: {}", clean(more))), more);
+        let e = judged(ev(who, format!("sudo, the rest of that command: {}", crate::report::process::continued_without_secrets(more))), more);
         let fields = more.contains("COMMAND=") || more.contains(" ; USER=");
         if e.level != Level::Alert && fields { e.flag(Level::Review, "sudo's own fields in the rest of a long line: the directory before them is that long, or an argument imitates them, so look at the whole line (T1036)") } else { e }
     };
@@ -1117,7 +1117,7 @@ impl Place {
 /// somebody filled on purpose) runs out by itself and leaves the others whole.
 fn places(root: &Root, most: usize) -> Vec<Place> {
     let mut v: Vec<Place> = Vec::new();
-    let homes = super::homes(root);
+    let super::Homes { all: homes, domains, .. } = super::homes_of(root);
     // a component that is a link would show another place's files under this home's name
     let real = |h: &str, d: &str| d.match_indices('/').map(|(i, _)| i).chain([d.len()]).all(|i| std::fs::symlink_metadata(root.p(&format!("{h}/{}", &d[..i]))).is_ok_and(|m| m.is_dir()));
     let start = |h: &str| START_DIRS.iter().filter(|d| real(h, d)).map(|d| (format!("{h}/{d}"), 4)).collect::<Vec<_>>();
@@ -1130,6 +1130,8 @@ fn places(root: &Root, most: usize) -> Vec<Place> {
         let below = PLACES.iter().any(|(p, depth)| h.strip_prefix(p).is_some_and(|r| r.starts_with('/') && r.matches('/').count() + 2 <= *depth));
         v.push(Place::new(root, h, start(h).into_iter().chain((!below).then(|| (h.clone(), 2)))));
     }
+    // (of a domain's directory what lies in it itself: its homes are places of their own)
+    v.extend(domains.iter().map(|d| Place::new(root, d, std::iter::once((d.clone(), 1)))));
     let mut seen = HashSet::new();
     let mut left = most;
     while left > 0 && v.iter().any(Place::more) {

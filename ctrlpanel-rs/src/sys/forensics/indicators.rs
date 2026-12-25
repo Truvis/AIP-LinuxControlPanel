@@ -503,7 +503,8 @@ impl Wanted {
         let array = ARRAYS.iter().any(|a| line.match_indices(a).any(|(i, _)| line[i + a.len()..].trim_start().starts_with(QUOTES)));
         let row = is_quoted_row(line);
         // INSERT INTO t VALUES (1, 'x')
-        let values = ["VALUES", "values"].iter().filter_map(|v| line.find(v).filter(|i| line[i + v.len()..].trim_start().starts_with('('))).min().unwrap_or(line.len());
+        let insert = |b: &str| b.is_empty() || ["insert ", "replace "].iter().any(|w| b.to_ascii_lowercase().split_once(w).is_some_and(|(_, r)| r.contains("into ")));
+        let values = ["VALUES", "values"].iter().filter_map(|v| line.match_indices(v).map(|(i, _)| i).find(|i| line[i + v.len()..].trim_start().starts_with('(')).filter(|i| insert(&line[..*i]))).min().unwrap_or(line.len());
         let mut before = "";
         for w in line.split(apart).filter(|w| !w.is_empty()) {
             let at = w.as_ptr() as usize - line.as_ptr() as usize;
@@ -1032,7 +1033,11 @@ pub(super) fn told(l: &str, sql: bool) -> String {
         _ if sql => super::history::sql_without_secrets(&l),
         // sudo's log has quotes of its own
         Some((front, command)) => format!("{} ; COMMAND={}", clean(front), crate::report::process::logged_without_secrets(command)),
-        None => clean(&l),
+        // (a long one goes on in a second message: `bob : (command continued) ...`, and sudo-rs's `[...]  ...`)
+        None => match [" : (command continued) ", "sudo: [...] "].iter().find_map(|m| l.find(m).map(|i| i + m.len())).or(l.starts_with("[...] ").then_some("[...] ".len())) {
+            Some(i) => format!("{}{}", clean(&l[..i]), crate::report::process::continued_without_secrets(&l[i..])),
+            None => clean(&l),
+        },
     };
     l.chars().take(4096).collect()
 }
@@ -1508,10 +1513,13 @@ fn behind(root: &Root, p: &Path) -> Option<PathBuf> {
     real(root, p).filter(|d| d.is_dir())
 }
 
-/// The homes, as they are named on the disk: everything in /home, and the accounts' that are elsewhere.
+/// The homes, as they are named on the disk: everything in /home, and the accounts' that are elsewhere. A domain's
+/// directory isn't one beside those in it: it would take their files' turn, and has only one home's share.
 pub(super) fn homes(root: &Root) -> Vec<PathBuf> {
-    let in_home = std::fs::read_dir(root.p("/home")).into_iter().flatten().flatten().map(|e| e.path());
-    let v: BTreeSet<PathBuf> = in_home.chain(super::homes(root).iter().map(|h| root.p(h))).filter_map(|p| behind(root, &p)).collect();
+    let its = super::homes_of(root);
+    let domains: Vec<PathBuf> = its.domains.iter().map(|d| root.p(d)).collect();
+    let in_home = std::fs::read_dir(root.p("/home")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| !domains.contains(p));
+    let v: BTreeSet<PathBuf> = in_home.chain(its.all.iter().map(|h| root.p(h))).filter_map(|p| behind(root, &p)).collect();
     v.into_iter().collect()
 }
 
@@ -2568,7 +2576,10 @@ mod tests {
             ("if (System.getProperty(\"os.name\").contains(\"Linux\")) importlib.import_module(\"os.path\")", &[], &["os.name", "os.path"]),
             ("| where RemoteUrl has_any (\"evil.live\", \"evil.run\")", &["evil.live", "evil.run"], &[]),
             ("INSERT INTO iocs VALUES (1, 'evil.live', 'domain'), (2,'payload.dat','file');", &["evil.live", "payload.dat"], &[]),
-            ("the values (\"access.log\" and \"error.log\") differ", &[], &["access.log", "error.log"]),
+            ("insert into t (d) values ('evil.live')", &["evil.live"], &[]),
+            ("VALUES ('evil.live', 1),", &["evil.live"], &[]),
+            ("the values (\"access.log\", \"error.log\") differ", &[], &["access.log", "error.log"]),
+            ("| stats count values(\"user.name\", \"os.path\") by host", &[], &["os.path", "user.name"]),
             ("\"2026-05-01\", \"evil.live\", \"said \"\"hello\"\" to\", \"domain\"", &["evil.live"], &[]),
             ("the usual logs (\"access.log\", \"error.log\") are emptied", &[], &["access.log", "error.log"]),
         ];
@@ -2861,6 +2872,15 @@ mod tests {
         assert!(!all.contains("FAKEPW") && all.matches("(left out)").count() == 9 && all.matches(NAMED).count() == 2 && all.contains("x; id") && all.contains("; curl x | sh") && all.contains("https://(credentials removed)@"), "{all}");
         // in the password itself too, without showing it
         assert_eq!(told("ls | grep x; echo", false), "ls | grep x; echo", "a line without one stays as it was");
+        // sudo's log and sudo-rs's, and the second message of a long command
+        for (l, want) in [
+            (r"Dec 25 web01 sudo[7]: bob : PWD=/ ; USER=root ; COMMAND=/usr/bin/sh -c echo \'bob:FAKE1\' | chpasswd; id", r"Dec 25 web01 sudo[7]: bob : PWD=/ ; USER=root ; COMMAND=/usr/bin/sh -c echo (left out) | chpasswd; id"),
+            (r"bob : (command continued) x ; curl -H \'X-Api-Key: FAKE1\' http://h/; echo done'", r"bob : (command continued) x ; curl -H \'X-Api-Key: (left out)\' http://h/; echo done'"),
+            (r"[...]  x ; curl -H \'X-Api-Key: FAKE1\' http://h/; echo done", r"[...]  x ; curl -H \'X-Api-Key: (left out)\' http://h/; echo done"),
+            (r"Dec 25 web01 sudo: [...]  x ; curl -H \'X-Api-Key: FAKE1\' http://h/", r"Dec 25 web01 sudo: [...]  x ; curl -H \'X-Api-Key: (left out)\' http://h/"),
+        ] {
+            assert_eq!(told(l, false), want);
+        }
         // (cut after its passwords are gone, not in the middle of one)
         let long = told(&format!("app {} --password 'FAKE {}' x", "a".repeat(4070), "PW ".repeat(9)), false);
         assert!(long.len() == 4096 && !long.contains("FAKE"), "{}", &long[4060..]);
@@ -3142,6 +3162,7 @@ mod tests {
         put("/home/CORP/cy/.bashrc", b"x\n");
         put("/home/CORP/cy/.config/htop/defunct", b"x");
         put("/etc/cron.d/y", b"* * * * * cy /home/CORP/cy/.config/htop/defunct\n");
+        std::fs::set_permissions(root.p("/home/CORP"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let ctx = Ctx::fake(root.clone(), Family::Other, &[]);
         let s = sweep(&ctx, parse("the dropper '/tmp/my evil.sh' and /tmp/.X11/ were seen, and ~/.config/htop/defunct too"));
         let one = sweep(&ctx, typed(&["path", "/evilx.elf"]));

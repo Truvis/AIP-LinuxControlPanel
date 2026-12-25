@@ -1484,6 +1484,7 @@ mod tests {
         let root = admins(&[("/etc/shadow", LOCKED)]);
         // a change with these files for the usual ones, sshd's settings before those (None: there is no
         // sshd), and what sudo says of alice and of bob (empty: it doesn't answer)
+        let version = std::cell::Cell::new("Sudo version 1.9.15p5\nSudoers policy plugin version 1.9.15p5\n");
         let row = |what: &str, change: &str, files: &[&File], sshd: Option<&str>, sudo: [&str; 2], says: Says| {
             let usual: Vec<_> = files.iter().map(|(p, t)| {
                 let (p, was) = (root.p(p), root.read_string(p));
@@ -1495,6 +1496,7 @@ mod tests {
             let settings = format!("{}{own}", sshd.unwrap_or(""));
             let mut cmds: Vec<_> = [("sudo -l -U alice", sudo[0]), ("sudo -l -U bob", sudo[1])].map(|(c, says)| (c, i32::from(says.is_empty()), says)).into();
             cmds.extend(sshd.map(|_| ("sshd -T", 0, settings.as_str())));
+            cmds.push(("sudo -V", 0, version.get()));
             let ctx = Ctx::fake(root.clone(), Family::Debian, &cmds);
             let r = match change {
                 "delete" => delete_user(&ctx, "alice"),
@@ -1641,6 +1643,53 @@ mod tests {
         ] {
             left(defaults, &[&sudoers(&format!("bob ALL=(ALL) ALL\n{defaults}")), &his("")], "", says);
         }
+        let asks = || Refuses("bob: sudo asks for a password, and it has none that works");
+        // his rule's own tag decides over Defaults, whoever they are for
+        for (rules, says) in [
+            ("Defaults:bob !authenticate\nbob ALL=(ALL) PASSWD: ALL", asks()),
+            ("Defaults !authenticate\nbob ALL=(ALL) NOPASSWD: /usr/bin/lp, PASSWD: ALL", asks()),
+            ("Defaults !authenticate\nbob ALL=(ALL) ALL\nALL ALL=(ALL:ALL) PASSWD: ALL", asks()),
+            ("Defaults:bob authenticate\nbob ALL=(ALL) NOPASSWD: ALL", Nothing),
+            // but nothing over the group that is never asked, where that is certain
+            ("Defaults exempt_group=team\nbob ALL=(ALL) PASSWD: ALL", Nothing),
+            ("Defaults exempt_group=\"team\"\nDefaults authenticate\nbob ALL=(ALL) ALL", Nothing),
+            ("Defaults exempt_group=team\nDefaults !exempt_group\nbob ALL=(ALL) ALL", Warns("whether sudo asks it for one")),
+            ("Defaults:bob exempt_group=team\nbob ALL=(ALL) ALL", Warns("whether sudo asks it for one")),
+            ("Defaults exempt_group=TEAM\nbob ALL=(ALL) ALL", Warns("whether sudo asks it for one")),
+            ("Defaults exempt_group=adm\nbob ALL=(ALL) ALL", asks()),
+            // those for commands come behind the others, wherever they stand; one for a single program is about no other
+            ("Defaults!ALL authenticate\nDefaults:bob !authenticate\nbob ALL=(ALL) ALL", Warns("whether sudo asks it for one")),
+            ("Defaults !authenticate\nCmnd_Alias PW = /usr/bin/passwd\nDefaults!PW, /usr/bin/id authenticate\nbob ALL=(ALL) ALL", Nothing),
+            ("Defaults!/usr/bin/id !authenticate\nbob ALL=(ALL) ALL", asks()),
+            ("Defaults !authenticate\nDefaults!/usr/bin/bash authenticate\nbob ALL=(ALL) ALL", Warns("whether sudo asks it for one")),
+            // a name sudo doesn't take for an alias
+            ("Cmnd_Alias ALL = /usr/bin/lp\nbob ALL=(ALL) NOPASSWD: ALL", Nothing),
+            ("bob ALL=(root) NOPASSWD: sha256:0a1b= /usr/bin/bash", Warns("whether the sudo rule at /etc/sudoers:3")),
+        ] {
+            left(rules, &[&sudoers(rules), &his(""), &("/etc/group", "root:x:0:\nsudo:x:27:alice\nadm:x:4:alice\nteam:x:1002:bob\nalice:x:1000:\nbob:x:1001:\n".into())], "", says);
+        }
+        // what a password is good for, where the rule itself isn't resolved: nothing, or the right to it
+        for (tag, says) in [("NOPASSWD: ", Nothing), ("", Warns("CHECK FIRST"))] {
+            row(&format!("a shell by an alias, {tag}"), "lock", &[&sudoers(&format!("Cmnd_Alias ADM = /usr/bin/bash\nalice ALL=(root) {tag}ADM")), &("/etc/group", "root:x:0:\nsudo:x:27:\nalice:x:1000:\nbob:x:1001:\n".into()), &hashes("$6$a$b", "!"), &hers("")], Some(""), none, says);
+        }
+        // sudo-rs knows neither setting, and one that doesn't say what it is may be that one
+        for v in ["sudo-rs 0.2.13-0ubuntu1.3\n", ""] {
+            version.set(v);
+            for rules in ["Defaults:bob !authenticate", "Defaults !authenticate", "Defaults exempt_group=bob"] {
+                left(&format!("{v}{rules}"), &[&sudoers(&format!("bob ALL=(ALL) ALL\n{rules}")), &his("")], "", Warns("whether sudo asks it for one"));
+            }
+            left(v, &[&sudoers("bob ALL=(ALL) NOPASSWD: ALL"), &his("")], "", Nothing);
+            // sudo-rs passes over the whole line: her password may be the one it asks for
+            for change in ["delete", "lock"] {
+                row(&format!("{v}rootpw beside it"), change, &[&sudoers("alice ALL=(ALL) ALL\nDefaults:alice !authenticate, rootpw"), &hashes("$6$a$b", "!")], Some(""), none, Warns("CHECK FIRST"));
+            }
+        }
+        version.set("Sudo version 1.9.15p5\n");
+        // his password works, but sudo asks for root's
+        let has = hashes("$6$a$b", "$6$a$b");
+        left("root's password for him", &[&sudoers("bob ALL=(ALL) ALL\nDefaults:bob rootpw"), &has], "", Refuses("bob: sudo asks for root's password"));
+        left("root's password for her", &[&sudoers("bob ALL=(ALL) ALL\nDefaults:alice targetpw"), &has], "", Nothing);
+        left("root's password for some", &[&sudoers("bob ALL=(ALL) ALL\nUser_Alias OPS = bob\nDefaults:OPS targetpw"), &has], "", Warns("for its own password or for root's"));
         // single programs by an alias give nobody everything
         let print = "Cmnd_Alias PRINT = /usr/bin/lpadmin, /usr/bin/cancel : NET = /usr/sbin/ip\nALL ALL=(root) NOPASSWD: PRINT, NET";
         left("programs by an alias", &[&sudoers(print), &his("")], "", Refuses(ROOT));
@@ -1651,6 +1700,7 @@ mod tests {
         let dropbear = ("/proc/77/comm", "dropbear\n".to_string());
         left("another SSH server beside", &[&his(""), &dropbear], "allowgroups sftponly\n", Warns("another SSH server runs here (dropbear)"));
         left("another one, and no key", &[&dropbear], "allowgroups sftponly\n", Refuses("doesn't let it in"));
+        left("another one, and an empty list of keys", &[&dropbear, &("/home/bob/.ssh/authorized_keys", "# none\n".into())], "allowgroups sftponly\n", Refuses("doesn't let it in"));
 
         // ----- the right to it, where the files leave it open: sudo is asked, and what it doesn't say is said
         for rules in ["User_Alias ADMINS = alice\nADMINS ALL=(ALL:ALL) ALL", "alice web01=(ALL:ALL) ALL", "Host_Alias WEB = web01, web02\nalice WEB=(ALL:ALL) ALL", "Runas_Alias OP = root\nalice ALL=(OP) ALL", "Cmnd_Alias EVERY = ALL\nalice ALL=(ALL) EVERY", "+admins ALL=(ALL) ALL", "%Adm ALL=(ALL) ALL", "Alice ALL=(ALL) ALL"] {

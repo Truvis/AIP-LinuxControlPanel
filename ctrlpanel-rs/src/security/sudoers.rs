@@ -92,9 +92,12 @@ impl Line {
         Some((global, out.map(|(n, o)| if (n - o.len()) % 2 == 1 { format!("!{o}") } else { o.to_string() }).collect()))
     }
 
-    /// Whom a Defaults line for some users is about, as written: `Defaults:bob, %ops`. None for any other line.
-    pub fn defaults_for(&self) -> Option<Vec<String>> {
-        self.text.strip_prefix("Defaults:").map(|r| names(r).0)
+    /// What a Defaults line for some is about, as written, and what they are: `:` users (`Defaults:bob, %ops`),
+    /// `!` commands, `@` hosts, `>` the users a command runs as. None for any other line.
+    pub fn defaults_for(&self) -> Option<(char, Vec<String>)> {
+        let r = self.text.strip_prefix("Defaults")?;
+        let kind = r.chars().next().filter(|c| ":!@>".contains(*c))?;
+        Some((kind, names(&r[1..]).0))
     }
 
     /// What a rule says about running any command as root, `to_root` when a command without a (user)
@@ -111,13 +114,13 @@ impl Line {
         if self.defaults().is_some() || who.iter().any(|w| w.ends_with("_Alias")) {
             return None;
         }
-        let mut gives: Vec<(Gives, bool)> = Vec::new();
+        let mut gives: Vec<(Gives, Option<bool>)> = Vec::new();
         // HOSTS = COMMANDS, and again after each colon
         loop {
             let (hosts, r) = names(rest);
             let mut r = r.trim_start().strip_prefix('=')?.trim_start();
             let every = hosts == ["ALL"];
-            let (mut as_root, mut password, mut sure) = (Some(to_root), true, true);
+            let (mut as_root, mut password, mut sure) = (Some(to_root), None, true);
             loop {
                 // (runas), then options (ROLE=x) and tags (NOPASSWD:), each until it is changed
                 if let Some(q) = r.strip_prefix('(') {
@@ -132,13 +135,21 @@ impl Line {
                         r = v.trim_start();
                         r = r[unescaped(r, char::is_whitespace).unwrap_or(r.len())..].trim_start();
                     } else if let Some(v) = after.strip_prefix(':').filter(|_| word == "NOPASSWD" || word == "NOEXEC" || TAGS.contains(&word)) {
-                        password = if word == "NOPASSWD" { false } else { password || word == "PASSWD" };
+                        password = match word {
+                            "NOPASSWD" => Some(false),
+                            "PASSWD" => Some(true),
+                            _ => password,
+                        };
                         sure &= word != "NOEXEC";
                         r = v.trim_start();
                     } else {
                         break;
                     }
                 }
+                // (ALL behind a checksum is every file with that one, which may be a shell's)
+                let command = behind_digests(r);
+                let digest = command.len() < r.len();
+                r = command;
                 let end = unescaped(r, |c| c == ',' || c == ':').unwrap_or(r.len());
                 let command = r[..end].trim();
                 let name = command.trim_start_matches(|c: char| c == '!' || c.is_whitespace());
@@ -150,6 +161,8 @@ impl Line {
                     let program = name.split_whitespace().next().unwrap_or("");
                     let one = program.starts_with('/') && !program.ends_with('/') && !program.contains(['*', '?', '[']);
                     (!one).then_some(if all { Gives::Nothing } else { Gives::Rest })
+                } else if digest && name == "ALL" {
+                    (as_root != Some(false)).then_some(Gives::Few)
                 } else if all && sure {
                     Some(Gives::All)
                 } else if as_root != Some(false) {
@@ -273,13 +286,14 @@ impl Sudoers {
                 loop {
                     let end = unescaped(commands, |c| c == ',').unwrap_or(commands.len());
                     let c = commands[..end].trim();
-                    one &= c.starts_with('/') && leads_to(c).is_none();
+                    one &= is_plain(c);
                     match commands.get(end + 1..) {
                         Some(r) => commands = r,
                         None => break,
                     }
                 }
-                if seen.contains(&name) { plain.retain(|p| *p != name) } else if one { plain.push(name.clone()) }
+                // (sudo takes no alias with the name ALL, and goes on as if the line weren't there)
+                if seen.contains(&name) { plain.retain(|p| *p != name) } else if one && is_alias(&name) && name != "ALL" { plain.push(name.clone()) }
                 seen.push(name);
                 match rest.get(end + 1..) {
                     Some(r) => rest = r,
@@ -357,9 +371,10 @@ pub struct RootRule {
     /// The rule's users as written, a ! in front of a negated one: names, %groups, #IDs, ALL,
     /// aliases.
     pub who: Vec<String>,
-    /// What it gives them, command by command, and whether sudo asks for a password first. All and
-    /// Nothing come first: nothing before them counts.
-    pub gives: Vec<(Gives, bool)>,
+    /// What it gives them, command by command, and whether its tag (PASSWD, NOPASSWD) says that sudo asks for a
+    /// password first; None without one, where Defaults decide. All and Nothing come first: nothing before them
+    /// counts.
+    pub gives: Vec<(Gives, Option<bool>)>,
 }
 
 impl RootRule {
@@ -398,6 +413,26 @@ fn leads_to(command: &str) -> Option<Gives> {
         c if c.is_ascii_uppercase() => Some(Gives::Perhaps),
         c => (c != '/' || program.ends_with('/') || program.contains(['*', '?', '[']) || shell(program)).then_some(Gives::Few),
     }
+}
+
+/// Whether a command is a single program by its path that leads to no other.
+pub fn is_plain(command: &str) -> bool {
+    command.starts_with('/') && leads_to(command).is_none()
+}
+
+/// An alias's name (sudoers(5)): upper case letters, digits and _, a letter first.
+pub fn is_alias(w: &str) -> bool {
+    w.starts_with(|c: char| c.is_ascii_uppercase()) && w.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// A command without the checksums it may stand behind: `sha256:HASH, sha512:HASH /bin/x` (sudoers(5), Digest_List).
+fn behind_digests(mut command: &str) -> &str {
+    while let Some(hash) = ["sha224", "sha256", "sha384", "sha512"].iter().find_map(|d| command.strip_prefix(d)?.trim_start().strip_prefix(':')) {
+        let hash = hash.trim_start();
+        let rest = hash[hash.find(|c: char| c == ',' || c.is_whitespace()).unwrap_or(hash.len())..].trim_start();
+        command = rest.strip_prefix(',').unwrap_or(rest).trim_start();
+    }
+    command
 }
 
 /// `l` without its comment, and whether it had one. A # starts a comment unless a number follows
@@ -608,7 +643,8 @@ mod tests {
     fn rules_about_root() {
         let r = |t: &str| Line { file: "f".into(), no: 1, text: t.into() }.root_rule(true).map(|r| (r.who.join(" "), r.gives));
         use Gives::*;
-        let rule = |who: &str, gives: Gives, password: bool| Some((who.to_string(), vec![(gives, password)]));
+        // (true: no tag, and a password unless Defaults say otherwise)
+        let rule = |who: &str, gives: Gives, password: bool| Some((who.to_string(), vec![(gives, (!password).then_some(false))]));
         for (t, want) in [
             ("root\tALL=(ALL:ALL) ALL", rule("root", All, true)),
             ("%sudo , !!bob, !ann ALL = ALL", rule("%sudo bob !ann", All, true)),
@@ -622,7 +658,7 @@ mod tests {
             ("a ALL=ALL, !!/usr/bin/id, !!!/bin/su", rule("a", All, true)),
             ("a ALL=/bin/x ALL", None),
             ("a ALL=() ALL", None),
-            ("a ALL=sha256:abc ALL", None),
+            ("a ALL=sha256:abc ALL", rule("a", Few, true)),
             // what isn't resolved is said, not left out: the host, the alias, the user, what is left
             ("a ALL, !web = ALL", rule("a", Perhaps, true)),
             ("a web01=(ALL:ALL) NOPASSWD: ALL", rule("a", Perhaps, false)),
@@ -637,8 +673,14 @@ mod tests {
             ("a ALL=(bob) /bin/bash", None),
             ("a ALL=NOEXEC: ALL", rule("a", Perhaps, true)),
             // each command for itself, as a later one decides over those before it
-            ("a ALL=NOPASSWD: ALL, PASSWD: /bin/sh, SHELLS", Some(("a".into(), vec![(All, false), (Few, true), (Perhaps, true)]))),
-            ("a ALL=ALL, !SHELLS", Some(("a".into(), vec![(All, true), (Rest, true)]))),
+            ("a ALL=NOPASSWD: ALL, PASSWD: /bin/sh, SHELLS", Some(("a".into(), vec![(All, Some(false)), (Few, Some(true)), (Perhaps, Some(true))]))),
+            ("a ALL=ALL, !SHELLS", Some(("a".into(), vec![(All, None), (Rest, None)]))),
+            ("a ALL=NOPASSWD: /bin/x, PASSWD: SETENV: ALL", Some(("a".into(), vec![(All, Some(true))]))),
+            // a checksum in front of a command
+            ("a ALL=sha256:0a1b= /usr/bin/bash", rule("a", Few, true)),
+            ("a ALL=NOPASSWD: sha224 : 0a, sha512:1b /usr/bin/id, sha256:0a /bin/x, ALL", rule("a", All, false)),
+            ("a ALL=sha256:0a /usr/bin/id", None),
+            ("a ALL=sha256:", None),
             ("a ALL=SHELLS, !SHELLS, ALL", rule("a", All, true)),
             ("a web=!ALL", rule("a", Rest, true)),
             ("User_Alias A = ALL", None),
