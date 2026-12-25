@@ -1012,7 +1012,16 @@ impl Mask {
         }
         let gets = wraps(name);
         let inside = t.s[to + 1..].trim_start();
-        let code = self.language == Language::Code || listed && (gets || inside.is_empty() || inside.starts_with([')', '\'', '"', '$', '\\']));
+        // (in a text such a bracket is closed again, and nothing is glued to that: Ab3($x9 is a password)
+        let closed = || {
+            let mut depth = 1;
+            let end = t.s[to + 1..].bytes().take(4 << 10).position(|b| {
+                depth += i32::from(b == b'(') - i32::from(b == b')');
+                depth == 0
+            });
+            end.is_some_and(|i| t.s[to + i + 2..].chars().next().is_none_or(|c| c.is_whitespace() || ",;]}).-".contains(c)))
+        };
+        let code = self.language == Language::Code || listed && (gets || inside.starts_with([')', '\'', '"', '$', '\\']) && closed());
         code.then(|| gets && tokens.get(i + 1).and_then(|x| x.word(t)).is_some_and(|v| quoted(&v)))
     }
 
@@ -1561,7 +1570,7 @@ fn logged(line: &str, goes_on: bool) -> String {
     let mut m = Mask::default();
     // (a line break is written as #012 or \n there, and is one to a shell; among the arguments it is a blank)
     let breaks = |i: usize| [("#012", '\n'), ("#011", '\t'), ("\\n", '\n'), ("\\t", '\t')].iter().find(|(e, _)| line[i..].starts_with(e) && e.starts_with('#') == bare).map(|(e, c)| (e.len(), *c));
-    let net = |m: &mut Mask| {
+    let net = |m: &mut Mask, language: Language| {
         // whatever it is taken for: a password of one word that stands out without all of this is left out in any case
         let mut plain = Mask::default();
         plain.parts(line, &(0..line.len() as u32).map(|i| (i, i + 1)).collect::<Vec<_>>(), Language::Fish);
@@ -1575,7 +1584,9 @@ fn logged(line: &str, goes_on: bool) -> String {
             depth += *c;
             *c = depth;
         });
-        let word = |s: &str| !s.contains(|c: char| c.is_whitespace() || ";|&<>()".contains(c)) && !s.contains("#012") && !s.contains("\\n");
+        // (behind the code for an interpreter < and > redirect nothing)
+        let ends = if language == Language::Code { ";|&()" } else { ";|&<>()" };
+        let word = |s: &str| !s.contains(|c: char| c.is_whitespace() || ends.contains(c)) && !s.contains("#012") && !s.contains("\\n");
         m.cuts.extend(plain.cuts.into_iter().filter(|(from, to, text)| {
             let (from, to) = (*from as usize, *to as usize);
             !text.is_empty() && from < to && word(&line[from..to]) && covered[from..to].iter().all(|c| *c == 0)
@@ -1621,7 +1632,7 @@ fn logged(line: &str, goes_on: bool) -> String {
             add(c, i, i + c.len_utf8());
         }
         m.parts(&s, &at, Language::Fish);
-        net(&mut m);
+        net(&mut m, Language::Fish);
         return m.shown(line);
     }
     // what a shell gets behind -c is a line of its own, where they are quotes
@@ -1667,7 +1678,7 @@ fn logged(line: &str, goes_on: bool) -> String {
     let split = at.partition_point(|a| (a.0 as usize) < split);
     m.parts(&s[..split], &at[..split], Language::Shell);
     m.parts(&s[split..], &at[split..], language);
-    net(&mut m);
+    net(&mut m, if line_at < line.len() { language } else { Language::Shell });
     m.shown(line)
 }
 
@@ -1702,7 +1713,7 @@ fn shell_line(line: &str) -> (usize, Language) {
             if gets {
                 return (end, if matches!(role, b'$' | b'u') { Language::Bash } else { Language::Code });
             }
-        } else if !(valued(b"s") || matches!(before, "--shell" | "--entrypoint") || role == b'$' && valued(b"oO") || role == b'u' && valued(b"ugGw")) {
+        } else if !(valued(b"s") || matches!(before, "--shell" | "--entrypoint" | "--name") || role == b'$' && valued(b"oO") || role == b'u' && valued(b"ugGw")) {
             let name = base(w);
             (role, named) = match name {
                 "sh" | "bash" | "dash" | "zsh" | "ksh" => (b'$', false),
@@ -2555,6 +2566,9 @@ pub(crate) mod tests {
         for (l, want) in [
             (r#"  "password": GEHEIM1(x9"#, r#"  "password": (left out)(x9"#),
             (r#"echo '"token": GEHEIM1 (until May)' >> notes"#, r#"echo '"token": (left out) (until May)' >> notes"#),
+            (r#""password": GEHEIM1($x9"#, r#""password": (left out)($x9"#),
+            (r#""password": GEHEIM1()9"#, r#""password": (left out)()9"#),
+            ("'password' => env('DB_PW'), 'x' => 1", "'password' => env('DB_PW'), 'x' => 1"),
             ("'password' => GEHEIM1 (3 attempts)", "'password' => (left out) (3 attempts)"),
             ("['password' => \\Hash::make('GEHEIM1'), 'n' => 1]", "['password' => \\Hash::make((left out)), 'n' => 1]"),
             ("['password' => $this->run('/tmp/x')]", "['password' => $this->run('/tmp/x')]"),
@@ -2594,6 +2608,8 @@ pub(crate) mod tests {
             (r#"/usr/bin/su -s /bin/sh www-data -c curl -H \"X-Api-Key: GEHEIM1\" http://h/ran"#, r#"/usr/bin/su -s /bin/sh www-data -c curl -H \"X-Api-Key: (left out)\" http://h/ran"#),
             (r#"/usr/bin/su --login app -c curl -H \"X-Api-Key: GEHEIM1\" http://h/ran"#, r#"/usr/bin/su --login app -c curl -H \"X-Api-Key: (left out)\" http://h/ran"#),
             (r#"/usr/bin/bash -euo pipefail -c curl -H \"X-Api-Key: GEHEIM1\" http://h/ran"#, r#"/usr/bin/bash -euo pipefail -c curl -H \"X-Api-Key: (left out)\" http://h/ran"#),
+            (r"/usr/bin/python3 -c import app; app.add() --password GEHEIM1>x9 ran", r"/usr/bin/python3 -c import app; app.add() --password (left out) ran"),
+            (r"/usr/bin/docker run -d --name node -e X=1 app:1 --password GEHEIM1>x9 ran", r"/usr/bin/docker run -d --name node -e X=1 app:1 --password (left out) ran"),
             (r#"/usr/bin/python3 -c cmds = [[\"useradd\", \"-m\", \"bob\"],[\"mkdir\", \"-p\", \"/home/ran\"]]"#, r#"/usr/bin/python3 -c cmds = [[\"useradd\", \"-m\", \"bob\"],[\"mkdir\", \"-p\", \"/home/ran\"]]"#),
             (r"/usr/sbin/usermod -s /usr/bin/zsh -c Bob O\'Neil -p GEHEIM1 bob", r"/usr/sbin/usermod -s /usr/bin/zsh -c Bob O\'Neil -p (left out) bob"),
             (r"/usr/bin/sh -c mysql -u root -p\'GEHEIM1!\'; echo ran \'x y\'", r"/usr/bin/sh -c mysql -u root -p(left out); echo ran \'x y\'"),
