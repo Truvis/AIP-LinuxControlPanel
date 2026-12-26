@@ -223,7 +223,7 @@ impl Troubleshoot {
             Some(date) => {
                 self.day = Some(date.clone());
                 self.load_history(sh);
-                Act::info(format!("reading {date}…"))
+                Act::work(format!("reading {date}…"))
             }
             None => Act::info(if by > 0 { "no older day recorded" } else { "no newer day recorded" }),
         }
@@ -386,7 +386,7 @@ impl Troubleshoot {
             KeyCode::Char('d') => Act::Form { title: " Keep performance history ".into(), tag: "ph-keep", fields: vec![Field::new("Days", if st.history > 0 { st.history.to_string() } else { "28".into() }, "days sysstat keeps (HISTORY); older days are removed once a day")] },
             KeyCode::Char('r') => {
                 self.load_history(sh);
-                Act::info("reading again")
+                Act::work("reading again")
             }
             _ => Act::None,
         }
@@ -402,6 +402,10 @@ impl View for Troubleshoot {
     /// The section's name.
     fn name(&self) -> &'static str {
         "Troubleshoot"
+    }
+
+    fn busy(&self) -> bool {
+        self.loader.busy() || self.hist_loader.busy()
     }
 
     /// Run the checks when the section opens (and on R); read History when it is shown.
@@ -471,7 +475,7 @@ impl View for Troubleshoot {
         match k.code {
             KeyCode::Char('r') => {
                 self.run(sh);
-                Act::info(format!("checking again ({SAMPLE:.0} s of sampling)"))
+                Act::work(format!("checking again ({SAMPLE:.0} s of sampling)"))
             }
             KeyCode::Enter if self.sub == 0 => match pick() {
                 Some(x) => Act::Open(x.next.section, x.next.tab),

@@ -452,6 +452,20 @@ _ctrlpanel() {
               local -a ifs=(/sys/class/net/*(N:t) any)
               _alternative 'interfaces:interface:compadd -a ifs' 'words:keyword:(read seconds count snap size write promisc quiet filter)' && ret=0
             fi
+          elif (( CURRENT >= 3 )) && [[ $words[2] == connections ]]; then
+            if (( ${words[3,CURRENT-1][(I)filter]} )); then
+              # the words that pick connections: a value goes right after the colon
+              local -a keys=(process: pid: unit: user: container: port: sport: dport: host: src: dst: state: proto: where:)
+              local -a whole=(is:out is:in is:local is:ipv6 state:new state:open state:ending state:closed state:failed proto:tcp proto:udp not)
+              compadd -S '' -a keys && ret=0
+              compadd -a whole && ret=0
+            elif [[ $words[3] == watch && $words[CURRENT-1] != seconds ]]; then
+              _values 'keyword' 'all[also those between programs of this machine]' 'seconds[how long to watch]' 'filter[words that pick connections]' && ret=0
+            elif (( CURRENT == 3 )); then
+              _values 'keyword' 'all[also those between programs of this machine]' 'watch[a line as each opens and closes]' 'filter[words that pick connections]' && ret=0
+            elif [[ $words[3] != watch ]]; then
+              _values 'keyword' 'filter[words that pick connections]' && ret=0
+            fi
           elif (( CURRENT == 3 )) && [[ $words[2] == metrics ]]; then
             _values 'option' '--http[answer one scrape on standard input and output]' && ret=0
           elif (( CURRENT == 3 )) && [[ $words[2] == alerts ]]; then
@@ -481,7 +495,7 @@ _ctrlpanel() {
           elif (( CURRENT > 4 )) && [[ $words[2] == (set|add) ]]; then
             _values 'setting' 'gw[default gateway, or none]' 'dns[name servers, comma-separated, or none]' 'mtu[MTU, or default]' 'ipv6[keep, auto, static or off]' 'addr6[an IPv6 address with prefix]' 'gw6[IPv6 default gateway]' 'routes[static routes: NET/PREFIX via IP, comma-separated, or none]' && ret=0
           else
-            _arguments $common $json '1:subcommand:((list\:"interfaces and who configures them" show\:"one interface" set\:"change its IPv4 settings" add\:"configure an unconfigured interface" edit\:"edit the file behind it" remove\:"remove its configuration" up\:"bring it up" down\:"bring it down" bridge\:"make a bridge of interfaces" bond\:"make a bond of interfaces" diagnose\:"check an interface layer by layer" speed\:"speed test" path\:"loss and latency per hop" compare\:"every interface side by side" lan\:"iperf3 test with another machine" tcp\:"TCP health per connection" history\:"past tests" usage\:"traffic per interface from the samples" alerts\:"alert rules and their state" monitor\:"network monitoring on or off" sample\:"take one sample now" egress\:"programs that connect out, and where to" metrics\:"the metrics for Prometheus" capture\:"capture packets, or read a capture file" geoip\:"where addresses are, from GeoIP databases" whois\:"the registry record of an address, AS or domain"))' && ret=0
+            _arguments $common $json '1:subcommand:((list\:"interfaces and who configures them" show\:"one interface" set\:"change its IPv4 settings" add\:"configure an unconfigured interface" edit\:"edit the file behind it" remove\:"remove its configuration" up\:"bring it up" down\:"bring it down" bridge\:"make a bridge of interfaces" bond\:"make a bond of interfaces" diagnose\:"check an interface layer by layer" speed\:"speed test" path\:"loss and latency per hop" compare\:"every interface side by side" lan\:"iperf3 test with another machine" tcp\:"TCP health per connection" history\:"past tests" usage\:"traffic per interface from the samples" alerts\:"alert rules and their state" monitor\:"network monitoring on or off" sample\:"take one sample now" egress\:"programs that connect out, and where to" metrics\:"the metrics for Prometheus" capture\:"capture packets, or read a capture file" connections\:"every connection now, or as each opens and closes" geoip\:"where addresses are, from GeoIP databases" whois\:"the registry record of an address, AS or domain"))' && ret=0
           fi
           ;;
         controls)

@@ -624,6 +624,39 @@ fn a_refusal_keeps_what_was_typed() {
     assert!(matches!(&app.dialog, Some(Dialog::Editor { text, .. }) if text.text().contains("a long edit")));
 }
 
+/// A message about work goes when the section has done it, once there was time to read it; others stay.
+#[test]
+fn a_message_about_work_goes_with_the_work() {
+    let mut app = app();
+    let old = |app: &mut App| {
+        let s = app.status.as_mut().unwrap();
+        s.2 = s.2.checked_sub(Duration::from_secs(1)).unwrap();
+        app.work_done();
+    };
+    assert!(!app.views[app.cur].busy(), "{}", app.views[app.cur].name());
+    app.set_status("reading again", Level::Work);
+    app.work_done();
+    assert_eq!(status(&app), "reading again");
+    old(&mut app);
+    assert_eq!(status(&app), "");
+    app.set_status("copied 3 characters", Level::Info);
+    old(&mut app);
+    assert_eq!(status(&app), "copied 3 characters");
+    // Diagnose: r starts the checks, on its empty list too, and that is what the status line says
+    app.cur = app.views.iter().position(|v| v.name() == "Network").unwrap();
+    let t = app.views[app.cur].tabs().iter().position(|t| *t == "Diagnose").unwrap();
+    app.views[app.cur].set_tab(t, &app.sh);
+    app.status = None;
+    app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    if app.views[app.cur].busy() {
+        assert_eq!(status(&app), "running the checks");
+        old(&mut app);
+        assert_eq!(status(&app), "running the checks", "they still run");
+    } else {
+        assert!(status(&app).contains("no interface has a default route"), "{}", status(&app));
+    }
+}
+
 /// F5 reads the page again on every page, also where the page's own key for it is the panel's R.
 #[test]
 fn f5_reads_every_page_again() {
@@ -717,4 +750,59 @@ fn a_row_s_box_is_about_the_row() {
     let installed = boxed(crate::views::PACKAGES, 1);
     assert!(installed.iter().any(|l| l.contains("Remove")) && !installed.iter().any(|l| l.contains("Install")), "{installed:?}");
     assert_eq!(boxed(crate::views::SECURITY, 4), none, "auditd's lists, a new rule, its rule sets");
+}
+
+// --------------------------------------------------------------------------- the live list of connections
+
+/// The whole panel with the live list on it, in the four usual terminals: the numbers, the toggles and the
+/// keys are in view, a row's box says what it is about and has its references and only what is done to
+/// that row, and Esc leaves box and filter one after the other.
+#[test]
+fn the_live_list_on_a_whole_screen() {
+    use crate::views::{NETWORK, NET_TRAFFIC};
+    let on = |app: &mut App, k: KeyCode| app.on_key(KeyEvent::new(k, KeyModifiers::NONE));
+    for size in [(80, 24), (100, 30), (120, 40), (150, 45)] {
+        let mut app = app();
+        app.views[NETWORK] = crate::views::with_connections(crate::sys::conns::sample());
+        (app.cur, app.side_focus) = (NETWORK, false);
+        app.activated[NETWORK] = true;
+        app.views[NETWORK].set_tab(2, &app.sh);
+        let screen = frame(&mut app, size).join("\n");
+        for want in [" Connections · 8 open, 4 closed · ", "● Closed ones", "python3", "198.51.100.77:4444", " p ", " w "] {
+            assert!(screen.contains(want), "{size:?}: {want:?}\n{screen}");
+        }
+        // the third: nginx in a container
+        on(&mut app, KeyCode::Down);
+        on(&mut app, KeyCode::Down);
+        on(&mut app, KeyCode::Enter);
+        let rows = frame(&mut app, size);
+        let screen = rows.join("\n");
+        assert!(screen.contains("◆  nginx from 198.51.100.7:51234") && screen.contains("Esc  Close") && screen.contains("References ("), "{size:?}\n{screen}");
+        assert!(words(&rows).contains("Program /usr/sbin/nginx Process 3300 (nginx) Runs in the container web (docker 3f2a91c04b7e) Remote 198.51.100.7:51234"), "{}", words(&rows));
+        let Some(Dialog::Detail { actions, .. }) = &app.dialog else { panic!("no box") };
+        assert_eq!(actions.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(), ["p  Its program", "w  WHOIS of the remote end"]);
+        on(&mut app, KeyCode::Esc);
+        // the fifth: no program is known, so none is offered
+        on(&mut app, KeyCode::Down);
+        on(&mut app, KeyCode::Down);
+        on(&mut app, KeyCode::Enter);
+        let Some(Dialog::Detail { actions, .. }) = &app.dialog else { panic!("no box") };
+        assert_eq!(actions.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(), ["w  WHOIS of the remote end"]);
+        on(&mut app, KeyCode::Esc);
+        // what is typed after / is the page's to read; Esc clears it
+        on(&mut app, KeyCode::Char('/'));
+        "pid:4121".chars().for_each(|c| on(&mut app, KeyCode::Char(c)));
+        on(&mut app, KeyCode::Enter);
+        let t = app.views[NETWORK].table().unwrap();
+        assert_eq!(t.filter, "pid:4121");
+        let (n, of) = t.counts();
+        let screen = frame(&mut app, size).join("\n");
+        assert!(of == 12 && screen.contains(&format!(" {n} of 12 ")), "{size:?}\n{screen}");
+        on(&mut app, KeyCode::Esc);
+        assert_eq!(app.views[NETWORK].table().unwrap().counts(), (12, 12));
+        // the page the header's network meter opens
+        app.views[NETWORK].set_tab(NET_TRAFFIC, &app.sh);
+        let screen = frame(&mut app, size).join("\n");
+        assert!(app.views[NETWORK].tab() == NET_TRAFFIC && screen.contains(" Traffic"), "{size:?}\n{screen}");
+    }
 }

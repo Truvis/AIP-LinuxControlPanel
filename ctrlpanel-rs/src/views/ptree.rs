@@ -186,7 +186,7 @@ impl ProcTree {
             let age = self.uptime.saturating_sub(s.start / tck);
             let user = self.users.get(&s.uid).cloned().unwrap_or_else(|| s.uid.to_string());
             let (fds, socks) = s.fds.map_or(("?".to_string(), "?".to_string()), |(f, k)| (f.to_string(), k.to_string()));
-            out.push(TRow::new(s.pid.to_string(), vec![format!("{indent}{mark}{}", s.comm), s.pid.to_string(), user, crate::util::fmt_duration(age), format!("{:.1}", r.cpu), fmt_bytes(s.rss), listen, remote, sign_txt, s.threads.to_string(), crate::sys::traffic::fmt_rate(r.read_rate), crate::sys::traffic::fmt_rate(r.write_rate), format!("{fds}/{socks}"), s.state.to_string(), s.cmd.clone()])
+            out.push(TRow::new(s.pid.to_string(), vec![format!("{indent}{mark}{}", s.comm), s.pid.to_string(), user, crate::util::fmt_duration(age), format!("{:.1}", r.cpu), fmt_bytes(s.rss), listen, remote, sign_txt, s.threads.to_string(), crate::util::fmt_rate(r.read_rate), crate::util::fmt_rate(r.write_rate), format!("{fds}/{socks}"), s.state.to_string(), s.cmd.clone()])
                 .color(0, if worst.is_some_and(|l| matches!(l, Level::Alert)) { RED } else if r.depth == 0 { FG } else { CYAN })
                 .color(2, if s.uid == 0 { YELLOW } else { FG })
                 .color(4, if r.cpu >= 50.0 { YELLOW } else { FG })

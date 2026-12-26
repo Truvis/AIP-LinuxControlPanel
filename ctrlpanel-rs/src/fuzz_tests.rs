@@ -188,6 +188,54 @@ fn parsers_never_panic() {
     }
 }
 
+/// The container and the unit in a cgroup path: real lines cut at every length, and lines made of what the engines'
+/// paths are made of. A cut ID is no container, and a name that comes out can be printed.
+#[test]
+fn cgroup_paths_never_panic() {
+    use crate::sys::who::{container_of, unit_of};
+    let id = "3f2a91c04b7e".repeat(5) + "3f2a";
+    let pod = "0f8b9d6e_1c2d_4e5f_8a9b_001122334455";
+    let real = [
+        format!("0::/system.slice/docker-{id}.scope"),
+        format!("12:cpu,cpuacct:/docker/{id}"),
+        format!("0::/machine.slice/libpod-{id}.scope/container"),
+        format!("11:devices:/system.slice/containerd.service/kubepods-besteffort-pod{pod}.slice:cri-containerd:{id}"),
+        format!("0::/kubepods.slice/kubepods-pod{pod}.slice/crio-{id}.scope (deleted)"),
+        "0::/lxc.payload.wéb/init.scope".to_string(),
+        r"0::/machine.slice/machine-lxc\x2d12345\x2ddemo.scope".to_string(),
+        r"0::/machine.slice/systemd-nspawn@deb\x2d13.service/payload".to_string(),
+    ];
+    for l in &real {
+        assert!(container_of(l).is_some(), "{l}");
+        for n in (0..l.len()).filter(|n| l.is_char_boundary(*n)) {
+            for part in [&l[..n], &l[n..]] {
+                unit_of(part);
+                if let Some((engine, i)) = container_of(part) {
+                    assert!(matches!(engine, "lxc" | "nspawn" | "kubernetes") || i == id, "{part}: {engine} {i}");
+                }
+            }
+        }
+    }
+    let words = [
+        "0::", "1:name=systemd:", "99999999999999999999:", ":", "::", "/", "//", "/../", "\n", "docker", "docker-", "libpod-", "libpod-payload-", "libpod-conmon-", "cri-containerd-", ":cri-containerd:", "crio-", "crio-conmon-", "nerdctl-",
+        "kubepods", "kubepods.slice", "kubepods-burstable-pod", "pod", "lxc", "lxc.payload", "lxc.payload.", "lxc.monitor.", "machine.slice/", "machine-", "systemd-nspawn@", ".service", ".scope", ".slice", ".libvirt-lxc", "lxc-1-", "qemu-1-", "payload", "supervisor",
+        "\\x2d", "\\x", "\\xg1", "\\xff", "\\x1b", "user@1000.service", "user@99999999999.service", " (deleted)", "é", "日", "\0", "\x1b[2J", "\u{202e}", "-", "@", "a", &id, &id[1..], pod,
+    ];
+    for seed in 1..=4000 * scale() {
+        let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        eprintln!("seed {seed}");
+        let l: String = (0..r.below(12)).map(|_| if r.below(4) == 0 { "/" } else { r.pick(&words) }).collect();
+        for t in [l, text(&mut r, 20)] {
+            let unit = unit_of(&t);
+            assert_eq!(crate::util::sanitize(&unit), unit, "{t:?}");
+            if let Some((engine, i)) = container_of(&t) {
+                assert!(["docker", "podman", "containerd", "cri-o", "lxc", "nspawn", "kubernetes"].contains(&engine) && !i.is_empty(), "{t:?}");
+                assert_eq!(crate::util::sanitize(&i), i, "{t:?}");
+            }
+        }
+    }
+}
+
 /// JSON shaped like the real output, with random values in every field.
 #[test]
 fn container_json_never_panics() {
@@ -516,7 +564,7 @@ fn geoip_databases_and_rdap_answers() {
 #[test]
 fn app_repository_and_socket_readers_never_panic() {
     use crate::sys::appstats::{db, mail, net, php, prom, proxy, svc, web};
-    use crate::sys::{netegress, repocat, repos, traffic};
+    use crate::sys::{netegress, repocat, repos};
     const PARTS: &[&str] = &[
         // exim -bp, postqueue, lpstat, smbstatus
         "12m ", "25h  2.1K 1xcZW2-0003eW-0C <> ", "<a@b.example>", "\n          ", "D ", "*** frozen ***", "josé@exampleé", "lab-1 ", "printer ", "---\n", " (", ")", "ipv4:1.2.3.4:5 ",
@@ -550,7 +598,6 @@ fn app_repository_and_socket_readers_never_panic() {
             let _ = web::parse_line(l);
         }
         let _ = netegress::outbound(&netegress::parse_ss(&t));
-        let _ = traffic::parse_ss(&t);
         let _ = (mail::parse_exim_bp(&t), mail::parse_postqueue(&t), mail::parse_eq(&t), mail::parse_rndc(&t));
         let _ = (db::parse_mysql(&t), db::parse_replica(&t), db::parse_pg(&t), db::parse_info(&t), db::parse_stats(&t));
         let _ = db::parse_redis_conf(&t, &|_| t.clone(), 0);
@@ -753,4 +800,79 @@ fn evidence_never_panics() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The kernel's messages about sockets: every recorded one cut at every length and with bytes changed,
+/// alone and as datagrams of several with lengths that lie. Nothing may panic, loop or read a number
+/// that isn't there: a message that is cut says less, never something else.
+#[test]
+fn socket_messages_never_panic() {
+    use crate::sys::sockdiag::{self as sd, Sock};
+    let recorded = sd::recorded::all();
+    let datagram = |ms: &[&[u8]]| {
+        let mut b = Vec::new();
+        for m in ms {
+            b.extend((16 + m.len() as u32).to_ne_bytes());
+            b.extend([20u16.to_ne_bytes(), 2u16.to_ne_bytes()].concat());
+            b.extend([1u32.to_ne_bytes(), [0; 4]].concat());
+            b.extend_from_slice(m);
+            b.resize(b.len().next_multiple_of(4), 0);
+        }
+        b
+    };
+    // a socket takes a header and an inet_diag_msg: more than fit in were read twice
+    let read = |b: &[u8]| {
+        let mut n = (0, 0);
+        let _ = sd::read_dump(b, 1, sd::TCP, &mut |_| n.0 += 1);
+        sd::read_closes(b, &mut |s| n.1 += usize::from([sd::TCP, sd::UDP].contains(&s.l4)));
+        assert!(n.0 <= b.len() / 88 && n.1 <= b.len() / 88, "{n:?} sockets in {} bytes", b.len());
+        n
+    };
+    for (name, l4, closed, m) in &recorded {
+        let whole = sd::parse(*l4, m, *closed).unwrap();
+        for n in 0..=m.len() {
+            match sd::parse(*l4, &m[..n], *closed) {
+                None => assert!(n < 72, "{name} cut at {n}"),
+                Some(s) => {
+                    assert!(n >= 72, "{name} cut at {n}");
+                    assert!(s.tcp.is_none() || s.tcp == whole.tcp, "{name} cut at {n}: {s:?}");
+                    assert_eq!(Sock { tcp: whole.tcp, ..s }, whole, "{name} cut at {n}");
+                }
+            }
+        }
+        // the header promises more than came: nothing is taken from it
+        let d = datagram(&[m]);
+        for n in 0..16 + m.len() {
+            assert_eq!(read(&d[..n]), (0, 0), "{name} cut at {n}");
+        }
+    }
+    let all: Vec<&[u8]> = recorded.iter().map(|m| m.3.as_slice()).collect();
+    let all = datagram(&all);
+    assert_eq!(read(&all), (20, 11));
+    for n in 0..all.len() {
+        read(&all[..n]);
+    }
+    for seed in 1..=4000 * scale() {
+        let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        eprintln!("seed {seed}");
+        let (_, l4, closed, m) = &recorded[r.below(recorded.len())];
+        let (mut one, mut many) = (m.clone(), all.clone());
+        for b in [&mut one, &mut many] {
+            for _ in 0..1 + r.below(12) {
+                let at = r.below(b.len());
+                b[at] = r.next() as u8;
+            }
+            // two or four bytes at once, as lengths are: none, all, just under a header
+            let (at, v) = (r.below(b.len() / 4 - 1) * 4, [0u32, 1, 3, 15, 16, 17, 0xffff, 0xffff_fffd, u32::MAX][r.below(9)]);
+            let wide = 2 + 2 * r.below(2);
+            b[at..at + wide].copy_from_slice(&v.to_ne_bytes()[..wide]);
+            b.truncate(r.below(b.len() + 1));
+        }
+        let _ = sd::parse(*l4, &one, *closed);
+        read(&datagram(&[&one, m]));
+        read(&many);
+        let noise: Vec<u8> = (0..r.below(400)).map(|_| r.next() as u8).collect();
+        let _ = sd::parse(*l4, &noise, *closed);
+        read(&noise);
+    }
 }

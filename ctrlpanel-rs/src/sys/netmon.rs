@@ -1320,6 +1320,10 @@ pub fn sample_at(p: &Paths, now: i64, write: bool, probe: &mut dyn FnMut(&Kind) 
         }
     };
     let (conns, unnamed) = netegress::capture(&ss_text, &p.proc);
+    if eg.named == 0 {
+        // the last alert of a profile of 0.6.6 can hold a program's text too
+        st.alerts.iter_mut().filter(|(k, _)| k.starts_with("egress ")).for_each(|(_, a)| a.value.clear());
+    }
     let news = netegress::observe(&mut eg, &conns, unnamed, now);
     netegress::prune(&mut eg, now, cfg.settings.keep);
     st.egress = EgressSummary::of(&eg);

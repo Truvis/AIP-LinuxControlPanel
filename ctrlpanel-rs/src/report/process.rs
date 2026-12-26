@@ -2183,6 +2183,7 @@ pub fn build(d: &Distro, pid: i32, start: Option<u64>) -> Result<String, String>
         vec!["Seccomp".into(), detail.seccomp.clone()],
         vec!["NoNewPrivs".into(), if detail.no_new_privs == "1" { "yes".into() } else { "no".into() }],
         vec!["cgroup".into(), detail.cgroup.clone()],
+        vec!["Container".into(), detail.container.clone().unwrap_or_else(|| "none".into())],
     ];
     let lsm = crate::util::read(&format!("/proc/{pid}/attr/current")).trim_end_matches('\0').trim().to_string();
     if !lsm.is_empty() {

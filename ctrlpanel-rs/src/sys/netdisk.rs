@@ -71,6 +71,8 @@ pub struct Iscsi {
     pub logged_in: bool,
     /// The SCSI disks of the session (sdb...).
     pub disks: Vec<String>,
+    /// Their size in bytes, together.
+    pub size: u64,
     /// node.startup automatic.
     pub boot: bool,
     /// Where its disks (or their partitions, or volumes on them) are mounted.
@@ -370,7 +372,7 @@ pub fn read(ctx: &Ctx) -> State {
         }
         let e = by_dev.entry(name.clone()).or_insert_with(|| Nbd { dev: name.clone(), ..Default::default() });
         e.connected = connected;
-        e.size = ctx.file(&format!("/sys/block/{name}/size")).and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0) * 512;
+        e.size = disk_size(ctx, &name);
     }
     for n in by_dev.values_mut() {
         n.boot = nbd_wanted(ctx, &n.dev) || nbd_enabled(ctx, &n.dev);
@@ -397,6 +399,7 @@ pub fn read(ctx: &Ctx) -> State {
             }
         }
         for i in list.iter_mut() {
+            i.size = i.disks.iter().map(|d| disk_size(ctx, d)).sum();
             for d in &i.disks {
                 let (m, h, u) = used(ctx, &mounts, &swaps, d, claimed);
                 i.mounted.extend(m);
@@ -410,6 +413,12 @@ pub fn read(ctx: &Ctx) -> State {
         st.iscsi = list;
     }
     st
+}
+
+/// A disk's size in bytes; 0 when it has none. The kernel counts in sectors of 512 bytes whatever the
+/// disk's own are (Documentation/ABI/stable/sysfs-block).
+fn disk_size(ctx: &Ctx, name: &str) -> u64 {
+    ctx.file(&format!("/sys/block/{name}/size")).and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0) * 512
 }
 
 /// A host name or address with an optional :port, nothing a shell or a file would read otherwise.
@@ -939,6 +948,21 @@ mod tests {
         let s = "iSCSI Transport Class version 2.0-870\nTarget: iqn.2024-01.test:disk1 (non-flash)\n\tCurrent Portal: 127.0.0.1:3260,1\n\tPersistent Portal: 127.0.0.1:3260,1\n\t\t************************\n\t\tAttached SCSI devices:\n\t\t************************\n\t\tHost Number: 2\tState: running\n\t\tscsi2 Channel 00 Id 0 Lun: 0\n\t\tscsi2 Channel 00 Id 0 Lun: 1\n\t\t\tAttached scsi disk sdb\t\tState: running\n";
         assert_eq!(sessions(s), vec![("iqn.2024-01.test:disk1".to_string(), "127.0.0.1:3260".to_string(), vec!["sdb".to_string()])]);
         assert_eq!(nodes("127.0.0.1:3260,1 iqn.2024-01.test:disk1\n10.0.0.5:3260,1 iqn.2024-01.test:disk2\n"), vec![("127.0.0.1:3260".to_string(), "iqn.2024-01.test:disk1".to_string()), ("10.0.0.5:3260".into(), "iqn.2024-01.test:disk2".into())]);
+    }
+
+    /// What a target gives: the size of its disks, in the kernel's sectors of 512 bytes; none while it is
+    /// logged out.
+    #[test]
+    fn a_target_has_the_size_of_its_disks() {
+        let root = Root(std::env::temp_dir().join(format!("ctrlpanel-netdisk-size-{}", std::process::id())));
+        for (d, t) in [("sdb", "2097152\n"), ("sdc", "4194304\n"), ("sdd", "8388608\n")] {
+            root.write_atomic(&format!("/sys/block/{d}/size"), t.as_bytes(), 0o644, None).unwrap();
+        }
+        let session = "Target: iqn.2024-01.test:a (non-flash)\n\tCurrent Portal: 127.0.0.1:3260,1\n\t\t\tAttached scsi disk sdb\t\tState: running\n\t\t\tAttached scsi disk sdc\t\tState: running\n";
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[("iscsiadm -m session -P 3", 0, session), ("iscsiadm -m node", 0, "127.0.0.1:3260,1 iqn.2024-01.test:a\n127.0.0.1:3260,1 iqn.2024-01.test:b\n")]);
+        let st = read(&ctx);
+        let _ = std::fs::remove_dir_all(&root.0);
+        assert_eq!(st.iscsi.iter().map(|i| (i.target.as_str(), i.logged_in, i.size)).collect::<Vec<_>>(), [("iqn.2024-01.test:a", true, 3 << 30), ("iqn.2024-01.test:b", false, 0)]);
     }
 
     /// Mounts of a device and its partitions, not of a longer name that starts the same.

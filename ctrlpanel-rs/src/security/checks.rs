@@ -952,18 +952,25 @@ fn ssh_ports(ctx: &Ctx) -> Vec<String> {
     }
 }
 
-/// Exposed listeners that the new default-deny would block, for the preview.
-fn would_block(ctx: &Ctx, allowed: &[String]) -> Vec<String> {
+/// Exposed listeners that the new default-deny would block, for the preview: those on a port that no rule
+/// lets in.
+fn would_block(ctx: &Ctx, lets_in: &dyn Fn(u16) -> LetsIn) -> Vec<String> {
     if ctx.is_fake() {
         return vec![];
     }
-    // Exposed TCP listeners that aren't on an allowed port, each port once.
+    // Exposed TCP listeners that aren't on a port open to everybody, each port once.
     let mut seen = HashSet::new();
     crate::sys::net::sockets(true)
         .into_iter()
-        .filter(|l| l.exposed && l.proto.starts_with("tcp") && !allowed.contains(&l.port.to_string()))
-        .filter(|l| seen.insert(l.port))
-        .map(|l| format!("{}/tcp ({})", l.port, l.process))
+        .filter(|l| l.exposed && l.proto.starts_with("tcp") && seen.insert(l.port))
+        .filter_map(|l| {
+            Some(match lets_in(l.port) {
+                LetsIn::Everybody => return None,
+                LetsIn::Nobody => format!("{}/tcp ({})", l.port, l.process),
+                LetsIn::NotOn(v) => format!("{}/tcp ({}; on {})", l.port, l.process, v.join(", ")),
+                LetsIn::Some(v) => format!("{}/tcp ({}; except {})", l.port, l.process, v.join(", ")),
+            })
+        })
         .collect()
 }
 
@@ -991,6 +998,8 @@ pub fn firewall_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
     }
     let unit = format!("ctrlpanel-fw-revert-{}", now_epoch());
     let ports = ssh_ports(ctx);
+    // what the rules there are let in, once the firewall is on
+    let lets_in: Box<dyn Fn(u16) -> LetsIn>;
     let mut plan = match fw_tool(ctx) {
         Some("ufw") => {
             let ufw = ctx.bin("ufw");
@@ -1003,12 +1012,11 @@ pub fn firewall_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
                 return Err(format!("ufw already has `{rule}`, which blocks SSH: ctrlpanel won't override or drop your rule. Remove or narrow it (ufw delete ...), or allow SSH yourself, then run this fix"));
             }
             let mut plan = Plan::default().step(Step::Guard { argv: revert_timer(ctx, &unit, &[&ufw, "--force", "disable"]) });
+            let apps = ctx.list("/etc/ufw/applications.d").iter().filter_map(|n| ctx.file(&format!("/etc/ufw/applications.d/{n}"))).collect::<Vec<_>>().join("\n");
             for p in &ports {
                 // A rule that already allows the port is enough, as is ufw's OpenSSH application profile
                 // for port 22.
-                let covered = added.lines().map(str::trim).any(|l| {
-                    l == format!("ufw allow {p}") || l.starts_with(&format!("ufw allow {p}/tcp")) || l.starts_with(&format!("ufw limit {p}")) || (p == "22" && l.starts_with("ufw allow OpenSSH"))
-                });
+                let covered = p.parse().is_ok_and(|n| matches!(ufw_lets_in(&added, &apps, n), LetsIn::Everybody | LetsIn::NotOn(_))) || (p == "22" && added.lines().any(|l| l.trim().starts_with("ufw allow OpenSSH")));
                 if !covered {
                     plan.steps.push(Step::Run {
                         argv: owned(&[&ufw, "allow", &format!("{p}/tcp"), "comment", "ctrlpanel: keep SSH reachable"]),
@@ -1026,6 +1034,7 @@ pub fn firewall_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
                 plan.steps.push(Step::run_undo(&[&ctx.bin("systemctl"), "enable", "ufw.service"], &[&ctx.bin("systemctl"), "disable", "ufw.service"]));
             }
             plan.steps.push(Step::run_undo(&[&ufw, "--force", "enable"], &[&ufw, "--force", "disable"]));
+            lets_in = Box::new(move |p| ufw_lets_in(&added, &apps, p));
             plan.notes.push("enabling ufw also applies its kernel network settings from /etc/ufw/sysctl.conf; ufw doesn't revert those when disabled (they reset at reboot)".into());
             plan
         }
@@ -1045,6 +1054,10 @@ pub fn firewall_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
             let zarg = format!("--zone={zone}");
             let ask = |what: &str| ctx.cmd(&["firewall-offline-cmd", &zarg, what]).out;
             let (services, open, target) = (ask("--list-services"), ask("--list-ports"), ask("--get-target"));
+            let mut open_ports: Vec<(u16, u16)> = open.split_whitespace().filter_map(|o| o.strip_suffix("/tcp")).flat_map(crate::report::port_ranges).collect();
+            open_ports.extend(services.split_whitespace().flat_map(crate::report::firewalld_service_ports).filter(|(.., proto)| proto == "tcp").map(|(a, b, _)| (a, b)));
+            let everything = target.trim() == "ACCEPT";
+            lets_in = Box::new(move |p| if everything || open_ports.iter().any(|(a, b)| (*a..=*b).contains(&p)) { LetsIn::Everybody } else { LetsIn::Nobody });
             for p in &ports {
                 let allowed = target.trim() == "ACCEPT" || open.split_whitespace().any(|o| o == format!("{p}/tcp")) || (p == "22" && services.split_whitespace().any(|s| s == "ssh"));
                 if allowed {
@@ -1081,7 +1094,10 @@ pub fn firewall_fix(ctx: &Ctx, _: &Check, _: &Finding) -> Result<Plan, String> {
     } else {
         plan.notes.push(format!("SSH stays reachable on port {}", ports.join(", ")));
     }
-    let blocked = would_block(ctx, &ports);
+    let blocked = would_block(ctx, &|p| match lets_in(p) {
+        LetsIn::Nobody | LetsIn::Some(_) if ports.contains(&p.to_string()) => LetsIn::Everybody,
+        other => other,
+    });
     if !blocked.is_empty() {
         plan.notes.push(format!("these listening ports become unreachable from other machines: {} (allow them before confirming if they must stay open)", blocked.join(", ")));
     }
@@ -1101,6 +1117,75 @@ pub(crate) fn ufw_denies(added: &str, port: &str) -> Option<String> {
         });
         blocks && names
     }).map(str::to_string)
+}
+
+/// Whom the rules of a firewall let in at a port.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum LetsIn {
+    Nobody,
+    /// Only what each of these says: "from 10.0.0.0/8", "in on wg0".
+    Some(Vec<String>),
+    /// All but those who come in on these interfaces.
+    NotOn(Vec<String>),
+    Everybody,
+}
+
+/// Whom the rules in `ufw show added` let in at TCP port `port`: the first one that fits decides (ufw(8)).
+/// `apps`: the text of /etc/ufw/applications.d, for a rule that names an application there.
+pub(crate) fn ufw_lets_in(added: &str, apps: &str, port: u16) -> LetsIn {
+    // "80,443/tcp", "8000:8010/tcp", "22"
+    let covers = |spec: &str| {
+        let (ports, proto) = spec.split_once('/').unwrap_or((spec, "tcp"));
+        proto == "tcp" && ports.split(',').any(|p| p.split_once(':').or_else(|| p.split_once('-')).map_or_else(|| p.parse() == Ok(port), |(a, b)| a.parse().is_ok_and(|a: u16| a <= port) && b.parse().is_ok_and(|b: u16| port <= b)))
+    };
+    let app = |name: &str| {
+        let text = apps.split_once(&format!("[{name}]")).map_or("", |(_, t)| t);
+        text.lines().skip(1).take_while(|l| !l.starts_with('[')).filter_map(|l| l.strip_prefix("ports=")).flat_map(|l| l.split('|')).any(|s| covers(s.trim()))
+    };
+    let (mut some, mut shut): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for l in added.lines() {
+        let l = l.split(" comment ").next().unwrap_or("").trim();
+        let Some((what, rule)) = l.strip_prefix("ufw ").and_then(|r| r.split_once(' ')) else { continue };
+        let allows = matches!(what, "allow" | "limit");
+        if !allows && !matches!(what, "deny" | "reject") {
+            continue;
+        }
+        // a name with a blank is in quotes, and is one word here
+        let quoted = rule.split('\'').nth(1);
+        let plain = quoted.map_or_else(|| rule.to_string(), |q| rule.replace(&format!("'{q}'"), "'"));
+        let mut w: Vec<&str> = plain.split_whitespace().map(|x| if x == "'" { quoted.unwrap_or("") } else { x }).filter(|x| !matches!(*x, "log" | "log-all")).collect();
+        if w.first() == Some(&"in") && w.get(1) != Some(&"on") {
+            w.remove(0);
+        }
+        let after = |from: usize, key: &str| w.iter().skip(from).position(|x| *x == key).and_then(|i| w.get(from + i + 1)).copied();
+        if w.is_empty() || w[0] == "out" || after(0, "proto").is_some_and(|p| p != "tcp") {
+            continue;
+        }
+        let to = w.iter().position(|x| *x == "to");
+        let fits = match to {
+            Some(to) => after(to, "port").map_or_else(|| after(to, "app").is_none_or(app), covers),
+            // "in on eth0", "from 10.1.2.3": everything that comes from there
+            None if matches!(w[0], "in" | "from" | "on") => true,
+            None => covers(w[0]) || app(w[0]),
+        };
+        if !fits {
+            continue;
+        }
+        let mut limits: Vec<String> = [("from", "from"), ("on", "in on"), ("to", "to")].iter().filter_map(|(key, say)| Some(format!("{say} {}", after(0, key).filter(|v| *v != "any")?))).collect();
+        // "from any port 53": only what comes from that port, not what goes to it
+        if let Some(i) = w.iter().position(|x| *x == "from").filter(|i| matches!(w.get(i + 2), Some(&"port" | &"app")) && w.len() > i + 3) {
+            limits.push(format!("from {} {}", w[i + 2], w[i + 3]));
+        }
+        match (allows, limits.is_empty()) {
+            (true, true) if !shut.is_empty() => return LetsIn::NotOn(shut),
+            (true, true) => return LetsIn::Everybody,
+            (true, false) => some.push(limits.join(" ")),
+            (false, true) => break,
+            // what one address is refused doesn't close it for the others; an interface can be all there is
+            (false, false) => shut.extend(limits.iter().filter(|_| limits.len() == 1).filter_map(|l| l.strip_prefix("in on ")).map(str::to_string)),
+        }
+    }
+    if some.is_empty() { LetsIn::Nobody } else { LetsIn::Some(some) }
 }
 
 /// A transient timer that reverts the change by itself unless it is stopped ([`crate::sys::keep::TIMER_SECS`]).

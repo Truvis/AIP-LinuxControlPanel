@@ -412,6 +412,9 @@ pub(crate) fn detail_lines(pid: i32) -> Vec<Line<'static>> {
     v.push(Line::from(""));
     v.push(heading("Isolation"));
     v.push(kv("cgroup", d.cgroup.clone(), CYAN));
+    if let Some(c) = &d.container {
+        v.push(kv("Container", c.clone(), CYAN));
+    }
     for (ns, id, own) in &d.namespaces {
         v.push(Line::from(vec![
             Span::styled(format!("{:<14}", format!("ns {ns}")), fg(MUTED)),

@@ -16,7 +16,9 @@
 //! Rootful engines only: the panel runs as root and asks root's engine.
 
 use crate::engine::{Plan, Step};
-use crate::util::{run, sanitize, which};
+use std::time::Duration;
+
+use crate::util::{CMD_TIMEOUT, run, run_timeout, sanitize, which};
 use serde_json::Value;
 
 /// One container or VM.
@@ -24,6 +26,8 @@ use serde_json::Value;
 pub struct Item {
     /// docker, podman or libvirt.
     pub engine: String,
+    /// The engine's own ID, whole (64 hex digits for Docker and Podman); "" for a VM.
+    pub id: String,
     /// Its name (what the commands take).
     pub name: String,
     /// Image (containers) or "virtual machine".
@@ -56,7 +60,7 @@ pub fn parse_docker_ps(out: &str) -> Vec<Item> {
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .map(|v| {
             let s = |k: &str| v.get(k).and_then(Value::as_str).map(sanitize).unwrap_or_default();
-            Item { engine: "docker".into(), name: s("Names"), image: s("Image"), state: s("State"), status: s("Status"), ports: s("Ports"), restart: String::new() }
+            Item { engine: "docker".into(), id: s("ID"), name: s("Names"), image: s("Image"), state: s("State"), status: s("Status"), ports: s("Ports"), restart: String::new() }
         })
         .collect()
 }
@@ -75,7 +79,7 @@ pub fn parse_podman_ps(out: &str) -> Vec<Item> {
                         .and_then(Value::as_array)
                         .map(|p| p.iter().map(|x| format!("{}->{}", x.get("host_port").and_then(Value::as_u64).unwrap_or(0), x.get("container_port").and_then(Value::as_u64).unwrap_or(0))).collect::<Vec<_>>().join(", "))
                         .unwrap_or_default();
-                    Item { engine: "podman".into(), name, image: s("Image"), state: s("State").to_lowercase(), status: s("Status"), ports, restart: String::new() }
+                    Item { engine: "podman".into(), id: s("Id"), name, image: s("Image"), state: s("State").to_lowercase(), status: s("Status"), ports, restart: String::new() }
                 })
                 .collect()
         })
@@ -99,37 +103,49 @@ pub fn parse_virsh(out: &str) -> Vec<Item> {
         .collect()
 }
 
+/// The containers of one engine (docker or podman), waiting `limit` at most; the reason when it
+/// didn't answer.
+pub fn list(engine: &str, limit: Duration) -> Result<Vec<Item>, String> {
+    let docker = engine == "docker";
+    // an engine that hangs never answers: whatever becomes of this program, its question ends (timeout(1))
+    let secs = (limit.as_secs() + 1).to_string();
+    let mut argv = if which("timeout") { vec!["timeout", "-s", "KILL", &secs] } else { vec![] };
+    argv.extend(if docker { ["docker", "ps", "-a", "--no-trunc", "--format", "{{json .}}"].as_slice() } else { &["podman", "ps", "-a", "--format", "json"] });
+    let o = run_timeout(&argv, limit);
+    if !o.ok() {
+        return Err(o.reason());
+    }
+    Ok(if docker { parse_docker_ps(&o.out) } else { parse_podman_ps(&o.out) })
+}
+
 /// Everything the engines here know about, with Docker's restart policies.
 pub fn all() -> (Vec<Item>, Vec<String>) {
     let mut out = Vec::new();
     let mut notes = Vec::new();
     if which("docker") {
-        let o = run(&["docker", "ps", "-a", "--no-trunc", "--format", "{{json .}}"]);
-        if o.ok() {
-            let mut v = parse_docker_ps(&o.out);
-            let names: Vec<String> = v.iter().map(|c| c.name.clone()).filter(|n| valid_name(n)).collect();
-            if !names.is_empty() {
-                let mut argv = vec!["docker", "inspect", "--format", "{{.Name}}\t{{.HostConfig.RestartPolicy.Name}}{{with .HostConfig.RestartPolicy.MaximumRetryCount}}:{{.}}{{end}}"];
-                argv.extend(names.iter().map(String::as_str));
-                for l in run(&argv).out.lines() {
-                    if let Some((n, p)) = l.split_once('\t')
-                        && let Some(c) = v.iter_mut().find(|c| c.name == n.trim_start_matches('/'))
-                    {
-                        c.restart = if p.is_empty() { "no".into() } else { sanitize(p) };
+        match list("docker", CMD_TIMEOUT) {
+            Ok(mut v) => {
+                let names: Vec<String> = v.iter().map(|c| c.name.clone()).filter(|n| valid_name(n)).collect();
+                if !names.is_empty() {
+                    let mut argv = vec!["docker", "inspect", "--format", "{{.Name}}\t{{.HostConfig.RestartPolicy.Name}}{{with .HostConfig.RestartPolicy.MaximumRetryCount}}:{{.}}{{end}}"];
+                    argv.extend(names.iter().map(String::as_str));
+                    for l in run(&argv).out.lines() {
+                        if let Some((n, p)) = l.split_once('\t')
+                            && let Some(c) = v.iter_mut().find(|c| c.name == n.trim_start_matches('/'))
+                        {
+                            c.restart = if p.is_empty() { "no".into() } else { sanitize(p) };
+                        }
                     }
                 }
+                out.extend(v);
             }
-            out.extend(v);
-        } else {
-            notes.push(format!("docker: {}", o.reason()));
+            Err(e) => notes.push(format!("docker: {e}")),
         }
     }
     if which("podman") {
-        let o = run(&["podman", "ps", "-a", "--format", "json"]);
-        if o.ok() {
-            out.extend(parse_podman_ps(&o.out));
-        } else {
-            notes.push(format!("podman: {}", o.reason()));
+        match list("podman", CMD_TIMEOUT) {
+            Ok(v) => out.extend(v),
+            Err(e) => notes.push(format!("podman: {e}")),
         }
     }
     if which("virsh") {
@@ -304,9 +320,9 @@ mod tests {
         // a real `docker ps -a --format '{{json .}}'` line (Docker 29)
         let d = r#"{"Command":"\"/bin/sleep 100000\"","CreatedAt":"2026-12-08 16:56:07 +0000 UTC","ID":"a976c8962ff4","Image":"demo/sleeper:1","Names":"worker-demo","Ports":"","State":"exited","Status":"Exited (137) 23 seconds ago"}"#;
         let v = parse_docker_ps(d);
-        assert_eq!((v[0].name.as_str(), v[0].state.as_str(), v[0].running()), ("worker-demo", "exited", false));
-        let p = parse_podman_ps(r#"[{"Names":["db"],"Image":"docker.io/library/postgres:16","State":"running","Status":"Up 2 hours","Ports":[{"host_port":5432,"container_port":5432}]}]"#);
-        assert_eq!((p[0].name.as_str(), p[0].ports.as_str(), p[0].running()), ("db", "5432->5432", true));
+        assert_eq!((v[0].name.as_str(), v[0].state.as_str(), v[0].running(), v[0].id.as_str()), ("worker-demo", "exited", false, "a976c8962ff4"));
+        let p = parse_podman_ps(r#"[{"Id":"3f2a91c04b7e","Names":["db"],"Image":"docker.io/library/postgres:16","State":"running","Status":"Up 2 hours","Ports":[{"host_port":5432,"container_port":5432}]}]"#);
+        assert_eq!((p[0].name.as_str(), p[0].ports.as_str(), p[0].running(), p[0].id.as_str()), ("db", "5432->5432", true, "3f2a91c04b7e"));
         let vms = parse_virsh(" Id   Name     State\n------------------------\n 1    web      running\n -    backup   shut off\n");
         assert_eq!(vms.len(), 2);
         assert_eq!((vms[1].name.as_str(), vms[1].state.as_str()), ("backup", "shut off"));

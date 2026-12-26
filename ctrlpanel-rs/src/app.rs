@@ -78,6 +78,9 @@ impl Shared {
 pub enum Level {
     /// Plain information.
     Info,
+    /// Work that goes on in the section ("reading again"): it leaves the status line when that is done
+    /// ([`View::busy`]).
+    Work,
     /// Something finished well (green).
     Ok,
     /// Read this (yellow).
@@ -90,7 +93,7 @@ impl Level {
     /// The status line colour for this level.
     fn color(self) -> Color {
         match self {
-            Level::Info => FG,
+            Level::Info | Level::Work => FG,
             Level::Ok => GREEN,
             Level::Warn => YELLOW,
             Level::Err => RED,
@@ -348,6 +351,10 @@ impl Act {
     pub fn info(s: impl Into<String>) -> Act {
         Act::Status(s.into(), Level::Info)
     }
+    /// A status message about work the section has just begun (see [`Level::Work`]).
+    pub fn work(s: impl Into<String>) -> Act {
+        Act::Status(s.into(), Level::Work)
+    }
     /// A warning status message.
     pub fn warn(s: impl Into<String>) -> Act {
         Act::Status(s.into(), Level::Warn)
@@ -454,6 +461,10 @@ pub trait View {
     fn activate(&mut self, sh: &Shared);
     /// Called every frame: pick up finished background work.
     fn poll(&mut self, sh: &Shared);
+    /// Whether work that an [`Act::work`] of this section announced is under way.
+    fn busy(&self) -> bool {
+        false
+    }
     /// Once a second while visible.
     fn tick(&mut self, _sh: &Shared) {}
     /// Draw the view into `area`.
@@ -520,6 +531,16 @@ pub trait View {
     /// The filter, the sort or the selection changed outside [`View::key`] (typing in the filter
     /// box, a click on a row or a header).
     fn on_filter(&mut self) {}
+    /// Typing in the filter box ended and its text stays (Enter, a click elsewhere): what is wrong with
+    /// it, for the status line, where the view reads it by rules of its own.
+    fn filter_done(&mut self) -> Option<String> {
+        None
+    }
+    /// A box's button, when the row the box is about (its key) has left the table: what it does all the
+    /// same, for a view that still knows what the row stood for.
+    fn gone(&mut self, _k: KeyEvent, _key: &str, _sh: &Shared) -> Option<Act> {
+        None
+    }
     /// A short coloured marker after the sidebar label (a count of failures, say).
     fn badge(&self, _sh: &Shared) -> Option<(String, Color)> {
         None
@@ -887,6 +908,8 @@ pub struct App {
     origin: usize,
     /// The status message, its level and when it was set (it dims after 12 seconds).
     status: Option<(String, Level, Instant)>,
+    /// What the status line was given about a filter that can't be read.
+    filter_said: Option<String>,
     /// How many status messages were set (shown only with CTRLPANEL_STATUS_SEQ, for the tests).
     status_seq: u64,
     /// Typing edits the current table's filter.
@@ -931,8 +954,9 @@ pub struct App {
     editor_area: std::cell::Cell<Rect>,
     /// When the open dialog appeared, for the fading backdrop.
     dialog_since: std::cell::Cell<Option<Instant>>,
-    /// The last click on a table row (table, row, when), to tell a double click.
-    last_click: Option<(usize, usize, Instant)>,
+    /// The last click on a table row (the table, the line on the screen, the row's key, when), to tell a
+    /// double click.
+    last_click: Option<(usize, u16, String, Instant)>,
     /// First sidebar row shown when the sections don't fit.
     side_offset: usize,
     /// Leave the event loop.
@@ -970,6 +994,11 @@ pub struct App {
     /// What the section opens now is about the selected row (its actions belong in the box); not what
     /// came of a form or a question.
     about_row: bool,
+    /// The key of the row the section's key was pressed on: the boxes it opens are about that one, wherever
+    /// a list that moves by itself has it by now. None: no box, or one that is about no row.
+    about_key: Option<String>,
+    /// The selected row as text when the Copy form opened: what "the selected row" there means.
+    copy_row: Option<String>,
     /// An Act from a box is being handled: a box it opens goes on top of that one (see `back`).
     nesting: bool,
     /// The header's live meters, sampled once a second.
@@ -1037,6 +1066,14 @@ pub fn run_tui(sh: Shared) -> io::Result<bool> {
         prev(info);
     }));
     ratatui::run(|terminal| {
+        // A thread in the background that panics ends alone, and its section says so: the terminal stays
+        // the panel's. (ratatui's own hook, set by now, gives the terminal back whichever thread it was.)
+        let (panel, prev) = (std::thread::current().id(), std::panic::take_hook());
+        std::panic::set_hook(Box::new(move |info| {
+            if std::thread::current().id() == panel {
+                prev(info);
+            }
+        }));
         let mut app = App::new(sh);
         let r = execute!(stdout(), MouseClicks).and_then(|()| app.main_loop(terminal));
         let _ = execute!(stdout(), DisableMouseCapture, ratatui::crossterm::event::DisableBracketedPaste);
@@ -1060,7 +1097,7 @@ impl App {
             let fam = sh.distro.family;
             apps.start(move || crate::sys::apps::discover(&crate::security::Ctx::system(fam)));
         }
-        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, form_top: 0, form_follow: true, form_page: 0, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), copy_screen: None, mouse_off: false, view_area: Rect::default(), addresses: Vec::new(), auto_theme: None, restart_sudo: false, asked: KeyCode::Null, about_row: true, nesting: false, meters: Default::default() }
+        App { sh, views, cur: 0, activated: vec![false; n], dialog: None, origin: 0, status: None, filter_said: None, status_seq: 0, filtering: false, last_click: None, dialog_since: std::cell::Cell::new(None), tab_line: std::cell::Cell::new((0.0, 0.0, usize::MAX)), too_small: std::cell::Cell::new(false), editor_area: std::cell::Cell::new(Rect::default()), dragging: None, toolbar_note: String::new(), side_focus: true, side_on_sub: false, dropdown: None, form_top: 0, form_follow: true, form_page: 0, proc_target: None, term: None, term_open: false, term_focus: false, term_area: std::cell::Cell::new(Rect::default()), side_offset: 0, quit: false, fixed: n, apps, pending_edit: None, back: Vec::new(), pending_cmd: None, clipboard: String::new(), copy_screen: None, mouse_off: false, view_area: Rect::default(), addresses: Vec::new(), auto_theme: None, restart_sudo: false, asked: KeyCode::Null, about_row: true, about_key: None, copy_row: None, nesting: false, meters: Default::default() }
     }
 
     /// The event loop, then, however it ended, a wait for a change in flight.
@@ -1158,6 +1195,7 @@ impl App {
             for v in &mut self.views {
                 v.poll(&self.sh);
             }
+            self.work_done();
             // A change reported back, or a confirmation countdown ran out.
             self.poll_dialog();
             // Once a second: the dashboard always (its graphs keep their history while hidden), and the
@@ -1377,13 +1415,48 @@ impl App {
     /// Show view `i`, loading its data on the first visit (or the first since a change made it
     /// stale). Leaving a view ends filtering.
     fn switch(&mut self, i: usize) {
+        self.filter_done(false);
         self.cur = i;
         self.side_on_sub = false;
-        self.filtering = false;
         if !self.activated[i] {
             self.activated[i] = true;
             self.views[i].activate(&self.sh);
         }
+    }
+
+    /// Typing in the filter ends, and what was typed stays: the section reads the whole of it. `say`: what is
+    /// wrong with it goes to the status line.
+    fn filter_done(&mut self, say: bool) {
+        if !std::mem::take(&mut self.filtering) {
+            return;
+        }
+        self.views[self.cur].on_filter();
+        self.filter_is_right();
+        if let Some(e) = self.views[self.cur].filter_done().filter(|_| say) {
+            self.set_status(e, Level::Warn);
+            self.filter_said = self.status.as_ref().map(|s| s.0.clone());
+        }
+    }
+
+    /// What was wrong with the filter before leaves the status line, if it still stands there.
+    fn filter_is_right(&mut self) {
+        if let Some(said) = self.filter_said.take()
+            && self.status.as_ref().is_some_and(|s| s.0 == said)
+        {
+            self.status = None;
+        }
+    }
+
+    /// The key of the selected row, where the table's rows have one.
+    fn row_key(&mut self) -> Option<String> {
+        self.views[self.cur].table().and_then(|t| t.selected()).map(|r| r.key.clone()).filter(|k| !k.is_empty())
+    }
+
+    /// Select the row the open boxes are about, which a list that moves by itself has moved or dropped since:
+    /// false when it isn't in the table any more.
+    fn back_to_row(&mut self) -> bool {
+        let Some(key) = &self.about_key else { return true };
+        self.views[self.cur].table().is_none_or(|t| t.follow(key))
     }
 
     /// Set the status message. It is sanitized, as it can quote file content or command output.
@@ -1399,9 +1472,21 @@ impl App {
         self.status = Some((s, l, Instant::now()));
     }
 
+    /// Take a message about work off the status line once its section has done it; it stays long enough to
+    /// be read when that was at once.
+    fn work_done(&mut self) {
+        if let Some((_, Level::Work, at)) = &self.status
+            && at.elapsed() > Duration::from_millis(700)
+            && !self.views[self.cur].busy()
+        {
+            self.status = None;
+        }
+    }
+
     /// The mouse wheel: three lines in a scrollable dialog, or three Up or Down presses for the
     /// view.
     fn scroll(&mut self, down: bool) {
+        self.last_click = None;
         let code = if down { KeyCode::Down } else { KeyCode::Up };
         match &mut self.dialog {
             Some(Dialog::Detail { pane, .. }) => {
@@ -1541,6 +1626,8 @@ impl App {
             Act::Status(s, l) => self.set_status(s, l),
             Act::Open(i, t) if i < self.views.len() => {
                 self.side_focus = false;
+                // another page, whose rows have nothing to do with the row the key was pressed on
+                self.about_key = None;
                 self.switch(i);
                 if t < self.views[i].tabs().len() {
                     let a = self.views[i].set_tab(t, &self.sh);
@@ -1586,6 +1673,8 @@ impl App {
                 self.dialog = Some(Dialog::Rollback { rec, lines, scroll: 0 });
             }
             Act::Detail(title, lines) => {
+                // (looked up in the background, it can come after the list has moved)
+                self.back_to_row();
                 let actions = self.row_actions();
                 self.dialog = Some(detail(title, lines, actions, None));
             }
@@ -1831,6 +1920,7 @@ impl App {
     /// A key press. Ctrl-C quits; otherwise the open dialog, the filter, the section keys or the
     /// global keys take it, and anything else goes to the view.
     fn on_key(&mut self, k: KeyEvent) {
+        self.last_click = None;
         // the mouse was handed to the terminal (Copy): any key takes it back, and does nothing else
         if self.mouse_off {
             let _ = execute!(stdout(), MouseClicks);
@@ -1923,6 +2013,7 @@ impl App {
             self.dialog_key(k);
             return;
         }
+        self.about_key = None;
         // While filtering, characters edit the filter and other keys still move the selection.
         if self.filtering {
             if let Some(t) = self.views[self.cur].table() {
@@ -1931,7 +2022,7 @@ impl App {
                         t.set_filter(String::new());
                         self.filtering = false;
                     }
-                    KeyCode::Enter => self.filtering = false,
+                    KeyCode::Enter => return self.filter_done(true),
                     KeyCode::Backspace => {
                         let mut f = t.filter.clone();
                         f.pop();
@@ -1946,6 +2037,9 @@ impl App {
                     }
                 }
                 self.views[self.cur].on_filter();
+                if !self.filtering {
+                    self.filter_is_right();
+                }
             } else {
                 self.filtering = false;
             }
@@ -2049,7 +2143,8 @@ impl App {
                 } else {
                     self.views[self.cur].activate(&self.sh);
                     self.activated[self.cur] = true;
-                    self.set_status("reading again", Level::Info);
+                    let level = if self.views[self.cur].busy() { Level::Work } else { Level::Info };
+                    self.set_status("reading again", level);
                 }
             }
             // every column in full, or fitted to the screen; remembered like the theme
@@ -2086,6 +2181,7 @@ impl App {
                 {
                     t.set_filter(String::new());
                     self.views[self.cur].on_filter();
+                    self.filter_is_right();
                 } else {
                     let a = self.views[self.cur].key(k, &self.sh);
                     self.handle(a);
@@ -2096,6 +2192,7 @@ impl App {
                 self.asked = k.code;
                 self.about_row = true;
                 let (a, row, idle) = view_key(self.views[self.cur].as_mut(), k, &self.sh);
+                self.about_key = self.row_key();
                 if let Some(why) = idle {
                     self.set_status(why, Level::Info);
                 }
@@ -2287,8 +2384,23 @@ impl App {
                 }
                 // one of the row's actions: the popup closes and the view does it, on the same row
                 code if actions.iter().any(|(_, c)| *c == code) => {
-                    let a = self.views[self.cur].key(KeyEvent::new(code, KeyModifiers::NONE), &self.sh);
-                    self.handle_from(Dialog::Detail { title, pane, actions, links, sel, file, proc }, a);
+                    let k = KeyEvent::new(code, KeyModifiers::NONE);
+                    let a = if self.back_to_row() {
+                        let a = self.views[self.cur].key(k, &self.sh);
+                        self.about_key = self.row_key();
+                        Some(a)
+                    } else {
+                        // never on the row that stands there now
+                        self.about_key.as_deref().and_then(|key| self.views[self.cur].gone(k, key, &self.sh))
+                    };
+                    let this = Dialog::Detail { title, pane, actions, links, sel, file, proc };
+                    match a {
+                        Some(a) => self.handle_from(this, a),
+                        None => {
+                            self.set_status("what this box is about isn't in the list any more", Level::Warn);
+                            self.dialog = Some(this);
+                        }
+                    }
                 }
                 code => {
                     pane.nav(code);
@@ -2667,8 +2779,13 @@ impl App {
 
     /// A left click at column `x`, row `y`: whatever the frame on screen registered there.
     fn click(&mut self, x: u16, y: u16) {
+        // only two clicks right after one another make a double click
+        let first = self.last_click.take();
         let Some(h) = hit_at(x, y) else { return };
         let cur = self.cur;
+        if self.dialog.is_none() {
+            self.about_key = None;
+        }
         // a click on the terminal gives it the keyboard; anywhere else, back to the panel
         self.term_focus = matches!(h, Hit::Terminal);
         if matches!(h, Hit::Field(_) | Hit::Choice(..) | Hit::Dropdown(_)) {
@@ -2691,8 +2808,17 @@ impl App {
             // a button or a hint is an action, never text for the filter: typing in the filter ends
             // (keeping what was typed) before the key goes through
             Hit::Key(code) => {
-                if self.dialog.is_none() {
-                    self.filtering = false;
+                if self.dialog.is_none() && self.filtering {
+                    (self.asked, self.about_row) = (KeyCode::Null, true);
+                    let for_row = code == KeyCode::Enter || self.row_actions().iter().any(|(_, c)| *c == code);
+                    let row = self.row_key().filter(|_| for_row);
+                    self.filter_done(code != KeyCode::Esc);
+                    // the whole text can leave out the row the button was offered for: another one gets nothing
+                    if let Some(key) = row
+                        && !self.views[cur].table().is_none_or(|t| t.follow(&key))
+                    {
+                        return self.set_status("the row this was for doesn't pass the filter", Level::Warn);
+                    }
                 }
                 self.on_key(KeyEvent::new(code, KeyModifiers::NONE))
             }
@@ -2710,21 +2836,20 @@ impl App {
                 }
             }
             Hit::Tab(i) if self.dialog.is_none() && i < self.views[cur].tabs().len() => {
-                self.filtering = false;
+                self.filter_done(false);
                 let a = self.views[cur].set_tab(i, &self.sh);
                 self.handle(a);
             }
-            // a row: select it; a second click on it within half a second opens it, as Enter does
+            // a row: select it; a second click on it within half a second opens it, as Enter does. A list
+            // that moves by itself may have moved the row meanwhile: it is the one of the first click.
             Hit::Row(id, pos) if self.dialog.is_none() => {
                 self.side_focus = false;
-                let again = match self.views[cur].table() {
-                    Some(t) if t.id() == id => t.click_row(pos),
-                    _ => return,
-                };
-                self.filtering = false;
+                let Some(t) = self.views[cur].table().filter(|t| t.id() == id) else { return };
+                t.click_row(pos);
                 let now = Instant::now();
-                let double = again && self.last_click.is_some_and(|(i, p, t)| i == id && p == pos && now.duration_since(t) < Duration::from_millis(500));
-                self.last_click = if double { None } else { Some((id, pos, now)) };
+                let double = first.is_some_and(|(table, line, key, at)| (table, line) == (id, y) && now.duration_since(at) < Duration::from_millis(500) && t.follow(&key));
+                self.last_click = t.selected().filter(|_| !double).map(|r| (id, y, r.key.clone(), now));
+                self.filter_done(true);
                 self.views[cur].on_filter();
                 if double {
                     self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -2958,6 +3083,8 @@ impl App {
     /// the terminal to select with it.
     fn open_copy(&mut self) {
         let mut what: Vec<&str> = Vec::new();
+        // the row as it is now: the list goes on under the form
+        self.copy_row = self.views[self.cur].table().and_then(|t| t.row_text());
         if let Some(t) = self.views[self.cur].table()
             && !t.rows.is_empty()
         {
@@ -2993,7 +3120,7 @@ impl App {
                 self.copy_screen = Some((clip, file));
                 return;
             }
-            COPY_ROW => self.views[self.cur].table().and_then(|t| t.row_text()),
+            COPY_ROW => self.copy_row.take(),
             COPY_TSV => self.views[self.cur].table().map(|t| t.text(false)),
             COPY_MD => self.views[self.cur].table().map(|t| t.text(true)),
             COPY_PAGE => self.views[self.cur].page_text(),
@@ -3503,7 +3630,7 @@ impl App {
         // a section's pages are tabs on a row of their own; the rest are toggles beside the filter
         let (tabs, chips): (Vec<Chip>, Vec<Chip>) = chips.into_iter().partition(|c| c.tab > 0);
         let filtering = self.filtering;
-        let info = self.views[self.cur].table().map(|t| (t.filter.clone(), t.len(), t.rows.len(), t.sort_label()));
+        let info = self.views[self.cur].table().map(|t| (t.filter.clone(), t.counts().0, t.counts().1, t.sort_label()));
         // a key as the key bar draws it, a label, a value in a box of its own
         let cap = |k: &str, h: Option<Hit>| (Span::styled(format!(" {k} "), Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)), h);
         let label = |t: &str, h: Option<Hit>| (Span::styled(format!("{t} "), Style::new().fg(FG).bg(PANEL).add_modifier(Modifier::BOLD)), h);
@@ -3834,7 +3961,7 @@ impl App {
             (ACCENT, false)
         } else {
             match &self.status {
-                Some((_, l, t)) if t.elapsed() <= Duration::from_secs(12) => (if *l == Level::Info { ACCENT } else { l.color() }, t.elapsed() < Duration::from_millis(700)),
+                Some((_, l, t)) if t.elapsed() <= Duration::from_secs(12) => (if matches!(l, Level::Info | Level::Work) { ACCENT } else { l.color() }, t.elapsed() < Duration::from_millis(700)),
                 _ => (DIM, false),
             }
         };
@@ -5355,6 +5482,12 @@ mod standard_tests;
 mod box_tests;
 
 #[cfg(test)]
+thread_local! {
+    /// The connections that `views::with_connections` shows from the next frame on.
+    pub static NEXT_LIST: std::cell::Cell<Option<crate::sys::conns::Snapshot>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -5664,5 +5797,388 @@ mod tests {
         assert_eq!(chip_text("⇄ TCP buffers… (b)"), "tcp buffers…");
         assert_eq!(chip_text("+ Install (i)"), "install");
         assert_eq!(chip_text("▶ Preview"), "preview");
+    }
+
+    // ----------------------------------------------------------------------- lists that move by themselves
+
+    /// A panel at this section, the keyboard in it, nothing loaded and nothing that can be changed.
+    fn at_section(i: usize) -> App {
+        let mut app = App::new(Shared { distro: crate::distro::detect(), is_root: true, dry_run: true, summary: Default::default(), notice: None });
+        (app.cur, app.side_focus) = (i, false);
+        app.activated[i] = true;
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    /// Draw a frame, its rows as text.
+    fn frame(app: &mut App) -> Vec<String> {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let b = t.backend().buffer().clone();
+        (0..40).map(|y| (0..120).map(|x| b[(x, y)].symbol().to_string()).collect()).collect()
+    }
+
+    /// The box on top: its title.
+    fn title(app: &App) -> &str {
+        match &app.dialog {
+            Some(Dialog::Detail { title, .. } | Dialog::Preparing { title, .. } | Dialog::Form { title, .. }) => title,
+            Some(_) => "another box",
+            None => "none",
+        }
+    }
+
+    /// Connections with those of these programs (their PIDs) open, the first one on top: each to 10.0.0.PID.
+    fn connections(pids: &[u32]) -> crate::sys::conns::Snapshot {
+        let mut s = crate::sys::conns::sample();
+        let one = (*s.rows[1]).clone();
+        let row = |pid: &u32| {
+            let mut c = one.clone();
+            (c.id, c.remote) = (u64::from(*pid), format!("10.0.0.{pid}:443").parse().unwrap());
+            (c.who.pid, c.who.name) = (Some(*pid), format!("prog{pid}"));
+            std::sync::Arc::new(c)
+        };
+        s.rows = pids.iter().map(row).collect();
+        s.seq = pids.len() as u64;
+        s
+    }
+
+    fn live(pids: &[u32]) -> App {
+        let mut app = at_section(crate::views::NETWORK);
+        app.views[app.cur] = crate::views::with_connections(connections(pids));
+        app.views[app.cur].set_tab(2, &app.sh);
+        frame(&mut app);
+        app
+    }
+
+    fn moves(app: &mut App, pids: &[u32]) {
+        NEXT_LIST.set(Some(connections(pids)));
+        frame(app);
+    }
+
+    /// The buttons of an open box act on the connection it shows, wherever the list has it by now. The
+    /// first row isn't followed when new ones come above it: w asked for the owner of another address, and
+    /// p opened another program's process, with the keys that end it.
+    #[test]
+    fn a_box_keeps_to_its_row() {
+        let _alone = crate::progress::alone();
+        let (w, p) = (KeyCode::Char('w'), KeyCode::Char('p'));
+        let mut app = live(&[21, 22]);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(title(&app), "prog21 to 10.0.0.21:443");
+        moves(&mut app, &[24, 23, 21, 22]);
+        assert_eq!(app.views[app.cur].table().unwrap().selected().unwrap().key, "24", "the newest stay in view");
+        press(&mut app, w);
+        assert!(title(&app).contains("10.0.0.21"), "{}", title(&app));
+        // back in the box, and the list has moved once more
+        press(&mut app, KeyCode::Esc);
+        moves(&mut app, &[25, 24, 23, 22, 21]);
+        press(&mut app, w);
+        assert!(title(&app).contains("10.0.0.21"), "{}", title(&app));
+        app.close_all();
+        // its process: this one
+        let me = std::process::id();
+        let mut app = live(&[21, 22]);
+        press(&mut app, KeyCode::Enter);
+        let mut s = connections(&[1, 21, 22]);
+        std::sync::Arc::make_mut(&mut s.rows[1]).who.pid = Some(me);
+        NEXT_LIST.set(Some(s));
+        frame(&mut app);
+        press(&mut app, p);
+        assert!(matches!(&app.dialog, Some(Dialog::Detail { proc: Some(r), .. }) if r.pid as u32 == me), "{}", title(&app));
+        // the keys of a process's box are that process's, whatever the list does
+        moves(&mut app, &[1]);
+        press(&mut app, p);
+        assert!(app.proc_target.as_ref().is_some_and(|(r, _)| r.pid as u32 == me), "{}", title(&app));
+    }
+
+    /// A box that was looked up in the background offers what its own row has, though the list has moved
+    /// meanwhile: here the program, which nobody knows of the connection above it.
+    #[test]
+    fn a_box_that_comes_later_is_about_its_row() {
+        let mut app = live(&[21, 22]);
+        press(&mut app, KeyCode::Enter);
+        app.close_all();
+        let mut s = connections(&[23, 21, 22]);
+        std::sync::Arc::make_mut(&mut s.rows[0]).who = Default::default();
+        NEXT_LIST.set(Some(s));
+        frame(&mut app);
+        assert_eq!(app.views[app.cur].table().unwrap().selected().unwrap().key, "23");
+        app.handle(Act::Detail("WHOIS 10.0.0.21".into(), vec![Line::from("text")]));
+        let Some(Dialog::Detail { actions, .. }) = &app.dialog else { panic!("{}", title(&app)) };
+        assert!(actions.iter().any(|(_, c)| *c == KeyCode::Char('p')), "{actions:?}");
+        assert_eq!(app.views[app.cur].table().unwrap().selected().unwrap().key, "21");
+    }
+
+    /// When the connection has left the page the box still speaks of it, and never of the row that is there
+    /// now.
+    #[test]
+    fn a_box_whose_row_is_gone() {
+        let _alone = crate::progress::alone();
+        for tail in [&[31, 33][..], &[]] {
+            let mut app = live(&[31, 32, 33]);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(title(&app), "prog32 to 10.0.0.32:443");
+            moves(&mut app, tail);
+            press(&mut app, KeyCode::Char('w'));
+            assert!(title(&app).contains("10.0.0.32") && !title(&app).contains("prog"), "{}", title(&app));
+        }
+    }
+
+    /// The keys a view got, with the row it had selected.
+    #[derive(Default)]
+    struct List {
+        table: TableView,
+        got: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    }
+
+    impl View for List {
+        fn name(&self) -> &'static str {
+            "list"
+        }
+        fn activate(&mut self, _sh: &Shared) {}
+        fn poll(&mut self, _sh: &Shared) {}
+        fn draw(&mut self, f: &mut Frame, area: Rect, _sh: &Shared) {
+            self.table.render(f, area, "List", &["NAME"], &[Constraint::Min(8)], true);
+        }
+        fn key(&mut self, k: KeyEvent, _sh: &Shared) -> Act {
+            if self.table.nav(k.code) {
+                return Act::None;
+            }
+            let row = self.table.selected().map_or("-".to_string(), |r| r.cells[0].clone());
+            self.got.borrow_mut().push(format!("{} {row}", key_name(k.code)));
+            Act::Detail(row, vec![Line::from("text")])
+        }
+        fn hints(&self) -> Vec<(&'static str, &'static str)> {
+            vec![("Enter", "open"), ("s", "stop"), ("l", "its log")]
+        }
+        fn table(&mut self) -> Option<&mut TableView> {
+            Some(&mut self.table)
+        }
+    }
+
+    /// Rows with these keys and names.
+    fn list(rows: &[(&str, &str)]) -> (App, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
+        let v = List::default();
+        let got = v.got.clone();
+        let mut app = at_section(0);
+        app.views[0] = Box::new(v);
+        set(&mut app, rows);
+        frame(&mut app);
+        (app, got)
+    }
+
+    fn set(app: &mut App, rows: &[(&str, &str)]) {
+        app.views[0].table().unwrap().set_rows(rows.iter().map(|(k, n)| TRow::new(*k, vec![n.to_string()])).collect());
+    }
+
+    /// The same in every section: a box acts on its own row, or says that it is gone, and stays. Rows
+    /// that share a key, or have none, are what they were: the selected one counts.
+    #[test]
+    fn every_box_keeps_to_its_row() {
+        let (s, l) = (KeyCode::Char('s'), KeyCode::Char('l'));
+        let (mut app, got) = list(&[("a", "A"), ("b", "B"), ("c", "C")]);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        set(&mut app, &[("b", "B2"), ("c", "C")]);
+        app.views[0].table().unwrap().select_pos(1);
+        press(&mut app, s);
+        // a box from a box: both are about the same row
+        app.views[0].table().unwrap().select_pos(1);
+        press(&mut app, l);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!((title(&app), got.borrow().join(", ").as_str()), ("B", "Enter B, s B2, l B2"));
+        // it is gone, and another has its place
+        set(&mut app, &[("a", "A"), ("c", "C")]);
+        press(&mut app, s);
+        assert_eq!((title(&app), got.borrow().len(), app.status.as_ref().unwrap().0.as_str()), ("B", 3, "what this box is about isn't in the list any more"));
+        set(&mut app, &[("a", "A"), ("b", "B3")]);
+        press(&mut app, s);
+        assert_eq!(got.borrow().last().unwrap(), "s B3", "back again");
+        // the same key twice, and none: nothing moves
+        for key in ["x", ""] {
+            let (mut app, got) = list(&[(key, "A"), (key, "B"), (key, "C")]);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, s);
+            assert_eq!(got.borrow().join(", "), "Enter B, s B", "{key:?}");
+        }
+        let (mut app, got) = list(&[("", "A"), ("", "B")]);
+        press(&mut app, KeyCode::Enter);
+        set(&mut app, &[("k", "K")]);
+        press(&mut app, s);
+        assert_eq!(got.borrow().join(", "), "Enter A, s K", "without a key nobody can tell: as before");
+        // what the box is about ends with it: a page opened next has nothing to do with that row
+        app.close_all();
+        press(&mut app, KeyCode::F(5));
+        assert!(app.about_key.is_none());
+    }
+
+    /// Services, one of the sections that load anew under an open box: the log is that of the unit in the
+    /// box's title, not of the unit that stands where it stood.
+    #[test]
+    fn a_unit_s_box_keeps_to_its_unit() {
+        let _alone = crate::progress::alone();
+        let mut app = at_section(crate::views::SERVICES);
+        let units = |app: &mut App, names: &[&str]| app.views[app.cur].table().unwrap().set_rows(names.iter().map(|n| TRow::new(*n, vec![n.to_string(); 6])).collect());
+        let wait = |app: &mut App| {
+            let until = Instant::now() + Duration::from_secs(60);
+            while matches!(app.dialog, Some(Dialog::Preparing { .. })) && Instant::now() < until {
+                thread::sleep(Duration::from_millis(20));
+                app.poll_dialog();
+            }
+        };
+        units(&mut app, &["one.service", "two.service"]);
+        press(&mut app, KeyCode::Enter);
+        wait(&mut app);
+        assert_eq!(title(&app), "one.service");
+        // a unit above it, then its own row gone
+        units(&mut app, &["new.service", "one.service", "two.service"]);
+        app.views[app.cur].table().unwrap().select_pos(0);
+        press(&mut app, KeyCode::Char('l'));
+        wait(&mut app);
+        assert!(title(&app).contains("one") || app.status.as_ref().is_some_and(|s| s.0.contains("one")), "{} {:?}", title(&app), app.status.as_ref().map(|s| &s.0));
+        let mut app = at_section(crate::views::SERVICES);
+        units(&mut app, &["one.service", "two.service"]);
+        press(&mut app, KeyCode::Enter);
+        wait(&mut app);
+        units(&mut app, &["two.service"]);
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!((title(&app), app.status.as_ref().unwrap().0.as_str()), ("one.service", "what this box is about isn't in the list any more"));
+    }
+
+    /// Copy takes the row it was opened on, not the one that stands there when the form is answered.
+    #[test]
+    fn copy_takes_the_row_it_was_opened_on() {
+        let mut app = live(&[41, 42]);
+        press(&mut app, KeyCode::Char('y'));
+        moves(&mut app, &[43, 41, 42]);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.clipboard.contains("10.0.0.41:443") && !app.clipboard.contains("10.0.0.43"), "{}", app.clipboard);
+    }
+
+    /// The two clicks of a double click are on the row of the first, though the list has moved between them;
+    /// a turn of the wheel or a key between them makes it two single clicks.
+    #[test]
+    fn a_double_click_in_a_moving_list() {
+        let line = |app: &mut App, text: &str| frame(app).iter().position(|r| r.contains(text)).unwrap() as u16;
+        let mut app = live(&[51, 52, 53, 54]);
+        let y = line(&mut app, "10.0.0.53:443");
+        app.click(50, y);
+        moves(&mut app, &[56, 55, 51, 52, 53, 54]);
+        assert_eq!(line(&mut app, "10.0.0.51:443"), y, "another row stands there now");
+        app.click(50, y);
+        assert_eq!(title(&app), "prog53 to 10.0.0.53:443");
+        // the first row, which isn't followed
+        app.close_all();
+        moves(&mut app, &[51, 52, 53, 54]);
+        let y = line(&mut app, "10.0.0.51:443");
+        app.click(50, y);
+        moves(&mut app, &[57, 51, 52, 53, 54]);
+        app.click(50, y);
+        assert_eq!(title(&app), "prog51 to 10.0.0.51:443");
+        app.close_all();
+        // the row of the first click has left: a first click on the one that is there
+        app.click(50, y);
+        moves(&mut app, &[58, 52]);
+        app.click(50, y);
+        assert_eq!(title(&app), "none");
+        app.click(50, y);
+        assert_eq!(title(&app), "prog58 to 10.0.0.58:443");
+        app.close_all();
+        // the wheel, a key, another place in between: no double click
+        for between in [|app: &mut App, _y: u16| app.scroll(true), |app: &mut App, _y: u16| press(app, KeyCode::Down), |app: &mut App, y: u16| app.click(50, y + 1)] {
+            app.click(50, y);
+            between(&mut app, y);
+            frame(&mut app);
+            app.click(50, y);
+            assert_eq!(title(&app), "none");
+            app.last_click = None;
+        }
+    }
+
+    /// A filter that can't be read says why in the status line once it is kept, by Enter or by a click
+    /// elsewhere, not while it is typed; half a word counts from then on.
+    #[test]
+    fn a_kept_filter_that_is_wrong_says_why() {
+        let typed = |text: &str| {
+            let mut app = live(&[61, 62]);
+            press(&mut app, KeyCode::Char('/'));
+            text.chars().for_each(|c| press(&mut app, KeyCode::Char(c)));
+            app
+        };
+        let rows = |app: &mut App| app.views[app.cur].table().unwrap().len();
+        let said = |app: &App| app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        let why = "port:abc: a port (443), a list (80,443) or a range (8000-8100), from 1 to 65535; service names aren't looked up";
+        let mut app = typed("port:abc");
+        assert_eq!((said(&app).as_str(), app.filtering), ("", true));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((said(&app).as_str(), app.filtering, rows(&mut app)), (why, false, 2));
+        let mut app = typed("port:abc");
+        let y = frame(&mut app).iter().position(|r| r.contains("10.0.0.62:443")).unwrap() as u16;
+        app.click(50, y);
+        assert_eq!((said(&app).as_str(), app.filtering), (why, false));
+        // it goes with the filter: with a right one, with Esc, and with Esc while one is typed
+        let again = |app: &mut App, keys: &str| keys.chars().for_each(|c| press(app, match c { '^' => KeyCode::Esc, '$' => KeyCode::Enter, c => KeyCode::Char(c) }));
+        for keys in ["^/port:443$", "^", "/^"] {
+            let mut app = typed("port:abc");
+            press(&mut app, KeyCode::Enter);
+            again(&mut app, keys);
+            assert_eq!(said(&app), "", "{keys}");
+        }
+        // and nothing else goes with it
+        let mut app = typed("port:abc");
+        press(&mut app, KeyCode::Enter);
+        app.set_status("something else", Level::Info);
+        again(&mut app, "^/port:443$^");
+        assert_eq!(said(&app), "something else");
+        // half a word: left out until it is kept, whichever way
+        let mut app = typed("por");
+        assert_eq!(rows(&mut app), 2);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((said(&app).as_str(), rows(&mut app)), ("", 0));
+        let mut app = typed("por");
+        app.switch(0);
+        app.cur = crate::views::NETWORK;
+        assert_eq!((said(&app).as_str(), rows(&mut app)), ("", 0));
+    }
+
+    /// A button clicked while half a word stands in the filter: the whole of it counts then, and may leave out
+    /// the row the button was offered for. It does nothing to the row that is there instead.
+    #[test]
+    fn a_button_is_for_the_row_it_was_offered_for() {
+        let _alone = crate::progress::alone();
+        let start = || {
+            let mut app = live(&[71, 72]);
+            press(&mut app, KeyCode::Char('/'));
+            // "w" is the start of where: and no text of the first row
+            press(&mut app, KeyCode::Char('w'));
+            app
+        };
+        let mut s = connections(&[71, 72]);
+        std::sync::Arc::make_mut(&mut s.rows[1]).who.name = "www".into();
+        let place = |rows: &[String], text: &str| rows.iter().enumerate().find_map(|(y, r)| r.find(text).map(|at| (y as u16, r[..at].chars().count() as u16 + 1))).unwrap_or_else(|| panic!("no {text} on the screen"));
+        let mut app = start();
+        NEXT_LIST.set(Some(s.clone()));
+        let rows = frame(&mut app);
+        assert_eq!(app.views[app.cur].table().unwrap().len(), 2, "half a word is left out");
+        let (y, x) = place(&rows, " w  WHOIS");
+        app.click(x, y);
+        assert_eq!((title(&app), app.filtering, app.status.as_ref().unwrap().0.as_str()), ("none", false, "the row this was for doesn't pass the filter"));
+        // a button of the page has nothing to do with the row, and one whose row passes does what it says
+        for (at, want) in [(" G  GeoIP", "GeoIP"), (" w  WHOIS", "WHOIS 10.0.0.72")] {
+            let mut app = start();
+            NEXT_LIST.set(Some(s.clone()));
+            frame(&mut app);
+            app.views[app.cur].table().unwrap().select_pos(usize::from(want.starts_with("WHOIS")));
+            let rows = frame(&mut app);
+            let (y, x) = place(&rows, at);
+            app.click(x, y);
+            assert!(title(&app).contains(want), "{at}: {} {:?}", title(&app), app.status.as_ref().map(|s| &s.0));
+        }
     }
 }

@@ -567,12 +567,37 @@ impl Chip {
 
 // ------------------------------------------------------------------------------- sorting
 
+/// The seconds of a duration as [`crate::util::fmt_duration`] writes it: `12s`, `3m`, `2h 11m`, `5d`,
+/// `5d 3h`, alone or as `3m ago` and `in 2h 11m`. Only exactly these: `84.1M`, `3 MiB` and `512m` are sizes.
+fn duration(s: &str) -> Option<f64> {
+    let s = s.strip_prefix("in ").unwrap_or(s);
+    let s = s.strip_suffix(" ago").unwrap_or(s);
+    let part = |w: &str| {
+        let (n, unit) = w.split_at_checked(w.len().checked_sub(1)?)?;
+        let digits = !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+        Some((n.parse::<u64>().ok().filter(|_| digits)?, unit.bytes().next()?))
+    };
+    let parts = s.split(' ').take(3).map(part).collect::<Option<Vec<_>>>()?;
+    match parts[..] {
+        [(n, b's')] if n < 60 => Some(n as f64),
+        [(n, b'm')] if n < 60 => Some(n as f64 * 60.0),
+        [(h, b'h'), (m, b'm')] if h < 24 && m < 60 => Some((h * 3600 + m * 60) as f64),
+        [(d, b'd')] => Some(d as f64 * 86400.0),
+        [(d, b'd'), (h, b'h')] if h < 24 => Some(d as f64 * 86400.0 + h as f64 * 3600.0),
+        _ => None,
+    }
+}
+
 /// A cell's number, when it reads as one: `42`, `3.5%`, `1.2 GiB` (sizes in bytes, with
-/// binary and decimal prefixes taken alike as powers of 1024, as the panel prints them), or a
-/// number followed by a word (`3 files`). Dates, versions and addresses don't parse: they sort
-/// as text, where [`natural`] orders their digit runs as numbers.
+/// binary and decimal prefixes taken alike as powers of 1024, as the panel prints them), a
+/// duration in seconds (see [`duration`]), or a number followed by a word (`3 files`). Dates,
+/// versions and addresses don't parse: they sort as text, where [`natural`] orders their digit
+/// runs as numbers.
 fn number(s: &str) -> Option<f64> {
     let t = s.trim();
+    if let Some(secs) = duration(t) {
+        return Some(secs);
+    }
     let end = t.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+')).unwrap_or(t.len());
     if end == 0 {
         return None;
@@ -733,6 +758,14 @@ pub struct TableView {
     pub multi: bool,
     /// The marked rows' keys.
     pub marked: std::collections::BTreeSet<String>,
+    /// The view reads the filter text itself, by rules of its own, and `rows` are the ones that pass: how
+    /// many do, and of how many. Its [`crate::app::View::on_filter`] then makes the rows anew, and its
+    /// title says the numbers.
+    pub own: Option<(usize, usize)>,
+    /// How the view shortens a cell that is wider than its column (the column's header, the text, the
+    /// room): an address in its middle, words at a space. Without one it is cut where the column ends.
+    /// Copies and full-width columns (W) have the whole text.
+    pub fit: Option<fn(&str, &str, usize) -> String>,
 }
 
 impl TableView {
@@ -781,7 +814,8 @@ impl TableView {
         // Each word of the filter must match some cell (or the hidden search text), at the start
         // of a word there: "active" then leaves out "inactive". A word that starts no word in any
         // row matches anywhere instead, so "ctl" still finds "systemctl".
-        let words: Vec<String> = self.filter.to_lowercase().split_whitespace().map(str::to_string).collect();
+        // (a view that filters by itself has done so already)
+        let words: Vec<String> = if self.own.is_some() { Vec::new() } else { self.filter.to_lowercase().split_whitespace().map(str::to_string).collect() };
         // (without a filter nothing looks at the text: a table refreshed every second can hold tens of
         // thousands of cells)
         let texts: Vec<Vec<String>> = self.rows.iter().filter(|_| !words.is_empty()).map(|r| r.cells.iter().chain(std::iter::once(&r.search)).map(|c| c.to_lowercase()).collect()).collect();
@@ -866,7 +900,8 @@ impl TableView {
 
     /// Whether most of a column's cells are numbers, so it sorts largest first.
     fn numeric(&self, col: usize) -> bool {
-        let cells: Vec<&str> = self.rows.iter().take(50).filter_map(|r| r.cells.get(col)).map(String::as_str).filter(|c| !blank(c)).collect();
+        // (the first rows can all be blank: new connections have no rate yet)
+        let cells: Vec<&str> = self.rows.iter().filter_map(|r| r.cells.get(col)).map(String::as_str).filter(|c| !blank(c)).take(50).collect();
         !cells.is_empty() && cells.iter().filter(|c| number(c).is_some()).count() * 2 > cells.len()
     }
 
@@ -948,6 +983,11 @@ impl TableView {
         self.visible.len()
     }
 
+    /// How many rows pass the filter, and of how many: the view's own figures where it filters itself.
+    pub fn counts(&self) -> (usize, usize) {
+        self.own.unwrap_or((self.visible.len(), self.rows.len()))
+    }
+
     /// Select the last visible row.
     pub fn select_last(&mut self) {
         if !self.visible.is_empty() {
@@ -960,6 +1000,16 @@ impl TableView {
         if let Some(p) = self.visible.iter().position(|&i| self.rows[i].key == key) {
             self.state.select(Some(p));
         }
+    }
+
+    /// Go back to the row with this key, wherever it is by now; false when it isn't shown any more. (Where
+    /// several rows have the same key, the selected one is as good as any.)
+    pub fn follow(&mut self, key: &str) -> bool {
+        let there = |t: &TableView| t.selected().is_some_and(|r| r.key == key);
+        if !there(self) {
+            self.select_key(key);
+        }
+        there(self)
     }
 
     /// Move the selection by `d` rows, stopping at either end.
@@ -988,12 +1038,20 @@ impl TableView {
         true
     }
 
+    /// The width of a column whose cells shall not be cut: that of the longest, within these bounds.
+    pub fn widest(&self, col: usize, least: usize, most: usize) -> Constraint {
+        let long = self.rows.iter().filter_map(|r| r.cells.get(col)).map(|c| c.chars().count()).max().unwrap_or(0);
+        Constraint::Length(long.clamp(least, most) as u16)
+    }
+
     /// Draw the table, with the row count (shown/total while filtered) in the title, the sort
     /// column marked ▲ or ▼, and a scrollbar when the rows don't fit. The headers and rows are
     /// clickable: a header sorts, a row selects.
     pub fn render(&mut self, f: &mut Frame, area: Rect, title: &str, header: &[&str], widths: &[Constraint], focused: bool) {
         let mut t = title.to_string();
-        if !self.filter.is_empty() {
+        if self.own.is_some() {
+            // the title says it already
+        } else if !self.filter.is_empty() {
             t.push_str(&format!(" · {} of {}", self.visible.len(), self.rows.len()));
         } else {
             t.push_str(&format!(" · {}", self.rows.len()));
@@ -1023,6 +1081,9 @@ impl TableView {
         *self.state.offset_mut() = off;
         // Too wide for the table: the first column stays and the rest scroll sideways.
         let cols = self.columns(area, header, widths);
+        let shown_widths: Vec<Constraint> = cols.iter().map(|&(_, w)| w).collect();
+        // the room of each column on screen, for a view that shortens its cells
+        let room: Vec<usize> = if self.fit.is_some() { self.placed(area, &shown_widths).iter().map(|r| r.width as usize).collect() } else { Vec::new() };
         let rows: Vec<Row> = self.visible[off..(off + h).min(len)]
             .iter()
             .enumerate()
@@ -1030,12 +1091,19 @@ impl TableView {
                 let n = off + j;
                 let r = &self.rows[i];
                 let marked = self.marked.contains(&r.key);
-                Row::new(cols.iter().map(|&(c, _)| {
+                Row::new(cols.iter().enumerate().map(|(k, &(c, _))| {
                     let text = r.cells.get(c).map_or("", String::as_str);
                     // cut where its column ends
                     crate::refs::drawn(text);
+                    let short = self.fit.zip(room.get(k)).filter(|(_, w)| text.chars().count() > **w).map(|(fit, w)| fit(header.get(c).copied().unwrap_or(""), text, *w));
                     // a marked row: a check mark before its first cell
-                    let cell = if marked && c == 0 { Cell::from(format!("✓ {text}")) } else { Cell::from(text) };
+                    let cell = if marked && c == 0 {
+                        Cell::from(format!("✓ {text}"))
+                    } else if let Some(s) = short {
+                        Cell::from(s)
+                    } else {
+                        Cell::from(text)
+                    };
                     match r.colors.get(c).copied().flatten() {
                         Some(col) => cell.style(fg(col)),
                         None => cell,
@@ -1045,7 +1113,6 @@ impl TableView {
                 .style(if n % 2 == 1 && r.style.bg.is_none() { r.style.bg(ZEBRA) } else { r.style })
             })
             .collect();
-        let shown_widths: Vec<Constraint> = cols.iter().map(|&(_, w)| w).collect();
         let shown_header: Vec<(usize, &str)> = cols.iter().map(|&(c, _)| (c, header.get(c).copied().unwrap_or(""))).collect();
         let t = if self.hmax > 0 {
             format!("{t} · {}{}-{}/{}{}", if self.hscroll > 0 { "◂ " } else { "" }, cols.get(1).map_or(1, |c| c.0 + 1), cols.last().map_or(1, |c| c.0 + 1), widths.len(), if self.hscroll < self.hmax { " ▸" } else { "" })
@@ -1206,19 +1273,25 @@ impl TableView {
         }
     }
 
-    /// Register the headers (sort) and the rows on screen (select) as clickable, with the
-    /// column positions ratatui's Table uses: after a selection column as wide as the highlight
-    /// symbol while a row is selected, `Flex::Start`, one space between columns. `ids` are the
+    /// Where the columns of a table drawn in `area` are, as ratatui's Table places them: after a selection
+    /// column as wide as the highlight symbol while a row is selected, `Flex::Start`, one space between
+    /// columns.
+    fn placed(&self, area: Rect, widths: &[Constraint]) -> std::rc::Rc<[Rect]> {
+        let inner = area.inner(Margin { vertical: 1, horizontal: 1 });
+        let sel = u16::from(self.state.selected().is_some());
+        let [_, cols] = Layout::horizontal([Constraint::Length(sel), Constraint::Fill(0)]).areas(Rect { height: 1, ..inner });
+        Layout::horizontal(widths.to_vec()).flex(Flex::Start).spacing(1).split(cols)
+    }
+
+    /// Register the headers (sort) and the rows on screen (select) as clickable. `ids` are the
     /// columns drawn, by their place among all the table's columns.
     fn register_clicks(&self, area: Rect, widths: &[Constraint], ids: &[usize]) {
         let inner = area.inner(Margin { vertical: 1, horizontal: 1 });
         if inner.height == 0 || inner.width == 0 {
             return;
         }
-        let sel = u16::from(self.state.selected().is_some());
-        let [_, cols] = Layout::horizontal([Constraint::Length(sel), Constraint::Fill(0)]).areas(Rect { height: 1, ..inner });
         let id = self.id();
-        for (i, c) in Layout::horizontal(widths.to_vec()).flex(Flex::Start).spacing(1).split(cols).iter().enumerate() {
+        for (i, c) in self.placed(area, widths).iter().enumerate() {
             let i = ids.get(i).copied().unwrap_or(i);
             if self.headers.get(i).is_some_and(|h| !h.trim().is_empty()) {
                 hit(*c, Hit::Header(id, i));
@@ -1641,6 +1714,80 @@ mod tests {
         assert_eq!(number("2 KiB"), Some(2048.0));
     }
 
+    /// Durations sort by time and sizes by size, in the columns the panel has: AGE, a timer's NEXT and
+    /// LAST, a rate, a size. "3m" used to be 3 MiB, and "2h 11m" 2.
+    #[test]
+    fn durations_and_sizes_are_told_apart() {
+        let sorted = |v: &[&str]| {
+            let mut v = v.to_vec();
+            v.sort_by(|a, b| cmp_cells(a, b));
+            v.join(", ")
+        };
+        // as fmt_duration writes them, around each of its steps
+        let secs = [0, 12, 59, 60, 180, 3599, 3600, 7860, 86399, 86400, 97200, 5 * 86400 + 3 * 3600, 400 * 86400];
+        for s in secs {
+            let (t, step) = (crate::util::fmt_duration(s), if s < 60 { 1 } else if s < 86400 { 60 } else { 3600 });
+            assert_eq!(number(&t), Some((s - s % step) as f64), "{t}");
+        }
+        assert_eq!(sorted(&["5d 3h", "3m", "12s", "2h 11m", "4d", "23h 59m", "10m"]), "12s, 3m, 10m, 2h 11m, 23h 59m, 4d, 5d 3h", "AGE");
+        assert_eq!(sorted(&["in 3h 2m", "in 12m", "in 6d 23h"]), "in 12m, in 3h 2m, in 6d 23h", "NEXT");
+        assert_eq!(sorted(&["3h 2m ago", "12m ago", "2d ago"]), "12m ago, 3h 2m ago, 2d ago", "LAST");
+        assert_eq!(sorted(&["84.1M", "2.1K", "998K", "120", "1.2G", "98K"]), "120, 2.1K, 98K, 998K, 84.1M, 1.2G", "rates");
+        assert_eq!(sorted(&["3 MiB", "512 B", "2.0 GiB", "40.0 KiB"]), "512 B, 40.0 KiB, 3 MiB, 2.0 GiB", "RSS");
+        let m = 1024.0 * 1024.0;
+        for (s, want) in [("3M", 3.0 * m), ("3 MiB", 3.0 * m), ("3 m", 3.0 * m), ("512m", 512.0 * m), ("1.5m", 1.5 * m), ("84.1M", 84.1 * m), ("15.2s", 15.2), ("90s", 90.0), ("3 days", 3.0), ("60m", 60.0 * m)] {
+            assert_eq!(number(s), Some(want), "{s}");
+        }
+        for s in ["", "s", "m", "in ", " ago", "in m", "é", "3é", "é3m", "3m 2h", "h 3m", "-3m x", "in 5 minutes"] {
+            assert_eq!(duration(s), None, "{s:?}");
+        }
+        assert!(number("99999999999999999999d").is_some_and(|n| n > 1e18), "a number that is no u64");
+    }
+
+    /// A view that filters by itself: its rows are all shown whatever the text says, its numbers are the
+    /// ones given, and a cell wider than its column is shortened as the view says, on screen only.
+    #[test]
+    fn a_view_can_filter_and_shorten_by_itself() {
+        let mut term = Terminal::new(TestBackend::new(40, 6)).unwrap();
+        let mut t = TableView { own: Some((2, 252)), fit: Some(|head, text, w| format!("{head}{w}{}", text.len())), ..Default::default() };
+        t.set_rows(vec![TRow::new("1", vec!["one".into(), "longer than ten".into()]), TRow::new("2", vec!["two".into(), "short".into()])]);
+        t.set_filter("port:443".into());
+        assert_eq!((t.len(), t.counts()), (2, (2, 252)));
+        term.draw(|f| t.render(f, f.area(), "3 open", &["A", "B"], &[Constraint::Length(5), Constraint::Length(10)], true)).unwrap();
+        let b = term.backend().buffer().clone();
+        let row = |y: u16| (0..40).map(|x| b[(x, y)].symbol().to_string()).collect::<String>();
+        assert!(row(0).contains(" 3 open ─"), "no count of its own: {}", row(0));
+        assert!(row(2).contains("one   B1015 ") && row(3).contains("two   short "), "{}\n{}", row(2), row(3));
+        assert!(t.text(false).contains("longer than ten"), "a copy has all of it");
+        t.own = None;
+        t.set_filter("port:443".into());
+        assert_eq!((t.len(), t.counts()), (0, (0, 2)), "without, the text is looked for in the cells");
+    }
+
+    /// A column is sorted largest first when its cells are numbers, though the first fifty are blank: on
+    /// Connections those are the newest, which have no rate yet.
+    #[test]
+    fn a_column_of_numbers_may_begin_blank() {
+        let mut t = TableView::default();
+        let cell = |i: usize| match i { 0..60 => "-".to_string(), 99 => "4.8M".into(), _ => "0".into() };
+        t.set_rows((0..100).map(|i| TRow::new(i.to_string(), vec![cell(i)])).collect());
+        t.headers = vec!["↓/S".into()];
+        t.sort_by(0);
+        t.select_pos(0);
+        assert_eq!((t.sort_label().as_str(), t.selected().unwrap().key.as_str()), ("↓/S ▼", "99"));
+    }
+
+    /// A column as wide as its longest cell, within its bounds.
+    #[test]
+    fn a_column_as_wide_as_its_longest_cell() {
+        let of = |cells: &[&str]| {
+            let mut t = TableView::default();
+            t.set_rows(cells.iter().enumerate().map(|(i, c)| TRow::new(i.to_string(), vec!["x".into(), c.to_string()])).collect());
+            t.widest(1, 12, 20)
+        };
+        assert_eq!([of(&[]), of(&["short"]), of(&["a", "of 15 letters é"]), of(&["much longer than twenty letters"])], [12, 12, 15, 20].map(Constraint::Length));
+    }
+
     /// A table of three rows, sorted by a number column, then by a text column, then back to
     /// the view's order; blank cells stay last both ways round, and the selection follows its
     /// row.
@@ -1794,9 +1941,10 @@ mod tests {
     /// moment: the rest of the line was added up again for every row, which took minutes for each frame.
     #[test]
     fn a_very_long_line_is_broken_quickly() {
-        let from = std::time::Instant::now();
+        let from = crate::report::process::tests::spent();
         let rows = wrap_line(&Line::from("ab ".repeat(350_000)), 80);
         assert_eq!(rows.len(), 1_050_000_usize.div_ceil(81));
-        assert!(from.elapsed().as_secs() < 25, "{:?}", from.elapsed());
+        let took = crate::report::process::tests::spent() - from;
+        assert!(took < 25.0, "{took} s");
     }
 }

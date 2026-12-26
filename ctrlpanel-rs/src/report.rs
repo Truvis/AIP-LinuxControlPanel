@@ -107,7 +107,7 @@ pub struct FwRule {
 }
 
 /// "22", "80,443", "6000:6007" into port ranges.
-fn port_ranges(s: &str) -> Vec<(u16, u16)> {
+pub(crate) fn port_ranges(s: &str) -> Vec<(u16, u16)> {
     s.split(',')
         .filter_map(|p| match p.split_once([':', '-']) {
             Some((a, b)) => Some((a.trim().parse().ok()?, b.trim().parse().ok()?)),
@@ -356,7 +356,7 @@ fn service_definition(name: &str) -> Option<String> {
 }
 
 /// A firewalld service's ports from its definition: `<port protocol="tcp" port="22"/>`.
-fn firewalld_service_ports(name: &str) -> Vec<(u16, u16, String)> {
+pub(crate) fn firewalld_service_ports(name: &str) -> Vec<(u16, u16, String)> {
     let text = service_definition(name).unwrap_or_default();
     let attr = |tag: &str, a: &str| tag.split(&format!("{a}=\"")).nth(1).and_then(|r| r.split('"').next()).map(str::to_string);
     text.split("<port ")

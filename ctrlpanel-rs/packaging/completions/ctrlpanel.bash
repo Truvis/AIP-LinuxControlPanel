@@ -84,7 +84,7 @@ _ctrlpanel() {
             scan) cand+=(--json) ;;
             modules) [[ -z $sub || $sub == idle ]] && cand+=(--all --json); [[ $sub == tree ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now --boot) ;;
             apps) [[ -z $sub || $sub == show || $sub == stats ]] && cand+=(--json) ;;
-            net) [[ ! "$sub ${args[2]-}" =~ ^(alerts\ (add|remove)|monitor\ (on|off|keep|prometheus|textfile)|geoip\ (update|remove))$ ]] && [[ -z $sub || $sub == list || $sub == show || $sub == diagnose || $sub == speed || $sub == path || $sub == compare || $sub == lan || $sub == tcp || $sub == history || $sub == usage || $sub == alerts || $sub == monitor || $sub == sample || $sub == egress || $sub == capture || $sub == geoip || $sub == whois ]] && cand+=(--json) ;;
+            net) [[ ! "$sub ${args[2]-}" =~ ^(alerts\ (add|remove)|monitor\ (on|off|keep|prometheus|textfile)|geoip\ (update|remove))$ ]] && [[ -z $sub || $sub == list || $sub == show || $sub == diagnose || $sub == speed || $sub == path || $sub == compare || $sub == lan || $sub == tcp || $sub == history || $sub == usage || $sub == alerts || $sub == monitor || $sub == sample || $sub == egress || $sub == capture || $sub == connections || $sub == geoip || $sub == whois ]] && cand+=(--json) ;;
             fstab) [[ -z $sub || $sub == list ]] && cand+=(--json); [[ $sub == add ]] && cand+=(--now) ;;
             fw) [[ -z $sub || $sub == list || $sub == bans || $sub == status || $sub == nat || $sub == rules ]] && cand+=(--json) ;;
             pkg) [[ $sub == search || $sub == repos || ($sub == recommended && $n -eq 2) ]] && cand+=(--json) ;;
@@ -573,7 +573,7 @@ _ctrlpanel() {
                 ;;
             net)
                 if ((n == 1)); then
-                    cand=(list show set add edit remove up down bridge bond diagnose speed path compare lan tcp history usage alerts monitor sample egress metrics capture geoip whois)
+                    cand=(list show set add edit remove up down bridge bond diagnose speed path compare lan tcp history usage alerts monitor sample egress metrics capture connections geoip whois)
                 elif ((n == 2)) && [[ $sub == monitor ]]; then
                     cand=(status on off keep prometheus textfile)
                 elif ((n == 3)) && [[ $sub == monitor && ${args[2]-} == prometheus ]]; then
@@ -592,6 +592,18 @@ _ctrlpanel() {
                     else
                         cand=(/sys/class/net/*)
                         cand=("${cand[@]##*/}" any read seconds count snap size write promisc quiet filter)
+                    fi
+                elif ((n >= 2)) && [[ $sub == connections ]]; then
+                    if [[ " ${args[*]:2} " == *" filter "* ]]; then
+                        # the words that pick connections: a value goes right after the colon
+                        compopt -o nospace 2>/dev/null
+                        cand=(process: pid: unit: user: container: port: sport: dport: host: src: dst: state: proto: where: is:out is:in is:local is:ipv6 state:new state:open state:ending state:closed state:failed proto:tcp proto:udp not)
+                    elif [[ ${args[2]-} == watch ]]; then
+                        # the number after seconds is free
+                        [[ ${args[n-1]} == seconds ]] || cand=(all seconds filter)
+                    else
+                        cand=(all filter)
+                        ((n == 2)) && cand+=(watch)
                     fi
                 elif ((n == 2)) && [[ $sub == geoip ]]; then
                     cand=(update remove)

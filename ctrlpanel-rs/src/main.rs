@@ -39,6 +39,8 @@ mod progress;
 mod investigate;
 // `ctrlpanel settings`
 mod settings_cmd;
+// `ctrlpanel net connections`.
+mod connections_cmd;
 // The terminal panel: a shell in a pseudo-terminal at the bottom of the screen.
 mod term;
 // Editing a file in the user's editor, the way sudoedit does it.
@@ -351,6 +353,24 @@ USAGE
                                               tls http dhcp ssh quic ntp, and/or/not, ( )
   ctrlpanel net capture read FILE [count N] [quiet] [filter WORDS...] [--json]
                                               the same from a pcap or pcapng file (any user)
+  ctrlpanel net connections [all] [filter WORDS...] [--json]
+                                              every connection now, from the kernel itself: age
+                                              (- if it was there already), program, direction,
+                                              other end, state, rates, round trip, container, and
+                                              where the other end is (net geoip); all: also those
+                                              between this machine's own programs. Each filter
+                                              word must hold:
+                                              process: pid: unit: user: container: port: sport:
+                                              dport: host: src: dst: state: proto: where: is:out
+                                              (is:in, is:local, is:ipv6), or any text; not turns
+                                              one round (dport:443 not dst:10.0.0.0/8). Without
+                                              root other users' programs and what is inside
+                                              containers are missing; the last line says so
+  ctrlpanel net connections watch [all] [seconds N] [filter WORDS...] [--json]
+                                              a line as each opens and closes, with how long it
+                                              lasted and what went over it, until Ctrl-C or for N
+                                              seconds, then a sum; --json: an event a line, with
+                                              the names of the Elastic Common Schema (for a SIEM)
   ctrlpanel net geoip [ADDRESS|NAME...] [--json]
                                               where addresses are: country, AS number and its
                                               holder, network, from GeoIP databases on this machine
@@ -754,7 +774,7 @@ fn takes(opt: &str, words: &[&str]) -> bool {
         | ("--json", ["fw", "status" | "nat" | "bans"] | ["fw", "rules", ..] | ["modules", "idle"] | ["modules", "tree", _])
         | ("--json", ["controls", "auditd"] | ["controls", "auditd", "summary" | "rules" | "mine" | "files" | "samples"])
         | ("--json", ["controls", "fail2ban"] | ["controls", "fail2ban", "jails"] | ["controls", "aide"] | ["controls", "aide", "rules" | "check"])
-        | ("--json", ["net", "show" | "diagnose" | "speed" | "path" | "compare" | "lan" | "tcp" | "history" | "usage" | "sample" | "egress" | "capture" | "whois", ..])
+        | ("--json", ["net", "show" | "diagnose" | "speed" | "path" | "compare" | "lan" | "tcp" | "history" | "usage" | "sample" | "egress" | "capture" | "whois" | "connections", ..])
         | ("--json", ["net", "alerts" | "monitor"] | ["net", "alerts", "log"] | ["net", "monitor", "status"])
         | ("--fail-only", ["audit"])
         | ("--failed", ["fix"])
@@ -2488,6 +2508,9 @@ fn net_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
     }
     if rest.first().map(String::as_str) == Some("capture") {
         return capture_cmd(&rest[1..], o);
+    }
+    if rest.first().map(String::as_str) == Some("connections") {
+        return connections_cmd::run(&rest[1..], o.json);
     }
     if rest.first().map(String::as_str) == Some("geoip") {
         return geoip_cmd(&rest[1..], o);
@@ -4288,7 +4311,7 @@ fn whois_cmd(rest: &[String], o: &Opts) -> ExitCode {
     }
 }
 
-/// Set by Ctrl-C while a capture runs: it stops and prints what it saw.
+/// Set by Ctrl-C while a capture or `net connections watch` runs: it stops and prints what it saw.
 static CAPTURE_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 extern "C" fn capture_sigint(_: libc::c_int) {

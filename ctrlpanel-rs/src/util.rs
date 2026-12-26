@@ -653,6 +653,26 @@ pub fn fmt_bytes(n: u64) -> String {
     unreachable!()
 }
 
+/// A rate in bytes a second for a table cell: "" when nothing moved, else B/s, KiB/s, MiB/s.
+pub fn fmt_rate(r: f64) -> String {
+    if r < 1.0 { String::new() } else { format!("{}/s", fmt_bytes(r as u64)) }
+}
+
+/// A number of bytes in at most five characters, for a narrow column that says what it holds: "0", "998",
+/// "2.1K", "98K", "84.1M". Units of 1024, as [`fmt_bytes`].
+pub fn fmt_short(n: f64) -> String {
+    let (mut f, mut unit) = (n.max(0.0), "");
+    for u in ["K", "M", "G", "T", "P"] {
+        // what would be written as 1000 is the next unit's
+        if f < 999.5 {
+            break;
+        }
+        (f, unit) = (f / 1024.0, u);
+    }
+    let s = if unit.is_empty() || f >= 99.95 { format!("{f:.0}") } else { format!("{f:.1}") };
+    format!("{}{unit}", s.strip_suffix(".0").unwrap_or(&s))
+}
+
 /// A duration for people, with the two most significant units: "5m", "3h 12m", "4d",
 /// "4d 6h". Used for uptime and for how long ago something happened.
 pub fn fmt_duration(secs: u64) -> String {
@@ -757,6 +777,23 @@ pub fn iso_utc(epoch: u64) -> String {
 pub fn compact_utc(epoch: u64) -> String {
     let (y, mo, d, h, mi, s) = civil(epoch);
     format!("{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z")
+}
+
+/// An address and port of an IPv6 connection in `w` columns: whole groups off its middle, as
+/// "[2606:…:8b2c]:443". An IPv4 one always fits.
+pub fn short_addr(s: &str, w: usize) -> String {
+    let whole = || ellipsize(s, w);
+    if s.chars().count() <= w {
+        return s.to_string();
+    }
+    let (open, rest) = s.strip_prefix('[').map_or(("", s), |r| ("[", r));
+    let (host, end) = rest.split_once(']').map_or((rest, String::new()), |(h, p)| (h, format!("]{p}")));
+    let g: Vec<&str> = host.split(':').collect();
+    let Some(last) = g.last().filter(|_| g.len() > 2) else { return whole() };
+    let make = |n: usize| format!("{open}{}:…:{last}{end}", g[..n].join(":"));
+    // an empty group is a "::" of its own: nothing after it
+    let most = g.iter().position(|x| x.is_empty()).unwrap_or(g.len() - 1).min(g.len() - 1);
+    (1..=most).rev().map(make).find(|t| t.chars().count() <= w).unwrap_or_else(whole)
 }
 
 /// Keep at most `max` chars, ending with an ellipsis when cut.
@@ -1020,5 +1057,11 @@ mod tests {
         assert_eq!(fmt_bytes(1536), "1.5 KiB");
         assert_eq!(fmt_duration(3 * 86400 + 7200), "3d 2h");
         assert_eq!(ellipsize("abcdef", 4), "abc…");
+        assert_eq!((fmt_rate(0.2), fmt_rate(1536.0)), (String::new(), "1.5 KiB/s".to_string()));
+        for (n, want) in [(0.0, "0"), (0.4, "0"), (120.0, "120"), (999.4, "999"), (999.6, "1K"), (1258.0, "1.2K"), (2150.0, "2.1K"), (100_352.0, "98K"), (102_300.0, "99.9K"), (102_390.0, "100K"), (1_021_952.0, "998K"), (88_187_310.0, "84.1M"), (1.5e9, "1.4G"), (f64::MAX, ""), (-3.0, "0"), (f64::NAN, "0")] {
+            let s = fmt_short(n);
+            assert!(want.is_empty() || s == want, "{n}: {s}, not {want}");
+            assert!(n > 1e18 || s.len() <= 5, "{n}: {s}");
+        }
     }
 }

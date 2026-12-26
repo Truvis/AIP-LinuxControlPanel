@@ -346,10 +346,15 @@ complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a sample -d 'Take one sample no
 complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a egress -d 'Programs that connect out, and where to'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a metrics -d 'The metrics for Prometheus'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a capture -d 'Capture packets, or read a capture file'
+complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a connections -d 'Every connection now, or as each opens and closes'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a geoip -d 'Where addresses are, from GeoIP databases'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a whois -d 'The registry record of an address, AS or domain'
 complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subcommand_from geoip' -a 'update remove'
 complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subcommand_from capture' -a '(path basename /sys/class/net/*) any read seconds count snap size write promisc quiet filter'
+complete -c ctrlpanel -n '__ctrlpanel_at 2 net connections' -a 'all watch filter'
+complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subcommand_from connections; and __fish_seen_subcommand_from watch; and not __fish_seen_subcommand_from filter; and not test (commandline -opc)[-1] = seconds' -a 'all seconds filter'
+complete -c ctrlpanel -n '__ctrlpanel_at 3 net connections all' -a filter
+complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subcommand_from connections; and __fish_seen_subcommand_from filter' -a 'process: pid: unit: user: container: port: sport: dport: host: src: dst: state: proto: where: is:out is:in is:local is:ipv6 state:new state:open state:ending state:closed state:failed proto:tcp proto:udp not'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 net monitor' -a 'status on off keep prometheus textfile'
 complete -c ctrlpanel -n '__ctrlpanel_at 3 net monitor prometheus' -a 'on off'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 net metrics' -a '--http'
@@ -359,7 +364,7 @@ complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subco
 complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subcommand_from diagnose speed path lan compare' -a '(path basename /sys/class/net/*) target'
 complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subcommand_from speed' -a 'server size small normal large streams'
 complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subcommand_from lan' -a 'serve port seconds streams reverse'
-complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subcommand_from diagnose speed path compare lan tcp history usage alerts monitor sample egress capture geoip whois; and not __fish_seen_subcommand_from add remove on off keep prometheus textfile update' -l json -d 'JSON output'
+complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subcommand_from diagnose speed path compare lan tcp history usage alerts monitor sample egress capture connections geoip whois; and not __fish_seen_subcommand_from add remove on off keep prometheus textfile update' -l json -d 'JSON output'
 # after the new device's name: the members, then a bond's mode and the addressing
 complete -c ctrlpanel -n '__ctrlpanel_at 3 net bridge; or __ctrlpanel_at 3 net bond' -a '(path basename /sys/class/net/*) mode active-backup balance-rr balance-xor broadcast 802.3ad balance-tlb balance-alb dhcp static none gw dns'
 # interface names: the last part of each entry of /sys/class/net (path is a builtin since fish

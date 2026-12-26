@@ -486,6 +486,14 @@ pub fn backdated(btime: i64, mtime: i64, laid: i64) -> bool {
     btime > laid + 86_400 && mtime < laid
 }
 
+/// Whether a program is only the notice that Ubuntu's minimized images put in place of man(1): a script of
+/// echo lines, read to its end, since anything could be hidden behind the first of them.
+fn minimized_notice(text: &str) -> bool {
+    let mut l = text.lines();
+    let says = |l: &str| l.strip_prefix("echo \"").and_then(|r| r.strip_suffix('"')).is_some_and(|s| s.chars().all(|c| c.is_ascii_alphanumeric() || " ,.'-".contains(c)));
+    l.next() == Some("#!/bin/sh") && l.clone().next().is_some_and(|l| l.starts_with("echo \"This system has been minimized ")) && l.all(says)
+}
+
 /// Regular files in the program directories that no package installed: a review; an alert when
 /// set-user-ID, or when backdated (see [`backdated`]: a birth time can't be set from userspace,
 /// utimensat sets only the access and modification times).
@@ -515,7 +523,7 @@ pub fn unpackaged(ctx: &Ctx) -> (Vec<Hit>, String) {
     let laid = all.iter().filter_map(|(_, _, t)| t.map(|(b, _)| b)).min();
     let (mut hits, mut odd) = (Vec::new(), 0);
     for (p, suid, times) in &all {
-        if unowned(ctx, p) != Some(true) {
+        if unowned(ctx, p) != Some(true) || (!suid && p.ends_with("/man") && ctx.file(p).is_some_and(|t| minimized_notice(&t))) {
             continue;
         }
         odd += 1;
@@ -1019,6 +1027,13 @@ mod tests {
         assert!(h.iter().any(|x| x.level == Level::Review && x.place == "/usr/bin/cpdrop"));
         assert!(h.iter().any(|x| x.level == Level::Alert && x.place == "/usr/bin/cpsuid" && x.what.contains("set-user-ID")));
         assert!(s.contains("4 files") && s.contains("2 that no package"), "{s}");
+        // the notice of Ubuntu's minimized images isn't a program somebody dropped; one that does more is
+        let notice = "#!/bin/sh\necho \"This system has been minimized by removing packages and content that are\"\necho \"not required on a system that users do not log into.\"\necho \"\"\necho \"To restore this content, including manpages, you can run the 'unminimize'\"\necho \"command. You will still need to ensure the 'man-db' package is installed.\"\n";
+        assert!(unpackaged(&with_db("unpk-man", &[("/usr/bin/man", notice)], &[])).0.is_empty());
+        for more in ["id\n", "echo \"$(id)\"\n", "echo \"a\"; id; echo \"b\"\n"] {
+            assert_eq!(unpackaged(&with_db("unpk-man2", &[("/usr/bin/man", &format!("{notice}{more}"))], &[])).0.len(), 1, "{more}");
+        }
+        assert_eq!(unpackaged(&with_db("unpk-man3", &[("/usr/bin/ps", notice)], &[])).0.len(), 1, "only in man's place");
         // no database: says so
         let ctx = Ctx::fake(tree("unpk-nodb", &[("/usr/bin/x", "x")]), Family::Debian, &[]);
         assert_eq!(unpackaged(&ctx).1, "no package database to check against");

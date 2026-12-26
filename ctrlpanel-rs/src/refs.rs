@@ -992,7 +992,7 @@ mod tests {
     fn a_table_of_brackets_is_drawn_at_once() {
         use ratatui::{Terminal, backend::TestBackend, layout::Constraint};
         let start = "https://docs.kernel.org/";
-        let from = std::time::Instant::now();
+        let from = crate::report::process::tests::spent();
         for c in [")", "]", ".", "(", "https://", "https://x.y/ ", "https://docs.kernel.org/) "] {
             let mut t = crate::ui::TableView::default();
             t.set_rows((0..200).map(|i| crate::ui::TRow::new(i.to_string(), vec![i.to_string(), format!("{start}{}", c.repeat(4096 / c.len()))])).collect());
@@ -1002,7 +1002,8 @@ mod tests {
             on_screen(term.backend().buffer(), &[]);
             drawn(&format!("{start}{}", c.repeat(100_000)));
         }
-        assert!(from.elapsed().as_secs() < 10, "{:?}", from.elapsed());
+        let took = crate::report::process::tests::spent() - from;
+        assert!(took < 10.0, "{took} s");
         // with more addresses than are kept, one that is cut isn't guessed
         new_frame();
         let long = format!("{start}admin-guide/sysctl/");

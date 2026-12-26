@@ -64,6 +64,11 @@ impl Journal {
         self.loader.start(move || systemd::journal(&q));
     }
 
+    /// Whether something is being read or tested.
+    pub fn busy(&self) -> bool {
+        self.loader.busy()
+    }
+
     /// Take in the answer.
     pub fn poll(&mut self) {
         if let Some(r) = self.loader.poll() {
@@ -149,7 +154,7 @@ impl Journal {
         self.q = q;
         self.load();
         // the table may look the same (nothing matches either way): say what is being read
-        Act::info(format!("journal: reading {}", self.describe()))
+        Act::work(format!("journal: reading {}", self.describe()))
     }
 
     /// Enter: every field of the entry; f: the filters; e, p, K, a: the presets; r: again.
@@ -182,7 +187,7 @@ impl Journal {
             }
             KeyCode::Char('r') => {
                 self.load();
-                Act::info(format!("journal: reading {} again", self.describe()))
+                Act::work(format!("journal: reading {} again", self.describe()))
             }
             KeyCode::Char('f') => {
                 let q = &self.q;

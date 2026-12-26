@@ -211,8 +211,20 @@ impl Root {
         untouched(|quiet| openat(&dir, c".", libc::O_RDONLY | libc::O_DIRECTORY | quiet, 0))
     }
 
+    /// The SELinux context and the ACL of a file, for a record that brings it back after it was removed; none
+    /// where it has none.
+    pub fn labels(&self, abs: &str) -> Labels {
+        self.at(abs, false).and_then(|at| openat(&at.dir, &at.name, LOOK, 0)).map(|f| LABELS.iter().filter_map(|n| Some((n.to_str().ok()?.to_string(), crate::sys::forensics::hash::hex(&label(&f, n)?)))).collect()).unwrap_or_default()
+    }
+
     /// Atomically replace `abs` with `data`, creating parent directories (0755) if needed.
     pub fn write_atomic(&self, abs: &str, data: &[u8], mode: u32, owner: Option<(u32, u32)>) -> io::Result<()> {
+        self.write_labelled(abs, data, mode, owner, &Labels::new())
+    }
+
+    /// The same, for a file that may be gone: it gets the labels it had then ([`Root::labels`]). One that is
+    /// there keeps its own.
+    pub fn write_labelled(&self, abs: &str, data: &[u8], mode: u32, owner: Option<(u32, u32)>, had: &Labels) -> io::Result<()> {
         // The temp file goes in the target's own directory: rename(2) is only atomic within one
         // filesystem, and /tmp is often a different one (tmpfs).
         let at = self.at(abs, true)?;
@@ -236,8 +248,9 @@ impl Root {
             // set after creation: the mode given to open() would be reduced by the umask.
             f.set_permissions(fs::Permissions::from_mode(mode))?;
             // Keep the replaced file's SELinux label and ACL (see copy_labels for why).
-            if let Ok(old) = openat(&at.dir, &at.name, LOOK, 0) {
-                copy_labels(&old, &f);
+            match openat(&at.dir, &at.name, LOOK, 0) {
+                Ok(old) => copy_labels(&old, &f),
+                Err(_) => put_labels(had, &f),
             }
             // Flush it to disk before the rename makes it visible, so a crash can't leave the new
             // name pointing at empty or partial data.
@@ -511,19 +524,44 @@ fn read_up_to(p: &Path, max: u64, whole: bool) -> io::Result<Vec<u8>> {
 /// /etc/crontab is system_cron_spool_t in an etc_t directory, and cron refuses to run its jobs
 /// when it is labeled etc_t. Nothing happens where the file is new or has neither.
 fn copy_labels(from: &File, to: &File) {
-    // The two attributes that decide access: the SELinux context and the POSIX access ACL. 8 KiB
-    // is far more than either needs (labels are tens of bytes, ACLs a few entries); a longer
-    // value fails to read (ERANGE) and is simply not copied. Errors are ignored on purpose: on a
-    // system without SELinux or ACLs there is nothing to copy, and the write must not fail for that.
-    for name in [c"security.selinux", c"system.posix_acl_access"] {
-        let mut buf = vec![0u8; 8192];
-        // SAFETY: an open file and a NUL-terminated name; the buffer is as long as the length passed.
-        let n = unsafe { libc::fgetxattr(from.as_raw_fd(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
-        if n > 0 {
-            // SAFETY: as above, with the n bytes fgetxattr filled in.
-            unsafe { libc::fsetxattr(to.as_raw_fd(), name.as_ptr(), buf.as_ptr().cast(), n as usize, 0) };
+    for name in LABELS {
+        if let Some(v) = label(from, name) {
+            set_label(to, name, &v);
         }
     }
+}
+
+/// Labels as a record keeps them: the attribute's name, and its value in hex.
+pub type Labels = Vec<(String, String)>;
+
+/// The two attributes that decide access: the SELinux context and the POSIX access ACL.
+const LABELS: [&std::ffi::CStr; 2] = [c"security.selinux", c"system.posix_acl_access"];
+
+fn put_labels(had: &Labels, to: &File) {
+    for name in LABELS {
+        let hex = had.iter().find(|(n, _)| n.as_bytes() == name.to_bytes()).map_or("", |(_, v)| v.as_str());
+        let v: Option<Vec<u8>> = hex.as_bytes().chunks(2).map(|b| u8::from_str_radix(std::str::from_utf8(b).ok()?, 16).ok()).collect();
+        if let Some(v) = v.filter(|v| !v.is_empty()) {
+            set_label(to, name, &v);
+        }
+    }
+}
+
+/// One attribute of an open file. 8 KiB is far more than either needs (labels are tens of bytes, ACLs a few
+/// entries); a longer value fails to read (ERANGE) and is simply not copied.
+fn label(f: &File, name: &std::ffi::CStr) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; 8192];
+    // SAFETY: an open file and a NUL-terminated name; the buffer is as long as the length passed.
+    let n = unsafe { libc::fgetxattr(f.as_raw_fd(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    buf.truncate(usize::try_from(n).ok().filter(|n| *n > 0)?);
+    Some(buf)
+}
+
+/// Errors are ignored on purpose: on a system without SELinux or ACLs there is nothing to set, and the write
+/// must not fail for that.
+fn set_label(f: &File, name: &std::ffi::CStr, v: &[u8]) {
+    // SAFETY: an open file, a NUL-terminated name, and as many bytes as the length passed.
+    unsafe { libc::fsetxattr(f.as_raw_fd(), name.as_ptr(), v.as_ptr().cast(), v.len(), 0) };
 }
 
 /// Look up a user or group id by name in the managed system's passwd/group files.
