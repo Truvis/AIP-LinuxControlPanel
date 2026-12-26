@@ -806,3 +806,99 @@ fn the_live_list_on_a_whole_screen() {
         assert!(app.views[NETWORK].tab() == NET_TRAFFIC && screen.contains(" Traffic"), "{size:?}\n{screen}");
     }
 }
+
+/// The list looked at closer, on the four usual terminals: the toggle is on, a row's box has what the packets
+/// said and what is done to that row alone, the box of who tried ports is about no row, and the form fits
+/// with all it says.
+#[test]
+fn the_closer_look_on_a_whole_screen() {
+    use crate::views::NETWORK;
+    let on = |app: &mut App, k: KeyCode| app.on_key(KeyEvent::new(k, KeyModifiers::NONE));
+    let c = KeyCode::Char;
+    for size in [(80, 24), (100, 30), (120, 40), (150, 45)] {
+        let open = |s| {
+            let mut app = app();
+            app.views[NETWORK] = crate::views::with_connections(s);
+            (app.cur, app.side_focus) = (NETWORK, false);
+            app.activated[NETWORK] = true;
+            app.views[NETWORK].set_tab(2, &app.sh);
+            app
+        };
+        let mut app = open(crate::sys::conns::sample());
+        let screen = frame(&mut app, size).join("\n");
+        assert!(screen.contains(" s ") && screen.to_lowercase().contains("look closer"), "{size:?}\n{screen}");
+        on(&mut app, c('s'));
+        walk(&mut app, size, "Look closer");
+        // the last field is the one that says what stays behind: all of it can be read
+        on(&mut app, KeyCode::BackTab);
+        let mut said = String::new();
+        for _ in 0..12 {
+            said += &words(&frame(&mut app, size));
+            press(&mut app, KeyCode::PageDown);
+        }
+        for w in ["Ask the kernel who", "cpb_rootkit_bpf", "detection agent", "for two minutes."] {
+            assert!(said.contains(w), "{size:?}: {w}\n{said}");
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(status(&app), "dry run: the list would look closer, reading packets on every interface, having the kernel note who makes each socket");
+
+        let mut app = open(crate::sys::conns::sample_closer());
+        let screen = frame(&mut app, size).join("\n");
+        assert!(screen.contains("8 open, 4 closed · ") && screen.contains("12 dropped") && (size.0 < 120 || screen.contains("www.example.com") && screen.contains("QUIC?") && screen.contains("● Lo")), "{size:?}\n{screen}");
+        on(&mut app, KeyCode::Down);
+        on(&mut app, KeyCode::Enter);
+        let buttons = |app: &App| match &app.dialog {
+            Some(Dialog::Detail { actions, .. }) => actions.iter().map(|a| a.0.clone()).collect::<Vec<_>>(),
+            _ => panic!("no box"),
+        };
+        assert_eq!(buttons(&app), ["p  Its program", "w  WHOIS of the remote end"]);
+        let mut said = String::new();
+        for _ in 0..12 {
+            said += &words(&frame(&mut app, size));
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down);
+        }
+        for w in ["Name www.example.com, as the client asked for it (TLS)", "Program by the process that holds the socket", "tables and its packets on eth0"] {
+            assert!(said.contains(w), "{size:?}: {w}\n{said}");
+        }
+        on(&mut app, KeyCode::Esc);
+        on(&mut app, c('t'));
+        let rows = frame(&mut app, size);
+        assert!(words(&rows).contains("Who tried ports here") && words(&rows).contains("203.0.113.77 4211 ports in 4300 packets"), "{size:?}\n{}", rows.join("\n"));
+        assert!(buttons(&app).is_empty(), "{:?}", buttons(&app));
+        on(&mut app, KeyCode::Esc);
+        on(&mut app, c('s'));
+        assert!(status(&app).starts_with("not looking closer any more"), "{}", status(&app));
+    }
+}
+
+/// What a box's button opens doesn't offer that button again: pressed there, it only put the same box on top once
+/// more (WHOIS on WHOIS, a packet with all its bytes on itself).
+#[test]
+fn a_button_isnt_offered_by_what_it_opened() {
+    use crate::views::NETWORK;
+    let _alone = crate::progress::alone();
+    let mut app = app();
+    app.views[NETWORK] = crate::views::with_connections(crate::sys::conns::sample());
+    (app.cur, app.side_focus) = (NETWORK, false);
+    app.activated[NETWORK] = true;
+    app.views[NETWORK].set_tab(2, &app.sh);
+    let on = |app: &mut App, k: KeyCode| app.on_key(KeyEvent::new(k, KeyModifiers::NONE));
+    let keys = |app: &App| match &app.dialog {
+        Some(Dialog::Detail { actions, .. }) => actions.iter().map(|a| a.1).collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    on(&mut app, KeyCode::Enter);
+    assert_eq!(keys(&app), [KeyCode::Char('p'), KeyCode::Char('w')]);
+    // the address is one for documents: nobody is asked
+    on(&mut app, KeyCode::Char('w'));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while app.back.is_empty() || !matches!(app.dialog, Some(Dialog::Detail { .. })) {
+        assert!(std::time::Instant::now() < until, "no box");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.poll_dialog();
+    }
+    assert_eq!(keys(&app), [KeyCode::Char('p')]);
+    on(&mut app, KeyCode::Esc);
+    assert_eq!(keys(&app), [KeyCode::Char('p'), KeyCode::Char('w')], "the box under it keeps its own");
+}

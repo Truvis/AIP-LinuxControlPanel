@@ -61,6 +61,15 @@ pub fn raw_ok(comm: &str) -> bool {
     RAW_OK.iter().any(|n| comm.starts_with(n))
 }
 
+/// Whether a process runs the very file that this program runs (device and inode of /proc/PID/exe): the panel, a
+/// command of it, or the process without rights that reads its packets. A name proves nothing, anybody can
+/// take it; and a copy of the file, or another version of it, isn't this one.
+pub fn runs_us(root: &Root, pid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let file = |who: &str| std::fs::metadata(root.p(&format!("/proc/{who}/exe"))).ok().map(|m| (m.dev(), m.ino()));
+    file(&pid.to_string()).is_some_and(|f| Some(f) == file("self"))
+}
+
 /// BPFDoor's disguises: the command line it gives itself, one of ten at random (Sandfly
 /// Security's analysis), and Elastic's YARA rule's tty6 variant.
 pub const BPFDOOR_NAMES: [&str; 11] = [
@@ -251,7 +260,8 @@ pub fn signs(root: &Root, pid: i32, raw: &BTreeMap<u64, &'static str>) -> Vec<Si
             }
         }
         if !kinds.is_empty() {
-            let known = raw_ok(&comm);
+            let ours = runs_us(root, pid as u32);
+            let known = ours || raw_ok(&comm);
             let level = if exe_bad { Level::Alert } else if known { Level::Info } else { Level::Review };
             v.push(Sign {
                 level,
@@ -259,7 +269,11 @@ pub fn signs(root: &Root, pid: i32, raw: &BTreeMap<u64, &'static str>) -> Vec<Si
                 what: format!(
                     "holds a {} socket: it sees network traffic without listening on a port{}",
                     kinds.join(" and "),
-                    if known { " (expected for this program)" } else { "; backdoors such as BPFDoor wait for a magic packet this way" }
+                    if ours {
+                        " (ctrlpanel's own: Network › Capture, net capture, or Connections looking closer)"
+                    } else if known {
+                        " (expected for this program)"
+                    } else { "; backdoors such as BPFDoor wait for a magic packet this way" }
                 ),
             });
         }
@@ -751,6 +765,40 @@ mod tests {
         assert_eq!(one(800), (Level::Info, "T1205.002"), "dhclient's packet socket is expected");
         assert_eq!(one(900), (Level::Review, "T1205.002"));
         assert_eq!(worst(&s(900)), Some(Level::Review));
+    }
+
+    /// The panel's own process that reads packets is known by the file it runs. One that only has its name isn't, nor is a copy of
+    /// the file.
+    #[test]
+    fn our_own_packet_socket() {
+        // (not in a temporary directory, or that would be a finding of its own)
+        let root = Root(std::env::current_dir().unwrap().join(format!("target/suspect-own-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&root.0);
+        let (stat8, stat9) = (stat(800, "ctrlpanel-cap", "S", 0x400000), stat(900, "ctrlpanel-cap", "S", 0x400000));
+        let files: [(&str, &str); 7] = [
+            ("/proc/net/packet", "sk       RefCnt Type Proto  Iface R Rmem   User   Inode\n0000000000000000 3 3 0003 2 1 0 0 5555\n0000000000000000 3 3 0003 2 1 0 0 6666\n"),
+            ("/proc/800/stat", &stat8),
+            ("/proc/800/cmdline", "ctrlpanel\0capture-worker\0"),
+            ("/proc/900/stat", &stat9),
+            ("/proc/900/cmdline", "ctrlpanel\0capture-worker\0"),
+            ("/usr/bin/ctrlpanel", "the program"),
+            ("/usr/bin/other", "the program"),
+        ];
+        for (p, c) in files {
+            root.write_atomic(p, c.as_bytes(), 0o644, None).unwrap();
+        }
+        for (pid, inode, file) in [("800", 5555, "ctrlpanel"), ("900", 6666, "other"), ("self", 1, "ctrlpanel")] {
+            std::fs::create_dir_all(root.p(&format!("/proc/{pid}/fd"))).unwrap();
+            symlink(format!("socket:[{inode}]"), root.p(&format!("/proc/{pid}/fd/3"))).unwrap();
+            symlink(root.p(&format!("/usr/bin/{file}")), root.p(&format!("/proc/{pid}/exe"))).unwrap();
+        }
+        let raw = raw_sockets(&root);
+        let socket = |pid| signs(&root, pid, &raw).into_iter().find(|s| s.attack == "T1205.002").unwrap();
+        let temporary = TEMP.iter().any(|t| root.0.to_string_lossy().starts_with(t));
+        assert!((socket(800).level == Level::Info || temporary) && socket(800).what.contains("ctrlpanel's own"), "{:?}", socket(800));
+        assert!(socket(900).level != Level::Info && !socket(900).what.contains("ctrlpanel's own"), "{:?}", socket(900));
+        assert!(!runs_us(&root, 1), "a process that isn't there");
+        let _ = std::fs::remove_dir_all(&root.0);
     }
 
     /// What a process says it is against what it runs: argv[0] naming another file, or one that

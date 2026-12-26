@@ -366,7 +366,7 @@ pub(crate) mod bpf {
     pub const OBJ_GET_INFO_BY_FD: i64 = 15;
 
     /// bpf(cmd, attr, sizeof attr): the result, or the negative errno.
-    fn call(cmd: i64, attr: &mut [u8; 128]) -> i64 {
+    pub(crate) fn call(cmd: i64, attr: &mut [u8; 128]) -> i64 {
         // SAFETY: attr is a zeroed bpf_attr-sized buffer the kernel reads (and for the GET
         // commands writes) within its length.
         let r = unsafe { libc::syscall(libc::SYS_bpf, cmd, attr.as_mut_ptr(), attr.len()) };
@@ -527,6 +527,21 @@ pub fn probe_write_lines(dmesg: &str) -> Vec<String> {
     dmesg.lines().filter(|l| l.contains("is installing a program with bpf_probe_write_user helper")).map(|l| crate::util::sanitize(l.trim())).collect()
 }
 
+/// What there is to say about a program that is the one Connections loads (sys::connhook), or says so:
+/// nothing when it is that and a ctrlpanel holds it. Its name is anybody's to take, so it goes by the
+/// kernel's digest of the instructions, and by the file its holder runs (device and inode, not the name).
+fn our_own(info: &[u8; 128], id: u32, who: &[String]) -> Option<Hit> {
+    let place = format!("program {id} {}", bpf::name(info, 64));
+    let holder = if who.is_empty() { "no process".to_string() } else { who.join(", ") };
+    if !crate::sys::connhook::is_this(info) {
+        return (bpf::name(info, 64) == "ctrlpanel_conns").then(|| Hit::new(Level::Alert, "ebpf", place, format!("has the name of ctrlpanel's own program, but other instructions; held by {holder}"), "ctrlpanel loads a program of this name when Connections looks closer. This one does something else and hides behind the name (ATT&CK T1036.005): bpftool prog dump xlated id shows what."));
+    }
+    let ours = |w: &String| w.rsplit_once('[').and_then(|(_, p)| p.strip_suffix(']')?.parse().ok()).is_some_and(|pid| crate::sys::suspect::runs_us(&crate::fsys::Root::default(), pid));
+    // held by nobody: it ended while this looked, or it is kept by other means than ours
+    let kept = if who.is_empty() { bpf::info(bpf::PROG_GET_FD_BY_ID, id).is_some() } else { !who.iter().all(ours) };
+    kept.then(|| Hit::new(Level::Review, "ebpf", place, format!("ctrlpanel's own program, held by {holder}, which isn't this ctrlpanel"), "It notes which process makes each socket, and changes nothing. Another copy of ctrlpanel holds it (another version, or one that was updated since), or somebody took the program over."))
+}
+
 /// eBPF: programs hidden from the kernel's ID list but held by a process, rootkit map names,
 /// pinned objects, the bpf_probe_write_user warning, and the programs that watch or steer
 /// (for review: security agents and tracers load these too).
@@ -558,8 +573,12 @@ pub fn ebpf(ctx: &Ctx, dmesg: &str) -> (Vec<Hit>, String) {
             hits.push(Hit::new(Level::Alert, "ebpf", format!("program {id}"), format!("opens by its ID, missing from the kernel's list of programs; held by {who}"), "A hook on the bpf system call drops the program from BPF_PROG_GET_NEXT_ID (bpftool prog list) while it still exists: LinkPro does this (Synacktiv; Datadog Security Labs; ATT&CK T1014)."));
         }
     }
+    // one that isn't listed may have been loaded since: hidden is what is held before and after a list without it
+    let odd = |of: &BTreeSet<u32>| held_progs.keys().any(|id| !of.contains(id));
+    let again: BTreeSet<u32> = if odd(&listed) { bpf::ids(bpf::PROG_GET_NEXT_ID).unwrap_or_default().into_iter().collect() } else { BTreeSet::new() };
+    let still = if odd(&listed) && odd(&again) { held(ctx).0 } else { BTreeMap::new() };
     for (id, who) in &held_progs {
-        if !listed.contains(id) && !hits.iter().any(|h| h.place == format!("program {id}")) {
+        if !listed.contains(id) && !again.contains(id) && still.contains_key(id) && !hits.iter().any(|h| h.place == format!("program {id}")) {
             hits.push(Hit::new(Level::Alert, "ebpf", format!("program {id}"), format!("held by {}, missing from the kernel's list of programs", who.join(", ")), "A hook on the bpf system call hides the program from bpftool and BPF_PROG_GET_NEXT_ID (LinkPro does this; ATT&CK T1014). Its holder is the loader."));
         }
     }
@@ -568,6 +587,7 @@ pub fn ebpf(ctx: &Ctx, dmesg: &str) -> (Vec<Hit>, String) {
         let Some(info) = bpf::info(bpf::PROG_GET_FD_BY_ID, *id) else { continue };
         // struct bpf_prog_info: type at 0, created_by_uid at 48, name[16] at 64
         let ty = PROG_TYPES.get(bpf::u32_at(&info, 0) as usize).copied().unwrap_or("?");
+        hits.extend(our_own(&info, *id, held_progs.get(id).map_or(&[], Vec::as_slice)));
         if WATCHING.contains(&ty) {
             watching += 1;
             let name = bpf::name(&info, 64);
@@ -690,7 +710,9 @@ pub fn parse_ss_filters(out: &str) -> Vec<PacketFilter> {
 pub const BPFDOOR_K: [u32; 3] = [0x7255, 0x5293, 0x3939_3939];
 
 /// Packet sockets with filters: BPFDoor's constants are an alert; a filter held by a program
-/// that doesn't do this for a living, a review.
+/// that doesn't do this for a living, a review. The panel's own is told by its instructions and by the file
+/// its holder runs, not by a name (pktsock::is_ours): the same filter in another program is a review too, and
+/// so is another filter in a process of ours.
 pub fn packet_filters(ctx: &Ctx) -> (Vec<Hit>, String) {
     if !ctx.have("ss") {
         return unchecked("ss isn't installed (iproute2)");
@@ -702,7 +724,7 @@ pub fn packet_filters(ctx: &Ctx) -> (Vec<Hit>, String) {
         let who = if f.holder.is_empty() { "an unknown process".to_string() } else { format!("{}[{}]", f.holder, f.pid) };
         if let Some(k) = f.insns.iter().map(|i| i.3).find(|k| BPFDOOR_K.contains(k)) {
             hits.push(Hit::new(Level::Alert, "packet filter", &who, format!("a packet filter comparing with {k:#x}"), "BPFDoor's filters wake it on packets carrying this value, with no listening port (Trend Micro; ATT&CK T1205.002). Look at the process's exe (often deleted, from /dev/shm) and its parent."));
-        } else if !crate::sys::suspect::raw_ok(&f.holder) {
+        } else if !crate::sys::pktsock::is_ours(&f.insns, f.pid) && !crate::sys::suspect::raw_ok(&f.holder) {
             hits.push(Hit::new(Level::Review, "packet filter", &who, format!("a packet socket with a {}-instruction filter", f.insns.len()), "Programs that read raw packets for a living (DHCP clients, capture tools) do this; a backdoor waiting for a magic packet does too (ATT&CK T1205.002)."));
         }
     }
@@ -1208,6 +1230,30 @@ p_raw 0      0             [2048]:*                  *     \n";
         assert_eq!(hidden_port("udp", port, false).level, Level::Alert);
     }
 
+    /// Our own filter in a process that runs this very program is no finding. The same filter elsewhere is, and so is another filter in a
+    /// process of ours, whatever either calls itself.
+    #[test]
+    fn our_own_filter() {
+        use crate::sys::pktsock::filter;
+        let line = |name: &str, pid: u32, insns: &[(u16, u8, u8, u32)]| {
+            let ops = insns.iter().map(|(c, t, f, k)| format!("0x{c:02x} {t} {f} {k}")).collect::<Vec<_>>().join(", ");
+            format!("p_dgr UNCONN 0 0 *:* * users:((\"{name}\",pid={pid},fd=5))\n\tbpf filter ({}):  {ops}\n", insns.len())
+        };
+        let me = std::process::id();
+        let mut other = filter(true);
+        other[0].3 ^= 1;
+        let scan = |name: &str, pid, insns: &[_]| {
+            let out = line(name, pid, insns);
+            let ctx = Ctx::fake(crate::fsys::Root::default(), crate::distro::Family::Debian, &[("ss", 0, ""), ("ss -0 -p -b -n", 0, &out)]);
+            packet_filters(&ctx).0
+        };
+        assert!(scan("ctrlpanel-cap", me, &filter(true)).is_empty() && scan("ctrlpanel-cap", me, &filter(false)).is_empty());
+        for (name, pid, insns) in [("ctrlpanel-cap", 1, filter(false)), ("ctrlpanel-cap", me, other), ("ctrlpanel", 0, filter(true))] {
+            let h = scan(name, pid, &insns);
+            assert!(h.len() == 1 && h[0].level == Level::Review, "{name} {pid}: {h:?}");
+        }
+    }
+
     /// ss's users list: several holders, and names made to look like the end of an entry.
     #[test]
     fn ss_names_that_forge_a_pid() {
@@ -1245,6 +1291,20 @@ p_raw 0      0             [2048]:*                  *     \n";
         assert_eq!(b.iter().map(|(l, _)| *l).collect::<String>(), "FOE");
         let log = "[    5.1] vboxdrv: loading out-of-tree module taints kernel.\n[    5.2] vboxdrv: module verification failed: signature and/or required key missing - tainting kernel\n[ 9.0] nvidia: module license 'NVIDIA' taints kernel.\n[ 9.1] Disabling lock debugging due to kernel taint\n[ 12.0] diamorphine: loading out-of-tree module taints kernel.\n";
         assert_eq!(taint_named(log), ["diamorphine", "nvidia", "vboxdrv"].into_iter().map(String::from).collect());
+    }
+
+    /// A program with our program's name and other instructions, and one of another name.
+    #[test]
+    fn our_programs_name_is_no_excuse() {
+        let info = |name: &[u8]| {
+            let mut i = [0u8; 128];
+            i[0] = 9;
+            i[64..64 + name.len()].copy_from_slice(name);
+            i
+        };
+        let h = our_own(&info(b"ctrlpanel_conns"), 7, &["ctrlpanel[1]".into()]).unwrap();
+        assert!(h.level == Level::Alert && h.what.contains("other instructions; held by ctrlpanel[1]"), "{h:?}");
+        assert!(our_own(&info(b"sd_devices"), 8, &[]).is_none());
     }
 
     /// The kernel's bpf_probe_write_user warning, as bpf_trace.c prints it.

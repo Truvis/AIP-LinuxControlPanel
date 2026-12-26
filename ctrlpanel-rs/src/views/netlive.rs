@@ -8,7 +8,12 @@
 //! is shown. The list is made on threads of its own, from the first visit on; a new one is taken in as
 //! the page is drawn, so nothing here waits.
 //!
-//! A cell says what is known. What isn't is "-", and the row's box says why.
+//! A cell says what is known. What isn't is "-", and the row's box says why. What only the port says of a
+//! protocol has a question mark ("QUIC?").
+//!
+//! By itself the list only asks the kernel. `s` has it look closer: read packets, and have the kernel note
+//! who makes each socket ([`Look`]). That goes on while somebody looks at the list, and never begins by
+//! itself.
 
 use std::sync::Arc;
 
@@ -18,10 +23,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::app::{Act, Shared};
-use crate::connections_cmd::Bases;
+use crate::app::{Act, Field, Shared};
+use crate::connections_cmd::{Bases, asks_names, asks_packets, by_packets, in_the_clear, label, self_given, unheard, unsure};
 use crate::sys::connfilter::{Filter, WORDS};
-use crate::sys::conns::{self, Conn, End, Engine, Program, Snapshot, State, Status, Want};
+use crate::sys::conns::{self, Conn, End, Engine, Look, Looking, Program, Snapshot, State, Status, Try, Want};
+use crate::sys::decode::NameBy;
 use crate::sys::sockdiag::UDP;
 use crate::sys::who::How;
 use crate::ui::*;
@@ -29,6 +35,10 @@ use crate::util::{ellipsize, fmt_bytes, fmt_duration, fmt_short, sanitize, short
 
 /// Rows in the table at most while it isn't sorted: the newest of those that pass the filter.
 const ROWS: usize = 5_000;
+/// An address that tried so many ports here is in the title; fewer are what every address on the Internet gets.
+const MANY_PORTS: u32 = 10;
+/// Those listed in the box about them.
+const TRIES: usize = 50;
 
 /// The two pages.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,8 +82,16 @@ pub struct Live {
     top: bool,
     /// The connection a key was pressed on last: its box can outlive its row.
     last: Option<Arc<Conn>>,
-    /// Whether the IN column is there: one of the rows is in a container.
-    inside: bool,
+    /// The columns that aren't always there.
+    cols: Cols,
+    /// What `s` was told and the list doesn't show yet: look closer (true), or no longer.
+    wish: Option<bool>,
+    /// What to look closer at: offered again the next time.
+    look: Look,
+    /// When the page was drawn last (wall clock milliseconds), and when a closer look ended because it wasn't
+    /// for so long.
+    seen_at: i64,
+    ended: Option<i64>,
     /// GeoIP labels for the remote ends.
     labels: crate::sys::geo::Labels,
     /// A test's list: no engine replaces it.
@@ -103,7 +121,11 @@ impl Default for Live {
             sort: None,
             top: true,
             last: None,
-            inside: false,
+            cols: Cols::default(),
+            wish: None,
+            look: Look { packets: true, iface: None, makers: true },
+            seen_at: 0,
+            ended: None,
             labels: Default::default(),
             #[cfg(test)]
             held: false,
@@ -113,10 +135,33 @@ impl Default for Live {
 
 // ------------------------------------------------------------------------------- what a row says
 
-/// The program's short name, "" when it isn't known.
+/// The program's short name, "" when it isn't known; in quotes when it is only what a process that was gone
+/// before anybody could look had called itself.
 fn program(c: &Conn) -> String {
     let n = if c.who.name.is_empty() { c.who.program.rsplit('/').next().unwrap_or("") } else { &c.who.name };
-    sanitize(n)
+    if self_named(c) { self_given(&sanitize(n)) } else { sanitize(n) }
+}
+
+/// The kernel had noted which process made the socket, and that was gone before it could be looked into: a
+/// process calls itself what it likes.
+fn self_named(c: &Conn) -> bool {
+    c.who.how == How::Maker && c.who.program.is_empty() && !c.who.name.is_empty()
+}
+
+/// The protocol: what its packets said, with a question mark when only its port says so, and a "!" after a login
+/// in the clear; else TCP or UDP.
+fn protocol(c: &Conn) -> String {
+    let said = crate::connections_cmd::protocol(c);
+    match c.seen.as_deref() {
+        _ if said.is_empty() => c.proto().into(),
+        Some(s) if in_the_clear(&s.note) => format!("{said}!"),
+        _ => said,
+    }
+}
+
+/// The site or host, "" when it isn't known.
+fn site(c: &Conn) -> String {
+    c.seen.as_deref().map(|s| sanitize(&s.name)).unwrap_or_default()
 }
 
 /// What the connection is, in a few words: "curl to 93.184.216.34:443", "nginx from 198.51.100.7:51234".
@@ -129,11 +174,14 @@ fn name(c: &Conn) -> String {
 /// Why the program isn't known, or how it is. `unseen`: why some can't be looked into ([`Status::unseen`]).
 fn known_by(c: &Conn, unseen: Option<&str>) -> String {
     match c.who.how {
-        How::Holder if c.state.over() => "it held the socket".into(),
-        How::Holder => "it holds the socket".into(),
-        How::Listener if c.state.over() => format!("it listens on port {}, where this came in; the connection was over before a look could see which process had it", c.local.port()),
-        How::Listener if c.state == State::Ending && c.kernel_state != "CLOSE-WAIT" => format!("it listens on port {}, where this came in; the program had closed the connection before a look could see which process had it, and the kernel does the rest", c.local.port()),
-        How::Listener => format!("it listens on port {}, where this came in; no process has taken the connection from the queue yet", c.local.port()),
+        How::Holder if unheard(c) => "the process that had the socket then".into(),
+        How::Holder if c.state.over() => "the process that held the socket".into(),
+        How::Holder => "the process that holds the socket".into(),
+        How::Maker if c.who.program.is_empty() => "the kernel, which noted the process as it made the socket; that had ended before it could be looked into, or had become another program, so its name is only what it called itself".into(),
+        How::Maker => "the kernel, which noted the process as it made the socket".into(),
+        How::Listener if c.state.over() => format!("port {}, where this came in: this program listens there; the connection was over before a look could see which process had it", c.local.port()),
+        How::Listener if c.state == State::Ending && c.kernel_state != "CLOSE-WAIT" => format!("port {}, where this came in: this program listens there; it had closed the connection before a look could see which process had it, and the kernel does the rest", c.local.port()),
+        How::Listener => format!("port {}, where this came in: this program listens there; no process has taken the connection from the queue yet", c.local.port()),
         How::Gone => "not known: the connection was closed before its program could be looked up".into(),
         How::NeedsRoot if c.who.uid == Some(crate::util::euid()) => "not known: no process of this user that can be looked into has it; root may see which one does".into(),
         How::NeedsRoot => "not known: it belongs to another user, whose processes only root can look into".into(),
@@ -167,8 +215,27 @@ fn when(ms: i64) -> String {
     crate::util::fmt_stamp(ms.div_euclid(1000)).split_whitespace().take(2).collect::<Vec<_>>().join(" ")
 }
 
-/// A row of Connections; `place`: the GeoIP label of the remote end; `inside`: with the IN column.
-fn row(c: &Conn, place: &str, at: i64, inside: bool) -> TRow {
+/// The time of day without seconds, with its date where that isn't the day of `now`.
+fn clock(ms: i64, now: i64) -> String {
+    let (t, now) = (when(ms), when(now));
+    let t = t.get(..16).unwrap_or(&t);
+    match t.split_once(' ') {
+        Some((day, clock)) if now.starts_with(day) => clock.into(),
+        _ => t.into(),
+    }
+}
+
+/// The time of a second moment: with its date only where that is another one.
+fn later(ms: i64, first: i64) -> String {
+    let (t, first) = (when(ms), when(first));
+    match t.split_once(' ') {
+        Some((day, clock)) if first.starts_with(day) => clock.into(),
+        _ => t,
+    }
+}
+
+/// A row of Connections; `place`: the GeoIP label of the remote end.
+fn row(c: &Conn, place: &str, at: i64, cols: Cols) -> TRow {
     let dash = || "-".to_string();
     let rate = |r: Option<f64>| r.map_or_else(dash, fmt_short);
     let who = program(c);
@@ -186,12 +253,14 @@ fn row(c: &Conn, place: &str, at: i64, inside: bool) -> TRow {
         rate(c.rx_rate),
         rate(c.tx_rate),
         c.out.map_or_else(dash, |out| if out { "out" } else { "in" }.into()),
-        c.proto().to_string(),
-        c.rtt_us.map_or_else(dash, rtt),
-        c.resent.map_or_else(dash, |n| n.to_string()),
-        c.age(at).map_or_else(dash, fmt_duration),
+        protocol(c),
     ];
-    if inside {
+    if cols.names {
+        cells.push(site(c));
+    }
+    let resent = cells.len() + 1;
+    cells.extend([c.rtt_us.map_or_else(dash, rtt), c.resent.map_or_else(dash, |n| n.to_string()), c.age(at).map_or_else(dash, fmt_duration)]);
+    if cols.inside {
         cells.push(container(c));
     }
     let wher = cells.len();
@@ -202,7 +271,14 @@ fn row(c: &Conn, place: &str, at: i64, inside: bool) -> TRow {
         r.style = fg(DIM);
     } else {
         let moving = |x: Option<f64>, col| if x.is_some_and(|x| x >= 1.0) { col } else { MUTED };
-        r = r.color(3, moving(c.rx_rate, GREEN)).color(4, moving(c.tx_rate, YELLOW)).color(6, MUTED);
+        r = r.color(3, moving(c.rx_rate, GREEN)).color(4, moving(c.tx_rate, YELLOW));
+        // only a word that the bytes said stands out
+        if !c.seen.as_deref().is_some_and(|s| s.sure && !s.app.is_empty()) {
+            r = r.color(PROTO, MUTED);
+        }
+        if cols.names {
+            r = r.color(NAME, CYAN);
+        }
         if c.out.is_none() {
             r = r.color(5, MUTED);
         }
@@ -213,35 +289,69 @@ fn row(c: &Conn, place: &str, at: i64, inside: bool) -> TRow {
     match c.state {
         State::New => r = r.color(2, CYAN),
         State::Open => r = r.color(2, GREEN),
+        State::Idle => r = r.color(2, MUTED),
         State::Ending => r = r.color(2, YELLOW),
         State::Closed => {}
         State::Failed => r = r.color(2, RED),
     }
     if c.resent.is_some_and(|n| n > 0) {
-        r = r.color(8, YELLOW);
+        r = r.color(resent, YELLOW);
     }
     if c.who.how == How::Nobody {
         r = r.color(0, YELLOW);
     }
+    // a password that anybody on the way can read
+    if c.seen.as_deref().is_some_and(|s| in_the_clear(&s.note)) {
+        r = r.color(PROTO, YELLOW);
+    }
     r
 }
 
-/// The column of IN, where it is there: on Connections, and on Traffic.
+/// The columns that are there only when they have something to say.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Cols {
+    /// NAME: packets are read, or a row has a name.
+    names: bool,
+    /// IN: one of the rows is in a container.
+    inside: bool,
+}
+
+const PROTO: usize = 6;
+const NAME: usize = 7;
+/// The column of IN, where it is there: on Connections without NAME, and on Traffic.
 const IN: usize = 10;
 const IN_TRAFFIC: usize = 8;
 
 /// The columns of Connections for this much room, each with its width. The first stays, the others scroll:
-/// the most telling ones come first, whole on 80 columns up to the rates and on 120 up to the age. WHERE
-/// takes what the ones before it leave.
-fn columns(room: usize, inside: bool) -> Vec<(&'static str, usize)> {
+/// the most telling ones come first, whole on 80 columns up to the rates and on 120 up to the age, or up to
+/// the name. WHERE takes what the ones before it leave; where it finds no room, the name does, and what is over its
+/// usual 22 columns goes to PROTO and the name first.
+fn columns(room: usize, cols: Cols) -> Vec<(&'static str, usize)> {
     let wide = room >= 91;
     let rate = if wide { 6 } else { 5 };
-    let mut v = vec![("PROGRAM", if wide { 15 } else { 13 }), ("REMOTE", 21), ("STATE", 6), ("↓/S", rate), ("↑/S", rate), ("DIR", 3), ("PROTO", 5), ("RTT MS", 6), ("RESENT", 6), ("AGE", 7)];
-    if inside {
+    let mut v = vec![("PROGRAM", if wide { 15 } else { 13 }), ("REMOTE", 21), ("STATE", 6), ("↓/S", rate), ("↑/S", rate), ("DIR", 3), ("PROTO", if cols.names { 7 } else { 5 })];
+    if cols.names {
+        v.push(("NAME", 20));
+    }
+    v.extend([("RTT MS", 6), ("RESENT", 6), ("AGE", 7)]);
+    if cols.inside {
         v.push(("IN", 12));
     }
     let rest = [("PID", 7), ("LOCAL", 21), ("RECEIVED", 10), ("SENT", 10)];
     let sum = |v: &[(&str, usize)]| v.iter().map(|c| c.1 + 1).sum::<usize>();
+    if cols.names && sum(&v) + 12 > room {
+        // what the last column that fits leaves: first the longest words of PROTO ("PostgreSQL?"), then the name
+        let fits = (1..=v.len()).rev().map(|n| sum(&v[..n]) - 1).find(|w| *w <= room).unwrap_or(room);
+        let word = (room - fits).min(4);
+        v[PROTO].1 += word;
+        v[NAME].1 += (room - fits - word).min(20);
+    } else if cols.names {
+        let left = room.saturating_sub(sum(&v) + 23);
+        let over = left.checked_sub(sum(&rest)).unwrap_or(left);
+        let word = over.min(4);
+        v[PROTO].1 += word;
+        v[NAME].1 += (over - word).min(20);
+    }
     let left = room.saturating_sub(sum(&v));
     let wher = match left.saturating_sub(sum(&rest)) {
         w @ 12.. => w.min(60),
@@ -251,6 +361,23 @@ fn columns(room: usize, inside: bool) -> Vec<(&'static str, usize)> {
     v.push(("WHERE", wher));
     v.extend(rest);
     v
+}
+
+/// The form of a closer look, for [`Live::form`].
+const LOOK_TAG: &str = "cx-look";
+/// The records that this machine's own audit rules make of it: a filter on a socket, an eBPF program.
+const KEYS: &str = "cp_c2_sockfilter, cp_rootkit_bpf and cpb_rootkit_bpf";
+/// What it takes where no cgroup v2 is mounted (RHEL 8).
+const V1: &str = " This machine has cgroup v1 alone: v2 is mounted for a moment, where nobody else sees it (audit keys cpb_escape_ns and cpb_escape_mount), and from then until a restart /proc/PID/cgroup has a line 0::/.";
+
+/// Whether cgroup v2 is mounted here, alone or beside v1.
+fn group2_mounted() -> bool {
+    crate::util::read("/proc/self/mounts").lines().any(|l| l.split(' ').nth(2) == Some("cgroup2"))
+}
+
+/// The wall clock in milliseconds.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
 /// As many whole words of `s` as fit in `w` columns; a first word that doesn't is cut, and shows it.
@@ -280,6 +407,10 @@ fn fit(head: &str, text: &str, w: usize) -> String {
         "REMOTE" | "LOCAL" => short_addr(text, w),
         // "- (user 65534)": whole or not at all
         "PROGRAM" if text.starts_with("- (") => "-".into(),
+        // a guess stays one, and a login in the clear
+        "PROTO" if w > 2 && text.ends_with(['?', '!']) => format!("{}{}", ellipsize(&text[..text.len() - 1], w - 1), &text[text.len() - 1..]),
+        // whose a site is stands at its end: "accounts.example.com.elsewhere.test"
+        "NAME" => format!("…{}", text.chars().skip(text.chars().count().saturating_sub(w - 1)).collect::<String>()),
         // "ADDRESS (+3 more)"
         "TALKS TO MOST" => {
             let (a, more) = text.split_once(' ').map_or((text, ""), |(a, m)| (a, m));
@@ -294,15 +425,28 @@ fn fit(head: &str, text: &str, w: usize) -> String {
 
 /// A total in words: the bytes, how sure they are and how fast they grow, or why they aren't known.
 fn total(c: &Conn, bytes: Option<u64>, rate: Option<f64>, st: &Status) -> String {
+    let reading = st.closer.as_ref().filter(|l| reads(l));
     let Some(n) = bytes else {
         return match c.end {
-            _ if c.l4 == UDP => "not known: the kernel counts no bytes for a UDP socket".into(),
+            _ if c.l4 == UDP && reading.is_some() => "not known: the kernel counts no bytes for a UDP socket, and none of its packets was read".into(),
+            _ if c.l4 == UDP => "not known: the kernel counts no bytes for a UDP socket (s counts them from its packets)".into(),
             End::Reset => "not known: its program reset the connection, and the kernel clears the counters before it tells".into(),
             _ if st.no_diag.is_some() => "not known: /proc/net has no byte counts".into(),
             _ => "not known: the kernel gave no count".into(),
         };
     };
     let t = if n < 1024 { some(n as usize, "byte") } else { format!("{} ({n} bytes)", fmt_bytes(n)) };
+    if c.l4 == UDP {
+        // the kernel has no count of its own: these are what was read
+        let least = if st.closer.as_ref().is_some_and(|l| l.dropped > 0) { "at least " } else { "" };
+        // (one of an earlier look was over before this one began)
+        let since = reading.filter(|l| c.opened.is_none_or(|o| o < l.since) && c.closed.is_none_or(|t| t >= l.since)).map(|l| format!(" since {}", when(l.since))).unwrap_or_default();
+        let now = match rate {
+            Some(r) if r >= 1.0 && !c.state.over() => format!(", {} a second now", fmt_bytes(r as u64)),
+            _ => String::new(),
+        };
+        return format!("{least}{t}, counted from its packets{since}{now}");
+    }
     match (c.end, rate) {
         (End::Told, _) => t,
         (End::Reset, _) => format!("{t} at the last look; the reset cleared the final count"),
@@ -323,9 +467,12 @@ fn about(c: &Conn, s: &Snapshot, place: &str, user: &str, lacks: Vec<Lack>) -> (
     if who.is_empty() {
         v.push(kv("Program", known_by(c, s.status.unseen), YELLOW));
     } else {
-        v.push(kv("Program", if w.program.is_empty() { who.clone() } else { sanitize(&w.program) }, CYAN));
+        v.push(match self_named(c) {
+            true => kv("Program", format!("{who}, as it called itself: its file wasn't seen"), YELLOW),
+            false => kv("Program", if w.program.is_empty() { who.clone() } else { sanitize(&w.program) }, CYAN),
+        });
         if let Some(p) = w.pid {
-            v.push(line("Process", format!("{p} ({who})")));
+            v.push(line("Process", if self_named(c) { format!("{p}, which has ended since or runs another program") } else { format!("{p} ({who})") }));
         }
     }
     let p = &w.place;
@@ -341,12 +488,25 @@ fn about(c: &Conn, s: &Snapshot, place: &str, user: &str, lacks: Vec<Lack>) -> (
     }));
     v.push(line("Remote", if c.port_known() { c.remote.to_string() } else { format!("{}: its port isn't known, the kernel forgot it before it told", c.remote.ip()) }));
     v.push(line("Where", if place.is_empty() { "not known: no GeoIP database places it (G gets one)".into() } else { place.to_string() }));
+    let seen = c.seen.as_deref();
+    if let Some(s) = seen.filter(|s| !s.name.is_empty()) {
+        v.push(kv("Name", format!("{}, {}", sanitize(&s.name), named_by(s)), CYAN));
+    } else if seen.is_some_and(|s| s.sure && matches!(s.app, "tls" | "quic" | "http")) {
+        // most connections that were open when `s` was pressed: an empty NAME looks like a fault
+        let from_the_start = s.status.closer.as_ref().is_some_and(|l| c.opened.is_some_and(|o| o >= l.since));
+        let why = if from_the_start { "the client gave none, or it was cut" } else { "the client says it at the start, and that was before packets were read" };
+        v.push(kv("Name", format!("not known: {why}"), MUTED));
+    }
+    v.push(spoken(c, s.status.closer.as_ref()));
     let kernel = if c.kernel_state.is_empty() { String::new() } else { format!(" ({})", c.kernel_state) };
     v.push(match c.state {
         State::New => kv("State", format!("new: asked for, not answered yet{kernel}"), CYAN),
+        State::Open if by_packets(c) => kv("State", format!("open: its socket isn't set to one address, and packets go to this one{kernel}"), GREEN),
         State::Open if c.l4 == UDP => kv("State", format!("open: a UDP socket set to this one address{kernel}"), GREEN),
         State::Open => kv("State", format!("open{kernel}"), GREEN),
+        State::Idle => line("State", "idle: no packet for half a minute".into()),
         State::Ending => kv("State", format!("ending: one side is done, the other isn't yet{kernel}"), YELLOW),
+        State::Closed if unheard(c) => line("State", "closed, as far as packets tell: none came for a minute, there was no room for it, or none are read any more. Its socket can still be open".into()),
         State::Closed => line("State", "closed".into()),
         State::Failed => kv("State", "failed: it never opened, as it was refused or nobody answered", RED),
     });
@@ -356,6 +516,8 @@ fn about(c: &Conn, s: &Snapshot, place: &str, user: &str, lacks: Vec<Lack>) -> (
     v.push(line(if matches!(c.state, State::New | State::Failed) { "Asked for" } else { "Opened" }, match (c.opened, age) {
         (Some(o), Some(a)) if !c.state.over() => format!("{}, {} ago", when(o), fmt_duration(a)),
         (Some(o), _) => when(o),
+        // the kernel has no such connection: the list can have been there long before
+        (None, _) if by_packets(c) => "when packets began to be read, or before: its age isn't known".into(),
         (None, _) if late => "not known: its start wasn't seen".into(),
         (None, _) => format!("before the list started ({}), so its age isn't known", when(s.status.since)),
     }));
@@ -367,7 +529,7 @@ fn about(c: &Conn, s: &Snapshot, place: &str, user: &str, lacks: Vec<Lack>) -> (
             End::Not => "",
         };
         let after = age.map(|a| format!(", after {}", if a == 0 { "less than a second".into() } else { fmt_duration(a) })).unwrap_or_default();
-        v.push(line("Closed", format!("{}{after}{how}", when(t))));
+        v.push(if unheard(c) { line("Last packet", format!("{}{after}", when(t))) } else { line("Closed", format!("{}{after}{how}", when(t))) });
     }
     v.push(line("Received", total(c, c.rx, c.rx_rate, &s.status)));
     v.push(line("Sent", total(c, c.tx, c.tx_rate, &s.status)));
@@ -386,7 +548,6 @@ fn about(c: &Conn, s: &Snapshot, place: &str, user: &str, lacks: Vec<Lack>) -> (
         Some(n) => kv("Sent again", format!("{}: lost on the way, or answered too late", some(n as usize, "segment")), YELLOW),
         None => line("Sent again", if c.l4 == UDP { "none: UDP doesn't send again".into() } else { why().into() }),
     });
-    v.push(line("Protocol", c.proto().into()));
     v.push(line("Local", if c.local.ip().is_unspecified() { format!("port {}: its address isn't known, the kernel forgot it before it told", c.local.port()) } else { c.local.to_string() }));
     v.push(line("Started by", match c.out {
         Some(true) => "this machine".into(),
@@ -394,7 +555,11 @@ fn about(c: &Conn, s: &Snapshot, place: &str, user: &str, lacks: Vec<Lack>) -> (
         None => "not known: neither end says so".into(),
     }));
     if !who.is_empty() {
-        v.push(line("Known because", known_by(c, s.status.unseen)));
+        let by = s.status.closer.as_ref().and_then(|l| l.program).filter(|_| w.how == How::Maker).map(|n| format!(" (eBPF program {n})")).unwrap_or_default();
+        v.push(line("Program by", known_by(c, s.status.unseen) + &by));
+    }
+    if let Some(t) = seen_in(c, s.status.closer.as_ref()) {
+        v.push(line("Seen in", t));
     }
     if !w.unit.is_empty() {
         v.push(line("Unit", sanitize(&w.unit)));
@@ -409,7 +574,15 @@ fn about(c: &Conn, s: &Snapshot, place: &str, user: &str, lacks: Vec<Lack>) -> (
     match w.how {
         How::NeedsRoot => more.push("proc_pid_fd(5)"),
         How::Listener => more.push("accept(2)"),
+        How::Maker => more.push("bpf(2)"),
         _ => {}
+    }
+    if let Some(s) = seen {
+        more.push("packet(7)");
+        more.extend(document(s.app));
+        if in_the_clear(&s.note) {
+            more.push("T1040");
+        }
     }
     if c.end == End::Reset {
         more.push("socket(7)");
@@ -428,6 +601,85 @@ fn about(c: &Conn, s: &Snapshot, place: &str, user: &str, lacks: Vec<Lack>) -> (
         v.extend(lacks.into_iter().map(|l| Line::from(Span::styled(format!("  • {}", l.why), fg(FG)))));
     }
     (name(c), v)
+}
+
+/// Whether packets are read.
+fn reads(l: &Looking) -> bool {
+    l.look.packets && l.no_packets.is_none()
+}
+
+/// Who said what a connection's other end is called.
+fn named_by(s: &conns::Seen) -> &'static str {
+    match s.name_by {
+        Some(NameBy::Tls) => "as the client asked for it (TLS)",
+        Some(NameBy::Quic) => "as the client asked for it (QUIC)",
+        Some(NameBy::Http) => "as the request named it (HTTP)",
+        // in a DNS connection it is the question
+        Some(NameBy::Dns) if asks_names(s.app) => "the name it asks for (DNS)",
+        Some(NameBy::Dns) => "the name whose address this was, as looked up here just before (DNS)",
+        None => "as its packets said",
+    }
+}
+
+/// The box's line on the protocol. What only the port says is no proof, and mustn't read like one.
+fn spoken(c: &Conn, looking: Option<&Looking>) -> Line<'static> {
+    let l4 = c.proto();
+    let Some(s) = c.seen.as_deref().filter(|s| !s.app.is_empty()) else {
+        let why = match (&c.seen, looking) {
+            (Some(_), _) => ": what it carries isn't known, nothing in its packets was recognised",
+            (None, Some(l)) if reads(l) => ": what it carries isn't known, none of its packets was read",
+            _ => "",
+        };
+        return kv("Protocol", format!("{l4}{why}"), FG);
+    };
+    let l = label(s.app);
+    if !s.sure {
+        let its = crate::sys::proto::APPS.iter().find(|a| a.word == s.app).map_or(&[][..], |a| if c.l4 == UDP { a.udp } else { a.tcp });
+        let port = [c.remote.port(), c.local.port()].into_iter().find(|p| its.contains(p)).map_or("its port".into(), |p| format!("port {p}"));
+        return kv("Protocol", format!("{l4}: {port} is used for {l}, but nothing in its packets says that this is {l}"), FG);
+    }
+    let note = if s.note.is_empty() { String::new() } else { format!(": {}", sanitize(&s.note)) };
+    kv("Protocol", format!("{l} over {l4}{note}"), if in_the_clear(&s.note) { YELLOW } else { FG })
+}
+
+/// Where a protocol is written down.
+fn document(app: &str) -> Option<&'static str> {
+    Some(match app {
+        "dns" => "RFC 1035",
+        "mdns" => "RFC 6762",
+        "llmnr" => "RFC 4795",
+        "tls" => "RFC 8446",
+        "http" => "RFC 9112",
+        "ssh" => "RFC 4253",
+        "dhcp" => "RFC 2131",
+        "ntp" => "RFC 5905",
+        "quic" => "RFC 9000",
+        "ftp" => "RFC 959",
+        "snmp" => "RFC 3412",
+        "stun" => "RFC 8489",
+        "netbios" => "RFC 1001",
+        _ => return None,
+    })
+}
+
+/// What tells of a connection; None while the list only asks the kernel, as then that goes without saying.
+fn seen_in(c: &Conn, looking: Option<&Looking>) -> Option<String> {
+    let Some(s) = c.seen.as_deref() else {
+        return looking.filter(|l| reads(l)).map(|_| "the kernel's tables; none of its packets was read".into());
+    };
+    let on = match (s.iface.is_empty(), s.vlan) {
+        (true, None) => String::new(),
+        (true, Some(v)) => format!(" on VLAN {v}"),
+        (false, None) => format!(" on {}", sanitize(&s.iface)),
+        (false, Some(v)) => format!(" on {}, VLAN {v}", sanitize(&s.iface)),
+    };
+    // the kernel counts TCP's bytes, so the bulk of them is left out, and a count would say little
+    if c.l4 != UDP {
+        return Some(format!("the kernel's tables and its packets{on} (large ones aren't read)"));
+    }
+    let n = s.packets[0].saturating_add(s.packets[1]);
+    let packets = format!("{n} packet{}{on}", if n == 1 { "" } else { "s" });
+    Some(if by_packets(c) { format!("{packets}; the kernel's tables have its socket, and no other end for it") } else { format!("the kernel's tables and {packets}") })
 }
 
 // ------------------------------------------------------------------------------- titles
@@ -481,6 +733,30 @@ fn lacking(s: &Status, at: i64, unseen: usize) -> Vec<Lack> {
         // (several of them can be one program's)
         add(format!("the program of {unseen} can't be seen"), format!("{unseen} unseen"), format!("The program of {}: {why}.", some(unseen, "connection")));
     }
+    if let Some(l) = &s.closer {
+        if let Some(e) = l.no_packets.as_ref().filter(|_| l.look.packets) {
+            add("no packets are read".into(), "no packets".into(), format!("Protocols, names and the bytes of UDP: no packets are read: {}.", sanitize(e).trim_end_matches('.')));
+        }
+        if let Some(e) = l.no_makers.as_ref().filter(|_| l.look.makers) {
+            add("short-lived programs aren't named".into(), "short ones unnamed".into(), format!("The programs of connections soon over: the kernel doesn't note who makes each socket: {}.", sanitize(e).trim_end_matches('.')));
+        }
+        // as a missed close: over once those it concerns would have left the list
+        if let Some(t) = l.forgot_at.filter(|t| at - t < conns::CLOSED_FOR.as_millis() as i64) {
+            let (long, short) = (clock(t, at), when(t));
+            add(format!("makers forgotten at {long}"), "makers forgotten".into(), format!("On {} so many sockets were opened at once that the kernel forgot who had made others: some programs of connections soon over aren't known. Any user can bring that about.", short.replacen(' ', " at ", 1)));
+        }
+        if let Some(e) = &l.no_tracks {
+            add("translated addresses aren't told apart".into(), "no translation".into(), format!("Which addresses are translated: {}. A connection to a container's published port can stand here twice, before and after its translation.", sanitize(e).trim_end_matches('.')));
+        }
+        if l.dropped > 0 {
+            let n = some(usize::try_from(l.dropped).unwrap_or(usize::MAX), "packet");
+            add(format!("the kernel dropped {n}"), format!("{} dropped", l.dropped), format!("The kernel dropped {n} before they were read: the bytes of UDP are at least what stands here, and names and protocols can be missing."));
+        }
+        if l.left_out > 0 {
+            let n = some(usize::try_from(l.left_out).unwrap_or(usize::MAX), "connection");
+            add(format!("{} seen in packets left out", l.left_out), format!("{} had no room", l.left_out), format!("{n} seen in packets had no room in the list."));
+        }
+    }
     if s.not_root {
         add("other users' programs need root".into(), "not root".into(), "Without root, the programs of other users aren't named.".into());
     }
@@ -501,11 +777,20 @@ fn begun(text: &str) -> &str {
 /// A title of at most `room` columns: its name, the numbers, and what is missing, whole where there is room
 /// for it. Where there isn't, first the notes are short, then the name goes (the sidebar says it), then the
 /// numbers are the short ones, and last notes are counted rather than said.
-fn title(room: usize, page: &str, numbers: &str, few: &str, notes: &[(String, String)]) -> String {
+/// `doing`: what the list does besides, the longest way to say it first: only where nothing else has to go
+/// for it.
+fn title(room: usize, page: &str, numbers: &str, few: &str, doing: &[String], notes: &[(String, String)]) -> String {
     let long: Vec<&str> = notes.iter().map(|n| n.0.as_str()).collect();
     let short: Vec<&str> = notes.iter().map(|n| n.1.as_str()).collect();
     let with = |head: String, notes: &[&str]| if notes.is_empty() { head } else { format!("{head} · {}", notes.join(", ")) };
     let full = if page.is_empty() { numbers.to_string() } else { format!("{page} · {numbers}") };
+    for head in [&full, numbers] {
+        for d in doing {
+            if let Some(t) = [&long, &short].into_iter().map(|n| with(format!("{head} · {d}"), n)).find(|t| t.chars().count() <= room) {
+                return t;
+            }
+        }
+    }
     let mut tries = vec![with(full.clone(), &long), with(full, &short), with(numbers.into(), &short), with(few.into(), &short)];
     for n in (0..short.len()).rev() {
         let more = if n > 0 { format!("+{} more", short.len() - n) } else { "incomplete".into() };
@@ -542,16 +827,94 @@ impl Live {
             return;
         }
         let Some(e) = &self.engine else {
-            self.engine = Some(Engine::start(Want { grace: Some(conns::GRACE), changes: None, once: false }));
+            self.engine = Some(Engine::start(Want { grace: Some(conns::GRACE), changes: None, once: false, look: None }));
             return;
         };
         let last = e.snapshot(u64::MAX).map(|s| s.seq);
-        if e.touch() {
+        let anew = e.touch();
+        let was = std::mem::replace(&mut self.seen_at, now_ms());
+        if anew {
+            // a closer look has ended with the list, and doesn't begin again by itself
+            self.ended = self.looks().then(|| was + conns::GRACE.as_millis() as i64);
+            self.wish = None;
             self.seen = last.unwrap_or(self.seen);
             (self.snap, self.last) = (None, None);
             self.programs.clear();
             self.rebuild();
         }
+    }
+
+    /// How the closer look goes, as the list says.
+    fn looking(&self) -> Option<&Looking> {
+        self.snap.as_ref()?.status.closer.as_ref()
+    }
+
+    /// Whether the list looks closer, or was told to.
+    fn looks(&self) -> bool {
+        self.wish.unwrap_or_else(|| self.looking().is_some())
+    }
+
+    /// `s`: the form for a closer look, or its end.
+    fn look_key(&mut self, sh: &Shared) -> Act {
+        if self.looks() {
+            let program = self.looking().and_then(|l| l.program);
+            self.wish = Some(false);
+            if let Some(e) = &self.engine {
+                e.look_closer(None);
+            }
+            return Act::info(match program {
+                Some(n) => format!("not looking closer any more: no packets are read, and eBPF program {n} goes"),
+                None => "not looking closer any more: only the kernel is asked".into(),
+            });
+        }
+        if !sh.is_root {
+            return Act::warn("looking closer needs root: it reads packets, and loads a small eBPF program");
+        }
+        let mut ifs = vec!["any".to_string()];
+        ifs.extend(crate::sys::pktsock::links().unwrap_or_default().into_iter().map(|l| sanitize(&l.name)));
+        let opts: Vec<&str> = ifs.iter().map(String::as_str).collect();
+        let cur = self.look.iface.as_deref().filter(|i| opts.contains(i)).unwrap_or("any");
+        Act::Form {
+            title: " Look closer ".into(),
+            tag: LOOK_TAG,
+            fields: vec![
+                Field::check("Read packets", self.look.packets, "Names the protocol and the site, and counts the bytes of UDP. It opens a packet socket; a process without any rights reads it, nothing is saved. A busy DNS or voice server feels it."),
+                Field::choice("Interface", cur, &opts, "any: every interface").when(0, "yes"),
+                Field::check("Ask the kernel who", self.look.makers, &format!("A small eBPF program (24 instructions) notes which process makes each socket, so one that lives a millisecond still has its program. Each new socket takes half a microsecond longer.{}\nTraces: the system log has start and end, the audit log the keys {KEYS}. A detection agent may report both.\ns stops it; so does leaving the page for two minutes.", if group2_mounted() { "" } else { V1 })),
+            ],
+        }
+    }
+
+    /// The answers to that form.
+    pub fn form(&mut self, tag: &str, v: &[String], sh: &Shared) -> Result<Act, String> {
+        if tag != LOOK_TAG {
+            return Ok(Act::None);
+        }
+        let get = |i: usize| v.get(i).map(String::as_str).unwrap_or("");
+        let packets = get(0) == "yes";
+        let mut look = Look { packets, iface: Some(get(1).to_string()).filter(|i| packets && !i.is_empty() && i != "any"), makers: get(2) == "yes" };
+        if !look.packets && !look.makers {
+            return Err("Nothing to do: read packets, ask the kernel, or both".into());
+        }
+        // with many interfaces the name is typed
+        if let (Some(i), Ok(links)) = (&look.iface, crate::sys::pktsock::links()) {
+            let Some(l) = links.into_iter().find(|l| sanitize(&l.name) == *i) else { return Err(format!("{}: no interface here has that name", sanitize(i))) };
+            look.iface = Some(l.name);
+        }
+        let what = [
+            look.packets.then(|| format!("reading packets on {}", look.iface.as_deref().unwrap_or("every interface"))),
+            look.makers.then(|| "having the kernel note who makes each socket".into()),
+        ];
+        let what = what.into_iter().flatten().collect::<Vec<String>>().join(", ");
+        if sh.dry_run {
+            return Ok(Act::info(format!("dry run: the list would look closer, {what}")));
+        }
+        (self.look, self.wish, self.ended) = (look.clone(), Some(true), None);
+        if let Some(e) = &self.engine {
+            e.look_closer(Some(look));
+        }
+        // (this stays on the status line, also when a part of it doesn't work or it has ended: it says what was done now)
+        Ok(Act::info(format!("the closer look begins, s stops it: {what}")))
     }
 
     /// Take over a new list, if there is one.
@@ -567,6 +930,8 @@ impl Live {
     }
 
     fn show(&mut self, s: Arc<Snapshot>) {
+        // the list does what it was told
+        self.wish = self.wish.filter(|w| *w != s.status.closer.is_some());
         self.programs = if self.page == Page::Traffic { conns::by_program(&s) } else { Vec::new() };
         self.snap = Some(s);
         self.rebuild();
@@ -621,9 +986,11 @@ impl Live {
             }
         }
         (self.locals, self.unsure) = (locals, unsure);
+        let names = s.status.closer.as_ref().is_some_and(reads) || shown.iter().any(|(c, _)| c.seen.as_deref().is_some_and(|s| !s.name.is_empty()));
         let inside = shown.iter().any(|(c, _)| !c.who.place.engine.is_empty());
-        self.set_inside(inside, IN);
-        let rows = shown.iter().map(|(c, place)| row(c, place, s.at, inside)).collect();
+        self.set_cols(Cols { names, inside }, IN);
+        let cols = self.cols;
+        let rows = shown.iter().map(|(c, place)| row(c, place, s.at, cols)).collect();
         // at the top the newest stay in view as they come; a row that was picked is followed
         let top = self.table.state.selected().is_none_or(|i| i == 0);
         self.table.own = Some((pass, of));
@@ -633,14 +1000,18 @@ impl Live {
         }
     }
 
-    /// The IN column comes or goes, as column `at`: those after it move, and the sort stays with its own.
-    fn set_inside(&mut self, inside: bool, at: usize) {
-        if inside != self.inside {
-            self.inside = inside;
+    /// The columns NAME and IN come or go, IN as column `at` where there is no NAME before it: those after
+    /// them move, and the sort stays with its own.
+    fn set_cols(&mut self, cols: Cols, at: usize) {
+        let was = std::mem::replace(&mut self.cols, cols);
+        for (there, now, at) in [(was.names, cols.names, NAME), (was.inside, cols.inside, at + usize::from(cols.names))] {
+            if there == now {
+                continue;
+            }
             let sort = match self.table.sort {
-                Some((c, d)) if inside && c >= at => Some((c + 1, d)),
-                Some((c, _)) if c == at => None,
-                Some((c, d)) if c > at => Some((c - 1, d)),
+                Some((c, d)) if now && c >= at => Some((c + 1, d)),
+                Some((c, _)) if !now && c == at => None,
+                Some((c, d)) if !now && c > at => Some((c - 1, d)),
                 same => same,
             };
             // nobody has asked for another sort: on_filter() has nothing to do
@@ -654,7 +1025,8 @@ impl Live {
     /// The rows of Traffic: one for each program, the busiest first.
     fn traffic(&mut self) {
         let dash = || "-".to_string();
-        self.set_inside(self.programs.iter().any(|p| !p.place.is_empty()), IN_TRAFFIC);
+        let inside = self.programs.iter().any(|p| !p.place.is_empty());
+        self.set_cols(Cols { names: false, inside }, IN_TRAFFIC);
         let rows = self
             .programs
             .iter()
@@ -665,7 +1037,7 @@ impl Live {
                 let rate = |r: f64| if r < 1.0 { String::new() } else { fmt_short(r) };
                 let known = !name.is_empty();
                 let mut cells = vec![if known { name.clone() } else { dash() }, p.pid.map_or_else(dash, |x| x.to_string()), rate(p.rx_rate), rate(p.tx_rate), if p.counted { fmt_bytes(p.rx) } else { dash() }, if p.counted { fmt_bytes(p.tx) } else { dash() }, p.tcp.to_string(), if p.udp > 0 { p.udp.to_string() } else { String::new() }];
-                if self.inside {
+                if inside {
                     cells.push(place.clone());
                 }
                 cells.push(far);
@@ -688,12 +1060,75 @@ impl Live {
         let mut v = lacking(&s.status, s.at, self.unseen);
         if self.page == Page::Connections && self.unsure > 0 {
             let n = format!("{} unsure", self.unsure);
-            v.insert(0, Lack { long: n.clone(), short: n, why: format!("{} more whose program, user, port or direction isn't known: leave that word out to see them.", self.unsure) });
+            let reading = asks_packets(&self.text).then(|| s.status.closer.as_ref().is_some_and(reads));
+            let why = unsure(self.unsure, reading).unwrap_or_default();
+            v.insert(0, Lack { long: n.clone(), short: n, why: if reading == Some(false) { format!("{why}: s looks closer.") } else { format!("{why}.") } });
         }
         if self.page == Page::Connections {
             v.extend(unplaced(Bases::here(&self.filter), &self.filter));
         }
+        if let Some(t) = self.ended.filter(|_| !self.looks()) {
+            let clock = clock(t, s.at);
+            v.insert(0, Lack { long: format!("the closer look ended at {clock}"), short: format!("closer till {clock}"), why: format!("What packets tell: the closer look ended at {clock}, as nobody had looked at the list for two minutes. s begins it again.") });
+        }
         v
+    }
+
+    /// What the list does besides asking the kernel for its sockets, for the title: the longest first.
+    fn doing(&self, s: &Snapshot) -> Vec<String> {
+        let Some(l) = s.status.closer.as_ref().filter(|_| self.looks()) else {
+            return if self.looks() { vec!["beginning to look closer".into(), "beginning".into()] } else { Vec::new() };
+        };
+        // nothing of what was asked for works: the notes say so
+        let (packets, makers) = ((l.look.packets, &l.no_packets), (l.look.makers, &l.no_makers));
+        if [packets, makers].iter().all(|(asked, no)| !asked || no.is_some()) && (packets.0 || makers.0) {
+            return Vec::new();
+        }
+        let since = clock(l.since, s.at);
+        if self.page == Page::Traffic {
+            return if reads(l) { vec![format!("UDP counted since {since}"), "UDP counted".into()] } else { Vec::new() };
+        }
+        let short = format!("looking closer since {since}");
+        let on = if reads(l) { format!("{short} on {}", l.look.iface.as_deref().map_or("every interface".into(), sanitize)) } else { short.clone() };
+        let program = l.program.map(|n| format!("{on}, eBPF program {n}"));
+        program.into_iter().chain([on, short, "looking closer".into()]).collect()
+    }
+
+    /// Who tried ports here without being taken up: as a note, when one tried many.
+    fn tried(&self) -> Option<(String, String)> {
+        let t = self.tries().iter().max_by_key(|t| t.ports).filter(|t| t.ports >= MANY_PORTS)?;
+        Some((format!("{} tried {} ports here", t.from, t.ports), format!("{} ports tried", t.ports)))
+    }
+
+    fn tries(&self) -> &[Try] {
+        self.looking().map_or(&[], |l| &l.tries)
+    }
+
+    /// `t`: the box about them.
+    fn who_tried(&mut self) -> Act {
+        let Some(since) = self.looking().map(|l| when(l.since)) else { return Act::info("nobody is known to have tried ports here: s looks closer") };
+        let tries = self.tries().to_vec();
+        if tries.is_empty() {
+            return Act::info(format!("nobody has tried a port here in vain since {since}"));
+        }
+        let mut v: Vec<Line> = tries
+            .iter()
+            .take(TRIES)
+            .map(|t| {
+                let place = self.labels.of(&t.from.to_string());
+                let place = if place.is_empty() { String::new() } else { format!("; {place}") };
+                let n = some(usize::try_from(t.packets).unwrap_or(usize::MAX), "packet");
+                kv(&t.from.to_string(), format!("{} in {n}, {} to {}{place}", some(t.ports as usize, "port"), when(t.first), later(t.last, t.first)), if t.ports >= MANY_PORTS { YELLOW } else { FG })
+            })
+            .collect();
+        let others = tries.len().saturating_sub(TRIES) + self.looking().map_or(0, |l| l.more_tries);
+        if others > 0 {
+            v.push(kv("Others", format!("{others} more, which tried no more ports than these"), MUTED));
+        }
+        v.push(Line::from(""));
+        v.push(Line::from(Span::styled(format!("They asked for connections that nothing here took: a scan, or somebody at a closed port. These are no connections, so they aren't in the list. Counted since {since}, from packets; a sender's address can be forged."), fg(FG))));
+        v.push(kv("More", "T1046, T1595.001", MUTED));
+        Act::Detail("Who tried ports here".into(), v)
     }
 
     /// The title of the page shown, for a pane of `width` columns; `scrolls`: its columns don't all fit, and
@@ -706,11 +1141,11 @@ impl Live {
         let mut notes: Vec<(String, String)> = self.lacks(s).into_iter().map(|l| (l.long, l.short)).collect();
         if self.page == Page::Traffic {
             // a close, or a short connection, isn't missed here: these are the ones open now
-            notes.retain(|n| !n.0.contains("missed"));
+            notes.retain(|n| !n.0.contains("missed") && !n.0.contains("short-lived"));
             // the table adds how many there are
             let (n, of) = self.table.counts();
             let count = if self.table.filter.is_empty() { format!(" · {of}") } else { format!(" · {n} of {of}") };
-            return title(room.saturating_sub(count.chars().count()), "", "Traffic by program", "Traffic", &notes);
+            return title(room.saturating_sub(count.chars().count()), "", "Traffic by program", "Traffic", &self.doing(s), &notes);
         }
         let (pass, of) = self.table.counts();
         let all = format!("{} open, {} closed", st.open, st.closed);
@@ -729,7 +1164,8 @@ impl Live {
         if !self.local && self.locals > 0 {
             notes.push((format!("{} local hidden", self.locals), format!("{} local hidden", self.locals)));
         }
-        title(room, "Connections", &numbers, &few, &notes)
+        notes.extend(self.tried());
+        title(room, "Connections", &numbers, &few, &self.doing(s), &notes)
     }
 
     /// Why the page has no row, and what to do.
@@ -774,10 +1210,10 @@ impl Live {
         // the borders, and the mark of the selected row
         let room = area.width.saturating_sub(3) as usize;
         let cols = match self.page {
-            Page::Connections => columns(room, self.inside),
+            Page::Connections => columns(room, self.cols),
             Page::Traffic => {
                 let mut v = vec![("PROGRAM", 15), ("PID", 7), ("↓/S", 6), ("↑/S", 6), ("RECEIVED", 10), ("SENT", 10), ("TCP", 5), ("UDP", 5)];
-                if self.inside {
+                if self.cols.inside {
                     v.push(("IN", 12));
                 }
                 v.push(("TALKS TO MOST", 16));
@@ -852,12 +1288,16 @@ impl Live {
 
     /// Whether the selected row's program can be opened: a box offers only what its row has.
     fn has_program(&self) -> bool {
-        self.table.selected().is_none_or(|r| r.cells.get(IN + 1 + usize::from(self.inside)).is_some_and(|pid| pid != "-"))
+        self.selected().is_none_or(|c| c.who.pid.is_some() && !self_named(&c))
     }
 
     /// The process box of a connection's program, or why there is none.
     fn process(c: &Conn, unseen: Option<&str>) -> Act {
         let Some(pid) = c.who.pid.and_then(|p| i32::try_from(p).ok()) else { return Act::info(format!("its program is {}", known_by(c, unseen))) };
+        // gone before it could be looked into: whoever has its number now is another
+        if self_named(c) {
+            return Act::info(format!("process {pid} ({}) has ended, or runs another program by now", program(c)));
+        }
         // it may be gone, and its number another's by now: when it started tells. Its name doesn't, as a process
         // changes that as it likes, so it is asked only where the start isn't known.
         let same = match c.who.start {
@@ -893,8 +1333,10 @@ impl Live {
     }
 
     /// A key on Connections.
-    fn connection_key(&mut self, k: KeyEvent) -> Act {
+    fn connection_key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
         match k.code {
+            KeyCode::Char('s') => return self.look_key(sh),
+            KeyCode::Char('t') => return self.who_tried(),
             KeyCode::Char('c') => {
                 self.closed = !self.closed;
                 self.connections();
@@ -947,7 +1389,7 @@ impl Live {
     pub fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
         match self.page {
             Page::Connections if k.code == KeyCode::Char('G') => crate::views::geo_form(sh.is_root),
-            Page::Connections => self.connection_key(k),
+            Page::Connections => self.connection_key(k, sh),
             Page::Traffic => self.traffic_key(k),
         }
     }
@@ -955,11 +1397,15 @@ impl Live {
     pub fn chips(&self) -> Vec<Chip> {
         match self.page {
             Page::Connections => {
-                let mut v = vec![Chip::new("Closed ones", KeyCode::Char('c'), self.closed), Chip::new("Local ones", KeyCode::Char('a'), self.local), Chip::button("ⓘ Details (Enter)", KeyCode::Enter)];
+                let mut v = vec![Chip::new("Closed ones", KeyCode::Char('c'), self.closed), Chip::new("Local ones", KeyCode::Char('a'), self.local), Chip::new("Look closer", KeyCode::Char('s'), self.looks()), Chip::button("ⓘ Details (Enter)", KeyCode::Enter)];
                 if self.has_program() {
                     v.push(Chip::button("⚙ Its program (p)", KeyCode::Char('p')));
                 }
-                v.extend([Chip::button("🔎 WHOIS (w)", KeyCode::Char('w')), Chip::button("🌐 GeoIP databases… (G)", KeyCode::Char('G'))]);
+                v.push(Chip::button("🔎 WHOIS (w)", KeyCode::Char('w')));
+                if !self.tries().is_empty() {
+                    v.push(Chip::button("⌖ Who tried ports (t)", KeyCode::Char('t')));
+                }
+                v.push(Chip::button("🌐 GeoIP databases… (G)", KeyCode::Char('G')));
                 v
             }
             Page::Traffic => vec![Chip::button("ⓘ Process (Enter)", KeyCode::Enter), Chip::button("⤵ Connections (o)", KeyCode::Char('o'))],
@@ -969,8 +1415,12 @@ impl Live {
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.page {
             Page::Connections => {
-                let mut h = vec![("Enter", "details"), ("p", "its program"), ("w", "WHOIS of the remote end"), ("c", "closed ones"), ("a", "local ones"), ("G", "GeoIP databases")];
-                h.retain(|(k, _)| *k != "p" || self.has_program());
+                let mut h = vec![("Enter", "details"), ("p", "its program"), ("s", if self.looks() { "stop looking closer" } else { "look closer" }), ("w", "WHOIS of the remote end"), ("t", "who tried ports"), ("c", "closed ones"), ("a", "local ones"), ("G", "GeoIP databases")];
+                h.retain(|(k, _)| match *k {
+                    "p" => self.has_program(),
+                    "t" => !self.tries().is_empty(),
+                    _ => true,
+                });
                 h
             }
             Page::Traffic => {
@@ -981,11 +1431,14 @@ impl Live {
         }
     }
 
-    pub fn note(&self) -> String {
+    pub fn note(&self, root: bool) -> String {
         match (self.page, &self.wrong) {
             (Page::Connections, Some(e)) => sanitize(e),
-            (Page::Connections, None) => String::new(),
-            (Page::Traffic, _) => "The kernel doesn't count the bytes of UDP".into(),
+            (Page::Connections, None) if self.looks() => String::new(),
+            (Page::Connections, None) if root => "s looks closer: protocols, names, the bytes of UDP, short-lived programs".into(),
+            (Page::Connections, None) => "looking closer (s) needs root".into(),
+            (Page::Traffic, _) if self.looking().is_some_and(reads) => "The bytes of UDP are counted from its packets".into(),
+            (Page::Traffic, _) => "The kernel doesn't count the bytes of UDP; s on Connections does".into(),
         }
     }
 
@@ -1003,13 +1456,16 @@ pub fn showing(s: Snapshot) -> Live {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sys::conns::sample;
+    use crate::sys::conns::{sample, sample_closer};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
     /// The page's pane in the four usual terminals: 80x24, 100x30, 120x40 and 150x45, less the sidebar and
     /// the bars.
     const PANES: [(u16, u16); 4] = [(57, 14), (77, 18), (94, 28), (124, 33)];
+
+    const PLAIN: Cols = Cols { names: false, inside: false };
+    const INSIDE: Cols = Cols { names: false, inside: true };
 
     fn on(p: Page, s: Snapshot) -> Live {
         let mut l = showing(s);
@@ -1118,7 +1574,7 @@ mod tests {
     #[test]
     fn cells_say_what_is_known() {
         let s = sample();
-        let cells = |i: usize| row(&s.rows[i], "US AS15133", s.at, true).cells.join("|");
+        let cells = |i: usize| row(&s.rows[i], "US AS15133", s.at, INSIDE).cells.join("|");
         assert_eq!(cells(0), "python3|198.51.100.77:4444|new|-|-|out|TCP|-|0|1s||US AS15133|5001|10.0.0.5:54330|0 B|0 B");
         assert_eq!(cells(1), "curl|93.184.216.34:443|open|84.1M|1.2K|out|TCP|11.2|0|14s||US AS15133|4121|10.0.0.5:54321|1.1 GiB|1.8 KiB");
         assert_eq!(cells(2), "nginx|198.51.100.7:51234|open|2.1K|98K|in|TCP|38.0|12|3m|web|US AS15133|3300|172.17.0.2:80|20.0 KiB|9.5 MiB");
@@ -1128,7 +1584,7 @@ mod tests {
         assert_eq!(cells(7).split('|').nth(9), Some("-"), "there before the list: no age");
         assert_eq!(cells(9), "systemd-resolve|9.9.9.9:53|open|-|-|out|UDP|-|-|-||US AS15133|601|10.0.0.5:41000|-|-");
         assert_eq!(cells(10).split('|').next(), Some("-"));
-        assert_eq!(row(&s.rows[1], "", s.at, true).cells[11], "-", "no database places it: the box says so");
+        assert_eq!(row(&s.rows[1], "", s.at, INSIDE).cells[11], "-", "no database places it: the box says so");
         let l = on(Page::Connections, sample());
         assert_eq!((l.table.rows[0].cells[11].as_str(), l.table.rows[7].cells[11].as_str()), ("documentation", "private"), "the place of the remote end");
         assert_eq!([3, 47, 99, 100, 600, 11_200, 250_000].map(rtt).join(" "), "0.003 0.047 0.099 0.1 0.6 11.2 250.0");
@@ -1137,18 +1593,18 @@ mod tests {
         assert_eq!((r(3).style.fg, r(3).colors.len(), r(4).colors[2], r(1).style.fg), (Some(DIM), 0, Some(RED), None));
         assert_eq!((r(2).colors[8], r(1).colors.get(8).copied().flatten()), (Some(YELLOW), None));
         // what no process has is somebody's: the kernel's own are root's
-        let nobody = |uid| row(&Conn { who: crate::sys::who::Who { how: How::Nobody, uid: Some(uid), ..Default::default() }, ..(*sample().rows[1]).clone() }, "", 0, true).cells[0].clone();
+        let nobody = |uid| row(&Conn { who: crate::sys::who::Who { how: How::Nobody, uid: Some(uid), ..Default::default() }, ..(*sample().rows[1]).clone() }, "", 0, INSIDE).cells[0].clone();
         assert_eq!((nobody(0).as_str(), nobody(1000).as_str()), ("no process", "no process (user 1000)"));
         // which side began it can be open: then the row says so nowhere else either
-        let open = row(&Conn { out: None, ..(*sample().rows[1]).clone() }, "", 0, true);
+        let open = row(&Conn { out: None, ..(*sample().rows[1]).clone() }, "", 0, INSIDE);
         assert_eq!((open.cells[5].as_str(), open.colors[5], open.name.as_str(), r(1).colors.get(5).copied().flatten()), ("-", Some(MUTED), "curl with 93.184.216.34:443", None));
-        assert_eq!(row(&Conn { local: "0.0.0.0:33280".parse().unwrap(), ..(*sample().rows[4]).clone() }, "", 0, false).cells[12], "-:33280");
+        assert_eq!(row(&Conn { local: "0.0.0.0:33280".parse().unwrap(), ..(*sample().rows[4]).clone() }, "", 0, PLAIN).cells[12], "-:33280");
         // a program that has no name of its own is known by its file, and control characters stay out
         let mut c = (*sample().rows[1]).clone();
         c.who.name = String::new();
         assert_eq!(program(&c), "curl");
         c.who.name = "a\x1b[31mb".into();
-        assert!(!row(&c, "", 0, false).cells[0].contains('\x1b'));
+        assert!(!row(&c, "", 0, PLAIN).cells[0].contains('\x1b'));
     }
 
     /// By age: the shortest and the longest first, and those of no known age last either way.
@@ -1297,23 +1753,23 @@ mod tests {
             "python3 to 198.51.100.77:4444", "curl to 93.184.216.34:443", "nginx from 198.51.100.7:51234", "wget to 203.0.113.9:443", "Connection to 203.0.113.10:22", "Connection to 203.0.113.11:8443", "sshd from 192.0.2.200:40000", "sshd from 192.168.1.23:50022", "firefox to [2606:2800:21f:cb07:6820:80da:af6b:8b2c]:443", "systemd-resolve to 9.9.9.9:53", "Connection to 192.0.2.80:5432", "node_exporter from 127.0.0.1:52000",
         ]);
         has(0, &["Program: /usr/bin/python3 /tmp/x.py", "Process: 5001 (python3)", "State: new: asked for, not answered yet (SYN-SENT)", "Asked for: 20", ", 1s ago", "Received: 0 bytes; how fast shows at the next look", "Round trip: not measured yet: nothing has come back", "Unit: session-4.scope"]);
-        has(1, &["Known because: it holds the socket", "Opened: 20", "User: ada (1000)", "Runs in: this machine itself, not in a container on it", "Remote: 93.184.216.34:443", "Local: 10.0.0.5:54321", "Started by: this machine", "Received: 1.1 GiB (1234567890 bytes), 84.1 MiB a second now", "Sent: 1.8 KiB (1830 bytes), 1.2 KiB a second now", "Round trip: 11.2 ms", "Sent again: nothing", "tcp(7)"]);
+        has(1, &["Program by: the process that holds the socket", "Opened: 20", "User: ada (1000)", "Runs in: this machine itself, not in a container on it", "Remote: 93.184.216.34:443", "Local: 10.0.0.5:54321", "Started by: this machine", "Received: 1.1 GiB (1234567890 bytes), 84.1 MiB a second now", "Sent: 1.8 KiB (1830 bytes), 1.2 KiB a second now", "Round trip: 11.2 ms", "Sent again: nothing", "tcp(7)"]);
         has(2, &["Runs in: the container web (docker 3f2a91c04b7e)", "Started by: the other end: it came in on port 80", "Sent again: 12 segments: lost on the way, or answered too late", "network_namespaces(7)"]);
-        has(3, &["Known because: it held the socket", "State: closed\n", "Opened: 20", ", after 2s: the kernel said so", "Received: 52.3 KiB (53555 bytes)\n"]);
+        has(3, &["Program by: the process that held the socket", "State: closed\n", "Opened: 20", ", after 2s: the kernel said so", "Received: 52.3 KiB (53555 bytes)\n"]);
         has(4, &["Program: not known: the connection was closed before its program could be looked up", "Runs in: this machine's own network; whether in a container isn't known, as its program isn't", "State: failed: it never opened, as it was refused or nobody answered", "Asked for: 20", "after less than a second", "Round trip: none: it never opened", "connect(2)"]);
         has(5, &["Received: not known: its program reset the connection, and the kernel clears the counters before it tells", ": its program reset it (SO_LINGER 0)", "Round trip: not known: the reset cleared it", "Sent again: not known: the reset cleared it", "socket(7)"]);
-        has(6, &["Program: /usr/sbin/sshd", "Known because: it listens on port 22, where this came in; the connection was over before a look could see which process had it"]);
+        has(6, &["Program: /usr/sbin/sshd", "Program by: port 22, where this came in: this program listens there; the connection was over before a look could see which process had it"]);
         let asked = boxed(&Conn { resent: Some(4), ..(*s.rows[0]).clone() }, &s, "", "");
         assert!(asked.contains("Sent again: 4 segments: nobody answered"), "{asked}");
         // one that waits to be accepted, and one of this user's own that refuses
         let known = |who, state| known_by(&Conn { who, state, ..(*sample().rows[6]).clone() }, None);
-        assert_eq!(known(sample().rows[6].who.clone(), State::Open), "it listens on port 22, where this came in; no process has taken the connection from the queue yet");
+        assert_eq!(known(sample().rows[6].who.clone(), State::Open), "port 22, where this came in: this program listens there; no process has taken the connection from the queue yet");
         let ending = |kernel_state| known_by(&Conn { state: State::Ending, kernel_state, ..(*sample().rows[6]).clone() }, None);
-        assert!(ending("FIN-WAIT-1").contains("the program had closed the connection") && ending("LAST-ACK") == ending("FIN-WAIT-1") && ending("CLOSE-WAIT").contains("no process has taken"));
+        assert!(ending("FIN-WAIT-1").contains("it had closed the connection") && ending("LAST-ACK") == ending("FIN-WAIT-1") && ending("CLOSE-WAIT").contains("no process has taken"));
         assert_eq!(known(crate::sys::who::Who { how: How::NeedsRoot, uid: Some(crate::util::euid()), ..Default::default() }, State::Open), "not known: no process of this user that can be looked into has it; root may see which one does");
         has(7, &["Opened: before the list started (", "so its age isn't known", "Received: 117.2 KiB (120000 bytes), 120 B a second now"]);
         has(8, &["Remote: [2606:2800:21f:cb07:6820:80da:af6b:8b2c]:443", "Received: 488.3 KiB (500000 bytes), none in the last look"]);
-        has(9, &["Protocol: UDP", "State: open: a UDP socket set to this one address (ESTAB)", "Received: not known: the kernel counts no bytes for a UDP socket", "Round trip: none: UDP doesn't measure it", "Sent again: none: UDP doesn't send again", "udp(7)"]);
+        has(9, &["Protocol: UDP\n", "State: open: a UDP socket set to this one address (ESTAB)", "Received: not known: the kernel counts no bytes for a UDP socket (s counts them from its packets)\n", "Round trip: none: UDP doesn't measure it", "Sent again: none: UDP doesn't send again", "udp(7)"]);
         has(10, &["Program: not known: it belongs to another user, whose processes only root can look into", "User: root (33)", "State: ending: one side is done, the other isn't yet (CLOSE-WAIT)", "proc_pid_fd(5)"]);
         has(11, &["Remote: 127.0.0.1:52000"]);
         assert!(!of(0).contains("Opened") && !of(4).contains("Opened") && !of(1).contains("Asked for"));
@@ -1476,6 +1932,16 @@ mod tests {
         assert!(!l.title(200, false).contains("unsure") && !l.title(200, false).contains("missed") && l.title(200, false).contains("no UDP of containers"), "{}", l.title(200, false));
     }
 
+    /// A filter for what only packets tell says how to have them read.
+    #[test]
+    fn a_filter_for_packets_says_that_none_are_read() {
+        for (s, words, want) in [(sample(), "app:tls", "3 more whose protocol, name and interface aren't known, as only packets tell them and none are read: s looks closer."), (sample_closer(), "app:tls", "3 more whose protocol, name, program, user, port or direction isn't known: leave that word out to see them."), (sample(), "port:443", "3 more whose program, user, port or direction isn't known: leave that word out to see them.")] {
+            let mut l = on(Page::Connections, s.clone());
+            (l.text, l.unsure) = (words.into(), 3);
+            assert_eq!(l.lacks(&s)[0].why, want);
+        }
+    }
+
     /// Those that a filter leaves out only because nobody knows are counted, those that it looks at.
     #[test]
     fn unsure_ones_are_counted() {
@@ -1497,12 +1963,12 @@ mod tests {
     #[test]
     fn an_unseen_program_has_its_user() {
         let mut c = (*sample().rows[10]).clone();
-        assert_eq!(row(&c, "", 0, false).cells[0], "-", "without root the box says it");
+        assert_eq!(row(&c, "", 0, PLAIN).cells[0], "-", "without root the box says it");
         c.who.how = How::Unseen;
-        assert_eq!(row(&c, "", 0, false).cells[0], "- (user 33)");
+        assert_eq!(row(&c, "", 0, PLAIN).cells[0], "- (user 33)");
         assert_eq!((fit("PROGRAM", "- (user 65534)", 13).as_str(), fit("PROGRAM", "a - (b) and more", 8).as_str()), ("-", "a - (b)"));
         c.who.uid = None;
-        assert_eq!(row(&c, "", 0, false).cells[0], "-");
+        assert_eq!(row(&c, "", 0, PLAIN).cells[0], "-");
     }
 
     /// A list longer than the page draws: the newest, and the title says so. Sorted, all of them count: the
@@ -1629,11 +2095,11 @@ mod tests {
         }
         assert_eq!(say(&mut l, "pid:4121 port:"), "2");
         let wrong = l.wrong.clone().expect("a port without a number is no filter");
-        assert_eq!(l.note(), wrong);
+        assert_eq!(l.note(true), wrong);
         // the title has it instead of the numbers, as much of it as there is room for
         assert_eq!((l.title(300, false), l.title(57, true).as_str()), (wrong, "port:: needs a value: port:443,…"));
         assert_eq!(say(&mut l, "pid:4121 port:443"), "2");
-        assert_eq!((l.wrong.is_none(), l.note().as_str()), (true, ""));
+        assert_eq!((l.wrong.is_none(), l.note(true).starts_with("s looks closer")), (true, true));
         // nothing passes: the page says so
         assert_eq!(say(&mut l, "process:nosuch"), "");
         assert!(screen(&mut l, PANES[0]).join("").contains("No connection passes the filter"));
@@ -1768,6 +2234,362 @@ mod tests {
         assert!(l.table.state.selected() != Some(at), "it has another place now");
     }
 
+    // -------------------------------------------------------------- the closer look
+
+    /// The list looked at closer, with these changes to what it says of the look.
+    fn closer(with: impl FnOnce(&mut Looking)) -> Snapshot {
+        let mut s = sample_closer();
+        with(s.status.closer.as_mut().unwrap());
+        s
+    }
+
+    /// The seventh and eighth column have what the packets said: a word that only the port says has a question
+    /// mark, also where the column has no room for all of it.
+    #[test]
+    fn a_guess_never_looks_like_proof() {
+        let l = on(Page::Connections, sample_closer());
+        let cells = |i: usize| l.table.rows[i].cells[PROTO..=NAME].join("|");
+        assert_eq!([0, 1, 2, 6, 8, 9].map(cells), ["TCP|", "TLS|www.example.com", "HTTP|shop.example", "SSH|", "QUIC?|", "DNS|nope.example"]);
+        assert_eq!((l.table.rows[1].colors.get(PROTO).copied().flatten(), l.table.rows[8].colors[PROTO], l.table.rows[0].colors[PROTO]), (None, Some(MUTED), Some(MUTED)));
+        for (t, w, want) in [("PostgreSQL?", 7, "Postg…?"), ("PostgreSQL?", 11, "PostgreSQL?"), ("BitTorrent", 7, "BitTor…"), ("QUIC?", 5, "QUIC?"), ("QUIC?", 3, "Q…?")] {
+            assert_eq!(if t.len() > w { fit("PROTO", t, w) } else { t.into() }, want);
+        }
+        assert!((0..12).all(|w| fit("PROTO", "PostgreSQL?", w).chars().count() <= w && fit("NAME", "www.example.com", w).chars().count() <= w));
+        // whose a site is stands at its end
+        assert_eq!(fit("NAME", "accounts.example.com.elsewhere.test", 20), "….com.elsewhere.test");
+        // a password that anybody on the way can read
+        let mut s = sample_closer();
+        let c = Arc::make_mut(&mut s.rows[2]);
+        c.seen = Some(Arc::new(conns::Seen { note: "GET, login in the clear".into(), ..(**c.seen.as_ref().unwrap()).clone() }));
+        // (never by its colour alone)
+        let l = on(Page::Connections, s.clone());
+        assert_eq!((l.table.rows[2].colors[PROTO], l.table.rows[2].cells[PROTO].as_str(), fit("PROTO", "PostgreSQL!", 7).as_str()), (Some(YELLOW), "HTTP!", "Postg…!"));
+        assert!(Filter::parse("\"in the clear\"").unwrap().matches(&s.rows[2], ""));
+        let b = boxed(&s.rows[2], &s, "", "");
+        assert!(b.contains("Protocol: HTTP over TCP: GET, login in the clear\n") && b.contains("T1040"), "{b}");
+        // every word there is has a label that is a reference's or none
+        for a in crate::sys::proto::APPS {
+            assert!(!label(a.word).is_empty() && document(a.word).is_none_or(|d| !crate::refs::find(d, true).is_empty()), "{}", a.word);
+        }
+        assert_eq!(label("nosuch"), "");
+    }
+
+    /// With NAME there every column is whole on each of the usual screens as well, and none is cut without
+    /// saying so; where WHERE finds no room the name has it.
+    #[test]
+    fn names_have_their_column() {
+        for (pane, first) in PANES.into_iter().zip([
+            "PROGRAM REMOTE STATE ↓/S ↑/S",
+            "PROGRAM REMOTE STATE ↓/S ↑/S DIR PROTO",
+            "PROGRAM REMOTE STATE ↓/S ↑/S DIR PROTO NAME",
+            "PROGRAM REMOTE STATE ↓/S ↑/S DIR PROTO NAME RTT MS RESENT AGE",
+        ]) {
+            let mut l = on(Page::Connections, sample_closer());
+            let mut seen = std::collections::BTreeSet::new();
+            loop {
+                let rows = screen(&mut l, pane);
+                let cols = heads(&l, &rows);
+                if seen.is_empty() {
+                    assert_eq!(cols.iter().map(|c| l.table.headers[c.0].as_str()).collect::<Vec<_>>().join(" "), first, "{pane:?}\n{}", rows.join("\n"));
+                }
+                seen.extend(cols.iter().map(|c| c.0));
+                for (y, r) in l.table.rows.iter().enumerate().take(pane.1 as usize - 3) {
+                    let line: Vec<char> = rows[y + 2].chars().collect();
+                    for &(i, x, w) in &cols {
+                        let shown: String = line[x..x + w].iter().collect::<String>().trim_end().to_string();
+                        assert!(shown == r.cells[i] || shown.contains('…') || r.cells[i].starts_with(&format!("{shown} ")), "{pane:?}: {:?} is {shown:?} on screen, and {:?}", l.table.headers[i], r.cells[i]);
+                    }
+                }
+                if !l.table.hstep(true) {
+                    break;
+                }
+            }
+            assert_eq!(seen.len(), 17, "{pane:?}: {:?}", l.table.headers);
+        }
+        // terminals of 150, 200 and 300 columns: the name isn't cut beside a WHERE that is twice as wide as it needs
+        let name = |room| columns(room, Cols { names: true, inside: true })[NAME].1;
+        assert_eq!([121, 171, 271].map(name), [24, 37, 40]);
+        for room in 20..400 {
+            for cols in [Cols { names: true, inside: true }, Cols { names: true, inside: false }, INSIDE, PLAIN] {
+                let v = columns(room, cols);
+                assert_eq!((v[PROTO].0, v.iter().any(|c| c.0 == "NAME"), v.iter().any(|c| c.0 == "IN")), ("PROTO", cols.names, cols.inside));
+                // what is widened still fits
+                let shown = (1..=v.len()).rev().map(|n| v[..n].iter().map(|c| c.1 + 1).sum::<usize>() - 1).find(|w| *w <= room);
+                assert!(room < 60 || shown.is_some_and(|w| w <= room && (!cols.names || w + 12 + 21 > room || v.iter().map(|c| c.1 + 1).sum::<usize>() <= room + 1)), "{room} {cols:?} {shown:?}");
+            }
+        }
+    }
+
+    /// NAME comes with the packets, or with a name, and goes with both: the sort stays with its column, also
+    /// when IN comes or goes at the same time.
+    #[test]
+    fn the_name_column_comes_and_goes() {
+        let mut l = on(Page::Connections, sample());
+        screen(&mut l, PANES[3]);
+        let pid = l.table.headers.iter().position(|h| h == "PID").unwrap();
+        l.table.sort_by(pid);
+        l.on_filter();
+        let mut host = sample_closer();
+        host.rows.retain(|c| c.who.place.engine.is_empty());
+        // a name that is left when no packets are read any more
+        let mut left = sample_closer();
+        left.status.closer = None;
+        for (s, n) in [(sample_closer(), 17), (host, 16), (sample(), 16), (left, 17), (closer(|l| l.no_packets = Some("why".into())), 17), (sample(), 16)] {
+            l.show(Arc::new(s));
+            screen(&mut l, PANES[3]);
+            assert_eq!((l.table.headers.len(), l.table.sort_label().as_str()), (n, "PID ▼"), "{:?}", l.table.headers);
+        }
+        // both go at once, sorted by the column before IN
+        l.show(Arc::new(sample_closer()));
+        l.table.sort = Some((10, true));
+        let mut plain = sample();
+        plain.rows.retain(|c| c.who.place.engine.is_empty());
+        l.show(Arc::new(plain));
+        screen(&mut l, PANES[3]);
+        assert_eq!(l.table.sort_label(), "AGE ▼");
+        // sorted by the name itself, the sort ends with it
+        l.show(Arc::new(sample_closer()));
+        l.table.sort = Some((NAME, false));
+        l.show(Arc::new(sample()));
+        assert_eq!(l.table.sort, None);
+    }
+
+    /// The boxes say what the packets told and who made the socket, and what they can't tell.
+    #[test]
+    fn a_box_says_what_the_closer_look_brought() {
+        let s = sample_closer();
+        let has = |c: &Conn, s: &Snapshot, want: &[&str], not: &[&str]| {
+            let t = boxed(c, s, "", "");
+            assert!(want.iter().all(|w| t.contains(w)) && !not.iter().any(|w| t.contains(w)), "{want:?}, not {not:?}\n{t}");
+        };
+        has(&s.rows[1], &s, &["Name: www.example.com, as the client asked for it (TLS)\n", "Protocol: TLS over TCP: 1.3 offered\n", "Program by: the process that holds the socket\n", "Seen in: the kernel's tables and its packets on eth0 (large ones aren't read)\n", "packet(7), RFC 8446"], &[]);
+        has(&s.rows[2], &s, &["Name: shop.example, as the request named it (HTTP)\n"], &[]);
+        has(&s.rows[9], &s, &["Name: nope.example, the name it asks for (DNS)\n", "Protocol: DNS over UDP: A\n", "Received: at least 1.2 KiB (1204 bytes), counted from its packets since 20", "Seen in: the kernel's tables and 16 packets on eth0\n"], &["(large ones"]);
+        // made by a process that is gone: its name in quotes, no proof
+        has(&s.rows[4], &s, &["Program: \"sh\", as it called itself: its file wasn't seen\n", "Process: 5002, which has ended since or runs another program\n", "Program by: the kernel, which noted the process as it made the socket; that had ended before it could be looked into, or had become another program, so its name is only what it called itself (eBPF program 1111)\n", "bpf(2)", "Protocol: TCP: what it carries isn't known, none of its packets was read\n", "Seen in: the kernel's tables; none of its packets was read\n"], &["Name:"]);
+        assert_eq!(name(&s.rows[4]), "\"sh\" to 203.0.113.10:22");
+        assert_eq!((self_given("tokio-runtime-w (thread)").as_str(), self_given("a \"b\"").as_str()), ("\"tokio-runtime-w\" (thread)", "\"a \"b\"\""));
+        let mut c = (*s.rows[4]).clone();
+        c.who.program = "/usr/bin/dash".into();
+        has(&c, &s, &["Program: /usr/bin/dash\n", "Process: 5002 (sh)\n", "Program by: the kernel, which noted the process as it made the socket (eBPF program 1111)\n"], &["called itself"]);
+        // only its port
+        let of = |app: &'static str, sure| Some(Arc::new(conns::Seen { app, sure, iface: "wg\x1b0".into(), vlan: Some(12), packets: [1, 0], ..Default::default() }));
+        let mut c = Conn { remote: "192.0.2.9:443".parse().unwrap(), seen: of("quic", false), ..(*s.rows[9]).clone() };
+        has(&c, &s, &["Protocol: UDP: port 443 is used for QUIC, but nothing in its packets says that this is QUIC\n", "1 packet on wg\u{fffd}0, VLAN 12\n"], &["Name:", "QUIC over"]);
+        c.remote.set_port(4433);
+        has(&c, &s, &["Protocol: UDP: its port is used for QUIC, but"], &[]);
+        c.seen = of("", false);
+        has(&c, &s, &["Protocol: UDP: what it carries isn't known, nothing in its packets was recognised\n"], &[]);
+        assert_eq!(protocol(&c), "UDP");
+        // one that only packets tell of, as its socket is open for any, and one that has gone silent
+        c.kernel_state = "UNCONN";
+        has(&c, &s, &["State: open: its socket isn't set to one address, and packets go to this one (UNCONN)\n", "Seen in: 1 packet on wg\u{fffd}0, VLAN 12; the kernel's tables have its socket, and no other end for it\n"], &["set to this one address"]);
+        c.state = State::Idle;
+        has(&c, &s, &["State: idle: no packet for half a minute\n"], &[]);
+        assert_eq!(row(&c, "", 0, PLAIN).colors[2], Some(MUTED));
+        // it goes silent, or `s` stops the reading: nobody said that it closed, and the look after that didn't count it
+        let since = s.status.closer.as_ref().unwrap().since;
+        (c.opened, c.state, c.end, c.closed) = (None, State::Closed, End::Missed, Some(since - 5_000));
+        has(&c, &s, &["State: closed, as far as packets tell: none came for a minute, there was no room for it, or none are read any more. Its socket can still be open\n", &format!("Last packet: {}\n", when(since - 5_000)), "Opened: when packets began to be read, or before: its age isn't known\n", "Program by: the process that had the socket then\n", "counted from its packets\n"], &["Closed:", "gone at the next look", "since 20", "before the list started", "held the socket"]);
+        c.closed = Some(since + 5_000);
+        has(&c, &s, &["counted from its packets since 20"], &[]);
+        // the kernel says it of the socket itself
+        c.end = End::Told;
+        has(&c, &s, &["State: closed\n", ": the kernel said so\n"], &["can still be open"]);
+        // a site that wasn't told, or was told before anybody read it
+        let nameless = |opened, s: &Snapshot| {
+            let mut c = (*s.rows[1]).clone();
+            c.opened = opened;
+            c.seen = Some(Arc::new(conns::Seen { name: String::new(), name_by: None, ..(**c.seen.as_ref().unwrap()).clone() }));
+            c
+        };
+        has(&nameless(None, &s), &s, &["Name: not known: the client says it at the start, and that was before packets were read\n"], &[]);
+        has(&nameless(Some(s.at), &s), &s, &["Name: not known: the client gave none, or it was cut\n"], &[]);
+        // a name learned from an answer that had this address
+        let mut c = (*s.rows[1]).clone();
+        c.seen = Some(Arc::new(conns::Seen { name_by: Some(NameBy::Dns), ..(**c.seen.as_ref().unwrap()).clone() }));
+        has(&c, &s, &["Name: www.example.com, the name whose address this was, as looked up here just before (DNS)\n"], &[]);
+        // UDP's bytes: all of them when it began under the look and nothing was dropped
+        let clean = closer(|l| l.dropped = 0);
+        let mut c = (*clean.rows[9]).clone();
+        c.opened = Some(clean.at);
+        c.rx_rate = Some(2048.0);
+        has(&c, &clean, &["Received: 1.2 KiB (1204 bytes), counted from its packets, 2.0 KiB a second now\n", "Sent: 310 bytes, counted from its packets\n"], &["at least"]);
+        (c.rx, c.tx) = (None, None);
+        has(&c, &clean, &["Received: not known: the kernel counts no bytes for a UDP socket, and none of its packets was read\n"], &[]);
+        // while only the kernel is asked nothing of all this stands there
+        let s = sample();
+        has(&s.rows[1], &s, &["Protocol: TCP\n"], &["Seen in", "Name:", "packet(7)"]);
+    }
+
+    /// Its number can be another's by now: a process that was gone before it could be looked into isn't opened.
+    #[test]
+    fn a_program_that_is_gone_is_not_opened() {
+        let mut s = sample_closer();
+        let c = Arc::make_mut(&mut s.rows[4]);
+        (c.who.pid, c.state) = (Some(std::process::id()), State::Open);
+        let mut l = on(Page::Connections, s);
+        l.table.select_key("5");
+        assert!(!l.hints().iter().any(|h| h.0 == "p") && !l.chips().iter().any(|h| h.key == KeyCode::Char('p')));
+        assert!(matches!(press(&mut l, 'p'), Act::Status(t, _) if t == format!("process {} (\"sh\") has ended, or runs another program by now", std::process::id())));
+    }
+
+    /// The title says since when and where the list looks closer, as far as there is room beside what is
+    /// missing; and what the look lacks, only when it lacks something.
+    #[test]
+    fn titles_say_that_it_looks_closer() {
+        let clean = || closer(|l| (l.dropped, l.tries) = (0, Vec::new()));
+        let since = clock(clean().status.closer.unwrap().since, clean().at);
+        let mut l = on(Page::Connections, clean());
+        let head = "Connections · 8 open, 4 closed · looking closer";
+        assert_eq!(l.title(200, false), format!("{head} since {since} on every interface, eBPF program 1111"));
+        assert_eq!([110, 90, 70, 60].map(|w| l.title(w, false)), [format!("{head} since {since} on every interface, eBPF program 1111"), format!("{head} since {since} on every interface"), format!("{head} since {since}"), head.into()]);
+        assert_eq!((l.title(57, true).as_str(), l.title(40, true).as_str()), ("8 open, 4 closed · looking closer", "8 open, 4 closed"));
+        l.show(Arc::new(closer(|l| (l.dropped, l.tries, l.look.iface, l.program) = (0, Vec::new(), Some("eth0".into()), None))));
+        assert_eq!(l.title(200, false), format!("{head} since {since} on eth0"));
+        let forgot = format!("makers forgotten at {}", clock(sample().at - 60_000, sample().at));
+        for (with, long, short, why) in [
+            ((|l: &mut Looking| l.dropped = 12) as fn(&mut Looking), "the kernel dropped 12 packets", "12 dropped", "The kernel dropped 12 packets before they were read: the bytes of UDP are at least what stands here"),
+            (|l| l.no_packets = Some("a sandbox forbids it.".into()), "no packets are read", "no packets", "Protocols, names and the bytes of UDP: no packets are read: a sandbox forbids it."),
+            (|l| l.no_makers = Some("Linux 5.8 is needed\x1b".into()), "short-lived programs aren't named", "short ones unnamed", "doesn't note who makes each socket: Linux 5.8 is needed\u{fffd}."),
+            (|l| l.forgot_at = Some(sample().at - 60_000), &forgot, "makers forgotten", "so many sockets were opened at once that the kernel forgot who had made others"),
+            (|l| l.no_tracks = Some("nf_conntrack_netlink isn't loaded".into()), "translated addresses aren't told apart", "no translation", "Which addresses are translated: nf_conntrack_netlink isn't loaded. A connection to a container's"),
+            (|l| l.left_out = 7, "7 seen in packets left out", "7 had no room", "7 connections seen in packets had no room in the list."),
+            (|l| l.tries = vec![Try { from: "203.0.113.77".parse().unwrap(), ports: 4211, packets: 4300, first: 0, last: 0 }], "203.0.113.77 tried 4211 ports here", "4211 ports tried", ""),
+        ] {
+            let mut s = clean();
+            with(s.status.closer.as_mut().unwrap());
+            let mut l = on(Page::Connections, s.clone());
+            assert!(l.title(200, false).ends_with(&format!(" · {long}")) && l.title(200, false).contains("looking closer since"), "{}", l.title(200, false));
+            assert!(l.title(57, true).contains(short) && l.title(57, true).starts_with("8 open, 4 closed · "), "{}", l.title(57, true));
+            let t = boxed(&s.rows[0], &s, "", "");
+            assert!(t.contains(why) && t.contains("What the list lacks") != why.is_empty(), "{t}");
+            // Traffic lacks what it is about
+            l.set_page(Page::Traffic);
+            assert_eq!((l.title(200, false).contains(long), l.title(200, false).contains("UDP counted since")), (!long.contains("short-lived") && !long.contains("tried"), !long.contains("no packets")), "{}", l.title(200, false));
+        }
+        // nothing of it works: it doesn't look closer
+        let s = closer(|l| (l.dropped, l.tries, l.no_packets, l.no_makers, l.program) = (0, Vec::new(), Some("x".into()), Some("y".into()), None));
+        assert_eq!(on(Page::Connections, s).title(200, false), "Connections · 8 open, 4 closed · no packets are read, short-lived programs aren't named");
+        // over once those it concerns have left the list
+        assert!(!on(Page::Connections, closer(|l| l.forgot_at = Some(sample().at - 301_000))).title(200, false).contains("forgotten"));
+        // what wasn't asked for isn't missing
+        let s = closer(|l| (l.dropped, l.tries, l.look.packets, l.look.makers, l.no_packets, l.no_makers, l.program) = (0, Vec::new(), false, false, Some("x".into()), Some("y".into()), None));
+        assert_eq!(on(Page::Connections, s).title(200, false), format!("{head} since {since}"));
+        // one knock on a closed port is no news
+        let s = closer(|l| (l.dropped, l.tries) = (0, l.tries[1..].to_vec()));
+        assert!(!on(Page::Connections, s).title(200, false).contains("tried"));
+        assert_eq!([(0, 0), (0, 3 * 86_400_000)].map(|(a, b)| clock(a, b).len()), [5, 16], "another day has its date");
+    }
+
+    /// `s` opens the form, starts what is ticked, and stops it: the same key all the time. Without root, and in
+    /// a dry run, nothing begins.
+    #[test]
+    fn s_looks_closer_and_stops() {
+        let real = Shared { dry_run: false, ..sh(true) };
+        let key = |l: &mut Live, sh: &Shared| l.key(KeyEvent::from(KeyCode::Char('s')), sh);
+        let hint = |l: &Live| (l.hints().iter().find(|h| h.0 == "s").unwrap().1, l.chips().iter().find(|c| c.key == KeyCode::Char('s')).unwrap().on);
+        let mut l = on(Page::Connections, sample());
+        assert_eq!((hint(&l), l.note(true).starts_with("s looks closer: "), l.note(false).as_str()), (("look closer", false), true, "looking closer (s) needs root"));
+        assert!(matches!(key(&mut l, &sh(false)), Act::Status(t, crate::app::Level::Warn) if t.contains("needs root") && t.contains("eBPF")));
+        let Act::Form { fields, tag, .. } = key(&mut l, &real) else { panic!("no form") };
+        assert_eq!((tag, fields.iter().map(|f| (f.label.as_str(), f.value.as_str())).collect::<Vec<_>>()), ("cx-look", vec![("Read packets", "yes"), ("Interface", "any"), ("Ask the kernel who", "yes")]));
+        // what it does to the machine, and what it leaves there, is said before it begins
+        let hints: String = fields.iter().map(|f| f.hint.as_str()).collect();
+        for w in ["packet socket", "without any rights", "nothing is saved", "24 instructions", "half a microsecond", "cp_rootkit_bpf", "cpb_rootkit_bpf", "system log", "detection agent", "s stops it"] {
+            assert!(hints.contains(w), "{w:?} isn't said: {hints}");
+        }
+        assert_eq!(hints.contains("0::/") && hints.contains("cpb_escape_ns and cpb_escape_mount"), !group2_mounted());
+        let answers = |a: [&str; 3]| a.map(String::from).to_vec();
+        assert!(l.form("cx-look", &answers(["no", "", "no"]), &real).is_err_and(|e| e.contains("read packets")));
+        assert!(matches!(l.form("cx-look", &answers(["yes", "lo", "yes"]), &sh(true)), Ok(Act::Status(t, _)) if t == "dry run: the list would look closer, reading packets on lo, having the kernel note who makes each socket"));
+        assert_eq!((hint(&l), l.look.iface.clone()), (("look closer", false), None));
+        // typed, and not there: nothing begins
+        assert!(l.form("cx-look", &answers(["yes", "nosuch0", "yes"]), &real).is_err_and(|e| e == "nosuch0: no interface here has that name") && !l.looks());
+        assert!(matches!(l.form("cx-look", &answers(["yes", "lo", "no"]), &real), Ok(Act::Status(t, _)) if t == "the closer look begins, s stops it: reading packets on lo"));
+        // the list doesn't show it yet
+        assert_eq!((hint(&l), l.title(200, false).as_str()), (("stop looking closer", true), "Connections · 8 open, 4 closed · beginning to look closer"));
+        l.show(Arc::new(sample()));
+        assert!(l.looks(), "a list that was made before");
+        l.show(Arc::new(sample_closer()));
+        assert_eq!((hint(&l), l.wish), (("stop looking closer", true), None));
+        assert!(matches!(key(&mut l, &sh(false)), Act::Status(t, _) if t == "not looking closer any more: no packets are read, and eBPF program 1111 goes"));
+        assert!(hint(&l) == ("look closer", false) && !l.title(200, false).contains("looking closer"), "{}", l.title(200, false));
+        l.show(Arc::new(sample()));
+        assert_eq!((l.wish, l.looks()), (None, false));
+        // the next form begins with the last answers, as far as the interface is still there
+        let Act::Form { fields, .. } = key(&mut l, &real) else { panic!("no form") };
+        assert_eq!((fields[0].value.as_str(), fields[2].value.as_str(), &l.look), ("yes", "no", &Look { packets: true, iface: Some("lo".into()), makers: false }));
+        // an interface without packets to read there means nothing
+        l.form("cx-look", &answers(["no", "lo", "yes"]), &real).unwrap();
+        assert_eq!(l.look, Look { packets: false, iface: None, makers: true });
+        assert!(l.form("other", &[], &real).is_ok_and(|a| matches!(a, Act::None)));
+    }
+
+    /// A closer look ends with the list when nobody looks at that for two minutes, and doesn't begin again by
+    /// itself: the page says when it ended, until the next one.
+    #[test]
+    fn a_closer_look_that_ended_is_said() {
+        let mut l = on(Page::Connections, sample_closer());
+        (l.held, l.seen_at) = (false, sample().at - 600_000);
+        l.engine = Some(Engine::start(Want { grace: Some(std::time::Duration::ZERO), changes: None, once: false, look: None }));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut was = l.seen_at;
+        while l.snap.is_some() {
+            assert!(std::time::Instant::now() < until, "it never stopped");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            was = l.seen_at;
+            l.start();
+        }
+        assert_eq!(l.ended, Some(was + 120_000), "two minutes after it was drawn last");
+        // a list without one that stops as well has nothing to say of it
+        (l.snap, l.engine) = (Some(Arc::new(sample())), Some(Engine::start(Want { grace: Some(std::time::Duration::ZERO), changes: None, once: false, look: None })));
+        while l.snap.is_some() {
+            assert!(std::time::Instant::now() < until, "it never stopped");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            l.start();
+        }
+        assert_eq!(l.ended, None);
+        (l.held, l.engine) = (true, None);
+        let s = sample();
+        l.ended = Some(s.at - 60_000);
+        l.show(Arc::new(s.clone()));
+        let at = clock(s.at - 60_000, s.at);
+        assert!(!l.looks() && l.title(200, false).ends_with(&format!("4 closed · the closer look ended at {at}")) && l.title(57, true).contains(&format!("closer till {at}")), "{}", l.title(200, false));
+        let Act::Detail(_, lines) = press(&mut l, '\n') else { panic!("no box") };
+        assert!(lines.iter().any(|x| x.spans.iter().any(|x| x.content.contains("as nobody had looked at the list for two minutes. s begins it again."))));
+        // beside what else is missing it comes first
+        let mut more = s.clone();
+        (more.status.refused, more.status.deaf) = (1, 2);
+        l.show(Arc::new(more));
+        assert!(l.title(75, true).contains(&format!(" · closer till {at}, +2 more")), "{}", l.title(75, true));
+        l.form("cx-look", &["yes".into(), "any".into(), "yes".into()], &Shared { dry_run: false, ..sh(true) }).unwrap();
+        assert!(l.ended.is_none() && !l.title(200, false).contains("ended"));
+    }
+
+    /// `t` lists who tried ports here, where somebody did: they are no connections, and the box says so.
+    #[test]
+    fn who_tried_ports_has_a_box() {
+        let mut l = on(Page::Connections, sample());
+        assert!(!l.hints().iter().any(|h| h.0 == "t") && matches!(press(&mut l, 't'), Act::Status(..)));
+        l.show(Arc::new(closer(|l| l.tries.clear())));
+        assert!(!l.hints().iter().any(|h| h.0 == "t") && matches!(press(&mut l, 't'), Act::Status(t, _) if t.starts_with("nobody has tried a port here in vain since 20")));
+        l.show(Arc::new(closer(|l| {
+            let one = l.tries[1].clone();
+            l.tries.extend((0..60).map(|i| Try { from: [198, 51, 100, i].into(), ..one.clone() }));
+        })));
+        assert!(l.hints().contains(&("t", "who tried ports")) && l.chips().iter().any(|c| c.label.ends_with("(t)")));
+        let Act::Detail(title, lines) = press(&mut l, 't') else { panic!("no box") };
+        let text: Vec<String> = lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+        assert_eq!((title.as_str(), lines.len()), ("Who tried ports here", TRIES + 4));
+        assert!(text[0].starts_with("203.0.113.77 ") && text[0].contains("4211 ports in 4300 packets, 20") && text[1].contains("1 port in 3 packets, ") && text[TRIES].contains("12 more, which"), "{text:?}");
+        assert!(text.concat().contains("they aren't in the list") && text.concat().contains("can be forged"));
+        // more than the list keeps are counted all the same
+        l.show(Arc::new(closer(|l| l.more_tries = 1_700)));
+        let Act::Detail(_, lines) = press(&mut l, 't') else { panic!("no box") };
+        assert!(lines[2].spans.iter().any(|s| s.content.contains("1700 more, which")), "{lines:?}");
+    }
+
     fn programs() -> Vec<Program> {
         vec![
             Program { pid: Some(4121), name: "curl".into(), tcp: 3, udp: 1, rx_rate: 88_187_310.0, tx_rate: 0.0, rx: 1_234_567_890, tx: 1_830, counted: true, top_remote: "2606:2800:21f:cb07:6820:80da:af6b:8b2c".into(), remotes: 4, ..Default::default() },
@@ -1793,7 +2615,7 @@ mod tests {
             assert!(t[0].starts_with("╭ Traffic by program · 4 ") && t[1].contains(heads), "{}", t.join("\n"));
         }
         assert!(screen(&mut l, PANES[3])[2].contains("2606:2800:21f:cb07:…:8b2c (+3 more)"), "{}", screen(&mut l, PANES[3])[2]);
-        assert!(l.note().contains("UDP"));
+        assert!(l.note(true).contains("UDP"));
         // Enter: the process; o: its connections, with the filter that picks them
         assert!(matches!(press(&mut l, '\n'), Act::Process(4121)));
         for (i, want) in [(2, "whose connections these are isn't known"), (3, "no process seen here has these sockets open")] {
@@ -1833,7 +2655,7 @@ mod tests {
         assert_eq!(l.table.rows.len(), 12);
         l.held = false;
         // it stops at once when nobody looks
-        l.engine = Some(Engine::start(Want { grace: Some(std::time::Duration::ZERO), changes: None, once: false }));
+        l.engine = Some(Engine::start(Want { grace: Some(std::time::Duration::ZERO), changes: None, once: false, look: None }));
         let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut last = 0;
         while l.snap.is_some() {

@@ -57,6 +57,8 @@ pub mod sockdiag;
 pub mod who;
 // The live list of connections: rows that open, move data and close.
 pub mod conns;
+// The closer look at them: packets, and who makes each socket.
+pub mod closer;
 // The words that pick connections.
 pub mod connfilter;
 // What each kernel parameter does (own-words descriptions keyed to the kernel docs).
@@ -124,6 +126,26 @@ pub mod net;
 pub mod netdiag;
 pub mod geo;
 pub mod mmdb;
+// What a packet says: the decoders, and the head of a packet for the list of connections.
+pub mod decode;
+// Which protocol a payload is: one table of recognisers.
+pub mod proto;
+// The Initial packets of QUIC, which hold the name of the site.
+pub mod quic;
+// A TLS ClientHello put together from its pieces.
+pub mod hello;
+// Packets added up into connections.
+pub mod flow;
+// The packet socket, and the kernel's connection tracking.
+pub mod pktsock;
+pub mod ctrack;
+// The process that decodes packets without any rights, and what it says to the panel.
+pub mod caprights;
+pub mod capwire;
+pub mod capworker;
+pub mod caplook;
+// The eBPF program that says which process makes each socket.
+pub mod connhook;
 pub mod netcap;
 pub mod rdap;
 pub mod netegress;

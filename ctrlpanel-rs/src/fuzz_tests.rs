@@ -13,18 +13,18 @@ use crate::fsys::Root;
 use crate::sys::startup as st;
 
 /// CTRLPANEL_FUZZ_SCALE=20 cargo test fuzz runs twenty times as many cases.
-fn scale() -> u64 {
+pub(crate) fn scale() -> u64 {
     std::env::var("CTRLPANEL_FUZZ_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1)
 }
 
 /// A small, seeded pseudo-random generator: the same seed always gives the same cases, with
 /// no dependency on a crate.
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
     /// The next 64 random bits (Vigna's xorshift64*). A zero state would stay zero, which is why
     /// every seed is made odd.
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         // xorshift64*
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
@@ -32,7 +32,7 @@ impl Rng {
         self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
     /// A number below `n` (n must not be 0; the modulo bias doesn't matter here).
-    fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
     /// One of the fragments.
@@ -357,11 +357,14 @@ fn readers_and_plans_never_panic_on_random_trees() {
 
 /// Packets: the capture decoders, the link layers of capture files, the filter parser and the
 /// pcap and pcapng readers get valid packets with bytes flipped, cut short or grown, and plain
-/// noise. Bytes from the network are chosen by whoever sent them, and the panel may read them as
-/// root: nothing may panic, loop or allocate what a length field claims.
+/// noise. Bytes from the network are chosen by whoever sent them. A process without rights reads them, and
+/// still nothing may panic, loop or allocate what a length field claims.
 #[test]
 fn packets_and_capture_files() {
-    use crate::sys::netcap::{self as nc, Packet};
+    use crate::sys::decode::{Packet, decode, from_link, head, hexdump, is_arp};
+    use crate::sys::{capwire, netcap as nc};
+    // the head of a packet says what its decoding does
+    use crate::sys::decode::tests::agree;
     let ip = |proto: u8, l4: Vec<u8>| -> Vec<u8> {
         let t = (20 + l4.len()) as u16;
         [vec![0x45, 0, (t >> 8) as u8, t as u8, 0, 1, 0x40, 0, 64, proto, 0, 0, 10, 0, 0, 2, 10, 0, 0, 1], l4].concat()
@@ -396,6 +399,15 @@ fn packets_and_capture_files() {
         (0x8100, vec![0, 5, 8, 0, 0x45, 0, 0, 20, 0, 0, 0, 0, 1, 6, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2]),
     ];
     let filters = ["tcp port 443", "not (dns or http) and host 10.0.0.1", "src net 10.0.0.0/8 || dst port 53", "udp portrange 1-1024", "arp or icmp or icmp6 or quic or dhcp or tls or ssh or ntp or mdns or ip6"];
+    // and through all of a capture: filter, rows, sums, boxes, and the frames that say them
+    let looks = ["", "quic or dns", "not tls and port 443", "http or host 10.0.0.1"].map(|f| {
+        let mut l = (crate::sys::caplook::PARTS.look)();
+        l.begin(&capwire::Setup { filter: f.into(), capture: true, ..Default::default() }).unwrap();
+        l
+    });
+    let mut looks = looks;
+    let mut frames = Vec::new();
+    let mut told = 0;
     let parsed: Vec<nc::Filter> = filters.iter().map(|f| nc::parse_filter(f).unwrap().unwrap()).collect();
     for seed in 0..(400 * scale()) {
         let mut r = Rng(seed * 2 + 1);
@@ -415,23 +427,41 @@ fn packets_and_capture_files() {
         }
         let proto = if r.below(8) == 0 { r.next() as u16 } else { *proto };
         let p = Packet { proto, len: b.len() as u32, data: b.clone(), pkttype: r.below(6) as u8, ..Default::default() };
-        let d = nc::decode(&p);
+        let d = decode(&p);
+        let facts = nc::Facts { head: head(&p), arp: is_arp(&p), app: Some(d.app) };
+        agree(&p);
         for f in &parsed {
-            let _ = nc::matches(f, &d);
+            let _ = nc::judge(f, &facts);
         }
-        let mut st = nc::Stats::default();
-        st.add(&p, &d, "x");
-        let _ = nc::hexdump(&b, 512);
+        let _ = hexdump(&b, 512);
+        for l in &mut looks {
+            let Some(line) = l.packet(&p, r.below(2) == 0) else { continue };
+            let _ = l.line(&p, &line.mark);
+            let a = l.show(&p, &line.mark, r.below(2) == 0);
+            assert!(a.hidden as usize <= b.len());
+            if r.below(20) == 0 {
+                l.tick();
+                for mut f in l.fresh().into_iter().chain(l.changed()) {
+                    assert!(capwire::encode(&mut f, &mut frames), "too long for a frame: {f:?}");
+                    told += 1;
+                }
+                frames.clear();
+            }
+        }
         for link in [0, 1, 101, 108, 113, 228, 229, 276, r.next() as u32] {
-            let _ = nc::decode(&nc::from_link(link, &b, b.len() as u32));
+            agree(&from_link(link, &b, b.len() as u32));
         }
         // filters made of the words a filter knows, in any order
         let words = ["host", "src", "dst", "net", "port", "portrange", "and", "or", "not", "(", ")", "tcp", "dns", "10.0.0.1", "10.0.0.0/8", "::1", "53", "1-9", "&&", "!", "||", "x"];
         let f: Vec<&str> = (0..r.below(12)).map(|_| r.pick(&words)).collect();
         if let Ok(Some(f)) = nc::parse_filter(&f.join(" ")) {
-            let _ = nc::matches(&f, &d);
+            let _ = nc::judge(&f, &facts);
         }
     }
+    for l in &mut looks {
+        told += l.finish().len();
+    }
+    assert!(told > 100, "{told}");
     // capture files: one written, then damaged, read back to its end
     let dir = std::env::temp_dir().join(format!("ctrlpanel-fuzz-pcap-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -466,7 +496,7 @@ fn packets_and_capture_files() {
         if let Ok(mut rd) = crate::sys::pcapfile::Reader::open(&path) {
             let mut n = 0;
             while let Some(p) = rd.next_packet() {
-                let _ = nc::decode(&p);
+                agree(&p);
                 n += 1;
                 assert!(n < 10_000, "seed {seed}: reading doesn't end");
             }

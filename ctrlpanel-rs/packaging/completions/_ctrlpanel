@@ -450,17 +450,21 @@ _ctrlpanel() {
               _files && ret=0
             else
               local -a ifs=(/sys/class/net/*(N:t) any)
-              _alternative 'interfaces:interface:compadd -a ifs' 'words:keyword:(read seconds count snap size write promisc quiet filter)' && ret=0
+              _alternative 'interfaces:interface:compadd -a ifs' 'words:keyword:(read seconds count snap size write promisc quiet whole filter)' && ret=0
             fi
           elif (( CURRENT >= 3 )) && [[ $words[2] == connections ]]; then
             if (( ${words[3,CURRENT-1][(I)filter]} )); then
               # the words that pick connections: a value goes right after the colon
-              local -a keys=(process: pid: unit: user: container: port: sport: dport: host: src: dst: state: proto: where:)
-              local -a whole=(is:out is:in is:local is:ipv6 state:new state:open state:ending state:closed state:failed proto:tcp proto:udp not)
+              local -a keys=(process: pid: unit: user: container: port: sport: dport: host: src: dst: state: proto: app: name: sni: domain: iface: vlan: where:)
+              local -a whole=(is:out is:in is:local is:ipv6 state:new state:open state:idle state:ending state:closed state:failed proto:tcp proto:udp app:dns app:mdns app:llmnr app:tls app:http app:ssh app:dhcp app:ntp app:quic app:mysql app:postgresql app:redis app:mqtt app:ftp app:wireguard app:openvpn app:snmp app:stun app:bittorrent app:ssdp app:netbios not)
               compadd -S '' -a keys && ret=0
               compadd -a whole && ret=0
+            elif [[ $words[3] == watch && $words[CURRENT-1] == packets ]]; then
+              # packets takes an interface, or none for all of them
+              local -a ifs=(/sys/class/net/*(N:t) any)
+              _alternative 'interfaces:interface:compadd -a ifs' 'words:keyword:(all seconds hook filter)' && ret=0
             elif [[ $words[3] == watch && $words[CURRENT-1] != seconds ]]; then
-              _values 'keyword' 'all[also those between programs of this machine]' 'seconds[how long to watch]' 'filter[words that pick connections]' && ret=0
+              _values 'keyword' 'all[also those between programs of this machine]' 'seconds[how long to watch]' 'packets[read packets too: protocol, site, bytes of UDP (root)]' 'hook[have the kernel note who makes each socket (root)]' 'filter[words that pick connections]' && ret=0
             elif (( CURRENT == 3 )); then
               _values 'keyword' 'all[also those between programs of this machine]' 'watch[a line as each opens and closes]' 'filter[words that pick connections]' && ret=0
             elif [[ $words[3] != watch ]]; then
