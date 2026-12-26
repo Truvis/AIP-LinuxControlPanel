@@ -445,8 +445,10 @@ ctrlpanel net monitor|usage|alerts|sample|egress|metrics ...   a sample of every
                                             alert rules, which programs connect out, metrics for Prometheus
 ctrlpanel net connections [all] [filter WORDS...] [--json]
                                             every connection now, with its program, rates and container
-ctrlpanel net connections watch [all] [seconds N] [filter WORDS...] [--json]
-                                            a line as each opens and closes (--json: ECS events for a SIEM)
+ctrlpanel net connections watch [all] [seconds N] [packets [IFACE]] [hook] [filter WORDS...] [--json]
+                                            a line as each opens and closes (--json: ECS events for a SIEM);
+                                            packets: with protocol, site and bytes of UDP; hook: the kernel
+                                            notes who makes each socket (both root)
 ctrlpanel net capture|geoip|whois ...       packets; where an address is, and who holds it
 ctrlpanel netdisk [--json]                  NBD devices and iSCSI targets, their disks and mounts
 ctrlpanel netdisk nbd connect HOST EXPORT [port N] [device nbdN] [noboot]
@@ -649,8 +651,9 @@ time, using ESnet's cases. Profiles: Enter applies one, `n` saves the current va
 (`/etc/ctrlpanel/profiles/NAME.conf`, lines of `setting = value`), `e` edits a saved one, `x`
 deletes it, `i` lists its values against the current ones. In Network › Connections: Enter says
 everything about a connection, `p` opens its program, `c` hides or shows the closed ones, `a` those
-between programs of this machine, `w` asks who holds the other end; `/` takes words such as
-`process:curl`, `dport:443` or `not is:in`. In Network › Traffic: Enter opens the process popup, `o`
+between programs of this machine, `w` asks who holds the other end, `s` looks closer (packets, and who makes
+each socket; a form first) and stops that again; `/` takes words such as `process:curl`, `dport:443` or `not
+is:in`. In Network › Traffic: Enter opens the process popup, `o`
 shows its connections on the Connections tab with a filter for it, which Esc clears; rates need two
 looks (a second). The two are one list: it stops two minutes after you leave them, and begins anew
 when you come back later.
@@ -1078,7 +1081,8 @@ daemon:
 `ctrlpanel net connections` lists every TCP connection as the kernel has it now, and UDP where a
 program connected its socket, with the program, its container, the rates (it looks twice, a second
 apart) and the round trip; `net connections watch` writes a line as each opens and closes. The kernel
-is asked over netlink (sock_diag(7)), as `ss` does: no packet is read and nothing is changed.
+is asked over netlink (sock_diag(7)), as `ss` does: no packet is read and nothing is changed, unless `watch`
+is told to [look closer](#looking-closer).
 Questions it answers:
 
 ```
@@ -1113,18 +1117,57 @@ containers aren't seen: the last line says what may be missing, and why
 ([all the reasons](docs/OPTIONS.md#what-a-list-of-connections-may-lack)). What it doesn't say, as it is
 always so: UDP is here only where a program connected its socket. What is sent without that (many DNS
 and QUIC servers, sendto(2)) has no other end the kernel could name; Network › Listening shows such a
-socket with its program, Capture where it sends. Run it on the host, not in a container: there it
+socket with its program, `watch packets` where it sends. Run it on the host, not in a container: there it
 sees that container alone, and the host only with `--network host --pid host --cap-add SYS_PTRACE`
 ([the whole command](docs/OPTIONS.md#what-a-list-of-connections-may-lack)).
+
+### Looking closer
+
+What the kernel doesn't know, packets tell; and what is over too soon to be looked up, the kernel can note as it
+happens. Both only when asked for, as root: `s` in Network › Connections, `packets` and `hook` in the shell.
+
+```
+ctrlpanel net connections watch packets hook filter app:tls,quic,dns not is:in
+                                            which sites and names this machine asks for, and which program does
+ctrlpanel net connections watch packets eth0 filter port:443 not app:tls,quic
+                                            what goes over the port of the web and isn't the web
+ctrlpanel net connections watch hook filter user:www-data not is:in
+                                            each time the web server's user connects out, with the program,
+                                            however short
+```
+
+- **Reading packets** names the protocol (21 of them, by their bytes and not by their port; where only the port
+  fits there is a question mark), the site (the server name of TLS and of QUIC, whose first packets anybody can
+  open, HTTP's Host, DNS), and counts the bytes of UDP, also of UDP that is sent without connecting its socket.
+  Whoever tries ports here without an answer is counted, and is no connection. The packets are read by a process
+  that has given up every right: it runs as another user, can open no file and no socket, start nothing and send
+  nothing (seccomp(2) ends it at the first try), so a packet made to break a decoder gains nothing. It keeps
+  nothing; no password, query or path leaves it. TCP's large packets are left out in the kernel, which counts
+  TCP's bytes itself: beside a full line the small ones, with the names in them, still come through.
+- **Asking the kernel who** loads an eBPF program of 24 instructions, for new sockets and for connect(2). It notes
+  the process, and the list finds the note by the socket's cookie: 2,400 of 2,400 clients that were gone before
+  anybody could look had their program on each of Debian 11 and 12, Ubuntu 24.04, Fedora 44 and AlmaLinux 8.10. It
+  costs about half a microsecond a socket, never refuses one, and is gone with the panel, however that ends.
+- **What it leaves**: a line in the system log at start and end (identifier ctrlpanel-capture), records in the audit
+  log (this panel's rules call them cp_c2_sockfilter, cp_rootkit_bpf and cpb_rootkit_bpf), and perhaps a detection
+  agent's alert: an intruder's tool does the same two things. Where only cgroup v1 is mounted (RHEL 8), also
+  cpb_escape_ns, cpb_escape_mount and a line `0::/` in every /proc/PID/cgroup until a restart.
+- **What it can't tell**: a name is what the client asked for, and it can ask for any; with an Encrypted ClientHello
+  it may be a front. The program of a connection that came in is the one that took it, or the listener. A process
+  that is gone is known by its number, its user and the name it gave itself. ICMP is in Capture only.
+
+[docs/OPTIONS.md](docs/OPTIONS.md#looking-closer) has the details, and what each reason means that a watch gives for
+what is missing.
 
 ### Packet capture
 
 Network › Capture (`s`, or `ctrlpanel net capture`) captures packets on one interface or all of
 them and decodes each into a line: ARP, IPv4 and IPv6, TCP, UDP, ICMP and ICMPv6, and inside
 them DNS (with mDNS and LLMNR: the names asked and the answers), the TLS ClientHello's server
-name, ALPN and the versions offered, the ServerHello's version and cipher, HTTP/1 requests with
-their Host and the responses' status, DHCP (the message, the client, its host name), SSH's
-identification line, NTP and QUIC's version and packet type. Next to each, the local program
+name, ALPN and the versions offered, the ServerHello's version and cipher, the same names out of QUIC's first
+packets, HTTP/1 requests with their Host and the responses' status, DHCP (the message, the client, its host name),
+SSH's identification line, NTP, and MySQL, PostgreSQL, Redis, MQTT, FTP, WireGuard, OpenVPN, SNMP, STUN, BitTorrent,
+SSDP and NetBIOS by what their messages are. Next to each, the local program
 that sent or received it. `[` and `]` show the same capture as conversations (both directions,
 with the name and the program), names (every DNS query, TLS server name, HTTP host and DHCP
 host name, how often and by whom), hosts and protocols; Enter opens a packet's layers and bytes.
@@ -1132,8 +1175,8 @@ host name, how often and by whom), hosts and protocols; Enter opens a packet's l
 tcpdump's or the panel's own, as any user who may read it.
 
 A filter keeps what matters: `host A`, `net A/N`, `port N`, `portrange N-M`, `src` and `dst`,
-`tcp udp icmp icmp6 arp ip ip6`, and the protocols decoded, `dns tls http dhcp ssh quic ntp
-mdns`, joined with `and` (or nothing), `or`, `not` and parentheses: `tls or dns`, `src net
+`tcp udp icmp icmp6 arp ip ip6`, and the protocols decoded (`dns`, `tls`, `quic`, `mysql` and [the
+others](docs/OPTIONS.md#protocols)), joined with `and` (or nothing), `or`, `not` and parentheses: `tls or dns`, `src net
 10.0.0.0/8 and not port 22`. Addresses are numbers: nothing is looked up.
 
 How it captures: an AF_PACKET socket in cooked mode (packet(7)), so every kind of link
@@ -1143,38 +1186,40 @@ saved (the form's "Save to a file", or `write FILE`) as a pcap with link type LI
 keeps the interface and the direction; Wireshark and `tcpdump -r` read it. The panel's own go to
 /var/lib/ctrlpanel-net/captures, a directory only root may enter, and every capture file is
 created 0600 and new (never over a file, never through a link): packets can hold passwords sent
-in the clear. 30 seconds unless told otherwise, 100 MB a file at most (`size`). Every live capture writes a line to the system log
+in the clear. On the screen they are hidden: a request line ends at its `?` (`whole` shows all of it), and a
+packet's box shows its payload only where the protocol was recognised for certain and has no secret in it, else it
+says how many bytes it leaves out and why; `a` shows them all. The file has everything. 30 seconds unless told otherwise, 100 MB a file at most (`size`). Every live capture writes a line to the system log
 (identifier ctrlpanel-capture, facility auth) when it starts and when it ends: the interface,
 the file, who ran it. Capturing is sniffing (ATT&CK T1040); one that wasn't meant should be
 there to be found.
 
-The decoders read bytes whoever sent them chose, in a process that may be root: they are safe
-Rust with every offset checked and every loop bounded, and every name is escaped before it is
-shown (an escape sequence in a DNS name shows as `\x1b`, it never reaches the terminal); they are
-fuzzed with damaged packets and files.
+The decoders read bytes whoever sent them chose, so they run in a process of their own that has given up every
+right, for a capture file too: a user without rights, no capabilities, and a seccomp(2) filter that ends it when it
+tries to open, start or send anything. They are safe Rust with every offset checked and every loop bounded, and every
+name is escaped before it is shown (an escape sequence in a DNS name shows as `\x1b`, it never reaches the terminal);
+they are fuzzed with damaged packets and files.
 
-What it doesn't see: the server name in a QUIC Initial is encrypted (the version and packet type
-are shown); TLS 1.3 hides the certificates and everything after the ServerHello; DNS over HTTPS
-or TLS is TLS; each TCP segment is read on its own, so a ClientHello split across two segments
-shows what the first holds. The program is read from /proc when the packet arrives, newest
-processes first: on a veth, a TLS client that stayed two seconds was named every time; of the
-conversations that last a few milliseconds (curl, dig, an SSH client's banner), all were named on
-a quiet machine and three of five with other work running: a program that is gone within a
-millisecond or two can be missed. On loopback every packet arrives
+What it doesn't see: TLS 1.3 hides the certificates and everything after the ServerHello; DNS over HTTPS
+or TLS is TLS; QUIC's drafts and Google's own versions are named and not opened; with an Encrypted ClientHello the
+name may be a front. The program is the one that has the socket in the list of Network › Connections, which looks
+about once a second: a TLS client that stays two seconds is named, one that is gone after a few milliseconds
+(curl, dig) seldom is; `net connections watch packets hook` names those. A line of `net capture` waits up to 1.3
+seconds for its program. On loopback every packet arrives
 once, and is put down to the receiving end. Filtering happens after a packet is copied out of the
 kernel (tcpdump's filters run in the kernel), so a narrow filter on a busy link still costs the
 copying: on a veth at 15 to 19 Gbit/s (iperf3, 64 KB segments) a capture took 52,000 to 69,000
 packets a second, about half of one core, and the kernel dropped 0.02 to 0.4% of them, 2% with
 other heavy work on the same machine (the summary always says how many).
-The tab keeps the newest 5,000 packets (the first 2 KB of each) for its list; the sums cover them
-all, up to 10,000 conversations and 5,000 hosts and names.
+The tab keeps the newest 5,000 packets (the first 2 KB of each) for its list; when more than 2,000 a second come,
+the list has gaps until it is calmer, and says so. The sums cover them all, up to 20,000 conversations (then the
+smallest quarter goes, and is counted) and 5,000 hosts and names.
 
 On the command line: `ctrlpanel net monitor [on|off|keep DAYS]`, `net usage [IFACE] [range
 1h|6h|24h|7d|30d]`, `net alerts [log|add RULE...|remove N]`, `net sample`, `net egress
 [PROGRAM]` (each with `--json`), `net metrics`, `net monitor prometheus on|off`, `net monitor
 textfile DIR|off`, `net connections [all] [filter WORDS...]` and `net connections watch [all]
-[seconds N] [filter WORDS...]` (both with `--json`), `net capture [IFACE|any] [seconds N] [count N] [write FILE] [promisc] [quiet]
-[filter WORDS...]` and `net capture read FILE` (both with `--json`), `net geoip [ADDRESS...]`,
+[seconds N] [packets [IFACE]] [hook] [filter WORDS...]` (both with `--json`), `net capture [IFACE|any] [seconds N]
+[count N] [write FILE] [promisc] [quiet] [whole] [filter WORDS...]` and `net capture read FILE` (both with `--json`), `net geoip [ADDRESS...]`,
 `net geoip update|remove` and `net whois QUERY` (with `--json`).
 
 Tested with real traffic and faults in network namespaces
@@ -2550,9 +2595,10 @@ interfaces come from sysfs and getifaddrs.
 
 ## Blind spots and limits
 
-- Network › Connections, Traffic and `net connections` ask the kernel once a second and read no packets.
-  Not in them: UDP that a program sends without connecting its socket, and the program of a connection
-  that went out and was over before the next look. What else a list can lack, and why, is in
+- Network › Connections, Traffic and `net connections` ask the kernel once a second and read no packets, unless
+  they are told to [look closer](#looking-closer). Not in them until then: protocols and names, UDP that a program
+  sends without connecting its socket, and the program of a connection that went out and was over before the next
+  look. Never in them: ICMP, so no tunnel through ping. What else a list can lack, and why, is in
   [docs/OPTIONS.md](docs/OPTIONS.md#what-a-list-of-connections-may-lack).
 - Every supported release has been exercised in containers booted with systemd (Debian 12 and 13,
   Ubuntu 22.04 to 26.04, AlmaLinux 8 to 10, Rocky 8, CentOS Stream 9 and 10, Fedora 41 and 44,
@@ -2668,11 +2714,20 @@ src/cleanup.rs         clean-up estimates and plans
 src/sys/*.rs           collectors: proc, systemd, net, storage, users, kernel, packages;
                        apps.rs (discovered apps, their configuration and edit plans), preload.rs
                        (loader hijacks, direct system calls), modules.rs (what could load)
+src/sys/conns.rs, who.rs, sockdiag.rs, connfilter.rs, closer.rs, ctrack.rs, connhook.rs   the live list of connections:
+                       its table and threads, whose a socket is, the kernel's socket tables, the words that filter,
+                       the closer look, translated addresses, and the eBPF program that notes who makes a socket
+src/sys/pktsock.rs, capworker.rs, caprights.rs, capwire.rs, caplook.rs, netcap.rs, pcapfile.rs   packets: the
+                       socket, the process without rights that reads them and what it may still do, what it says,
+                       Capture's side of it, and capture files
+src/sys/decode.rs, proto.rs, hello.rs, quic.rs, flow.rs   what a packet is, the 21 protocols, the names in TLS
+                       and QUIC, and packets added up into connections
 src/editor.rs          the sudoedit-style editor hand-off; textedit.rs the panel's own editor, term.rs the
                        F12 terminal
 src/investigate.rs     the `investigate` and `guide` commands; sys/forensics/ the time line, one file in
                        depth, the shell histories, the indicators and the evidence archive
 src/settings_cmd.rs    the `settings` command; sys/sysset.rs the settings themselves
+src/connections_cmd.rs, capture_cmd.rs   the `net connections` and `net capture` commands
 src/report.rs, report/ the Markdown reports, one process among them; md.rs draws them in the panel
 src/guide.rs, refs.rs  the Help box's text (docs/GUIDE.md), and the references that open
 src/sysprofile.rs      system profiles

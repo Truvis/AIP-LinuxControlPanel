@@ -278,17 +278,19 @@ The ports programs wait on, and from where each can be reached: this machine onl
 
 ### Connections
 
-Every connection of this machine and its containers, live: each as it opens, moves data and closes, and the program that holds it. Only the kernel is asked, once a second, and it tells by itself when one is closed (since Linux 4.2); no packet is read.
+Every connection of this machine and its containers, live: each as it opens, moves data and closes, and the program that holds it. By itself the list only asks the kernel, once a second, and that tells by itself when one is closed (since Linux 4.2); no packet is read. `s` looks closer, until you press it again: it reads packets, which name the protocol and the site and count the bytes of UDP, and has the kernel note which process makes each socket, so a connection of a millisecond still has its program.
 
 **Why.** An intruder has to talk to somebody. Connections out from a server that should only answer are the ones to explain, and the short ones are here too: they stay in the list, dim, for five minutes after they closed (2,000 of them at most).
 
-**Look for.** Programs that shouldn't use the network, connections to unusual countries or ports, many short ones to the same place, and `failed` ones in a row: something that keeps trying. RESENT above 0 is a line that loses packets; on a new or failed one it is how often it was asked for again, as nobody answered. DIR says which side started it, IN is the container.
+**Look for.** Programs that shouldn't use the network, connections to unusual countries or ports, many short ones to the same place, and `failed` ones in a row: something that keeps trying. RESENT above 0 is a line that loses packets; on a new or failed one it is how often it was asked for again, as nobody answered. DIR says which side started it, IN is the container. Once `s` looks closer: a protocol that doesn't fit its port, a login in the clear (its PROTO is yellow and ends in `!`; `/` and `"in the clear"` in quotes finds them), names that nobody here should ask for, and in the title an address that tried many ports here; `t` then lists them all, as they are no connections.
 
-**Do.** Enter says everything about a connection in words, `p` opens its program. `c` hides the closed ones, `a` those between programs of this machine; the arrow keys bring the PID, the local end and the totals. `/` takes words that pick rows: `process:curl`, `port:443,8000-8100`, `host:10.0.0.0/8`, `state:failed`, `container:web`, `user:www-data`, `is:out`, and `not` before any of them; a word without a colon is looked for in the program, the container, the state, the place and both ends. "N unsure" in the title are those the filter couldn't tell, as something about them isn't known. `host:` looks at either end, `dst:` at the other one alone: what leaves a 10.x network on an odd port is `not is:in not dst:10.0.0.0/8 not dport:80,443`. `w` asks the registry who owns the other end, `G` gets databases that put a country and a network name beside each address. The machine asks for those, not your own computer: think about whether the other side may notice.
+**Do.** Enter says everything about a connection in words, `p` opens its program. `s` (it needs root) asks what to look at closer, and on which interface, says what that leaves behind, and starts; the same key stops it. `c` hides the closed ones, `a` those between programs of this machine; the arrow keys bring the PID, the local end and the totals. `/` takes words that pick rows: `process:curl`, `port:443,8000-8100`, `host:10.0.0.0/8`, `state:failed`, `container:web`, `user:www-data`, `is:out`, while packets are read `app:tls` and `name:.example.com`, and `not` before any of them; a word without a colon is looked for in the program, the container, the state, the place and both ends. "N unsure" in the title are those the filter couldn't tell, as something about them isn't known. `host:` looks at either end, `dst:` at the other one alone: what leaves a 10.x network on an odd port is `not is:in not dst:10.0.0.0/8 not dport:80,443`. `w` asks the registry who owns the other end, `G` gets databases that put a country and a network name beside each address. The machine asks for those, not your own computer: think about whether the other side may notice.
 
-**Careful.** "-" is something the kernel didn't say: the bytes of UDP, the program of a connection that was over before it could be looked up, often the port of a refused one, the age of one that was there before the list started. The box says which, and the title says what the whole list lacks. Without root, the programs of other users aren't named; in a container, neither are those it can't look into. UDP is here only where a program connected its socket: what is sent without that (many DNS and QUIC servers, a tunnel through DNS) has no other end the kernel could name. Listening shows such a socket with its program, Capture where it sends. The list stops two minutes after you leave the page, and begins anew when you come back later.
+**Careful.** `s` opens a packet socket, which a process without any rights reads, and loads a small eBPF program of 24 instructions that runs when a socket is made and when it connects, for about half a microsecond. Nothing is saved, and both go when you stop it, or two minutes after you leave the page; the title then says when that was. The system log has start and end, the audit log the keys cp_c2_sockfilter, cp_rootkit_bpf and cpb_rootkit_bpf where this panel's rules are in place, and a detection agent may report either. Where only cgroup v1 is mounted (RHEL 8) v2 is mounted for a moment, out of everybody's sight: that adds the keys cpb_escape_ns and cpb_escape_mount, and a line 0::/ in every /proc/PID/cgroup until a restart. A busy DNS or voice server feels the reading, and where the kernel had to drop packets the bytes of UDP are "at least". The client says the site's name at the start: a connection that was open before `s` stays without one. What a site is called is what the client asked for, and a program in quotes what a process that is gone had called itself: claims, not proof. A question mark (`QUIC?`) means that only the port says so. UDP has no end of its own: such a row is `idle` after half a minute without a packet and `closed` after a minute, or when `s` stops the reading, though its program may go on; the box says which it is.
 
-**More.** sock_diag(7), ss(8), tcp(7), T1071.001, T1041, T1571
+"-" is something the kernel didn't say: the bytes of UDP, the program of a connection that was over before it could be looked up, often the port of a refused one, the age of one that was there before the list started. The box says which. What the whole list lacks is in the title, in a few words (on 80 columns often just `incomplete`), and in whole sentences at the end of every row's box. Without root, the programs of other users aren't named; in a container, neither are those it can't look into. UDP is here only where a program connected its socket: what is sent without that (many DNS and QUIC servers, a tunnel through DNS) has no other end the kernel could name. It is here while `s` reads packets; else Listening shows such a socket with its program. A tunnel through ping never is: that is neither TCP nor UDP, and Capture shows it. The list stops two minutes after you leave the page, and begins anew when you come back later.
+
+**More.** sock_diag(7), ss(8), tcp(7), packet(7), bpf(2), RFC 9001, T1071.001, T1041, T1571, T1046
 
 ### Routes & DNS
 
@@ -330,7 +332,7 @@ Every rule of the firewall, by interface or as one list, with the hits each has 
 
 ### Traffic
 
-Which programs send and receive now, and how much: the list of Connections added up by program, the busiest first. UDP sockets are counted; their bytes aren't known to the kernel. A program that has nothing but UDP sockets without another end isn't here: Listening has those.
+Which programs send and receive now, and how much: the list of Connections added up by program, the busiest first. UDP sockets are counted; their bytes aren't known to the kernel, and stand here only while Connections looks closer (`s` there) and counts them from packets. A program that has nothing but UDP sockets without another end isn't here: Listening has those.
 
 **Why.** It names what fills the line: a backup, an update, a stream, or data on its way out.
 
@@ -500,7 +502,7 @@ The programs that connected out since monitoring was switched on: to how many ad
 
 ### Capture
 
-The packets themselves: recorded here with a limit on size and time, or read from a file, then sorted by protocol, conversation and name.
+The packets themselves: recorded here with a limit on size and time, or read from a file, then sorted by protocol, conversation and name. A process that has given up every right takes them apart: what a stranger put in a packet, or in a file, never meets the panel's own rights.
 
 **Why.** Logs say what programs admit. Packets say what was sent.
 
@@ -508,7 +510,7 @@ The packets themselves: recorded here with a limit on size and time, or read fro
 
 **Do.** `s` starts and stops a capture, `o` opens a file, `[` `]` change the view, `w` asks who owns an address.
 
-**Careful.** A capture holds other people's data, passwords in the clear among it. Record as little as answers the question, and check that you may.
+**Careful.** A capture holds other people's data, passwords in the clear among it. Record as little as answers the question, and check that you may. So that nobody reads a secret by chance, a request line ends at its `?`, and a packet's box shows the bytes of its payload only where the protocol was recognised for certain and has none in them (DNS, TLS, SSH, QUIC, NTP, WireGuard); it says what it leaves out, and `a` shows all bytes. A saved file has everything.
 
 **More.** tcpdump(8), pcap-filter(7), T1040, T1071.004, T1572
 

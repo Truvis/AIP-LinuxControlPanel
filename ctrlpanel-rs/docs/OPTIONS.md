@@ -11,6 +11,7 @@ page or the man page a section of the panel or one of its tabs.
 - [Options](#options)
 - [The panel](#the-panel)
 - [Words that pick connections](#words-that-pick-connections)
+- [Looking closer](#looking-closer)
 - [What a list of connections may lack](#what-a-list-of-connections-may-lack)
 - [JSON of net connections](#json-of-net-connections)
 - [Environment](#environment)
@@ -232,10 +233,10 @@ changes that aren't applied, ifupdown interfaces are locked.
 | `net metrics [--http]` | The monitor's metrics in Prometheus's text format; `--http` answers one request on stdin/stdout (the socket's service) | | no |
 | `net monitor prometheus on [listen ADDR:PORT] [allow ADDR\|CIDR...]`, `net monitor prometheus off` | Serve the metrics at http://ADDR:PORT/metrics (127.0.0.1:19100 by default) through a systemd socket; a sandboxed `net metrics --http` per scrape, other addresses refused | `--yes`, `--dry-run` | yes |
 | `net monitor textfile [DIR\|off]` | Write DIR/ctrlpanel_net.prom at each sample for node_exporter's textfile collector | `--yes`, `--dry-run` | yes |
-| `net capture [IFACE\|any] [seconds N] [count N] [snap BYTES] [size MB] [write FILE] [promisc] [quiet] [filter WORDS...]` | Capture packets: a line each (DNS, TLS server name and ALPN, HTTP host, DHCP, ARP, ICMP, QUIC, SSH, NTP) with the local program, then conversations, names, hosts and protocols; `write` saves a pcap (LINUX_SLL2, 0600, 100 MB unless `size`); Ctrl-C stops | `--json` | yes (CAP_NET_RAW) |
-| `net capture read FILE [count N] [quiet] [filter WORDS...]` | The same from a pcap or pcapng file | `--json` | no |
+| `net capture [IFACE\|any] [seconds N] [count N] [snap BYTES] [size MB] [write FILE] [promisc] [quiet] [whole] [filter WORDS...]` | Capture packets: a line each (DNS, TLS and QUIC server names and ALPN, HTTP host, DHCP, ARP, ICMP, SSH, NTP and [the other protocols](#protocols)) with the local program, then conversations, names, hosts and protocols. A request line ends at its `?`, as tokens stand after it; `whole` shows all of it. `write` saves a pcap (LINUX_SLL2, 0600, 100 MB unless `size`), always complete; Ctrl-C stops. A process without any rights reads the packets | `--json` | yes (CAP_NET_RAW) |
+| `net capture read FILE [count N] [quiet] [whole] [filter WORDS...]` | The same from a pcap or pcapng file | `--json` | no |
 | `net connections [all] [filter WORDS...]` | Every TCP connection as the kernel has it now, and UDP where a program connected its socket: age (`-` for one that was there already), program and PID, direction (`in :80`: the port here it came to; `out :36902`: the port here it went out from), other end, state, bytes a second, round trip, container, and where the other end is when a GeoIP database is there; it looks twice, a second apart. `all`: also those between this machine's own programs. The last line says [what may be missing](#what-a-list-of-connections-may-lack) and why. Filter: [Words that pick connections](#words-that-pick-connections) | `--json` ([names](#json-of-net-connections)) | no (other users' programs and containers need it) |
-| `net connections watch [all] [seconds N] [filter WORDS...]` | A line as each connection opens and closes, with how long it lasted and what went over it, until Ctrl-C or for N seconds; then a last look and a sum, with what was missing at any time (a second Ctrl-C ends it at once, without them). `new`: asked for, no answer yet (`opened` follows if one comes); `failed`: it never opened; "was open before": there already when the watch began; "its start wasn't seen": it closed just as the watch began, or was in a namespace that couldn't be read, or beyond the 20,000 kept; "at least": the count of the last look, as nobody told the final one | `--json` (an event a line) | no (as above) |
+| `net connections watch [all] [seconds N] [packets [IFACE]] [hook] [filter WORDS...]` | A line as each connection opens and closes, with how long it lasted and what went over it, until Ctrl-C or for N seconds; then a last look and a sum, with what was missing at any time (a second Ctrl-C ends it at once, without them). `new`: asked for, no answer yet (`opened` follows if one comes); `failed`: it never opened; "was open before": there already when the watch began; "its start wasn't seen": it closed just as the watch began, or was in a namespace that couldn't be read, or beyond the 20,000 kept; "at least": the count of the last look, as nobody told the final one. `packets` and `hook` [look closer](#looking-closer) for as long as it runs: packets name the protocol and the site and count UDP, on every interface or on IFACE; the kernel notes which process makes each socket | `--json` (an event a line) | no (as above); `packets` and `hook` yes |
 | `net geoip [ADDRESS\|NAME...]` | Where addresses are (country, AS number and holder, network) from MaxMind DB files on this machine; nothing is sent; with none named, the databases found | `--json` | no |
 | `net geoip update\|remove` | Download DB-IP's free Country and ASN Lite databases (CC BY 4.0) into /var/lib/ctrlpanel-net/geoip, or remove them | `--dry-run` | yes |
 | `net whois ADDRESS\|AS-NUMBER\|DOMAIN` | The registry's record over RDAP (HTTPS): holder, network, abuse contact, contacts, dates; private, reserved and documentation numbers answered without asking | `--json` | no |
@@ -502,11 +503,11 @@ to download or remove):
 |---|---|
 | Interfaces | Enter (or a double click, `s` or `a`) opens the settings window for any interface (one nothing configures yet opens filled in from what it has now, saved with the system's tool; with no network tool at all the window says so), `i` the details, `e` edit the file behind it, `x` remove its configuration, `u`/`d` up/down, `b` a new bridge or bond; also as buttons |
 | Listening | none of its own: Enter opens the selected socket |
-| Connections | the live list, as the kernel has it: Enter everything about the selected one, `p` its program, `c` hides or shows closed ones (they stay five minutes, at most 2,000 of them, those made from here last to go), `a` hides or shows those between programs of this machine, `w` WHOIS of the remote end; `/` takes [words that pick connections](#words-that-pick-connections). The list stops two minutes after the page is left and then begins anew; its title says [what it lacks](#what-a-list-of-connections-may-lack) |
+| Connections | the live list, as the kernel has it: Enter everything about the selected one, `p` its program, `c` hides or shows closed ones (they stay five minutes, at most 2,000 of them, those made from here last to go), `a` hides or shows those between programs of this machine, `w` WHOIS of the remote end, `s` [looks closer](#looking-closer) (a form first; the same key stops it), `t` who tried ports here, when it looks closer and somebody did; `/` takes [words that pick connections](#words-that-pick-connections). The list stops two minutes after the page is left and then begins anew; its title says [what it lacks](#what-a-list-of-connections-may-lack) |
 | Routes & DNS | `e` edits the resolver settings (systemd-resolved's file when it manages /etc/resolv.conf), `h` /etc/hosts, `r` the file of the default route's interface |
 | Firewall | `s` set one up where none is in charge, `e` edit the ruleset file (nftables, iptables), `r` the rules, to add, edit or delete |
 | Rules | by interface (OPNsense's layout): the interface chips (click, or `i`/`I`) show the rules that name no interface, then each interface's, per direction in the order checked, with who made each rule and its hits; `a` shows ufw's and firewalld's housekeeping rules, `m` the list of rules the tool in charge manages, and back; `n` adds a rule for the interface shown; `e` edit the selected rule (the same form, filled in; deleting the old rule and adding the new one is one change with one keep timer), `x` delete it (on a rule ctrlpanel didn't add they say where it comes from); `p` a rule set, by task or what listens now; also as buttons |
-| Traffic | the live list added up by program, the busiest first: Enter (or a double click) the process popup (as in Processes, with its keys on the row), `o` its connections: the Connections tab with a filter for it, which Esc clears |
+| Traffic | the live list added up by program, the busiest first: Enter (or a double click) the process popup (as in Processes, with its keys on the row), `o` its connections: the Connections tab with a filter for it, which Esc clears. The bytes of UDP are in it while Connections [looks closer](#looking-closer) |
 | Tools | `f` runs ping, a route lookup, a DNS lookup or a TCP port test |
 | Processes | the process tree of processes with sockets (keys and popup as in Processes) |
 | Forwarding | `n` a new port forward, `m` masquerade out of an interface, `x` take the selected one away, `f` IPv4 forwarding on or off, `i` or Enter the NAT rules that aren't ctrlpanel's (left alone) |
@@ -521,7 +522,7 @@ to download or remove):
 | Usage | `[` `]` a shorter or longer range (1 hour to 30 days), Enter details, `m` monitoring on or off, `P` metrics for Prometheus, `r` read again |
 | Alerts | `a` add a rule, `e` change it, `x` remove it, Enter its state and history, `l` the alert log, `E` edit the rules file, `m` monitoring on or off, `P` metrics for Prometheus, `r` read again |
 | Egress | Enter a program's ports and destinations, `a` an alert when it does something new, `m` monitoring on or off, `P` metrics for Prometheus, `r` read again |
-| Capture | `s` capture (a form first) or stop, `o` open a pcap or pcapng file, `[` `]` packets, conversations, names, hosts and protocols, Enter details, `w` WHOIS, `c` clear |
+| Capture | `s` capture (a form first) or stop, `o` open a pcap or pcapng file, `[` `]` packets, conversations, names, hosts and protocols, Enter details, `a` the packet with all its bytes, also those that can be a secret (Enter leaves those out and says so), `w` WHOIS, `c` clear |
 
 Storage:
 
@@ -588,7 +589,7 @@ Storage:
 
 `ctrlpanel net connections filter WORDS...`, and `/` on Network › Connections. Every word must hold. A
 word with a colon looks at one thing, any other at the program with its path and script, the unit, the
-container, the state, the protocol, the place, the PID and both addresses and ports (not at the
+container, the state, the protocol, the site, the place, the PID and both addresses and ports (not at the
 direction, the user or the rates: that is `is:` and `user:`).
 
 | Word | Holds when |
@@ -600,8 +601,11 @@ direction, the user or the rates: that is `is:` and `user:`).
 | `container:web` | the container: its name, the start of its ID (4 characters or more), its engine (`container:docker`); `container:*` any, also a network namespace of its own that no engine made (the column shows both; `container:namespace` only those) |
 | `port:443`, `sport:22`, `dport:443` | the port of either end, of this end, of the other: whole numbers, lists and ranges (`port:80,443,8000-8100`) |
 | `host:10.0.0.0/8`, `src:10.0.0.5`, `dst:2001:db8::/32` | the address of either end, of this end, of the other: an address, a network, or the start of an address (`host:10.0.`, `host:2001:db8:0`); names aren't looked up. `not host:` drops what has it at either end, this machine's own address too: for the other end write `not dst:` |
-| `state:closed`, `state:new,failed` | new (asked for, no answer yet), open, ending (one side is done), closed or failed (never opened); or the kernel's word, `state:close-wait`. Of a refused one the kernel often forgets the other end's port. TIME-WAIT isn't listed: both ends have closed, and only the kernel still remembers it |
-| `proto:udp`, `proto:tcp` | the protocol |
+| `state:closed`, `state:new,failed` | new (asked for, no answer yet), open, idle (UDP without a packet for half a minute, while packets are read; after a minute it counts as closed, also when its socket is still open), ending (one side is done), closed or failed (never opened); or the kernel's word, `state:close-wait`. Of a refused one the kernel often forgets the other end's port. TIME-WAIT isn't listed: both ends have closed, and only the kernel still remembers it |
+| `proto:udp`, `proto:tcp` | UDP or TCP; also the words of `app:` |
+| `app:tls`, `app:dns,quic` | (while [packets are read](#looking-closer)) its bytes were recognised as this [protocol](#protocols), one of several, or one that begins like that. What only its port says doesn't count: `port:443 not app:tls` finds what goes there and isn't TLS |
+| `name:example.com`, `sni:`, `domain:` | (the same) the site it asked for, or the name a DNS connection asks for; `name:.example.com` is that domain and all in it |
+| `iface:eth0`, `vlan:12` | (the same) the interface it was seen on, and its VLAN |
 | `is:out`, `is:in`, `is:local`, `is:ipv6` | this machine started it; it came in; both ends are this machine; IPv6. The kernel's counters say who started a TCP connection (Linux 4.19 and later), so listening on the port it connects from hides no program; where this machine refused some of what one sent, its counters say nothing, and `-` stands there; before that, for UDP and for one that was reset or over between two looks, it is told by what listens and by the ports, or not at all. `not is:in` also keeps those whose direction nobody can tell |
 | `where:DE`, `where:US,DE`, `where:hetzner` | two letters: the country, or one of several; more: part of what the GeoIP databases say of the other end (`net geoip update` gets them; without them only what needs none is known: `where:private`, loopback, link-local and the like) |
 | `not WORD`, `!WORD`, `-WORD` | the word doesn't hold (on the command line `-WORD` goes after `--`) |
@@ -611,11 +615,12 @@ are as in a shell (`process:=sshd`, `dst:*.77`). Quotes keep blanks together and
 inside plain text: `"a b"`, `"port:443"` (on the command line inside another pair: `'"a b"'`).
 
 There is no `and`, `or` or `( )` as in `net capture`: every word must hold, and where one of several
-will do, a list says so (ports, PIDs, states, countries).
+will do, a list says so (ports, PIDs, states, protocols, countries).
 
 What isn't known (a program that was gone, a direction nobody can tell) fits no word, so it stays with
 every `not`. The last line counts what was left out for that reason alone: `3 more whose program, user,
-port or direction isn't known: leave that word out to see them`. Without root the programs of other
+port or direction isn't known: leave that word out to see them` (and that protocols, names and interfaces
+aren't known, when `app:` and its like ask for them and no packets are read). Without root the programs of other
 users aren't in that number: the last line says that they aren't named. What leaves a 10.x network on an odd
 port is therefore `not is:in not dst:10.0.0.0/8 not dport:80,443`.
 
@@ -633,8 +638,45 @@ port is therefore `not is:in not dst:10.0.0.0/8 not dport:80,443`.
 | `received 1 B` of an empty one | once the other end is done, its FIN counts as a byte |
 | `messages were lost` | more closed at once than there was room for: some lines are missing |
 | `2 of them without a count` | in the sum: closed ones whose bytes nobody knows |
+| `TLS www.example.com`, `DNS nope.example` | (with `packets`) the protocol, and the site the client asked for or the name a DNS connection asks for |
+| `QUIC?` | only its port is QUIC's: nothing in its packets says that it is |
+| `Redis, login in the clear` | a password went over it unencrypted; the panel's PROTO has a `!` then. `filter '"in the clear"'` picks such connections |
+| `"sh"` | (with `hook`) the kernel noted the process, but that had ended before it could be looked into: its name is only what it called itself; `"tokio-runtime-w" (thread)`: what one of its threads did |
+| `silent` | (with `packets`) UDP whose socket isn't connected, so only its packets tell of it: none came for a minute, or none are read any more. Its socket can still be open |
+| `received at least 1.2 KiB` of UDP | counted from its packets: it was there before they were read, or the kernel dropped some |
+| `Tried here without an answer: 203.0.113.77 (4211 ports)` | in the sum: who asked for connections that nothing here took. They are no connections, so no line tells of them |
 
 `seconds N` goes up to 86400 (a day); 0 is until Ctrl-C.
+
+## Looking closer
+
+`s` on Network › Connections, and `packets` and `hook` of `net connections watch`. Never by itself, and only as
+root. In the panel it ends with the list, two minutes after nobody looks at that any more, and doesn't begin again
+by itself; the title says when it ended.
+
+| | Reading packets (`packets`) | Asking the kernel who (`hook`) |
+|---|---|---|
+| Brings | the protocol, the site (TLS and QUIC server names, HTTP's Host, DNS), the bytes of UDP, UDP that is sent without connecting its socket, who tried ports here | the program of a connection that was over before anybody could look; the one that connects, also where another had made the socket |
+| How | a packet socket (packet(7)). A process without any rights reads it: another user, no capabilities, no file or socket it could open, nothing it could send. The kernel leaves out TCP's large packets, whose bytes it counts itself | an eBPF program of 24 instructions (bpf(2)), loaded for new sockets and for connect(2) over IPv4 and IPv6. It notes process, user, control group, time and name, and can only say yes |
+| Costs | one processor at most, at a low priority; a busy DNS or voice server feels it. Packets that come faster are dropped, and counted | about half a microsecond for each new socket, 2 MB of memory; Linux 5.8, or RHEL 8.10 |
+| Leaves behind | nothing; the system log has start and end (identifier ctrlpanel-capture) | nothing; the system log has start and end. Where only cgroup v1 is mounted (RHEL 8): a line `0::/` in every /proc/PID/cgroup until a restart |
+| Audit log, with this panel's rules | cp_c2_sockfilter | cp_rootkit_bpf, cpb_rootkit_bpf, and the kernel's own records with the program's number; with cgroup v1 alone also cpb_escape_ns and cpb_escape_mount |
+
+A detection agent may report either. No packet, address or name is kept or sent anywhere, and no name is looked up:
+they come from the traffic itself. A client says the site's name at the start, so a connection that was open before
+packets were read stays without one. Packets are read where the panel runs: what a container sends over its own
+loopback, or to another one without passing this machine's interfaces, is in the list without protocol and name.
+What a site is called is what the client asked for, which it can choose; with an
+Encrypted ClientHello it may be a front.
+
+### Protocols
+
+Recognised by their bytes, on any port unless the protocol itself says too little (FTP elsewhere than on port 21, say):
+DNS, mDNS, LLMNR, TLS, HTTP, SSH, DHCP, NTP, QUIC, MySQL, PostgreSQL, Redis, MQTT, FTP, WireGuard, OpenVPN,
+SNMP, STUN, BitTorrent, SSDP and NetBIOS.
+Where only the port fits there is a question mark. Of what they carry nothing is shown that can be a secret: no
+password, key, query, topic, community, path or user name; that a login goes unencrypted is said. Not seen are Google's
+own QUIC, OpenVPN with a static key, and tunnels (OpenVPN, WireGuard) that ran already when the reading began.
 
 ## What a list of connections may lack
 
@@ -643,13 +685,13 @@ and the panel in the page's title and boxes. Two things none of them says, as th
 network namespace that only a single thread is in, or that no process is in and `ip netns` doesn't
 list, isn't found. And UDP is listed only where a program connected its socket. What is sent without that (sendto(2): many DNS and
 QUIC servers, a tunnel through DNS) has no other end the kernel could name. Network › Listening shows
-such a socket with its program, `net capture` where it sends. Two looks are a second apart, and further
+such a socket with its program, [reading packets](#looking-closer) (or `net capture`) where it sends. Two looks are a second apart, and further
 (30 seconds at most) where reading takes more than a thirtieth of a processor's time.
 
 | It says | Because, and what helps |
 |---|---|
 | the programs of other users, and connections inside containers | without root neither may be looked into |
-| the program of N connections: gone before it could be looked up | they were over before the next look, a second later; the kernel told of them as they closed. auditd can name them: the rule for connect(2) of every program stands commented out in the broad set of Security › Controls › auditd. It has the IPv4 ones that succeed at once; without `-F success=1` also those of programs that don't wait (EINPROGRESS) and refused ones, and the same with `a2=28` has IPv6 |
+| the program of N connections: gone before it could be looked up | they were over before the next look, a second later; the kernel told of them as they closed. [`hook`](#looking-closer), or `s` in the panel, has the kernel note their program. auditd can name them too: the rule for connect(2) of every program stands commented out in the broad set of Security › Controls › auditd. It has the IPv4 ones that succeed at once; without `-F success=1` also those of programs that don't wait (EINPROGRESS) and refused ones, and the same with `a2=28` has IPv6 |
 | the program of N connections: not found yet | the search took longer than the 8 seconds a list waits for it, as very many files are open here: the panel goes on searching, and names them later |
 | the program of N connections: its process can't be looked into from here (that takes CAP_SYS_PTRACE) | root in a sandboxed service, or in a container with the host's processes, may list a process's open files, but not see what they are (proc_pid_fd(5)) |
 | the program of N connections: its process can't be looked into from here, not even with CAP_SYS_PTRACE | something else forbids it: AppArmor or SELinux, mostly (Docker's own AppArmor profile does: `--security-opt apparmor=unconfined`). Or ctrlpanel is root only in a user namespace (`unshare -U`, rootless Podman with the host's processes): the machine's own root sees it |
@@ -665,6 +707,12 @@ such a socket with its program, `net capture` where it sends. Two looks are a se
 | the rates | (a list only) no second look came in time: ask again |
 | UDP inside containers | this kernel's udp_diag module isn't there |
 | the names of containers | their engine hasn't answered yet: until then the start of the ID stands there, and `container:` finds that |
+| protocols, names and the bytes of UDP | they were asked for, but no packets are read: the reason stands beside it. The rest of the list goes on without; ask again once the reason is gone |
+| the programs of connections soon over | they were asked for, but the kernel doesn't note who makes a socket: the reason stands beside it. Mostly it is older than Linux 5.8 (RHEL: 8.10), or this runs in a container or a sandbox |
+| the programs of some connections soon over | the kernel keeps the makers of at least the last 16,384 sockets, and more were opened at once than that: any user can do so, to stay unnamed. Those that connect are kept longest |
+| which addresses are translated, so a connection to a container's published port can be told of twice | the kernel's connection tracking can't be asked: the reason stands beside it. Mostly its module nf_conntrack_netlink isn't loaded, and looking loads nothing: `modprobe nf_conntrack_netlink` does |
+| some names, protocols and bytes of UDP: the kernel dropped N packets before they were read | more came than one process can read: the bytes of UDP are "at least" then. Fewer come with one interface (`packets eth0`) |
+| N connections seen in packets, for which there was no room | the list holds 20,000, and of UDP that only packets show 5,000 that went out and 5,000 that came in: a flood, a scan, or a busy DNS server brought more. Those that were silent the longest go first, as closed |
 | N open connections more than the 20000 kept | the list holds no more: half of the places are for those that went out, a quarter each for those that came in and those within this machine, and what one kind leaves goes to the others |
 | places | there is no GeoIP database here, or none of countries or of networks: `net geoip update` |
 | what changed after a certain time | (in the sum of a watch) no last look came in time, or whoever reads the output stopped reading |
@@ -710,7 +758,7 @@ names stay. What isn't known is null, never 0; times are UTC with milliseconds.
 | `state`, `kernel_state` | new, open, ending, closed or failed; and the kernel's own word |
 | `opened`, `closed` | when a look first saw it, and when it closed; `opened` is null where its start wasn't seen: it was there before, closed just as the watch began, or was in a namespace that couldn't be read, or beyond the 20,000 kept |
 | `seconds` | how long it has lasted since |
-| `end` | how the end is known: told (by the kernel, with the final bytes), reset (by its program: the bytes are those of the last look), missed (gone at the next look: the same) |
+| `end` | how the end is known: told (by the kernel, with the final bytes), reset (by its program: the bytes are those of the last look), missed (gone at the next look: the same), silent (UDP whose socket isn't connected, so only packets tell of it: none came for a minute, or none are read any more; the socket can still be open) |
 | `bytes_in`, `bytes_out` | payload received and sent, as TCP counts it: once the other end is done, one too many received (its FIN); null for UDP, which the kernel doesn't count |
 | `bytes_in_per_second`, `bytes_out_per_second` | between the last two looks |
 | `rtt_ms`, `segments_resent` | the round trip as TCP measures it, and segments sent again |
@@ -728,15 +776,19 @@ looked up. The sum at the end and what may be missing go to standard error.
 | `@timestamp`, `ecs.version`, `host.name` | when it happened; 9.6.0; this machine's name |
 | `event.action` | connection-open (there already when the watch began), connection-opened, connection-closed, events-lost (the kernel dropped messages, or this reader was too slow) |
 | `event.kind`, `event.category`, `event.type`, `event.module`, `event.dataset` | event; network; connection with info, start or end (events-lost: info alone); ctrlpanel; ctrlpanel.connections |
-| `event.start`, `event.end`, `event.duration` | first seen, closed, and the nanoseconds between: up to a look (a second or so) less than it was, and left out for one that was over before a look saw it |
+| `event.start`, `event.end`, `event.duration` | first seen, closed, and the nanoseconds between: up to a look (a second or so) less than it was, and left out for one that was over before a look saw it. With `packets` its first packet counts, not the look |
 | `event.outcome` | failure for one that never opened |
 | `message` | (events-lost only) what may be missing |
 | `network.transport`, `network.type`, `network.direction`, `network.community_id` | tcp or udp; ipv4 or ipv6; egress, ingress or unknown; the Community ID |
-| `source`, `destination` | `ip`, `port` and, once closed, `bytes` sent from there. The source started the connection (this machine, where the direction is unknown) |
+| `source`, `destination` | `ip`, `port` and, once closed, `bytes` sent from there. The source started the connection (this machine, where the direction is unknown). With `packets`: `domain`, the name whose address this end was, as looked up here before; and of UDP, once closed, `packets` sent from there |
+| `network.protocol` | (with `packets`) the protocol its bytes showed, one of [these words](#protocols); what only its port says is in `ctrlpanel.protocol.by_port` |
+| `tls.client.server_name`, `url.domain`, `dns.question.name` | (with `packets`) the site a TLS or QUIC client asked for; the Host of an HTTP request; the name a DNS connection asked for |
+| `network.vlan.id`, `observer.ingress.interface.name` | (with `packets`) the VLAN and the interface it was seen on |
 | `destination.geo.country_iso_code`, `destination.as.number`, `destination.as.organization.name` | where the other end is, from the GeoIP databases here (`source.` for a connection that came in); without a database there are none |
 | `process.pid`, `process.name`, `process.executable`, `user.id`, `user.name`, `container.id`, `container.name`, `container.runtime` | the program, its user and its container. `user.name` is the name in this machine's /etc/passwd, so not for a program in a container, where the number can be another user's |
-| `ctrlpanel.connection` | `id` (the same in every line about this connection), `state`, `kernel_state`, `end`, `local_only`, `rtt_ms`, `segments_resent`, and until it closes `bytes_in_so_far`, `bytes_out_so_far` |
-| `ctrlpanel.process`, `ctrlpanel.network_namespace` | `known_by`, `script`, `deleted`, `unit`; `inode`, `name` (as above) |
+| `ctrlpanel.connection` | `id` (the same in every line about this connection), `state`, `kernel_state`, `end`, `local_only`, `rtt_ms`, `segments_resent`, and until it closes `bytes_in_so_far`, `bytes_out_so_far`; `bytes_at_least` (true) where more UDP can have gone over it than was counted |
+| `ctrlpanel.protocol` | (with `packets`) `note`, more about the protocol, such as "offers TLS 1.3, h2" or "login in the clear"; `by_port`, the protocol its port is used for, when nothing in its packets said that it is |
+| `ctrlpanel.process`, `ctrlpanel.network_namespace` | `known_by`, `script`, `deleted`, `unit`; `inode`, `name` (as above). With `hook`, `known_by` can be maker: the kernel noted the process as it made the socket. Without `process.executable` that had ended before it could be looked into, and `process.name` is only what it called itself |
 
 ## Environment
 
