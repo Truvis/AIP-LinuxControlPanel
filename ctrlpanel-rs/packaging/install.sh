@@ -106,7 +106,8 @@ state=/var/lib/ctrlpanel
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/ctrlpanel-install.XXXXXX")
 copy="" # a second one, when nothing runs from the first (see "runs" below)
-trap 'rm -rf "$tmp" ${copy:+"$copy"}' EXIT
+part="" # the file put() is writing
+trap 'rm -rf "$tmp" ${copy:+"$copy"} ${part:+"$part"}' EXIT
 # A signal ends the script through exit (128 + the signal number), so the EXIT trap above
 # still removes the temporary directory.
 trap 'exit 129' HUP
@@ -214,6 +215,8 @@ esac
 
 # Install
 need_root
+# readable for everybody, whatever umask root or sudo has here
+[ "$user" = 1 ] || umask 022
 if [ -z "$bin" ]; then
     # A release unpacked next to this script, a dist/ from release.sh, or a local build.
     for c in "$here/../dist/ctrlpanel-x86_64-linux-gnu" "$here/ctrlpanel-x86_64-linux-gnu" "$here/../target/release/ctrlpanel" "$here/ctrlpanel"; do
@@ -296,6 +299,7 @@ put() { # put MODE SOURCE DEST: install SOURCE as DEST atomically (a rename in D
     cp "$2" "$part"
     chmod "$1" "$part"
     mv -f "$part" "$destdir$3"
+    part=""
 }
 
 newer() { # newer A B: is version A newer than B? (no, without a sort that has -V)
@@ -408,6 +412,12 @@ if [ "$user" = 1 ]; then
     esac
     say "Without root the panel is read-only; changes need: sudo $bindir/ctrlpanel"
 elif [ -z "$destdir" ] && [ "$dry" = 0 ]; then
-    # root already: no sudo needed (and some systems have none)
-    if [ "$(id -u)" = 0 ]; then say "Next: ctrlpanel   (or ctrlpanel --help)"; else say "Next: sudo ctrlpanel   (or ctrlpanel --help)"; fi
+    # root already: no sudo needed (and some systems have none). With its path, unless plain
+    # ctrlpanel is this one: sudo doesn't look in /usr/local/bin on RHEL and its rebuilds.
+    if [ "$(id -u)" != 0 ]; then next="sudo $bindir/ctrlpanel"
+    elif [ "${first-}" = "$bindir/ctrlpanel" ] && [ -z "${SUDO_USER-}" ]; then next=ctrlpanel
+    elif [ -n "${SUDO_USER-}" ]; then next="sudo $bindir/ctrlpanel"
+    else next=$bindir/ctrlpanel
+    fi
+    say "Next: $next   (or $bindir/ctrlpanel --help)"
 fi

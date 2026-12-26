@@ -125,6 +125,19 @@ else
     echo "  -     /tmp mounted noexec: not tried, this container can't mount"
 fi
 
+# a full disk under the prefix
+mkdir -p /opt/small
+if mount -t tmpfs -o size=8m tmpfs /opt/small 2>/dev/null; then
+    out=$($inst --prefix /opt/small 2>&1); rc=$?
+    check "a disk that is full: it fails" test "$rc" != 0
+    check "and leaves no half file there" sh -c '! find /opt/small -type f -name "*ctrlpanel-install*" | grep -q .'
+    umount /opt/small
+fi
+rmdir /opt/small
+(umask 077; $inst --prefix /opt/tight >/dev/null 2>&1)
+check "with a umask of 077 the files are there for everybody" as_nobody test -r /opt/tight/share/man/man1/ctrlpanel.1
+$inst --prefix /opt/tight --uninstall >/dev/null 2>&1
+
 rm -rf /tmp/badrel; mkdir -p /tmp/badrel; cp "$rel/dist/ctrlpanel-x86_64-linux-gnu" "$rel/dist/SHA256SUMS" /tmp/badrel/
 # one byte added: the binary no longer matches its SHA256SUMS line
 printf 'x' >> /tmp/badrel/ctrlpanel-x86_64-linux-gnu

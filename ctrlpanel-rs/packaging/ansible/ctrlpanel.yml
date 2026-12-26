@@ -29,7 +29,9 @@
   tasks:
     - name: Check the release binary on the controller against SHA256SUMS
       ansible.builtin.command:
-        cmd: sha256sum -c SHA256SUMS
+        # the files that are there: the binary and SHA256SUMS are all this playbook needs of a
+        # release (it fails when no listed file is there, and when one doesn't match)
+        cmd: sha256sum --ignore-missing -c SHA256SUMS
         chdir: "{{ ctrlpanel_release }}/dist"
       # on the controller, once per run, as the user running Ansible; it changes nothing
       delegate_to: localhost

@@ -78,11 +78,52 @@ if [ "${1-}" = live ]; then
         check "--local beside a package is refused" test "$rc" = 1
         check "and says why" has "installed as a package here"
     fi
-    line --uninstall
-    check "--uninstall removes it" test "$rc" = 0 -a ! -e "$bin"
+    if [ "$way" != local ]; then
+        rm /usr/bin/ctrlpanel
+        line
+        check "a package whose program is gone gets it back" test "$rc:$(ver $bin)" = "0:$new"
+    fi
+    if [ "$way" = deb ]; then
+        apt-mark hold ctrlpanel >/dev/null
+        line --local
+        check "--local beside a held package is refused" has "installed as a package here"
+        apt-mark unhold ctrlpanel >/dev/null
+        flock /var/lib/dpkg/lock-frontend sleep 6 &
+        sleep 1
+        line --version "$prev"
+        check "it waits for a lock another apt holds" test "$rc:$(ver $bin)" = "0:$prev"
+    fi
+    if [ "$way" = rpm ]; then
+        mkdir "$work/nodnf"
+        for t in /usr/bin/* /usr/sbin/*; do case ${t##*/} in dnf* | yum* | microdnf) ;; *) ln -sf "$t" "$work/nodnf/" ;; esac; done
+        out=$(PATH=$work/nodnf sh -s -- --version "$prev" < "$get" 2>&1); rc=$?
+        check "without dnf, rpm does it" test "$rc:$(ver $bin)" = "0:$prev"
+    fi
+    out=$(CTRLPANEL_RELEASES=file:///nowhere sh -s -- --uninstall < "$get" 2>&1); rc=$?
+    [ "$way" != local ] || line --uninstall
+    check "--uninstall removes it, a package without any download" test "$rc" = 0 -a ! -e "$bin"
     check "the change history stays" sh -c 'test "$(ls /var/lib/ctrlpanel/changes | wc -l)" = 1'
     line --uninstall
     check "with nothing there, it says so" has "isn't installed here"
+    # a program that some other package or person put into /usr/bin
+    printf '#!/bin/sh\necho ctrlpanel 0.1.0\n' > /usr/bin/ctrlpanel; chmod 755 /usr/bin/ctrlpanel
+    line
+    check "one in /usr/bin that isn't from a .deb or .rpm: it stops" test "$rc" = 1
+    check "and says how to go on" has "the way it was installed"
+    line --uninstall
+    check "--uninstall too" has "the way it was installed"
+    rm /usr/bin/ctrlpanel
+    if [ "$way" != local ]; then
+        line --local
+        rm -rf "$work/keep"; cp -a /usr/local "$work/keep"
+        line --uninstall
+        line
+        cp -a "$work/keep/." /usr/local/
+        line --local --uninstall
+        check "a package and a copy in /usr/local: --local --uninstall takes the copy" test "$rc" = 0 -a ! -e /usr/local/bin/ctrlpanel
+        check "and leaves the package" test "$(ver /usr/bin/ctrlpanel)" = "$new"
+        line --uninstall
+    fi
 
     section "under /usr/local"
     line --local --version "$prev"
@@ -93,13 +134,25 @@ if [ "${1-}" = live ]; then
     line --uninstall
     check "--uninstall removes it" test "$rc" = 0 -a ! -e /usr/local/bin/ctrlpanel
 
+    # as cloud-init's example, scp or `pct push` leave it: the binary alone, no list of files
+    line --local --version "$prev"
+    cp /usr/local/bin/ctrlpanel "$work/bare"
+    line --uninstall
+    install -m 0755 "$work/bare" /usr/local/bin/ctrlpanel
+    line
+    check "a binary copied there by hand is updated too" test "$rc:$(ver /usr/local/bin/ctrlpanel)" = "0:$new"
+    check "and gets its man page" test -s /usr/local/share/man/man1/ctrlpanel.1
+    line --uninstall
+
     section "as an ordinary user"
     id gettest >/dev/null 2>&1 || useradd -m gettest
     cp "$get" /home/gettest/get.sh && chmod 644 /home/gettest/get.sh
     # what a container needs to reach GitHub goes along (a proxy, its CA)
     usr() { out=$(setpriv --reuid=gettest --regid=gettest --init-groups env HOME=/home/gettest sh -c "cd; $1" 2>&1); rc=$?; }
+    usr "sh -s -- --user --version $prev < get.sh"
+    check "--user installs under ~/.local" test "$rc:$(ver /home/gettest/.local/bin/ctrlpanel)" = "0:$prev"
     usr 'sh -s -- --user < get.sh'
-    check "--user installs under ~/.local" test "$rc:$(ver /home/gettest/.local/bin/ctrlpanel)" = "0:$new"
+    check "and updates it there" test "$rc:$(ver /home/gettest/.local/bin/ctrlpanel)" = "0:$new"
     usr 'sh -s -- --run --version < get.sh'
     check "--run works" has "ctrlpanel $new"
     usr 'sh -s -- --user --uninstall < get.sh; ls ~/.local/bin'
@@ -109,9 +162,15 @@ if [ "${1-}" = live ]; then
         # sudo leaves the proxy out, as it does for anyone; what runs under it needs no network
         usr 'sh < get.sh'
         check "the line alone installs through sudo" test "$rc:$(ver $bin)" = "0:$new"
-        check "and says sudo in what comes next" has "sudo ctrlpanel"
+        next=$(printf '%s\n' "$out" | sed -n 's/.*run it with: \(.*\)   (or.*/\1/p')
+        check "and what it says to run works: $next" sh -c 'setpriv --reuid=gettest --regid=gettest --init-groups $1 --version | grep -q "$2"' _ "$next" "$new"
         usr 'sh -s -- --uninstall < get.sh'
         check "and removes through sudo" test "$rc" = 0 -a ! -e "$bin"
+        usr 'umask 077; sh -s -- --local < get.sh'
+        next=$(printf '%s\n' "$out" | sed -n 's/.*run it with: \(.*\)   (or.*/\1/p')
+        check "under /usr/local, what it says to run works: $next" sh -c 'setpriv --reuid=gettest --regid=gettest --init-groups $1 --version | grep -q "$2"' _ "$next" "$new"
+        check "with a umask of 077, others can read the man page" setpriv --reuid=65534 --regid=65534 --clear-groups test -r /usr/local/share/man/man1/ctrlpanel.1
+        usr 'sh -s -- --uninstall < get.sh'
         rm -f /etc/sudoers.d/gettest
     else
         usr 'sh < get.sh'
@@ -125,6 +184,9 @@ if [ "${1-}" = live ]; then
         line --local
         check "--local works" test "$rc:$(ver /usr/local/bin/ctrlpanel)" = "0:$new"
         line --uninstall
+        # root's folder is /root's here: a timer must not be given a program that is gone in a moment
+        line --run net monitor on --yes
+        check "--run net monitor on is refused" has "Install it where only root can change it"
         umount /tmp
     else echo "  -     can't mount here (needs a privileged container)"
     fi
@@ -183,6 +245,11 @@ line --user --version 1.9.0
 check "--version goes back" test "$rc:$("$mine" --version)" = "0:ctrlpanel 1.9.0"
 line --user --version=v1.10.0
 check "--version=v1.10.0 too" test "$rc:$("$mine" --version)" = "0:ctrlpanel 1.10.0"
+rm -rf "$mirror/latest" && mkdir -p "$mirror/latest" && ln -s ../download/v1.9.0 "$mirror/latest/download"
+line --user
+check "a newest release that is older than what is installed: nothing to do" has "1.10.0 is newer than the newest release here (1.9.0)"
+check "and it stays" test "$rc:$("$mine" --version)" = "0:ctrlpanel 1.10.0"
+release 1.10.0
 line --user --uninstall
 check "--uninstall removes it" test "$rc" = 0 -a ! -e "$mine"
 line --user --uninstall
@@ -201,6 +268,12 @@ if command -v setsid >/dev/null 2>&1; then
     out=$(setsid sh -s -- --run in < "$get" 2>/dev/null)
     check "the program doesn't get the script as its input" test -z "$out"
 fi
+line --dry-run --run fail
+check "--dry-run --run runs nothing" test "$rc" = 0
+check "and says what it would run" has "/ctrlpanel-x86_64-linux-gnu fail"
+sh -s -- --run --version < "$get" 2>&1 | head -n 0
+out=$(ls -A "$TMPDIR")
+check "nothing is left behind when the output's reader goes away" test -z "$out"
 check "nothing is installed" test ! -e "$mine"
 
 section "what it refuses"
@@ -227,6 +300,13 @@ for v in ../1.9.0 1.9.0/x '1.9;x' .1 1..2; do
     line --user --version "$v"
     check "--version $v" has "isn't a version"
 done
+for v in --version= "--version"; do
+    if [ "$v" = --version ]; then line --user --version ""; else line --user "$v"; fi
+    check "$v without a version" has "needs a version"
+done
+out=$(CTRLPANEL_RELEASES=http://someone:pass@word@127.0.0.1:9/r sh -s -- --user < "$get" 2>&1)
+check "a mirror's password isn't in the message" hasnt word
+check "but its address is" has "download http://127.0.0.1:9/r/"
 line --frobnicate
 check "an option it doesn't have" has "unknown option --frobnicate"
 mkdir -p "$work/fake"

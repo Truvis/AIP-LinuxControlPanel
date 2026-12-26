@@ -54,17 +54,25 @@ Environment: CTRLPANEL_RELEASES (another copy of the releases, such as a mirror)
 EOF
 }
 
-# fetch URL FILE: with curl, or wget where curl isn't installed. From GitHub, HTTPS only, also
-# after a redirect.
+# fetch URL FILE: with curl, or wget where curl isn't installed. From GitHub, HTTPS only; curl
+# holds to that after a redirect too.
 fetch() {
     if command -v curl >/dev/null 2>&1; then
         case $1 in
             https:*) curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$2" "$1" </dev/null ;;
             *) curl -fsSL -o "$2" "$1" </dev/null ;;
         esac
+    elif [ "${1#file://}" != "$1" ]; then cp "${1#file://}" "$2"
     elif command -v wget >/dev/null 2>&1; then wget -qO "$2" "$1" </dev/null
     else die "needs curl or wget to download the release"
-    fi || die "couldn't download $1"
+    fi || no_download "$1"
+}
+# the address without a mirror's user name and password, and the likely reason when there is one
+no_download() {
+    room=$(df -Pk "$tmp" 2>/dev/null | awk 'NR == 2 { print $4 }')
+    full=""
+    if [ "${room:-60000}" -lt 60000 ]; then full=" ($tmp is nearly full: set TMPDIR to a folder with 60 MB free)"; fi
+    die "couldn't download $(printf '%s\n' "$1" | sed 's|://[^/]*@|://|')$full"
 }
 
 # The SHA-256 of a file with whichever tool is there: coreutils, Perl's shasum or openssl.
@@ -90,7 +98,7 @@ get() {
 # A directory of our own in which a program can run: /tmp is often mounted noexec on a hardened
 # server, and both --run and install.sh start the binary from here.
 pick_tmp() {
-    for d in "${TMPDIR:-/tmp}" "${HOME:-/nonexistent}" /var/tmp "$PWD"; do
+    for d in "${TMPDIR:-/tmp}" "${HOME:-/nonexistent}" /var/tmp; do
         if [ ! -d "$d" ] || [ ! -w "$d" ]; then continue; fi
         t=$(mktemp -d "$d/.ctrlpanel-get.XXXXXX" 2>/dev/null) || continue
         if printf '#!/bin/sh\nexit 0\n' > "$t/probe" && chmod 700 "$t/probe" && "$t/probe" 2>/dev/null; then
@@ -100,7 +108,7 @@ pick_tmp() {
         fi
         rm -rf "$t"
     done
-    die "no directory lets a program run (${TMPDIR:-/tmp}, ${HOME:-no home}, /var/tmp, $PWD: noexec or read-only); set TMPDIR to one that does"
+    die "no directory lets a program run (${TMPDIR:-/tmp}, ${HOME:-no home}, /var/tmp: noexec or read-only); set TMPDIR to one that does"
 }
 
 # As root, run things directly; otherwise through sudo or doas, which ask for the password on
@@ -114,13 +122,31 @@ as_root() {
 }
 
 version_of() { "$1" --version 2>/dev/null </dev/null | awk '{ print $2; exit }'; }
-is_deb() { command -v dpkg-query >/dev/null 2>&1 && [ "$(dpkg-query -W -f '${Status}' ctrlpanel 2>/dev/null)" = "install ok installed" ]; }
+# "install ok installed", "hold ok installed", "install ok unpacked"...: the last word is the state
+deb_status() { if command -v dpkg-query >/dev/null 2>&1; then dpkg-query -W -f '${Status}' ctrlpanel 2>/dev/null || true; fi; }
+is_deb() { case $(deb_status) in "" | *" not-installed" | *" config-files") return 1 ;; esac; }
 is_rpm() { command -v rpm >/dev/null 2>&1 && rpm -q ctrlpanel >/dev/null 2>&1; }
 # older A B: is version A older than B?
 older() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]; }
 
+# Which version, and its SHA256SUMS. The newest is read from the names in that file: no API, so
+# no rate limit and no JSON to read. The files then come from that version's own address, which a
+# release published in the meantime doesn't change.
+sums() {
+    if [ -n "$version" ]; then
+        base=$releases/download/v$version
+        fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS"
+    else
+        fetch "$releases/latest/download/SHA256SUMS" "$tmp/SHA256SUMS"
+        version=$(sed -n 's/^[0-9a-f]\{64\} [ *]ctrlpanel-rs-\([0-9][0-9.]*\)\.tar\.gz$/\1/p' "$tmp/SHA256SUMS" | head -n 1)
+        [ -n "$version" ] || die "the newest release's SHA256SUMS doesn't name a version: see $home_url/releases"
+        base=$releases/download/v$version
+    fi
+}
+
 # install.sh, from the release's source archive: it puts the files in place and removes them
 installer() {
+    [ -s "$tmp/SHA256SUMS" ] || sums
     get "ctrlpanel-rs-$version.tar.gz"
     tar xzf "$tmp/ctrlpanel-rs-$version.tar.gz" -C "$tmp" ctrlpanel-rs/packaging
     sh="$tmp/ctrlpanel-rs/packaging/install.sh"
@@ -138,6 +164,8 @@ binary() {
     "$bin" --version >/dev/null 2>"$tmp/err" </dev/null || die "the release doesn't run here: $(head -n 1 "$tmp/err")"
 }
 
+foreign="/usr/bin/ctrlpanel is there, but not from a .deb or .rpm: update or remove it the way it was installed (pacman -R ctrlpanel for a pacman package)"
+
 uninstall() {
     if [ "$how" = user ]; then
         [ -e "$HOME/.local/bin/ctrlpanel" ] || die "ctrlpanel isn't in $HOME/.local/bin"
@@ -146,20 +174,42 @@ uninstall() {
         return
     fi
     found=0
-    if is_deb; then found=1; as_root apt-get remove -y ctrlpanel </dev/null >&2; fi
-    if is_rpm; then found=1; as_root dnf remove -y ctrlpanel </dev/null >&2; fi
+    # a package needs nothing from the release: this works without a network
+    if [ "$how" != local ] && is_deb; then
+        found=1
+        as_root apt-get -o DPkg::Lock::Timeout=300 remove -y ctrlpanel </dev/null >&2
+    fi
+    if [ "$how" != local ] && is_rpm; then
+        found=1
+        if command -v dnf >/dev/null 2>&1; then as_root dnf remove -y ctrlpanel </dev/null >&2
+        else as_root rpm -e ctrlpanel </dev/null >&2
+        fi
+    fi
     if [ -e /usr/local/bin/ctrlpanel ]; then
         found=1
         installer
         as_root sh "$sh" --uninstall </dev/null
     fi
-    [ "$found" = 1 ] || die "ctrlpanel isn't installed here (for one in ~/.local add --user)"
+    if [ "$found" = 0 ]; then
+        [ "$how" != local ] || die "ctrlpanel isn't in /usr/local/bin"
+        [ ! -e /usr/bin/ctrlpanel ] || die "$foreign"
+        die "ctrlpanel isn't installed here (for one in ~/.local add --user)"
+    fi
     [ "$dry" = 1 ] || say "removed; /var/lib/ctrlpanel, the change history, stays if there is one"
 }
 
 run_once() {
+    sums
     binary
-    # Out of the way of ctrlpanel's own output, and on a line of its own
+    if [ "$dry" = 1 ]; then
+        run "$bin" "$@"
+        say "dry run: nothing was run (ctrlpanel's own --dry-run goes after --run)"
+        return 0
+    fi
+    # A folder its group may write to, though nobody but its owner can enter it: ctrlpanel won't put
+    # a program from such a place into a timer that root runs (net monitor on), and this one is gone
+    # in a moment.
+    chmod 720 "$tmp"
     say "running ctrlpanel $version without installing it"
     # The script itself came in on stdin; the panel and every question need the terminal.
     rc=0
@@ -175,20 +225,33 @@ install_deb() {
     get "$file"
     # apt reads the file as its own user, _apt
     chmod 755 "$tmp"
-    chmod 644 "$tmp/$file"
-    set -- install -y "$tmp/$file"
-    if [ -n "$old" ] && older "$version" "$old"; then set -- install -y --allow-downgrades "$tmp/$file"; fi
-    as_root env DEBIAN_FRONTEND=noninteractive apt-get "$@" </dev/null >&2
+    set -- install -y
+    if [ -n "$old" ] && older "$version" "$old"; then set -- "$@" --allow-downgrades; fi
+    # dpkg says it is installed and the program isn't there: put its files back
+    if [ -z "$old" ]; then
+        case $(deb_status) in *" installed") set -- "$@" --reinstall --allow-downgrades ;; esac
+    fi
+    # wait for a lock that another apt holds, as unattended-upgrades does on a new server
+    as_root env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 "$@" "$tmp/$file" </dev/null >&2
     cmd=/usr/bin/ctrlpanel remove="apt remove ctrlpanel"
 }
 
 install_rpm() {
     file=ctrlpanel-$version-1.x86_64.rpm
     get "$file"
-    act=install
-    if [ -n "$old" ] && older "$version" "$old"; then act=downgrade; fi
-    as_root dnf "$act" -y "$tmp/$file" </dev/null >&2
-    cmd=/usr/bin/ctrlpanel remove="dnf remove ctrlpanel"
+    if command -v dnf >/dev/null 2>&1; then
+        act=install
+        if [ -n "$old" ] && older "$version" "$old"; then act=downgrade; fi
+        # rpm says it is installed and the program isn't there: put its files back
+        if [ -z "$old" ] && [ "$(rpm -q --qf '%{VERSION}' ctrlpanel 2>/dev/null)" = "$version" ]; then act=reinstall; fi
+        as_root dnf "$act" -y "$tmp/$file" </dev/null >&2
+        remove="dnf remove ctrlpanel"
+    else
+        # installed by hand on a system without dnf: with rpm itself, which has all it needs
+        as_root rpm -U --oldpackage --replacepkgs "$tmp/$file" </dev/null >&2
+        remove="rpm -e ctrlpanel"
+    fi
+    cmd=/usr/bin/ctrlpanel
 }
 
 install_files() {
@@ -206,13 +269,13 @@ install_files() {
 }
 
 main() {
-    how="" action=install dry=0 version="" tmp="" old="" remove="" cmd=""
+    how="" action=install dry=0 version="" pinned=0 tmp="" old="" remove="" cmd=""
     while [ $# -gt 0 ]; do
         case $1 in
             --local) how=local ;;
             --user) how=user ;;
-            --version) [ $# -ge 2 ] || die "--version needs a version, such as 0.6.5"; version=$2; shift ;;
-            --version=*) version=${1#--version=} ;;
+            --version) [ $# -ge 2 ] || die "--version needs a version, such as 0.6.5"; version=$2 pinned=1; shift ;;
+            --version=*) version=${1#--version=} pinned=1 ;;
             --uninstall) action=uninstall ;;
             --dry-run | -n) dry=1 ;;
             -h | --help) usage; exit 0 ;;
@@ -222,6 +285,7 @@ main() {
         shift
     done
     version=${version#v}
+    [ "$pinned" = 0 ] || [ -n "$version" ] || die "--version needs a version, such as 0.6.5"
     case $version in *[!0-9.]* | .* | *. | *..*) die "$version isn't a version, such as 0.6.5" ;; esac
     [ "$how" != user ] || [ -n "${HOME-}" ] || die "--user needs HOME"
 
@@ -233,29 +297,21 @@ main() {
         die "releases need glibc and this system uses musl: $source"
     fi
 
+    # started from a folder that was deleted since: tar and others need one that is there
+    pwd -P >/dev/null 2>&1 || cd /
     pick_tmp
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
+    trap 'exit 141' PIPE
     trap 'exit 143' TERM
-
-    # The newest version, from the names in its SHA256SUMS: no API, so no rate limit and no
-    # JSON to read. The files then come from that version's own address, which a release
-    # published in the meantime doesn't change.
-    if [ -n "$version" ]; then
-        base=$releases/download/v$version
-        fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS"
-    else
-        fetch "$releases/latest/download/SHA256SUMS" "$tmp/SHA256SUMS"
-        version=$(sed -n 's/^[0-9a-f]\{64\} [ *]ctrlpanel-rs-\([0-9][0-9.]*\)\.tar\.gz$/\1/p' "$tmp/SHA256SUMS" | head -n 1)
-        [ -n "$version" ] || die "the newest release's SHA256SUMS doesn't name a version: see $home_url/releases"
-        base=$releases/download/v$version
-    fi
 
     case $action in
         run) run_once "$@"; exit $? ;;
         uninstall) uninstall; exit 0 ;;
     esac
+
+    sums
 
     # Where: an install that is there is upgraded where it is. A package and /usr/local side by
     # side would hide one another (/usr/local/bin comes first on PATH).
@@ -265,21 +321,36 @@ main() {
         elif [ -e /usr/local/bin/ctrlpanel ]; then
             how=local
             say "ctrlpanel is under /usr/local here: upgrading it there"
+        elif [ -e /usr/bin/ctrlpanel ]; then die "$foreign"
         elif [ -e /run/ostree-booted ]; then how=local # /usr is read-only there
-        elif command -v apt-get >/dev/null 2>&1; then how=deb
-        elif command -v dnf >/dev/null 2>&1; then how=rpm
+        # the C library as a package of its own kind: Fedora has an apt too, to build for Debian with
+        elif command -v apt-get >/dev/null 2>&1 && dpkg-query -W libc6 >/dev/null 2>&1; then how=deb
+        elif command -v dnf >/dev/null 2>&1 && rpm -q glibc >/dev/null 2>&1; then how=rpm
         else how=local
         fi
-    elif [ "$how" = local ] && { is_deb || is_rpm; }; then
-        die "ctrlpanel is installed as a package here; remove that first (--uninstall), or leave --local out to upgrade it"
+    elif [ "$how" = local ]; then
+        if is_deb || is_rpm; then die "ctrlpanel is installed as a package here; remove that first (--uninstall), or leave --local out to upgrade it"; fi
+        [ ! -e /usr/bin/ctrlpanel ] || die "$foreign"
     fi
+    # What everybody uses is readable for everybody, and what root installs is written by nobody
+    # else, whatever umask this was started with.
+    [ "$how" = user ] || umask 022
     case $how in
-        deb | rpm) old=$(version_of /usr/bin/ctrlpanel) || old="" ;;
+        deb)
+            old=$(version_of /usr/bin/ctrlpanel) || old=""
+            # an install that was interrupted: apt finishes it
+            case $(deb_status) in "" | *" installed") ;; *) old="" ;; esac
+            ;;
+        rpm) old=$(version_of /usr/bin/ctrlpanel) || old="" ;;
         local) old=$(version_of /usr/local/bin/ctrlpanel) || old="" ;;
         user) old=$(version_of "$HOME/.local/bin/ctrlpanel") || old="" ;;
     esac
     if [ "$old" = "$version" ]; then
         say "ctrlpanel $version is installed already"
+        exit 0
+    fi
+    if [ "$pinned" = 0 ] && [ -n "$old" ] && older "$version" "$old"; then
+        say "ctrlpanel $old is newer than the newest release here ($version): nothing to do; --version $version goes back"
         exit 0
     fi
 
@@ -299,7 +370,9 @@ main() {
         say "run it with: $cmd   (read-only without root; ${s:-as root: }$cmd to make changes)"
         opts=" -s -- --user" un=" -s -- --user --uninstall"
     else
-        say "run it with: ${s}ctrlpanel   (or ctrlpanel audit for a read-only audit)"
+        # with its path under /usr/local: sudo doesn't look there on RHEL and its rebuilds
+        c=ctrlpanel; [ "$how" != local ] || c=$cmd
+        say "run it with: ${s}$c   (or $c audit for a read-only audit)"
         opts="" un=" -s -- --uninstall"
         if [ -n "$first" ] && [ "$first" != "$cmd" ] && [ ! "$first" -ef "$cmd" ]; then
             say "note: $first comes first on PATH, so plain 'ctrlpanel' runs that one"
