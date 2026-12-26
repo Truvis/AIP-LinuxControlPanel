@@ -840,6 +840,12 @@ fn firewall_plan_has_revert_timer_and_ssh_rule() {
         let err = plan_fix(&ctx, &[&check("svc-firewall")]).unwrap_err();
         assert!(err.contains(rule) && err.contains("won't override"), "{rule}: {err}");
     }
+    // a rule for a port that only starts with the digits of SSH's, or for UDP, lets nobody in there
+    for (rule, enough) in [("ufw limit 2222/tcp", false), ("ufw limit 22/udp", false), ("ufw allow 22/udp", false), ("ufw limit 22/tcp", true), ("ufw allow 22", true), ("ufw allow OpenSSH", true), ("ufw deny in on eth1\nufw allow 22/tcp", true)] {
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[("ufw status verbose", 0, "Status: inactive\n"), ("ufw show added", 0, rule), ("sshd -T", 0, "port 22\n")]);
+        let adds = plan_fix(&ctx, &[&check("svc-firewall")]).unwrap().steps.iter().any(|s| matches!(s, Step::Run { argv, .. } if argv.starts_with(&owned(&["ufw", "allow", "22/tcp"]))));
+        assert_eq!(adds, !enough, "{rule}");
+    }
     // denies elsewhere don't count: another port, an allow, a port number that's only a prefix
     for rule in ["ufw deny 80/tcp", "ufw allow 2222/tcp", "ufw deny 22220/tcp", "ufw deny from 10.2.22.2"] {
         let added = format!("Added user rules (see 'ufw status' for running firewall):\n{rule}\n");
@@ -848,6 +854,38 @@ fn firewall_plan_has_revert_timer_and_ssh_rule() {
     }
     assert_eq!(super::checks::ufw_denies("ufw deny ssh\n", "22").as_deref(), Some("ufw deny ssh"));
     assert_eq!(super::checks::ufw_denies("ufw limit 22/tcp\nufw deny OpenSSH\n", "22").as_deref(), Some("ufw deny OpenSSH"));
+    // as `ufw show added` prints them (ufw 0.36.2)
+    let added = "Added user rules (see 'ufw status' for running firewall):\nufw allow 80,443/tcp\nufw allow 8000:8010/tcp\nufw allow in on eth0 to any port 5432 proto tcp\nufw allow from 10.0.0.0/8 to any port 3306\nufw allow 'Nginx Full'\nufw allow Postfix\nufw allow 53/udp\nufw deny 25\nufw route allow 9999\nufw allow out 7777\nufw allow 9100/tcp comment 'node exporter 9101'\nufw limit 2222\nufw allow to any port 514 proto udp\n";
+    let apps = "[Nginx HTTP]\nports=80/tcp\n\n[Nginx Full]\ntitle=x\nports=8080,8443/tcp\n[Postfix]\nports=587/tcp|69/udp\n";
+    use super::checks::{LetsIn, ufw_lets_in};
+    let some = |v: &[&str]| LetsIn::Some(owned(v));
+    let is = |what: LetsIn| (1..10_000).filter(|p| ufw_lets_in(added, apps, *p) == what).collect::<Vec<u16>>();
+    assert_eq!(is(LetsIn::Everybody), [80, 443, 587, 2222, 8000, 8001, 8002, 8003, 8004, 8005, 8006, 8007, 8008, 8009, 8010, 8080, 8443, 9100]);
+    assert_eq!((is(some(&["from 10.0.0.0/8"])), is(some(&["in on eth0"]))), (vec![3306], vec![5432]));
+    // everything from one place, or on one interface: closed to all others
+    assert_eq!(ufw_lets_in("ufw allow from 10.1.2.3\nufw allow in on wg0 to 10.9.0.1 port 4000\n", "", 4000), some(&["from 10.1.2.3", "in on wg0 to 10.9.0.1"]));
+    assert_eq!(ufw_lets_in("ufw allow from 10.1.2.3\nufw allow 4000\n", "", 4000), LetsIn::Everybody);
+    assert_eq!(ufw_lets_in("", apps, 80), LetsIn::Nobody);
+    // with a word more, and the first rule that fits decides
+    for (rules, want) in [
+        ("ufw allow log 443/tcp", LetsIn::Everybody),
+        ("ufw allow log-all 443", LetsIn::Everybody),
+        ("ufw allow in 443", LetsIn::Everybody),
+        ("ufw allow from any to any port 443 proto tcp", LetsIn::Everybody),
+        ("ufw allow in on eth0 log to any app 'Nginx Full'", LetsIn::Nobody),
+        ("ufw deny 443\nufw allow 443", LetsIn::Nobody),
+        // what comes from a port isn't what goes to it
+        ("ufw allow from any port 53", some(&["from port 53"])),
+        ("ufw allow from any port 53 to any port 443 proto tcp", some(&["from port 53"])),
+        ("ufw allow from any app 'Nginx Full'", some(&["from app Nginx Full"])),
+        ("ufw deny from 10.0.0.1\nufw allow 443", LetsIn::Everybody),
+        ("ufw deny in on eth1\nufw deny in on eth2 from 10.0.0.1\nufw allow 443", LetsIn::NotOn(vec!["eth1".into()])),
+        ("ufw allow from 10.0.0.1\nufw deny 443\nufw allow 443", some(&["from 10.0.0.1"])),
+        ("ufw route allow 443\nufw allow out 443\nufw allow 443/udp\nufw", LetsIn::Nobody),
+    ] {
+        assert_eq!(ufw_lets_in(rules, apps, 443), want, "{rules}");
+    }
+    assert_eq!(ufw_lets_in("ufw allow in on eth0 log to any app 'Nginx Full'", apps, 8443), some(&["in on eth0"]));
     let _ = std::fs::remove_dir_all(&root.0);
 }
 

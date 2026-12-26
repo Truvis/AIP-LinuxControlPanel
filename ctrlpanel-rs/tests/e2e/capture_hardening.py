@@ -178,10 +178,12 @@ shot("01-network-interfaces")
 key("v")
 wait(r"Listening · \d", r"0\.0\.0\.0:8443 +network", r"127\.0\.0\.1:9100 +local only")
 shot("02-network-listening")
-# The connection held open from the host, 10.42.0.1, is among them. Closed ones (of the package
-# installation, say) stay listed for a minute: wait until they are gone.
+# The connection held open from the host, 10.42.0.1, is among them. c hides the closed ones: a
+# container hears of those of the machine it runs on too.
 key("v")
-wait(r"Connections · \d", r"10\.42\.0\.2:8443 +10\.42\.0\.1:", r"127\.0\.0\.1:9100", gone="TIME-WAIT", secs=90)
+wait(r"Connections · \d", r"python3 +10\.42\.0\.1:\d+ +open ", r"python3 +127\.0\.0\.1:9100 +open ", secs=90)
+key("c")
+wait("○ Closed ones", gone=r" closed +-")
 shot("03-network-connections")
 key("v")
 wait("default via 10.42.0.1 dev host0", "nameserver 10.42.0.1")

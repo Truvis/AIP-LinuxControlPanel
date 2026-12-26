@@ -4,8 +4,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Network: interfaces (and who configures them, with changes through that tool), listening
-//! sockets with their process, connections, routes and DNS, the host firewall status, and its
-//! rules (ufw or firewalld), which can be added and deleted.
+//! sockets with their process, routes and DNS, the host firewall status, and its rules (ufw or
+//! firewalld), which can be added and deleted. Other pages have a module each: the connections
+//! and the traffic (views::netlive), the diagnosis, the monitor, the capture.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -20,10 +21,12 @@ use crate::sys::manage::{self, Rule};
 use crate::sys::net::{self, Iface, Listener};
 use crate::ui::*;
 use crate::util::fmt_bytes;
+use crate::views::netlive::Page;
 
 /// The sub-views, cycled with v.
 const SUBS: [&str; 22] = ["Interfaces", "Listening", "Connections", "Routes & DNS", "Firewall", "Rules", "Traffic", "Tools", "Processes", "Forwarding", "Diagnose", "Speed test", "Path", "Compare", "LAN test", "Live rates", "TCP health", "History", "Usage", "Alerts", "Egress", "Capture"];
-/// Traffic: which processes use the network and how much, with a drill-down to one's connections.
+/// Connections, live, and Traffic, the same added up by program (views::netlive).
+const CONNECTIONS: usize = 2;
 const TRAFFIC: usize = 6;
 /// Tools: ping, the route, DNS, a TCP port.
 const TOOLS: usize = 7;
@@ -44,8 +47,6 @@ struct Data {
     ifaces: Vec<Iface>,
     /// Listening sockets with their process.
     listening: Vec<Listener>,
-    /// Connections with their state and process.
-    conns: Vec<Listener>,
     /// The routing table, as lines.
     routes: Vec<String>,
     /// The resolver configuration, as lines.
@@ -65,7 +66,7 @@ struct Data {
 impl Default for Data {
     /// Nothing loaded yet; the rules start as an empty Ok (Result has no Default to derive).
     fn default() -> Self {
-        Data { ifaces: vec![], listening: vec![], conns: vec![], routes: vec![], dns: vec![], fw: Default::default(), fw_detail: Default::default(), rules: Ok(Default::default()), nat: Default::default(), snap: Default::default() }
+        Data { ifaces: vec![], listening: vec![], routes: vec![], dns: vec![], fw: Default::default(), fw_detail: Default::default(), rules: Ok(Default::default()), nat: Default::default(), snap: Default::default() }
     }
 }
 
@@ -73,7 +74,7 @@ impl Default for Data {
 /// a load without them leaves them as they were.
 #[derive(Clone, Copy)]
 struct Got {
-    /// Sockets and who holds them (every process's open files): `listening` and `conns`.
+    /// Sockets and who holds them (every process's open files): `listening`.
     sockets: bool,
     /// The firewall: `fw`, `fw_detail`, `rules`, `nat` and `snap`.
     firewall: bool,
@@ -84,7 +85,7 @@ struct Got {
 pub struct Network {
     /// Which sub-view is shown (an index into SUBS).
     sub: usize,
-    /// The table of the table sub-views (interfaces, listening, connections, rules).
+    /// The table of the table sub-views (interfaces, listening, rules).
     table: TableView,
     /// The text of Routes & DNS and Firewall.
     text: TextPane,
@@ -105,12 +106,8 @@ pub struct Network {
     /// A rule set being chosen: its title, the ports proposed, the source, and whether the other
     /// allow rules go.
     fw_set: Option<(String, Vec<crate::sys::fwpresets::Want>, String, bool)>,
-    /// Traffic: samples of the TCP byte counters, and the rates between them.
-    traffic: crate::sys::traffic::Tracker,
-    /// Takes a Traffic sample in the background (TCP connections, UDP holders).
-    tloader: Loader<(Vec<crate::sys::traffic::Conn>, std::collections::HashMap<u32, usize>)>,
-    /// Traffic: the process drilled into (pid and name), or the list of processes.
-    drill: Option<(Option<u32>, String)>,
+    /// Connections and Traffic.
+    live: crate::views::netlive::Live,
     /// Tools: what the last tool printed.
     tool_out: Vec<String>,
     /// Runs a tool in the background (a route can take half a minute).
@@ -128,8 +125,6 @@ pub struct Network {
     diag: crate::views::netdiag::Diag,
     mon: crate::views::netmon::Mon,
     cap: crate::views::netcap::Cap,
-    /// GeoIP labels for the Connections table's remote ends.
-    labels: crate::sys::geo::Labels,
 }
 
 /// The interfaces Rules has tabs for: every one a rule names, and the host's own, apart from
@@ -233,54 +228,12 @@ fn ctx(sh: &Shared) -> Ctx {
 impl Network {
     /// Whether the current sub-view is a table (else a text pane).
     fn is_table(&self) -> bool {
-        matches!(self.sub, 0 | 1 | 2 | 5 | TRAFFIC | FORWARDING)
+        matches!(self.sub, 0 | 1 | 5 | FORWARDING)
     }
 
-    /// Start a Traffic sample unless one is running.
-    fn sample(&mut self) {
-        if !self.tloader.busy() {
-            self.tloader.start(|| (crate::sys::traffic::sample(), crate::sys::traffic::udp_holders()));
-        }
-    }
-
-    /// Traffic rows: processes busiest first, or the drilled-into process's connections.
-    fn traffic_rows(&self) -> Vec<TRow> {
-        use crate::sys::traffic::fmt_rate;
-        let t = &self.traffic;
-        match &self.drill {
-            None => t
-                .by_process()
-                .into_iter()
-                .map(|p| {
-                    let key = format!("{}:{}", p.pid.map(|x| x.to_string()).unwrap_or_default(), p.name);
-                    let remote = if p.remotes > 1 { format!("{} (+{} more)", p.top_remote, p.remotes - 1) } else { p.top_remote.clone() };
-                    let busy = p.rx_rate + p.tx_rate >= 1.0;
-                    TRow::new(
-                        key,
-                        vec![p.name.clone(), p.pid.map(|x| x.to_string()).unwrap_or_else(|| "?".into()), fmt_rate(p.rx_rate), fmt_rate(p.tx_rate), fmt_bytes(p.rx), fmt_bytes(p.tx), p.conns.to_string(), if p.udp > 0 { p.udp.to_string() } else { String::new() }, remote],
-                    )
-                    .color(0, if busy { CYAN } else { FG })
-                    .color(1, MUTED)
-                    .color(2, GREEN)
-                    .color(3, YELLOW)
-                    .color(4, MUTED)
-                    .color(5, MUTED)
-                })
-                .collect(),
-            Some((pid, name)) => t
-                .of(*pid, name)
-                .into_iter()
-                .map(|r| {
-                    let c = &r.conn;
-                    TRow::new(format!("{}>{}", c.local, c.remote), vec![c.remote.clone(), c.local.clone(), c.state.clone(), fmt_rate(r.rx_rate), fmt_rate(r.tx_rate), fmt_bytes(c.rx), fmt_bytes(c.tx)])
-                        .color(0, if r.rx_rate + r.tx_rate >= 1.0 { CYAN } else { FG })
-                        .color(1, MUTED)
-                        .color(2, if c.state == "ESTAB" { GREEN } else { YELLOW })
-                        .color(3, GREEN)
-                        .color(4, YELLOW)
-                })
-                .collect(),
-        }
+    /// Whether Connections or Traffic is shown, which look after themselves.
+    fn is_live(&self) -> bool {
+        matches!(self.sub, CONNECTIONS | TRAFFIC)
     }
 
     /// The interface Rules shows (None: all interfaces).
@@ -296,13 +249,8 @@ impl Network {
 
     /// Refill the current sub-view from the loaded data.
     fn rebuild(&mut self) {
-        // Tools shows the last tool's output, set when it finishes; Processes has its own table
-        if self.sub == TOOLS || self.sub == PROCS {
-            return;
-        }
-        if self.sub == TRAFFIC {
-            let rows = self.traffic_rows();
-            self.table.set_rows(rows);
+        // Tools shows the last tool's output, set when it finishes; the others have their own tables
+        if self.sub == TOOLS || self.sub == PROCS || self.is_live() {
             return;
         }
         let d = &self.data;
@@ -321,26 +269,16 @@ impl Network {
                     })
                     .collect(),
             ),
-            1 | 2 => {
-                let list = if self.sub == 1 { &d.listening } else { &d.conns };
-                let mut labels = std::mem::take(&mut self.labels);
-                self.table.set_rows(
-                    list.iter()
-                        .map(|l| {
-                            let exposed = if l.exposed { "network" } else { "local only" };
-                            let cells = if self.sub == 1 {
-                                vec![l.proto.clone(), l.local.clone(), exposed.into(), l.process.clone()]
-                            } else {
-                                vec![l.proto.clone(), l.local.clone(), l.remote.clone(), labels.of(&l.remote), l.state.clone(), l.process.clone()]
-                            };
-                            let who = l.process.split_once('/').map_or("a program", |(_, n)| n);
-                            let r = TRow::new(format!("{}{}{}", l.proto, l.local, l.remote), cells).named(if l.state == "LISTEN" || l.remote.ends_with(":0") || l.remote.ends_with(":*") { format!("{who} on {}", l.local) } else { format!("{who} to {}", l.remote) });
-                            if self.sub == 1 { r.color(2, if l.exposed { YELLOW } else { GREEN }) } else { r.color(3, MUTED).color(4, if l.state == "ESTAB" { GREEN } else { DIM }) }
-                        })
-                        .collect(),
-                );
-                self.labels = labels;
-            }
+            1 => self.table.set_rows(
+                d.listening
+                    .iter()
+                    .map(|l| {
+                        let exposed = if l.exposed { "network" } else { "local only" };
+                        let who = l.process.split_once('/').map_or("a program", |(_, n)| n);
+                        TRow::new(format!("{}{}{}", l.proto, l.local, l.remote), vec![l.proto.clone(), l.local.clone(), exposed.into(), l.process.clone()]).named(format!("{who} on {}", l.local)).color(2, if l.exposed { YELLOW } else { GREEN })
+                    })
+                    .collect(),
+            ),
             FORWARDING => {
                 let n = &d.nat;
                 let mut rows = vec![TRow::new("ipfwd", vec!["IPv4 forwarding".into(), if n.ip_forward { "on".into() } else { "off (f turns it on; forwards to other machines and masquerading need it)".into() }]).color(0, MUTED).color(1, if n.ip_forward { GREEN } else { DIM })];
@@ -407,18 +345,15 @@ impl Network {
         // the firewall's state and rules come from ufw, firewall-cmd, nft and systemctl (firewall-cmd
         // is a Python program, slow to start): only for the tabs that show them, and once at first
         let rules = (4..DIAG).contains(&self.sub) || self.ticks == 0;
-        // Interfaces, read again every 5 seconds, shows no sockets
-        let sockets = self.sub > 0 || self.ticks == 0;
+        // only Listening shows them, and they cost a walk of every process's descriptors
+        let sockets = self.sub == 1 || self.ticks == 0;
         self.loader.start(move || {
             // one context, so the firewall's commands run once for the state, the rules and the view
             let c = Ctx::system(fam);
             let fw = if rules { crate::sys::firewall::state(&c) } else { Default::default() };
-            // listening and connected from one walk of every process's descriptors
-            let both = if sockets { net::sockets_both() } else { Default::default() };
             let d = Data {
                 ifaces: net::interfaces(),
-                listening: both.0,
-                conns: both.1,
+                listening: if sockets { net::sockets(true) } else { Default::default() },
                 routes: net::routes(),
                 dns: net::dns(),
                 fw_detail: if rules { crate::sys::firewall::detail(&c, &fw) } else { Default::default() },
@@ -586,8 +521,15 @@ impl View for Network {
         "Network"
     }
 
+    fn busy(&self) -> bool {
+        self.diag.busy() || self.mon.busy() || self.cap.running() || self.tool_loader.busy()
+    }
+
     /// Load what the tab shows in the background, unless that is under way.
     fn activate(&mut self, sh: &Shared) {
+        if self.is_live() {
+            self.live.start();
+        }
         if !self.loader.fresh() {
             self.load(sh);
         }
@@ -615,7 +557,7 @@ impl View for Network {
         if let Some((mut d, got)) = self.loader.poll() {
             let old = std::mem::take(&mut self.data);
             if !got.sockets {
-                (d.listening, d.conns) = (old.listening, old.conns);
+                d.listening = old.listening;
             }
             if !got.firewall {
                 (d.fw, d.fw_detail, d.rules, d.nat, d.snap) = (old.fw, old.fw_detail, old.rules, old.nat, old.snap);
@@ -627,15 +569,9 @@ impl View for Network {
             self.net = n;
             self.rebuild();
         }
-        if let Some((conns, udp)) = self.tloader.poll() {
-            self.traffic.update(conns, udp, std::time::Instant::now());
-            if self.sub == TRAFFIC {
-                self.rebuild();
-            }
-        }
     }
 
-    /// Refresh the first three sub-views every 5 seconds, and ownership at the start and every
+    /// Refresh the first two sub-views every 5 seconds, and ownership at the start and every
     /// 30 seconds on Interfaces.
     fn tick(&mut self, sh: &Shared) {
         self.ticks += 1;
@@ -646,9 +582,9 @@ impl View for Network {
         } else if self.sub >= DIAG {
             self.diag.tick();
         }
-        // Traffic samples every second while it is shown
-        if self.sub == TRAFFIC {
-            self.sample();
+        // the live list goes on only while somebody looks at it
+        if self.is_live() {
+            self.live.start();
         }
         // Processes: a new sample every other second
         if self.sub == PROCS
@@ -657,7 +593,7 @@ impl View for Network {
         {
             t.refresh();
         }
-        if self.ticks.is_multiple_of(5) && self.sub < 3 {
+        if self.ticks.is_multiple_of(5) && self.sub < 2 {
             self.activate(sh);
         }
         if self.ticks == 1 || (self.ticks.is_multiple_of(30) && self.sub == 0) {
@@ -679,6 +615,10 @@ impl View for Network {
         }
         if self.sub >= DIAG {
             self.diag.draw(f, body);
+            return;
+        }
+        if self.is_live() {
+            self.live.draw(f, body);
             return;
         }
         if self.sub == PROCS {
@@ -711,28 +651,6 @@ impl View for Network {
                 )
             }
             1 => self.table.render(f, body, &title, &["PROTO", "ADDRESS", "REACHABLE FROM", "PROCESS"], &[Constraint::Length(6), Constraint::Length(30), Constraint::Length(15), Constraint::Min(20)], true),
-            2 => self.table.render(f, body, &title, &["PROTO", "LOCAL", "REMOTE", "WHERE", "STATE", "PROCESS"], &[Constraint::Length(6), Constraint::Length(28), Constraint::Length(28), Constraint::Length(28), Constraint::Length(11), Constraint::Min(16)], true),
-            TRAFFIC => {
-                let wait = if self.traffic.rated() { String::new() } else { format!(" {} measuring…", spinner()) };
-                match &self.drill {
-                    None => self.table.render(
-                        f,
-                        body,
-                        &format!("Traffic by process: TCP byte counters, live (Enter: the process · o: its connections){wait}"),
-                        &["PROCESS", "PID", "↓ IN/S", "↑ OUT/S", "IN", "OUT", "TCP", "UDP", "TALKS TO MOST"],
-                        &[Constraint::Length(18), Constraint::Length(8), Constraint::Length(11), Constraint::Length(11), Constraint::Length(10), Constraint::Length(10), Constraint::Length(4), Constraint::Length(4), Constraint::Min(16)],
-                        true,
-                    ),
-                    Some((pid, name)) => self.table.render(
-                        f,
-                        body,
-                        &format!("{name} (pid {}): its TCP connections, live (Esc: all processes){wait}", pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into())),
-                        &["REMOTE", "LOCAL", "STATE", "↓ IN/S", "↑ OUT/S", "IN", "OUT"],
-                        &[Constraint::Min(24), Constraint::Length(24), Constraint::Length(11), Constraint::Length(11), Constraint::Length(11), Constraint::Length(10), Constraint::Length(10)],
-                        true,
-                    ),
-                }
-            }
             5 if self.fw_managed => {
                 let tool = self.data.rules.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
                 let title = if tool.is_empty() { "Rules".to_string() } else { format!("Rules {tool} manages  (n adds, e edits, x deletes; every change waits to be kept · m: by interface)") };
@@ -766,15 +684,8 @@ impl View for Network {
     /// configuration, e edit its file, x remove it, u/d up and down. On Rules: n adds, x deletes.
     fn key(&mut self, k: KeyEvent, sh: &Shared) -> Act {
         // the GeoIP databases, from the sub-views that show places
-        if k.code == KeyCode::Char('G') && (self.sub == 2 || self.sub >= CAP || self.sub == MON + 2) {
+        if k.code == KeyCode::Char('G') && (self.sub >= CAP || self.sub == MON + 2) {
             return crate::views::geo_form(sh.is_root);
-        }
-        if self.sub == 2 && k.code == KeyCode::Char('w') {
-            let Some(remote) = self.table.selected().and_then(|r| r.cells.get(2).cloned()) else { return Act::info("no connection is selected") };
-            return match crate::sys::geo::addr_in(&remote) {
-                Some(ip) => crate::views::whois(&ip.to_string()),
-                None => Act::info("this connection's remote end has no address to look up"),
-            };
         }
         if self.sub >= CAP {
             return self.cap.key(k, sh);
@@ -803,46 +714,11 @@ impl View for Network {
             self.text.nav(k.code);
             return Act::None;
         }
-        if self.sub == TRAFFIC {
-            match (k.code, &self.drill) {
-                // a process row: the process popup, the same as everywhere (views::procpop)
-                (KeyCode::Enter, None) => {
-                    let Some(key) = self.table.selected().map(|r| r.key.clone()) else { return Act::info("no process is using TCP right now") };
-                    return match key.split_once(':').and_then(|(p, _)| p.parse::<i32>().ok()) {
-                        Some(pid) => Act::Process(pid),
-                        None => Act::info("this process's PID isn't known (it belongs to another user: run with sudo)"),
-                    };
-                }
-                // o: its connections, one row each
-                (KeyCode::Char('o'), None) => {
-                    let Some(key) = self.table.selected().map(|r| r.key.clone()) else { return Act::info("no process is using TCP right now") };
-                    let (pid, name) = key.split_once(':').unwrap_or(("", &key));
-                    self.drill = Some((pid.parse().ok(), name.to_string()));
-                    self.table = TableView::default();
-                    self.rebuild();
-                    return Act::None;
-                }
-                (KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('b'), Some(_)) => {
-                    let back = self.drill.take().map(|(p, n)| format!("{}:{n}", p.map(|x| x.to_string()).unwrap_or_default()));
-                    self.table = TableView::default();
-                    self.rebuild();
-                    if let Some(k) = back {
-                        self.table.select_key(&k);
-                    }
-                    return Act::None;
-                }
-                // the process popup's actions on a process row
-                (code, None) if crate::views::procpop::is_action(code) => {
-                    let pid = self.table.selected().and_then(|r| r.key.split_once(':').and_then(|(p, _)| p.parse::<i32>().ok()));
-                    return crate::views::procpop::key(code, pid.and_then(crate::views::procpop::ProcRef::now)).unwrap_or(Act::None);
-                }
-                (KeyCode::Enter, Some(_)) => {
-                    let Some(row) = self.table.selected() else { return Act::None };
-                    let lines = ["Remote", "Local", "State", "In now", "Out now", "In total", "Out total"].iter().zip(row.cells.iter()).map(|(k, v)| kv(k, if v.is_empty() { "0".to_string() } else { v.clone() }, FG)).collect();
-                    return Act::Detail("Connection".into(), lines);
-                }
-                _ => {}
-            }
+        if self.is_live() {
+            let a = self.live.key(k, sh);
+            // o on a program in Traffic: its rows in Connections
+            self.sub = if self.live.page() == Page::Traffic { TRAFFIC } else { CONNECTIONS };
+            return a;
         }
         if self.sub == 0 {
             let sel = self.selected();
@@ -1227,7 +1103,6 @@ impl View for Network {
     /// Show tab `i`.
     fn set_tab(&mut self, i: usize, sh: &Shared) -> Act {
         self.sub = i;
-        self.drill = None;
         if i >= CAP {
             self.cap.set_page(0);
             return Act::None;
@@ -1240,12 +1115,13 @@ impl View for Network {
             self.diag.set_page(i - DIAG);
             return Act::None;
         }
-        if self.sub == TRAFFIC {
-            self.sample();
+        if self.is_live() {
+            self.live.set_page(if i == TRAFFIC { Page::Traffic } else { Page::Connections });
+            return Act::None;
         }
         // the sockets and the firewall may not have been read for a while: what was read last shows
         // until the new answer is in (a load under way may be one without them)
-        if matches!(i, 1 | 2 | 4 | 5 | FORWARDING) {
+        if matches!(i, 1 | 4 | 5 | FORWARDING) {
             self.load(sh);
         }
         self.table = TableView::default();
@@ -1274,6 +1150,9 @@ impl View for Network {
         if self.sub >= DIAG {
             return self.diag.chips();
         }
+        if self.is_live() {
+            return self.live.chips();
+        }
         match self.sub {
             0 => vec![
                 Chip::button("⚙ Settings… (Enter)", KeyCode::Enter),
@@ -1301,9 +1180,6 @@ impl View for Network {
                 v
             }
             FORWARDING => vec![Chip::button("+ Port forward… (n)", KeyCode::Char('n')), Chip::button("⇄ Masquerade… (m)", KeyCode::Char('m')), Chip::button("✕ Take away (x)", KeyCode::Char('x')), Chip::button("↻ IP forwarding (f)", KeyCode::Char('f'))],
-            TRAFFIC if self.drill.is_some() => vec![Chip::button("← All processes (Esc)", KeyCode::Char('b')), Chip::button("ⓘ Details (Enter)", KeyCode::Enter)],
-            TRAFFIC => vec![Chip::button("ⓘ Process (Enter)", KeyCode::Enter), Chip::button("⤵ Connections (o)", KeyCode::Char('o'))],
-            2 => vec![Chip::button("🔎 WHOIS (w)", KeyCode::Char('w')), Chip::button("🌐 GeoIP databases… (G)", KeyCode::Char('G'))],
             _ => Vec::new(),
         }
     }
@@ -1319,11 +1195,13 @@ impl View for Network {
         if self.sub >= DIAG {
             return self.diag.note(sh.is_root);
         }
+        if self.is_live() {
+            return self.live.note();
+        }
         match self.sub {
             0 if !self.net.pending.is_empty() => "changes are waiting in Proxmox VE: interfaces are locked",
             0 if !sh.is_root => "settings need root",
-            1 | 2 | TRAFFIC if !sh.is_root => "processes of other users need root",
-            TRAFFIC => "TCP only: UDP has no byte counters (shown as a socket count)",
+            1 if !sh.is_root => "processes of other users need root",
             _ => "",
         }
         .to_string()
@@ -1340,9 +1218,11 @@ impl View for Network {
         if self.sub >= DIAG {
             return self.diag.hints();
         }
+        if self.is_live() {
+            return self.live.hints();
+        }
         match self.sub {
             0 => vec![("Enter", "settings"), ("i", "info"), ("e", "edit file"), ("x", "remove its configuration"), ("u/d", "up/down"), ("b", "new bridge or bond")],
-            2 => vec![("w", "WHOIS of the remote end"), ("G", "GeoIP databases")],
             3 => vec![("e", "edit DNS settings"), ("h", "edit /etc/hosts"), ("r", "edit the routes' interface file")],
             4 => {
                 let mut h = Vec::new();
@@ -1360,12 +1240,6 @@ impl View for Network {
             5 if self.fw_managed => vec![("n", "new rule"), ("e", "edit"), ("x", "delete"), ("p", "rule set: by task, or what listens"), ("m", "by interface")],
             5 => vec![("i/I", "interface"), ("n", "new rule here"), ("e", "edit"), ("x", "delete"), ("a", "automatic rules"), ("m", "managed list"), ("p", "rule set")],
             FORWARDING => vec![("n", "new port forward"), ("m", "masquerade out of an interface"), ("x", "take away"), ("f", "IP forwarding on/off"), ("i", "what is left alone")],
-            TRAFFIC if self.drill.is_some() => vec![("Esc", "all processes"), ("Enter", "details")],
-            TRAFFIC => {
-                let mut h = vec![("Enter", "everything about it"), ("o", "its connections")];
-                h.extend(crate::views::procpop::hints());
-                h
-            }
             TOOLS => vec![("f", "run a tool")],
             PROCS => self.ptree.as_ref().map(|t| t.hints()).unwrap_or_default(),
             _ => vec![],
@@ -1386,7 +1260,25 @@ impl View for Network {
         if self.sub == PROCS {
             return self.ptree.as_mut().map(|t| &mut t.table);
         }
+        if self.is_live() {
+            return Some(self.live.table());
+        }
         if self.is_table() { Some(&mut self.table) } else { None }
+    }
+
+    /// Connections reads the filter itself.
+    fn on_filter(&mut self) {
+        if self.is_live() {
+            self.live.on_filter();
+        }
+    }
+
+    fn filter_done(&mut self) -> Option<String> {
+        self.is_live().then(|| self.live.filter_done()).flatten()
+    }
+
+    fn gone(&mut self, k: KeyEvent, key: &str, _sh: &Shared) -> Option<Act> {
+        self.is_live().then(|| self.live.gone(k.code, key)).flatten()
     }
 
     /// The text pane's every line, where the tab shown isn't a table.
@@ -1468,6 +1360,12 @@ impl Network {
     }
 }
 
+/// The section with this list on Connections and Traffic, for the tests of whole screens.
+#[cfg(test)]
+pub fn with_connections(s: crate::sys::conns::Snapshot) -> Box<dyn View> {
+    Box::new(Network { live: crate::views::netlive::showing(s), ..Default::default() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1498,8 +1396,7 @@ mod tests {
             }
         };
         let full = Data {
-            listening: vec![sock.clone()],
-            conns: vec![sock],
+            listening: vec![sock],
             nat: crate::sys::nat::State { ip_forward: true, tool: "ufw".into(), ..Default::default() },
             snap: crate::sys::fwrules::Snapshot { tabs: vec!["eth0".into()], ..Default::default() },
             rules: Err("why".into()),
@@ -1507,7 +1404,7 @@ mod tests {
         };
         load(&mut n, full, true, true);
         load(&mut n, Data { routes: vec!["default via 10.0.0.1".into()], ..Default::default() }, false, false);
-        assert_eq!((n.data.routes.len(), n.data.listening.len(), n.data.conns.len()), (1, 1, 1));
+        assert_eq!((n.data.routes.len(), n.data.listening.len()), (1, 1));
         assert!(n.data.nat.ip_forward && n.data.nat.tool == "ufw" && n.data.snap.tabs == ["eth0"]);
         assert_eq!(n.data.rules.as_ref().err().map(String::as_str), Some("why"));
         n.sub = FORWARDING;

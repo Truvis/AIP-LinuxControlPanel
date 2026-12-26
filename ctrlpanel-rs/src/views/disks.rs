@@ -71,6 +71,11 @@ impl Disks {
         self.loader.start(disks::snapshot);
     }
 
+    /// Whether something is being read or tested.
+    pub fn busy(&self) -> bool {
+        self.loader.busy()
+    }
+
     /// Take in what was read and rebuild the list.
     pub fn poll(&mut self) {
         if let Some(s) = self.loader.poll() {
@@ -193,7 +198,7 @@ impl Disks {
             list,
             "Disks and partitions (t: new table · n: new partition · f: format · d: delete · m/u: mount, unmount)",
             &["DEVICE", "KIND", "SIZE", "FS / TABLE", "LABEL / MODEL", "MOUNTED AT", "IN USE"],
-            &[Constraint::Length(22), Constraint::Length(12), Constraint::Length(10), Constraint::Length(12), Constraint::Length(20), Constraint::Length(22), Constraint::Min(20)],
+            &[Constraint::Length(22), Constraint::Length(12), Constraint::Length(10), self.table.widest(3, 12, 20), Constraint::Length(20), Constraint::Length(22), Constraint::Min(20)],
             true,
         );
     }
@@ -210,7 +215,7 @@ impl Disks {
             (KeyCode::Char('t' | 'n' | 'd'), _) if !s.sfdisk => Act::warn(disks::NO_SFDISK),
             (KeyCode::Char('r'), _) => {
                 self.activate();
-                Act::info("reading the disks again")
+                Act::work("reading the disks again")
             }
             (KeyCode::Char('t'), Item::Disk(di)) => {
                 let d = &s.devs[*di];

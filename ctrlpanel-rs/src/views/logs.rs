@@ -423,6 +423,10 @@ impl View for Logs {
         "Logs"
     }
 
+    fn busy(&self) -> bool {
+        self.loader.busy() || self.journal.busy()
+    }
+
     /// Read the configuration and the files.
     fn activate(&mut self, sh: &Shared) {
         self.load(sh);

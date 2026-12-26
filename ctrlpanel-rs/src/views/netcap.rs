@@ -114,7 +114,7 @@ impl Cap {
         self.poll();
     }
 
-    fn running(&self) -> bool {
+    pub fn running(&self) -> bool {
         self.sess.lock().map(|s| s.running).unwrap_or(false)
     }
 
@@ -184,7 +184,7 @@ impl Cap {
                 }
             }),
         );
-        Ok(Act::info(match write {
+        Ok(Act::work(match write {
             Some(p) => format!("capturing; the packets go to {} too (0600)", p.display()),
             None => "capturing: s stops".into(),
         }))

@@ -318,6 +318,10 @@ impl View for Tuning {
         "Tuning"
     }
 
+    fn busy(&self) -> bool {
+        self.loader.busy() || self.system_job.busy()
+    }
+
     fn activate(&mut self, sh: &Shared) {
         let family = sh.distro.family;
         self.family = Some(family);
@@ -409,7 +413,7 @@ impl View for Tuning {
             }
             (SYSTEM, KeyCode::Char('r')) => {
                 self.read_system();
-                Act::info("reading again")
+                Act::work("reading again")
             }
             (SETTINGS, KeyCode::Char('i')) => self.selected_index().map_or(Act::None, |i| self.setting_detail(i)),
             // TCP buffers sized for a link, from any of the kernel's tabs

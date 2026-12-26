@@ -112,6 +112,11 @@ impl Mon {
         self.rebuild();
     }
 
+    /// Whether something is being read or tested.
+    pub fn busy(&self) -> bool {
+        self.st_loader.busy() || self.usage_loader.busy() || self.egress_loader.busy()
+    }
+
     /// Pick up what the background reads found.
     pub fn poll(&mut self) {
         let mut changed = false;
@@ -445,7 +450,7 @@ impl Mon {
             }
             (_, KeyCode::Char('r')) => {
                 self.load(sh, true);
-                Act::info("reading the samples and rules again")
+                Act::work("reading the samples and rules again")
             }
             (USAGE, KeyCode::Char('[') | KeyCode::Char(']')) => {
                 let n = nm::RANGES.len();

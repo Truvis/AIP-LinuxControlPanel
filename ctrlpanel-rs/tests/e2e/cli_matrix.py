@@ -121,6 +121,16 @@ CASES = [
     (GONE, ["net", "show", "cpmatrix"]), (GONE, ["net", "set", "cpmatrix", "dhcp"]), (GONE, ["net", "up", "cpmatrix"]), (GONE, ["net", "remove", "cpmatrix"]),
     (GONE, ["net", "diagnose", "cpmatrix"]), (GONE, ["net", "speed", "cpmatrix"]), (GONE, ["net", "path", "127.0.0.1", "cpmatrix"]), (GONE, ["net", "lan", "127.0.0.1", "cpmatrix"]),
     (GONE, ["net", "lan", "serve", "cpmatrix"]), (GONE, ["net", "compare", "cpmatrix"]), (GONE, ["net", "usage", "cpmatrix"]), (GONE, ["net", "capture", "cpmatrix", "seconds", "1"]),
+    # the connections there are, and as they open and close; a filter word that isn't one, a port, a
+    # network and a time that aren't, an option among the words
+    (RO, ["net", "connections"]), (RO, ["net", "connections", "--json"]), (RO, ["net", "connections", "all"]), (RO, ["net", "connections", "all", "--json"]),
+    (RO, ["net", "connections", "filter", "is:out", "not", "port:443", "host:10.0.0.0/8"]), (RO, ["net", "connections", "filter", "is:local", "process:*", "--json"]), (RO, ["net", "connections", "filter", LONG]),
+    (RO, ["net", "connections", "watch", "seconds", "1"]), (RO, ["net", "connections", "watch", "all", "seconds", "1", "filter", "proto:tcp", "--json"]),
+    (BAD, ["net", "connections", "cpmatrix"]), (BAD, ["net", "connections", "port:443"]), (BAD, ["net", "connections", "filter"]), (BAD, ["net", "connections", "seconds", "1"]),
+    (BAD, ["net", "connections", "filter", "cpmatrix:x"]), (BAD, ["net", "connections", "filter", "port:x;reboot"]), (BAD, ["net", "connections", "filter", "port:99999999999999999999"]),
+    (BAD, ["net", "connections", "filter", "host:10.0.0.0/33"]), (BAD, ["net", "connections", "filter", "host:example.com"]), (BAD, ["net", "connections", "filter", "user:cpmatrix"]),
+    (BAD, ["net", "connections", "filter", "not"]), (BAD, ["net", "connections", "filter", '"a b']), (BAD, ["net", "connections", "filter", "-process:x"]), (BAD, ["net", "connections", "filter", LONG + ":x"]),
+    (BAD, ["net", "connections", "watch", "seconds"]), (BAD, ["net", "connections", "watch", "seconds", "-1"]), (BAD, ["net", "connections", "watch", "seconds", "1e9"]), (BAD, ["net", "connections", "watch", "cpmatrix"]),
     (GONE, ["backups", "run", "cpmatrix"]), (GONE, ["raid", "check", "cpmatrix"]), (GONE, ["apps", "reload", "cpmatrix"]), (GONE, ["container", "start", "cpmatrix"]),
     (GONE, ["netdisk", "nbd", "disconnect", "cpmatrix"]), (GONE, ["ldap", "leave", "cpmatrix"]), (GONE, ["tune", "profile", "cpmatrix"]), (GONE, ["tune", "set", "io_scheduler:cpmatrix", "none"]),
     (GONE, ["proc", "signal", "2147483647", "TERM"]), (GONE, ["rollback", "cpmatrix"]), (GONE, ["cleanup", "run", "cpmatrix"]),
@@ -312,6 +322,15 @@ def bad(m, out="", err=""):
         print(f"          | {line[:200]}")
 
 
+# JSON output must parse: one value, or one a line where events are printed as they happen.
+def parse_json(args, out):
+    if args[:3] == ["net", "connections", "watch"]:
+        for line in out.splitlines():
+            json.loads(line)
+    else:
+        json.loads(out)
+
+
 # How many changes the history holds, or None if it can't be read (a user without access to
 # /var/lib/ctrlpanel, say). Taken before and after: no case may add one.
 def history_count():
@@ -362,7 +381,7 @@ for kind, args in CASES:
         # --json output must parse as JSON
         if good and "--json" in args and code in (0, 2, 3):
             try:
-                json.loads(out)
+                parse_json(args, out)
             except ValueError as e:
                 bad(f"{kind:12} {shown}: --json output doesn't parse ({e})", out[:300], err)
                 continue
@@ -371,7 +390,7 @@ for kind, args in CASES:
         good = code in (0, 1, 2) and (code != 1 or bool(err.strip()))
         if good and "--json" in args and code == 0:
             try:
-                json.loads(out)
+                parse_json(args, out)
             except ValueError as e:
                 bad(f"{kind:12} {shown}: --json output doesn't parse ({e})", out[:300], err)
                 continue

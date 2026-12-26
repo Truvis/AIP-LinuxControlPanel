@@ -114,7 +114,7 @@ clone somewhere else. The install prints them at its end.
 | 3 | Services | services, timers, sockets; state, enablement, `systemd-analyze security` exposure score; Enter shows properties, the worst sandboxing gaps, the unit file and drop-ins | start, stop, restart, enable, disable, show the unit's newest journal entries, edit the unit or an override drop-in, set resource limits (memory, CPU quota, tasks, nice, open files) as a drop-in (`L`) |
 | 4 | Startup | units that start at boot with this boot's start time (hand-wired links, template instances and SysV scripts too), VMs and containers that start with the host (Proxmox, libvirt, LXC, Incus, Docker, Podman, quadlets), desktop autostart apps, rc.local, kernel modules loaded at boot, generators, login scripts, sshrc, motd scripts, udev rules, /etc/ld.so.preload, network and cloud-init hooks, lingering users, user units, systemd timers, cron (including `@reboot`), anacron, at jobs, cron.daily and friends, boot time, critical chain, boot loader, boot entries and kernel command line; items whose command runs from a temporary or unusual hidden directory, downloads and runs something (curl or wget piped to a shell), decodes base64 or looks like a reverse shell are marked ⚠, with the reasons in their details (systemd units' ExecStart lines aren't judged yet) | start at boot or not (optionally now too), mask, turn any listed item on or off, start a VM or container at boot and set its order, default target, default boot entry, GRUB menu timeout, kernel parameters |
 | 5 | Logs | where logs go and what is logged. Overview: the journal (where it really is, its size, every journald.conf setting with the file that sets it or its default), the syslog daemon and whether it receives the journal (imjournal, or ForwardToSyslog with imuxsock), what leaves the host, auditd and logrotate. Files: every log file under /var/log (and any other `.log` file a process has open) with its size, rotated copies, last write, what writes it (the rsyslog or syslog-ng rule, auditd, or the program that keeps it), which process has it open, and what goes in, in words. Rules: every routing rule (rsyslog selectors, property and `if` filters, syslog-ng log paths, journald's outputs, audit rules) in words. Sources: which programs wrote to the journal this boot, how much, how severe, and which files their entries reach. Journal: the journal itself, by boot, priority, unit, program, time and text. Crashes: core dumps recorded by systemd-coredump (program, signal, user, time, size) | Enter: a file's rules and rotation, a rule, a program's facilities and destinations, a crash's `coredumpctl info` |
-| 6 | Network | every firewall rule by interface, OPNsense-style: a chip per interface (all interfaces first), the rules to this server, passing through and from it in the order the kernel checks them, a jumped-to chain's rules under the jump, a verdict map as one rule for each element, IPv4 and IPv6 copies once, hits, and who made each (ctrlpanel, wg-quick's PostUp lines, the saved rules file, Docker, ufw, firewalld, fail2ban), the effective default per direction; a new rule on an interface's tab is for that interface; the numbered list of the rules added to the firewall in charge; interfaces and the tool that configures each one (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) with its IPv4 and IPv6 settings, static routes and file, bridges and bonds with their members, listening sockets with owning process and whether they're reachable from the network, connections, routes, DNS, firewall status; Traffic: which processes use the network, live (in and out per second, totals, TCP connections, UDP sockets, the remote each talks to most) from the kernel's own per-connection TCP byte counters (`bytes_acked`, `bytes_received`, Linux 4.1+, read with `ss -tinpe`; no packet capture); Enter opens the process popup and `o` drills into one process's connections; Tools: ping, route lookup, DNS lookup and a TCP port test; Processes: the process tree (see Processes) limited to processes with sockets; Forwarding: port forwards, masquerading and IPv4 forwarding through the firewall in charge, other NAT rules left alone; Diagnose (see [Network diagnosis](#network-diagnosis)): an interface checked layer by layer with the first failure as the verdict, a speed test, the path hop by hop, every interface side by side, a LAN test, live rates with errors and drops, TCP health per connection, and the history of runs; Usage and Alerts (see [Network monitoring](#network-monitoring)): each interface's traffic minute by minute for days, and alert rules checked every minute whether the panel is open or not | edit /etc/hosts (`h`); create a bridge or a bond of interfaces, or remove one; add or take away a port forward (to a port here or another machine) or masquerading, turn IPv4 forwarding on or off; set an interface's method, addresses, gateway, DNS, MTU, IPv6 and static routes in a form, edit the file behind it, configure an unconfigured interface, remove a configuration, bring it up or down; add or delete a firewall rule (every interface and firewall change waits to be kept); turn monitoring on or off, add, change or remove an alert rule |
+| 6 | Network | every firewall rule by interface, OPNsense-style: a chip per interface (all interfaces first), the rules to this server, passing through and from it in the order the kernel checks them, a jumped-to chain's rules under the jump, a verdict map as one rule for each element, IPv4 and IPv6 copies once, hits, and who made each (ctrlpanel, wg-quick's PostUp lines, the saved rules file, Docker, ufw, firewalld, fail2ban), the effective default per direction; a new rule on an interface's tab is for that interface; the numbered list of the rules added to the firewall in charge; interfaces and the tool that configures each one (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) with its IPv4 and IPv6 settings, static routes and file, bridges and bonds with their members, listening sockets with owning process and whether they're reachable from the network, routes, DNS, firewall status; Connections: every connection of this machine and its containers, live, as it opens, moves data and closes, with its program, container, rates, round trip and segments sent again, asked from the kernel over netlink (sock_diag(7); no packet is read); Enter says everything about one in words, `/` picks them with the words of [`net connections filter`](#connections-on-the-command-line); Traffic: the same list added up by program (in and out per second, totals, TCP connections, UDP sockets, the remote each talks to most); Enter opens the process popup, `o` shows the program's connections; Tools: ping, route lookup, DNS lookup and a TCP port test; Processes: the process tree (see Processes) limited to processes with sockets; Forwarding: port forwards, masquerading and IPv4 forwarding through the firewall in charge, other NAT rules left alone; Diagnose (see [Network diagnosis](#network-diagnosis)): an interface checked layer by layer with the first failure as the verdict, a speed test, the path hop by hop, every interface side by side, a LAN test, live rates with errors and drops, TCP health per connection, and the history of runs; Usage and Alerts (see [Network monitoring](#network-monitoring)): each interface's traffic minute by minute for days, and alert rules checked every minute whether the panel is open or not | edit /etc/hosts (`h`); create a bridge or a bond of interfaces, or remove one; add or take away a port forward (to a port here or another machine) or masquerading, turn IPv4 forwarding on or off; set an interface's method, addresses, gateway, DNS, MTU, IPv6 and static routes in a form, edit the file behind it, configure an unconfigured interface, remove a configuration, bring it up or down; add or delete a firewall rule (every interface and firewall change waits to be kept); turn monitoring on or off, add, change or remove an alert rule |
 | 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them; Disk health: each drive's SMART data, worst first (its own verdict, temperature, power-on time, bad sectors, wear, the last self-test; Enter shows every attribute, the NVMe health log and the self-test log, and what each finding means; a spun-down drive isn't woken); Automount: autofs's mount points and the shares in their maps; RAID: md arrays, their members, rebuilds and checks, and what watches them; Btrfs: space as btrfs allocates it, device error counters, scrubs, snapshots; Backups: the backup jobs found (systemd timers, cron), their last success or failure, where they write, and whether they are overdue; Network disks: NBD devices and iSCSI targets, their disks, mounts and whether they connect at boot; Shares: what this machine serves over NFS and SMB, and the NFS and SMB shares mounted from other machines | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR; refused on a disk used whole by a file system, LUKS, LVM or RAID), add, format, mount, unmount or delete a partition; start a short or long self-test, abort it, turn SMART on, wake and read a sleeping drive, load drivetemp now and at boot; start or stop an array's check, take a member out, add a disk, record the arrays in mdadm.conf, start mdadm's monitor; scrub or balance a btrfs file system, make or delete a read-only snapshot, reset its error counters; run a backup job now, turn its timer on or off, read its log; connect an NBD export (nbd-client, /etc/nbdtab, at boot through nbd@.service) or log in to an iSCSI target (discovery, then the login, node.startup automatic), connect or log in again now as configured, or disconnect or log out for now (both keep the configuration), disconnect or log out and forget it (not while mounted), turn either on or off at boot; export a directory over NFS or share it with Samba, mount another machine's share, set a Samba password, remove a share the panel made. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way (old signatures are wiped first). The same disk, SMART and LVM changes run from the shell: `ctrlpanel disk`, `smart`, `pv`, `vg`, `lv` |
 | 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys; Key pairs: the private keys in each ~/.ssh (found by content) with type and size, fingerprint, whether a passphrase protects them, where they log in here and what is wrong (permissions ssh refuses, DSA, short RSA), and this server's host keys with their known_hosts lines and SSHFP records; recent logins, failed SSH logins by source and fail2ban's bans; Login environment: limits.conf and limits.d, /etc/environment and profile.d; Directory: where accounts come from (nsswitch.conf), SSSD's domains with their server, base, TLS and certificate checking, the PAM wiring (authselect, pam_sss, home directories at first login), nslcd | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group; set a password, aging and expiry; add and remove SSH keys; make a key pair (ssh-keygen asks for the passphrase in the terminal, as the account, so the panel never sees it), import one by pasting the private key (never shown, only its hash in the history), copy the public key, let it log in here, export a copy of the private key, set its passphrase, delete it; unban an address; edit or add a login environment file; join an LDAP directory through SSSD (packages, sssd.conf, NSS and PAM, home directories; waits to be kept after a directory user logs in), leave it, look a user up, clear SSSD's cache |
 | 9 | Packages | pending updates (security ones flagged, how old the package lists are, and why any won't be in an upgrade: held, phasing, kept back), installed packages, a package search, the repositories configured, a catalog of the distribution's repositories (on by default or not, what each holds: Debian, Ubuntu, Fedora, RHEL, AlmaLinux, Rocky, CentOS Stream 8 to 10 and CentOS 7, Arch) and common third-party ones (EPEL, RPM Fusion, ELRepo, vendors' repositories), recommended tools that let the panel show more, Flatpak remotes, apps and runtimes | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run), hold a package at its version, install a recommended tool; turn a repository on or off, add or remove a third-party one with its fingerprint-checked key; point an end-of-life CentOS (7, Stream 8) at vault.centos.org; add or delete a Flatpak remote, browse what it offers, install, remove and update apps |
@@ -326,10 +326,12 @@ The fish lines are identical. A binary built this way needs the build machine's 
 (2.39 for one built on Ubuntu 24.04); `sh packaging/release.sh` builds the glibc 2.17 one with
 cargo-zigbuild and refuses a binary that needs anything newer. The binary is about 21 MB. It calls
 tools a normal install has: systemctl, journalctl, ip, lsblk, sshd, ufw or firewall-cmd, and apt,
-dnf or pacman. The lists of sockets come from `/proc/net`, so they work without ss (iproute2);
-Network › Traffic, TCP health and Egress, the program names in Capture and parts of the rootkit
-scan need it. With systemd older than about version 240, some views have less detail, for example
-no sandboxing exposure scores.
+dnf or pacman. Listening sockets come from `/proc/net`, and Connections, Traffic and `net connections`
+ask the kernel over netlink, so they work without ss (iproute2); Network › TCP health and Egress, the
+program names in Capture, and Security's checks for hidden sockets and packet filters need it. The
+bytes of a connection need Linux 4.1. Of closed ones the kernel tells since 4.2: on an older one a
+close shows at the next look, and what is over between two looks isn't seen. With systemd older than
+about version 240, some views have less detail, for example no sandboxing exposure scores.
 
 ## Command line
 
@@ -441,6 +443,10 @@ ctrlpanel net bond NAME MEMBER... [mode MODE] dhcp|static ...|none
 ctrlpanel net diagnose|speed|path|compare|lan|tcp|history ...   network tests, and the results of earlier ones
 ctrlpanel net monitor|usage|alerts|sample|egress|metrics ...   a sample of every interface each minute: traffic,
                                             alert rules, which programs connect out, metrics for Prometheus
+ctrlpanel net connections [all] [filter WORDS...] [--json]
+                                            every connection now, with its program, rates and container
+ctrlpanel net connections watch [all] [seconds N] [filter WORDS...] [--json]
+                                            a line as each opens and closes (--json: ECS events for a SIEM)
 ctrlpanel net capture|geoip|whois ...       packets; where an address is, and who holds it
 ctrlpanel netdisk [--json]                  NBD devices and iSCSI targets, their disks and mounts
 ctrlpanel netdisk nbd connect HOST EXPORT [port N] [device nbdN] [noboot]
@@ -641,8 +647,13 @@ shows only changed ones. Suggestions: Enter previews one, `a` applies all in one
 why and whose advice. `b` (any tab) sizes TCP buffers for a link from its speed and round-trip
 time, using ESnet's cases. Profiles: Enter applies one, `n` saves the current values as a profile
 (`/etc/ctrlpanel/profiles/NAME.conf`, lines of `setting = value`), `e` edits a saved one, `x`
-deletes it, `i` lists its values against the current ones. In Network › Traffic: Enter opens the
-process popup, `o` drills into a process's connections, Esc goes back; rates need two samples (a second).
+deletes it, `i` lists its values against the current ones. In Network › Connections: Enter says
+everything about a connection, `p` opens its program, `c` hides or shows the closed ones, `a` those
+between programs of this machine, `w` asks who holds the other end; `/` takes words such as
+`process:curl`, `dport:443` or `not is:in`. In Network › Traffic: Enter opens the process popup, `o`
+shows its connections on the Connections tab with a filter for it, which Esc clears; rates need two
+looks (a second). The two are one list: it stops two minutes after you leave them, and begins anew
+when you come back later.
 In Kernel › Modules: Enter says why a module got its verdict and what uses it; the group chips
 (with counts) show All, ⚠ Check (hidden, rootkit names, unknown files, odd taint), Third-party,
 With Linux or Idle (`a` `n` `t` `k` `i`, or `f` steps through them); the USE column says whether
@@ -1006,8 +1017,10 @@ systemd unit it runs in, each port (`tcp/443`) and each address and port it went
 it was first and last seen. Network › Egress lists the programs (Enter shows the destinations;
 a program running from a deleted file is red), and `ctrlpanel net egress [PROGRAM]` prints the
 same. The profile is in /var/lib/ctrlpanel-net/egress.json, mode 0600: who talks to whom is
-root's to read (others see the program names and counts, as `ps` and `ss` show them apart). Kept
-as long as the samples; at most 500 programs, 1,000 destinations each and 20,000 in all, the
+root's to read (others see the program names and counts, as `ps` and `ss` show them apart). A
+program given as text (`python3 -c`, `bash -c`) is named so, never by its text. A profile that 0.6.6
+wrote goes on: programs that have a better name since (`java -cp LIBS Main` was named by its class
+path) keep what was learned of them. Kept as long as the samples; at most 500 programs, 1,000 destinations each and 20,000 in all, the
 oldest seen going first (1.5 MB at that size; a sample then takes about 30 ms). To name another
 user's process the sampler's service keeps CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH besides
 CAP_NET_RAW (reading /proc/PID/exe and the sockets in /proc/PID/fd); `systemd-analyze security`
@@ -1031,10 +1044,11 @@ Redis or a web server suddenly talking to a mining pool on 14433, a mail gateway
 `openssl s_client` to port 8080. `new-dest` is only for a named program: services behind CDNs
 change addresses all the time, so watch the ones that shouldn't (a database, a web server)
 rather than all. A sample sees the connections open at that second: a connection that comes and
-goes between two samples isn't seen (Network › Connections and Security › Controls › auditd
-are for that). An interpreter's script is read from its command line, which the process can
-rewrite; the executable (`/proc/PID/exe`) it can't, so argv[0] or a changed process name (a
-miner calling itself `[kworker/0:1]`) doesn't hide a program. An egress alert is written once per new thing, five at most a sample.
+goes between two samples isn't seen (Network › Connections, `net connections watch` and Security ›
+Controls › auditd are for that). An interpreter's script is read from its command line, which the
+process can rewrite; the executable (`/proc/PID/exe`) it can't, so argv[0] or a changed process name (a
+miner calling itself `[kworker/0:1]`) doesn't hide a program. An egress alert is written once per new
+thing, five at most a sample.
 
 ### Prometheus
 
@@ -1058,6 +1072,50 @@ daemon:
 - **A textfile** (`ctrlpanel net monitor textfile [DIR]`): each sample writes
   DIR/ctrlpanel_net.prom (a new file renamed over the old) for node_exporter's textfile
   collector; DIR is read from node_exporter's command line when left out.
+
+### Connections on the command line
+
+`ctrlpanel net connections` lists every TCP connection as the kernel has it now, and UDP where a
+program connected its socket, with the program, its container, the rates (it looks twice, a second
+apart) and the round trip; `net connections watch` writes a line as each opens and closes. The kernel
+is asked over netlink (sock_diag(7)), as `ss` does: no packet is read and nothing is changed.
+Questions it answers:
+
+```
+ctrlpanel net connections filter not is:in not dst:10.0.0.0/8 not dport:80,443
+                                            what leaves the network on an odd port
+ctrlpanel net connections filter is:in state:open
+                                            who is connected to this machine and its containers now
+ctrlpanel net connections filter state:new  asked for and not answered: a scan, a dead server, a beacon
+ctrlpanel net connections filter process:python3 not is:in
+                                            where scripts connect to (process: looks at the script too)
+ctrlpanel net connections filter container:web
+                                            one container's
+ctrlpanel net connections watch filter user:www-data not is:in
+                                            each time the web server's user connects out
+                                            (one shorter than a second may only be counted)
+ctrlpanel net connections watch seconds 3600 --json > connections.ndjson
+                                            an hour of events for a SIEM, with ECS names and Community IDs
+ctrlpanel net connections --json | jq -r '.connections[] | select(.process.deleted) | .process.pid'
+                                            connections of programs whose file was deleted
+```
+
+A word with a colon looks at one thing, any other at the program, its container, state, place and both
+ends, and each must hold; `not` turns one round. `host:` and `port:` look at either end, `dst:` and `dport:` at the other one alone: on a
+machine whose own address begins with 10, `not host:10.0.0.0/8` drops everything that goes over it.
+`not is:in` also keeps those whose direction nobody can tell, `is:out` doesn't.
+[docs/OPTIONS.md](docs/OPTIONS.md#words-that-pick-connections) has all the words, and the names in the
+JSON. Connections between this machine's own programs are counted and left out unless asked for
+(`all`, or a filter such as `is:local`).
+
+No root is needed, but without it other users' programs aren't named and connections inside
+containers aren't seen: the last line says what may be missing, and why
+([all the reasons](docs/OPTIONS.md#what-a-list-of-connections-may-lack)). What it doesn't say, as it is
+always so: UDP is here only where a program connected its socket. What is sent without that (many DNS
+and QUIC servers, sendto(2)) has no other end the kernel could name; Network › Listening shows such a
+socket with its program, Capture where it sends. Run it on the host, not in a container: there it
+sees that container alone, and the host only with `--network host --pid host --cap-add SYS_PTRACE`
+([the whole command](docs/OPTIONS.md#what-a-list-of-connections-may-lack)).
 
 ### Packet capture
 
@@ -1114,7 +1172,8 @@ all, up to 10,000 conversations and 5,000 hosts and names.
 On the command line: `ctrlpanel net monitor [on|off|keep DAYS]`, `net usage [IFACE] [range
 1h|6h|24h|7d|30d]`, `net alerts [log|add RULE...|remove N]`, `net sample`, `net egress
 [PROGRAM]` (each with `--json`), `net metrics`, `net monitor prometheus on|off`, `net monitor
-textfile DIR|off`, `net capture [IFACE|any] [seconds N] [count N] [write FILE] [promisc] [quiet]
+textfile DIR|off`, `net connections [all] [filter WORDS...]` and `net connections watch [all]
+[seconds N] [filter WORDS...]` (both with `--json`), `net capture [IFACE|any] [seconds N] [count N] [write FILE] [promisc] [quiet]
 [filter WORDS...]` and `net capture read FILE` (both with `--json`), `net geoip [ADDRESS...]`,
 `net geoip update|remove` and `net whois QUERY` (with `--json`).
 
@@ -1129,7 +1188,8 @@ Where the far end of a connection is, and who holds it. Network › Capture's co
 hosts, Network › Connections and the Egress tab's destinations have a WHERE column: the country,
 the AS number and its holder (`US AS15169 Google LLC`), or what an address is instead of a place
 (`private`, `loopback`, `link-local`, `shared (CGNAT)`, `documentation`, `multicast`). A
-packet's and a conversation's details give both ends. The places come from MaxMind DB files on
+packet's and a conversation's details give both ends; `net connections --json` has it as `where`, and
+`watch --json` in the fields of the Elastic Common Schema. The places come from MaxMind DB files on
 this machine and nothing is sent anywhere to find them: `G` (or `ctrlpanel net geoip update`,
 root) downloads DB-IP's free Country and ASN Lite databases (download.db-ip.com, about 10 MB,
 monthly, CC BY 4.0: credited wherever their data is shown) into /var/lib/ctrlpanel-net/geoip;
@@ -2490,6 +2550,10 @@ interfaces come from sysfs and getifaddrs.
 
 ## Blind spots and limits
 
+- Network › Connections, Traffic and `net connections` ask the kernel once a second and read no packets.
+  Not in them: UDP that a program sends without connecting its socket, and the program of a connection
+  that went out and was over before the next look. What else a list can lack, and why, is in
+  [docs/OPTIONS.md](docs/OPTIONS.md#what-a-list-of-connections-may-lack).
 - Every supported release has been exercised in containers booted with systemd (Debian 12 and 13,
   Ubuntu 22.04 to 26.04, AlmaLinux 8 to 10, Rocky 8, CentOS Stream 9 and 10, Fedora 41 and 44,
   Amazon Linux 2023, Arch) and the kernel features in QEMU (Ubuntu 24.04, Debian 12, Fedora 44,

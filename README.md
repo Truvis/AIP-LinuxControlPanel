@@ -350,7 +350,7 @@ toggles, the hint bar's keys and every dialog button.
 | 3 | Services | services, timers, sockets, enablement, `systemd-analyze security` exposure score, unit file and drop-ins | start, stop, restart, enable, disable, edit the unit or an override drop-in (as `systemctl edit`), a unit's newest journal entries; saving a file a running service reads offers to restart it; set resource limits (memory, CPU, tasks, nice, open files) |
 | 4 | Startup | everything that starts at boot, at login or on a schedule (see above), VMs and containers, boot time, critical chain, boot entries, kernel command line | enable or disable any item, mask, set guest boot order, default target, default boot entry, GRUB timeout, kernel parameters; create a scheduled job as a systemd timer or a cron.d entry |
 | 5 | Logs | where logs go and what goes in: the journal (where it is kept, its size, every setting and where it comes from), the syslog daemon and whether it gets the journal, what is sent off the host, auditd and its rules in words, every log file with what writes it, which process has it open and how it is rotated, and which programs log how much; the journal itself, queried by boot, priority, unit, program, time and text; Forwarding: every way logs leave the machine | Enter for a file's rules and rotation; every field of a journal entry; presets for errors this boot and the previous one; Crashes: core dumps with `coredumpctl info`; Forwarding: send a copy to a collector with rsyslog (UDP, TCP or TLS) or upload the journal, a test message |
-| 6 | Network | interfaces and the tool that configures each (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2), listening sockets with owner and exposure, connections, routes, DNS, firewall, every firewall rule by interface as OPNsense lays them out (the rules that name no interface, then each interface's, per direction in the order checked, with who made each: ctrlpanel, wg-quick's PostUp, the saved rules file, Docker, ufw, firewalld), and live traffic by process (from the kernel's TCP byte counters) with a drill-down to each process's connections; Tools (ping, route, DNS, TCP port); the process tree limited to processes with sockets; Forwarding: port forwards and masquerading; Diagnose: an interface checked layer by layer, and next to it a speed test, the path hop by hop, every interface side by side, a LAN test, live rates, TCP health and the past runs; the network monitor, off until you turn it on: Usage, Alerts, and Egress (which program connects where); Capture: packets with the program they belong to; where an address is (GeoIP) and who holds it (WHOIS) | set IPv4, IPv6, DNS, MTU and static routes in a form, or edit the file behind them; make a bridge or a bond; add, edit or delete firewall rules and port forwards (every interface and firewall change waits to be kept); turn the monitor on and add alert rules; save a capture as a pcap file; edit /etc/hosts; the same from the shell with `ctrlpanel net` and `ctrlpanel fw` |
+| 6 | Network | interfaces and the tool that configures each (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2), listening sockets with owner and exposure, routes, DNS, firewall, every firewall rule by interface as OPNsense lays them out (the rules that name no interface, then each interface's, per direction in the order checked, with who made each: ctrlpanel, wg-quick's PostUp, the saved rules file, Docker, ufw, firewalld); Connections: every connection live, as it opens, moves data and closes, with its program and container, and Traffic: the same added up by program (asked from the kernel; no packet is read); Tools (ping, route, DNS, TCP port); the process tree limited to processes with sockets; Forwarding: port forwards and masquerading; Diagnose: an interface checked layer by layer, and next to it a speed test, the path hop by hop, every interface side by side, a LAN test, live rates, TCP health and the past runs; the network monitor, off until you turn it on: Usage, Alerts, and Egress (which program connects where); Capture: packets with the program they belong to; where an address is (GeoIP) and who holds it (WHOIS) | set IPv4, IPv6, DNS, MTU and static routes in a form, or edit the file behind them; make a bridge or a bond; add, edit or delete firewall rules and port forwards (every interface and firewall change waits to be kept); turn the monitor on and add alert rules; save a capture as a pcap file; edit /etc/hosts; the same from the shell with `ctrlpanel net` and `ctrlpanel fw` |
 | 7 | Storage | mounts, inode use, block devices, a space browser, `/etc/fstab`, LVM volume groups and volumes, swap; Disks: a map of each disk's partitions and free space; Disk health: each drive's SMART data (its own verdict, temperature, bad sectors, wear, self-tests, every attribute and log); Automount (autofs); RAID: md arrays, their members and rebuilds; Btrfs: space, error counters, scrubs and snapshots; Backups: the jobs found for restic, borg and others, and whether they succeed; Network disks (NBD and iSCSI); Shares: what is served over NFS and SMB and what is mounted from other machines | add or remove fstab entries (checked with `findmnt --verify`), mount, grow a logical volume and its file system, add a swap file; create a partition table, add, format, mount, unmount or delete partitions (typed confirmation; the old table is saved so a rollback restores it); start or abort a drive's self-test, turn SMART on, load drivetemp for live SATA temperatures; check or repair an array, take out or add a disk; scrub or balance a btrfs file system, make a snapshot; run a backup job now; connect a network disk; the same from the shell with `ctrlpanel disk`, `smart`, `pv`, `vg`, `lv`, `autofs`, `raid`, `btrfs`, `backups`, `netdisk` and `shares` |
 | 8 | Users | accounts, password state, privileged groups, sudo rules, SSH keys, key pairs (each account's private keys: fingerprint, passphrase or not, permissions, where they log in here; the host keys), recent and failed logins, fail2ban bans, the login environment (limits, /etc/environment, profile.d); Directory: where accounts come from, and SSSD's domains | add, delete, lock, unlock, set groups and shell; set a password (through `passwd`, so the panel never sees it), password aging and account expiry, reset failed logins; add and remove SSH keys (never the one your session used) and fix their permissions; make a key pair (ssh-keygen asks for the passphrase, so the panel never sees it), import one by paste, copy the public key, export a copy of the private key, set its passphrase, delete it; unban an address; edit or add a limits or profile.d file; join an LDAP directory through SSSD, or leave it |
 | 9 | Packages | pending updates (security flagged), installed packages, search, every repository with its signing key, a catalog of each distribution's own and common third-party repositories (CentOS Stream and CentOS 7 too, with EPEL); Recommended: tools that let the panel show more, and which are missing; Flatpak remotes and apps | refresh, upgrade (the metadata refreshed and what it will do shown first: held, phased and kept-back packages named), security-only upgrade, full upgrade (dist-upgrade, distro-sync: removals listed first), fix an interrupted install, install, remove, install a package file from this machine, hold a package at its version, turn a repository on or off, add or remove a catalog entry with its pinned key, point an end-of-life CentOS at the vault; install the recommended tools; add a Flatpak remote, install, update and remove its apps |
@@ -526,6 +526,19 @@ Where nothing is in charge, `s` (or `ctrlpanel fw setup`) turns ufw or firewalld
 first, or installs one; `e` edits a hand-written ruleset's file, checked but not applied on save.
 `tests/e2e/firewall_matrix.py` runs each case on real rulesets in containers.
 
+**Every connection, live.** Network › Connections shows each connection of this machine and its
+containers as it opens, moves data and closes, with the program that holds it, how much and how fast,
+the round trip and, with a GeoIP database, where the other end is. Only the kernel is asked, once a
+second: no packet is read. Closed ones stay in the list for five minutes, so the short ones can be read
+too. `/` picks what you look for: `process:python3`, `state:failed`, `container:web`, or
+`not is:in not dst:10.0.0.0/8 not dport:80,443`, which is what leaves a 10.x network on an odd port.
+Traffic adds the list up by program.
+
+In the shell it is `ctrlpanel net connections`, and `ctrlpanel net connections watch` writes a line as
+each opens and closes; with `--json` an event with the field names of the Elastic Common Schema, for a
+SIEM. What a list may lack it says, with the reason. Never in it is UDP that a program sends without
+connecting its socket ([details](ctrlpanel-rs/README.md#connections-on-the-command-line)).
+
 **Shares, both ways.** Storage › Shares (or `ctrlpanel shares`) lists what this machine serves
 and mounts, and what is risky about it:
 - NFS exports from /etc/exports and /etc/exports.d, each client's access in words and whether the
@@ -635,12 +648,12 @@ ssh-x11` and pressing `f` on that check in the panel produce the identical plan.
 ### The read path
 
 Collectors in `src/sys/` read the kernel's own interfaces wherever they can: processes,
-namespaces, capabilities and memory maps from `/proc`; sockets from `/proc/net` (so `ss` isn't
-needed); devices and modules from `/sys`. Where a tool is the authority on effective
-configuration, ctrlpanel asks the tool instead of parsing its files: `sshd -T` for SSH,
-`systemd-analyze security` for unit sandboxing, `modprobe --showconfig` for module blocks,
-`auditctl -l` for loaded audit rules, `nginx -T` and friends for apps. When it does parse files it
-follows the documented precedence, for example [sysctl.d(5)](https://www.freedesktop.org/software/systemd/man/latest/sysctl.d.html):
+namespaces, capabilities and memory maps from `/proc`; listening sockets from `/proc/net` and
+connections over netlink (so `ss` isn't needed for either); devices and modules from `/sys`. Where a
+tool is the authority on effective configuration, ctrlpanel asks the tool instead of parsing its files:
+`sshd -T` for SSH, `systemd-analyze security` for unit sandboxing, `modprobe --showconfig` for module
+blocks, `auditctl -l` for loaded audit rules, `nginx -T` and friends for apps. When it does parse files
+it follows the documented precedence, for example [sysctl.d(5)](https://www.freedesktop.org/software/systemd/man/latest/sysctl.d.html):
 `/etc` beats `/run` and `/usr/lib` per file name, the last assignment wins, explicit keys beat
 globs.
 
@@ -1084,7 +1097,7 @@ terminal's own palette).
 | ![](ctrlpanel-rs/screenshots/12d-logs-sources.png) Log sources | ![](ctrlpanel-rs/screenshots/12e-logs-journal.png) Journal | ![](ctrlpanel-rs/screenshots/12f-logs-crashes.png) Crashes |
 | ![](ctrlpanel-rs/screenshots/12g-logs-forwarding.png) Forwarding logs | ![](ctrlpanel-rs/screenshots/13-network-interfaces.png) Interfaces | ![](ctrlpanel-rs/screenshots/13b-network-listening.png) Listening sockets |
 | ![](ctrlpanel-rs/screenshots/13c-network-connections.png) Connections | ![](ctrlpanel-rs/screenshots/13d-network-routes-dns.png) Routes and DNS | ![](ctrlpanel-rs/screenshots/13e-network-firewall.png) Firewall |
-| ![](ctrlpanel-rs/screenshots/13f-network-rules.png) Firewall rules | ![](ctrlpanel-rs/screenshots/13g-network-traffic.png) Traffic by process | ![](ctrlpanel-rs/screenshots/13h-network-tools.png) Network tools |
+| ![](ctrlpanel-rs/screenshots/13f-network-rules.png) Firewall rules | ![](ctrlpanel-rs/screenshots/13g-network-traffic.png) Traffic by program | ![](ctrlpanel-rs/screenshots/13h-network-tools.png) Network tools |
 | ![](ctrlpanel-rs/screenshots/13i-network-processes.png) Processes on the network | ![](ctrlpanel-rs/screenshots/13j-network-forwarding.png) Port forwarding | ![](ctrlpanel-rs/screenshots/13k-network-port-forward-form.png) A new port forward |
 | ![](ctrlpanel-rs/screenshots/13l-network-diagnose.png) Diagnose | ![](ctrlpanel-rs/screenshots/13m-network-egress.png) Egress | ![](ctrlpanel-rs/screenshots/13n-network-capture.png) Capture |
 | ![](ctrlpanel-rs/screenshots/13o-network-usage.png) Usage | ![](ctrlpanel-rs/screenshots/13p-network-alerts.png) Alerts | ![](ctrlpanel-rs/screenshots/14-storage.png) Storage, mounts |
@@ -1208,6 +1221,8 @@ sudo ctrlpanel scan                              # the rootkit scan (exit 2 on a
 sudo ctrlpanel preload --json                    # loader hijack indicators (exit 2 on an alert)
 sudo ctrlpanel modules --json                    # module indicators (exit 2 on an alert)
 sudo ctrlpanel apps edit nginx /etc/nginx/nginx.conf   # edit, nginx -t, reload, undo on failure
+sudo ctrlpanel net connections                   # every connection now, with its program and container
+sudo ctrlpanel net connections watch             # a line as each opens and closes, until Ctrl-C
 ctrlpanel checks --markdown                      # the full check catalog with references
 ctrlpanel guide security auditd                  # what a page of the panel is for, and what to look for
 ```
@@ -1323,6 +1338,8 @@ The short version; the full list is in
 - **Firewall**: rules are managed in ufw, firewalld, nftables and iptables, but turning a firewall
   on means ufw or firewalld. In a ruleset written by hand, only the rules ctrlpanel added can be
   changed in the form; the rest is edited in its file.
+- **Connections**: UDP is listed only where a program connected its socket; what is sent without that has
+  no other end the kernel could name (Listening shows the socket, Capture the packets).
 - **VLANs and Wi-Fi** aren't in the network form: they are edited in the file behind the interface.
 - **Never run for real**: Proxmox's `qm`, `pct` and `proxmox-boot-tool`, update-grub and bootctl. What
   uses them follows their documentation and is unit-tested only. The other tests ran in containers and

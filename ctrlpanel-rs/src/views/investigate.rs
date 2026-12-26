@@ -238,7 +238,7 @@ impl Investigate {
         let n = want.list.len();
         self.sweep_note = format!("looking for {n} indicators: checksums mean reading every program, which takes a while");
         self.sweep_job.start(move || Ok(indicators::sweep(&Ctx::system(fam), want)));
-        Ok(Act::info(self.sweep_note.clone()))
+        Ok(Act::work(self.sweep_note.clone()))
     }
 }
 
@@ -333,6 +333,10 @@ pub fn checked_lines(path: &str, c: &evidence::Checked) -> Vec<Line<'static>> {
 impl View for Investigate {
     fn name(&self) -> &'static str {
         "Investigate"
+    }
+
+    fn busy(&self) -> bool {
+        self.line_job.busy() || self.commands_job.busy() || self.files_job.busy() || self.sweep_job.busy()
     }
 
     fn tabs(&self) -> &'static [&'static str] {
@@ -606,7 +610,7 @@ impl View for Investigate {
             (_, KeyCode::Char('r')) => {
                 self.load(sh);
                 self.rebuild();
-                Act::info("reading again")
+                Act::work("reading again")
             }
             _ => Act::None,
         }
@@ -641,7 +645,7 @@ impl View for Investigate {
                 }
                 self.before = None;
                 self.read_line(sh);
-                Ok(Act::info("reading the new window"))
+                Ok(Act::work("reading the new window"))
             }
             "export" => {
                 let (what, dir, line, fam) = (get(0), get(1), self.line.clone(), sh.distro.family);

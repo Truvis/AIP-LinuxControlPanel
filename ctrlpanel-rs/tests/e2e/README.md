@@ -92,6 +92,7 @@ naming the selected row, a double click on a row in every section, a popup's act
 | Ubuntu 22.04 and 24.04, Debian 12 and 13, AlmaLinux 9 and 10, Fedora 44, Arch (OpenSSH 8.9 to 10.6), plain containers | `e2e-sshkeys.sh CTRLPANEL`: keys of every format ssh-keygen writes (OpenSSH, PEM, PKCS#8; ed25519, RSA, ECDSA P-256 and P-384; with and without a passphrase; RSA 1024; on Arch the ML-DSA-44 + Ed25519 hybrid) imported from stdin, their .pub, fingerprints, sizes, comments and passphrase state checked against `ssh-keygen -l` and `-y`; no line of a key in a preview, the change history or the journal; an encrypted PEM key refused without its .pub and taken with it; public, PuTTY and cut-short keys refused; a key others can read flagged and fixed; export to stdout and to a 0600 file, rolled back; `new` and `passphrase` with ssh-keygen reading the passphrase itself, as the account; delete; host key fingerprints and SSHFP records against `ssh-keygen -l` and `-r`. `sshkeys_ui.py` (Ubuntu 22.04, Arch): Users › Key pairs, a key imported by bracketed paste (counted, never drawn), c through OSC 52, n with ssh-keygen in the panel's terminal, E refused until ticked, x after the name is typed | 55 each, 59 on Arch; 25 |
 | Ubuntu 24.04, Debian 12, AlmaLinux 9 and 10 (plain containers); the Debian 12 VM | `settings_ui.py`: the meters on the header's bottom row (no Report, Settings or About label left there), live values after a second, a click on each meter opening where it is broken down; `,` opening Settings, Enter on a row opening the form at that setting (Animations flipped, saved and put back), the profile forms and the settings file; the Report tab writing the Kernel tuning report (0600), listing it newest first and opening it formatted; `A` and a click on the mark opening About. `meters_load.py` (the VM: a container shares the host's counters): every CPU spun, `dd` writing directly, UDP at 2 MiB/s to the QEMU gateway; the header shows CPU 100%, writes of 127 to 158 MiB/s and 2.0 to 2.1 MiB/s out. `nonroot_ui.py` now sweeps Settings too and clicks the read-only label | 28 each; 3; 8 |
 | Ubuntu 24.04 booted (nginx with Debian's `sites-enabled/default` link), 180x46 | `settings_ui.py` now: the meters found on whichever header row holds them, in order; Settings' groups; Enter on Colour theme opening a form with it alone (no other setting's field), Animations flipped at once and saved, Symbols set to ascii and every glyph on the screen then ASCII, back to auto; y copying the selected row. `apps_edit_ui.py`: e on nginx's Overview editing nginx.conf (not /etc/default/nginx), the Keys bar offering it; e on `sites-enabled/default` editing `sites-available/default`; a link out of /etc/nginx and one to nothing refused, saying so; y copying the Config table. `popup_test.py`, `ui_click_test.py`, `tui_fuzz.py` (3 sessions of 400 keys at each of UTF-8, `LANG=C` and `TERM=linux`) | 35; 10; 54, 17 actions, 9 sessions |
+| Debian 12 and 13; Ubuntu 24.04 and 26.04; Fedora 44; AlmaLinux 8, 9 and 10; Arch (booted Docker containers with iproute2, python3 and util-linux; pyte for the second); Fedora 44 in QEMU (TCG, kernel 6.19, SELinux enforcing, with IPv6) | `e2e-conns.sh` (`net connections` and `watch` against connections whose bytes are known, `conns-lab.py` being both ends: a unit's download against ss and the client; 200 short ones here and 50 back, refused, reset, closed here first with a look for ghosts a minute later, UDP; four other network namespaces, one without a number and two that no process is in; who began a connection, whatever its ports look like; 48 filters and 32 wrong ones, and what a filter can't tell; as nobody; root without CAP_SYS_PTRACE, with its own PIDs alone, and on a kernel that says it is older than 4.2; 2,000 held at once and what watching them costs; asked for and answered late or never; Ctrl-C, `head`, a reader that stands still and a full disk; every JSON line and Community ID), `conns_ui.py` (Network › Connections and Traffic beside the same traffic, in 80x24 and 150x45, as root and as nobody) | 133 (132 without strace) on each distribution, 143 in the Fedora guest with IPv6; 165 everywhere |
 
 ## Every distribution at once
 
@@ -1760,6 +1761,79 @@ Found and fixed on the way:
 - A capture left no trace: it now writes its start and end to the system log (ctrlpanel-capture,
   facility auth), with the interface, the file and the user (SUDO_USER under sudo). Interface
   names, which Linux lets hold control characters, are escaped before they are shown.
+
+### The live list of connections
+
+`e2e-conns.sh` holds `ctrlpanel net connections` and `watch` against connections whose bytes are known.
+`conns-lab.py` is both ends: a server here, one in a network namespace joined by a veth pair (cl-other),
+one in a namespace without a number (`unshare -n`), and clients that each do one thing. The judges are the
+client's own count, `ss -tnpie` before and after, Python's hashlib for the Community ID, and the lab's
+knowledge of who does what.
+
+- The list: a unit's download (process, program, script, user, unit, direction, state, both ends, bytes
+  between what ss says before and after), every connection of ss there and no other, a process that calls
+  itself kworker/9:9 named by its file, both ends in both other namespaces with their names, the text's
+  columns and last line.
+- The filter: 48 filters (54 with IPv6), each compared with what the lab says of the whole list taken before
+  and after; 32 wrong ones refused with a sentence, exit code 1 and nothing on standard output; and what a
+  filter by program or direction can't tell is counted in the last line.
+- What can't be looked into: root without CAP_SYS_PTRACE, root in a PID namespace of its own, and an
+  ordinary user whose own process refuses (PR_SET_DUMPABLE) are told so, and never "no process"; a kernel
+  that calls itself 3.10 doesn't report closed sockets, and the last line says what that means.
+- Who began a connection: a program that listens on the port it connects from, one that listens no more, one
+  with a low port: all told right by the kernel's counters; UDP from a port that is open for all can't be told,
+  and is counted.
+- Odd holders: a server that listens here and went to another network namespace, sockets in a namespace that
+  only `ip netns` keeps, a connection that waits to be accepted, a program that Python reads from a pipe or
+  takes from its command line (its text, with a password in it, is nowhere in the list).
+- One watch (as JSON, as text, as nobody, and with a filter) runs beside 200 short connections and 50 the
+  other way, 20 refused, 10 reset at once and one after a look had seen it, 20 closed here first while the
+  other end stays, 20 UDP sockets that never send, 20 whose sockets are in a namespace that no process is in,
+  2,000 held and closed at once. At the end, more than a minute after those that leave FIN-WAIT-2 and
+  TIME-WAIT behind: each opened once and closed once, with its exact bytes (received may be one more: the
+  FIN), and the sum after Ctrl-C is the sum of the lines.
+- The end of a watch: one more look, so that what opened just before Ctrl-C is there; five connections asked
+  for, of which one is answered late, one is given up and three never have an answer; a reader that takes
+  nothing more, and /dev/full.
+- strace counts the namespaces entered over ten looks, `getrusage` what 30 seconds of watching 4,000 ends
+  cost against `ss -tnpi` once a second. No check depends on the machine's speed: each waits for what it
+  needs to see (a connection made afterwards that a look has found), not for a time.
+
+```bash
+SUITES="e2e-conns.sh conns_ui.py" python3 tests/e2e/sweep.py BINARY OUTDIR deb12 alma8
+```
+
+`conns_ui.py` drives the two pages: rows that appear, move, close (dim) and fail (red); `c`, `a`, a right
+and a wrong filter, also letter by letter; Enter's box, `p`, `w`; the sort by key and by a click; the columns
+further right; Traffic, its Enter, `o` and Esc. While five newer connections a second push the rows down, the
+box's buttons, Copy and a double click still mean the row they were about; a program that takes another name
+is still found; and beside 5,200 newer ones a sort by rate still begins with the busiest. It takes about five
+minutes, and python3.12 on AlmaLinux 8 (pyte needs 3.8).
+
+Results (0.6.6 and the live list, the release build for glibc 2.17):
+- `e2e-conns.sh`: 133 checks where the image has strace (Debian, Ubuntu, Arch), 132 where it hasn't: all
+  passed on Debian 13 and AlmaLinux 8, and 143 in a Fedora 44 guest (kernel 6.19, SELinux enforcing, IPv6).
+  The build before, with four checks fewer, passed on all nine distributions.
+- `conns_ui.py`: 165 passed, none failed, on each of the nine distributions with the build before, and on
+  Debian 13 and AlmaLinux 8 with this one.
+- Run one of them at a time: a container hears the closes of its host and so of the other one, and more than
+  5,000 a second for three seconds silence every watch on that kernel for 30 (the suite then says so).
+- Watching 4,000 ends for 30 seconds: 0.5 to 0.6 s of one processor (`ss -tnpi` once a second in both
+  namespaces: 1.9 to 2.8 s).
+- With wrong expectations written into both on purpose (74 of the first suite's checks, 35 in the second,
+  some in every group), each of those checks failed.
+
+By hand, ctrlpanel in a container of its own (`docker run --network host --pid host`, Docker 29, 15
+connections on the host and 24 in six other namespaces): with `--cap-add SYS_PTRACE` all 15 were named and
+the 24 left out with a word, with `--cap-add SYS_ADMIN` as well all 39 were there; without SYS_PTRACE, or
+without `--pid host`, none of the 15 had a name. Of ten connections that a container on the bridge made
+to itself, each over in milliseconds, a watch in such a container (SYS_PTRACE and SYS_ADMIN) told none,
+and with `--cap-add NET_BROADCAST` both ends of all ten. Docker's AppArmor profile stands in the way too:
+under `aa-exec -p docker-default` in a Debian 12 guest (kernel 6.1) root with every capability could name
+none of the lab's 4 connections, and without the profile all 4.
+
+A container hears of connections that closed in its host's namespace too (the veth pair gives that one a
+number there): lines about `nsid 0` in a sweep are the machine's own.
 
 ### GeoIP and WHOIS
 

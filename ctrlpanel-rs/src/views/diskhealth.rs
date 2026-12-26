@@ -73,6 +73,11 @@ impl DiskHealth {
         self.drives.iter().any(|d| d.running.is_some())
     }
 
+    /// Whether something is being read or tested.
+    pub fn busy(&self) -> bool {
+        self.loader.busy()
+    }
+
     /// Take in what was read.
     pub fn poll(&mut self) {
         if let Some((d, h)) = self.loader.poll() {
@@ -158,7 +163,7 @@ impl DiskHealth {
         }
         if k.code == KeyCode::Char('r') {
             self.activate();
-            return Act::info("reading the drives again");
+            return Act::work("reading the drives again");
         }
         if k.code == KeyCode::Char('d') {
             return Act::Prepare { title: "Load drivetemp now and at every boot".into(), job: Box::new(|| {
@@ -184,7 +189,7 @@ impl DiskHealth {
                     let n = d.name.clone();
                     self.loader.start(move || read(Some(n)));
                 }
-                Act::info(format!("waking {} to read it", d.name))
+                Act::work(format!("waking {} to read it", d.name))
             }
             _ => Act::None,
         }

@@ -220,6 +220,11 @@ impl Diag {
         self.rebuild();
     }
 
+    /// Whether something is being read or tested.
+    pub fn busy(&self) -> bool {
+        self.diag_rx.is_some() || self.speed_rx.is_some() || self.path_loader.busy() || self.compare_loader.busy() || self.lan_loader.busy() || self.tcp_loader.busy()
+    }
+
     /// Pick up finished background work.
     pub fn poll(&mut self) {
         let mut changed = false;
@@ -604,7 +609,7 @@ impl Diag {
             (SPEED, KeyCode::Char('x')) if self.speed_rx.is_some() => {
                 self.speed_cancel.store(true, Ordering::Relaxed);
                 self.phase = "stopping…".into();
-                Act::info("stopping the speed test")
+                Act::work("stopping the speed test")
             }
             (SPEED, KeyCode::Char('x')) => Act::info("no speed test is running"),
             (SPEED, KeyCode::Char('p')) => {
@@ -615,12 +620,12 @@ impl Diag {
             (PATH, KeyCode::Char('r') | KeyCode::Enter) if !self.path_loader.busy() => {
                 self.trace(|t, i| nd::path(t, i, 10));
                 self.rebuild();
-                Act::info("tracing the path (about 20 seconds with mtr)")
+                Act::work("tracing the path (about 20 seconds with mtr)")
             }
             (COMPARE, KeyCode::Char('r')) if !self.compare_loader.busy() => {
                 let t = self.target();
                 self.compare_loader.start(move || nd::compare(&t));
-                Act::info("checking every interface")
+                Act::work("checking every interface")
             }
             (COMPARE, KeyCode::Enter) => match self.table.selected().map(|r| r.key.clone()) {
                 Some(n) => {
@@ -630,7 +635,7 @@ impl Diag {
                 None if !self.compare_loader.busy() => {
                     let t = self.target();
                     self.compare_loader.start(move || nd::compare(&t));
-                    Act::info("checking every interface")
+                    Act::work("checking every interface")
                 }
                 None => Act::None,
             },
@@ -651,14 +656,14 @@ impl Diag {
             }
             (LAN, KeyCode::Char('x')) if self.lan_loader.busy() => {
                 self.lan_cancel.store(true, Ordering::Relaxed);
-                Act::info("stopping the LAN test")
+                Act::work("stopping the LAN test")
             }
             (LAN, KeyCode::Char('x')) => Act::info("no LAN test is running"),
             (TCP, KeyCode::Char('r')) => {
                 if !self.tcp_loader.busy() {
                     self.tcp_loader.start(nd::tcp_info);
                 }
-                Act::None
+                Act::work("reading again")
             }
             (HISTORY, KeyCode::Enter) => {
                 let Some(e) = self.table.selected().and_then(|r| r.key.parse::<usize>().ok()).and_then(|i| self.hist.iter().rev().nth(i)) else { return Act::None };
@@ -701,7 +706,7 @@ impl Diag {
         self.diag_rx = Some(rx);
         self.diag_started = Some(Instant::now());
         self.rebuild();
-        Act::None
+        Act::work("running the checks")
     }
 
     pub fn input(&mut self, tag: &str, value: String) -> Act {

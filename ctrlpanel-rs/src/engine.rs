@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::fsys::Root;
+use crate::fsys::{Labels, Root};
 use crate::sys::fileperm::Privileges;
 use crate::sys::manage::merge;
 use crate::util::{actor, compact_utc, iso_utc, now_epoch, run_owned, which};
@@ -430,6 +430,10 @@ pub enum Undo {
         /// file: that one's undo, which runs first, can bring it back.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         sha256_step: String,
+        /// Its SELinux context and ACL before the step, for when it is gone at the rollback. None in the
+        /// records of 0.6.6 and older.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        labels: Labels,
     },
     /// Take a change to one account (or group) back out of a file: `Step::SnapshotLines`.
     Lines {
@@ -1203,6 +1207,7 @@ impl Engine {
                 };
                 // An existing file keeps its mode and owner; only a new file gets the plan's mode.
                 let (m, owner) = meta.map_or((*mode, None), |mt| (mt.mode, Some((mt.uid, mt.gid))));
+                let labels = self.root.labels(path);
                 self.root.write_atomic(path, &data, m, owner).map_err(io)?;
                 let after = keep_after(dir, format!("{i}.after"), path, &data);
                 undo.push(Undo::File {
@@ -1216,6 +1221,7 @@ impl Engine {
                     exact: false,
                     after,
                     sha256_step: String::new(),
+                    labels,
                 });
             }
             // The same backup as a write, but nothing is written here: a later command rewrites the
@@ -1224,17 +1230,17 @@ impl Engine {
                 (path, Some(meta)) => {
                     let name = format!("{i}.orig");
                     write_private(&dir.join(&name), &self.root.read(&path).map_err(io)?).map_err(io)?;
-                    undo.push(Undo::File { path, existed: true, backup: Some(name), mode: meta.mode, uid: meta.uid, gid: meta.gid, sha256_after: String::new(), exact: false, after: None, sha256_step: String::new() });
+                    undo.push(Undo::File { labels: self.root.labels(&path), path, existed: true, backup: Some(name), mode: meta.mode, uid: meta.uid, gid: meta.gid, sha256_after: String::new(), exact: false, after: None, sha256_step: String::new() });
                 }
-                (path, None) => undo.push(Undo::File { path, existed: false, backup: None, mode: 0, uid: 0, gid: 0, sha256_after: String::new(), exact: false, after: None, sha256_step: String::new() }),
+                (path, None) => undo.push(Undo::File { labels: Labels::new(), path, existed: false, backup: None, mode: 0, uid: 0, gid: 0, sha256_after: String::new(), exact: false, after: None, sha256_step: String::new() }),
             },
             Step::SnapshotExact { path } => match (self.behind(path)?, self.root.stat(path)) {
                 (path, Some(meta)) => {
                     let name = format!("{i}.orig");
                     write_private(&dir.join(&name), &self.root.read(&path).map_err(io)?).map_err(io)?;
-                    undo.push(Undo::File { path, existed: true, backup: Some(name), mode: meta.mode, uid: meta.uid, gid: meta.gid, sha256_after: String::new(), exact: true, after: None, sha256_step: String::new() });
+                    undo.push(Undo::File { labels: self.root.labels(&path), path, existed: true, backup: Some(name), mode: meta.mode, uid: meta.uid, gid: meta.gid, sha256_after: String::new(), exact: true, after: None, sha256_step: String::new() });
                 }
-                (path, None) => undo.push(Undo::File { path, existed: false, backup: None, mode: 0, uid: 0, gid: 0, sha256_after: String::new(), exact: true, after: None, sha256_step: String::new() }),
+                (path, None) => undo.push(Undo::File { labels: Labels::new(), path, existed: false, backup: None, mode: 0, uid: 0, gid: 0, sha256_after: String::new(), exact: true, after: None, sha256_step: String::new() }),
             },
             Step::SnapshotLines { path, name, group } => {
                 if self.root.exists(path) {
@@ -1248,6 +1254,7 @@ impl Engine {
                 let name = format!("{i}.orig");
                 let data = self.root.read(path).map_err(io)?;
                 write_private(&dir.join(&name), &data).map_err(io)?;
+                let labels = self.root.labels(path);
                 self.root.remove(path).map_err(io)?;
                 undo.push(Undo::File {
                     path: path.clone(),
@@ -1260,6 +1267,7 @@ impl Engine {
                     exact: false,
                     after: None,
                     sha256_step: String::new(),
+                    labels,
                 });
             }
             Step::Delete { path } => {
@@ -1516,9 +1524,9 @@ impl Engine {
     /// points elsewhere now, a name that is taken again), it leaves it alone and says so.
     fn undo_one(&self, u: &Undo, dir: &Path) -> Result<(), String> {
         match u {
-            Undo::File { path, existed: true, backup: Some(b), mode, uid, gid, .. } => {
+            Undo::File { path, existed: true, backup: Some(b), mode, uid, gid, labels, .. } => {
                 let data = fs::read(dir.join(b)).map_err(|e| format!("{path}: backup unreadable: {e}"))?;
-                self.root.write_atomic(path, &data, *mode, Some((*uid, *gid))).map_err(|e| format!("{path}: {e}"))
+                self.root.write_labelled(path, &data, *mode, Some((*uid, *gid)), labels).map_err(|e| format!("{path}: {e}"))
             }
             // The change created it: remove it, if it is still there.
             Undo::File { path, existed: false, .. } => {
@@ -3235,6 +3243,16 @@ mod tests {
         e.rollback(&rec.id).unwrap();
         assert_eq!(get(c"system.posix_acl_access"), acl, "and the rollback");
         assert!(!labeled || get(c"security.selinux") == label);
+        // one that a change removes, and one that is removed after the change: they come back with both
+        for step in [Step::Remove { path: "/etc/crontab".into() }, Step::Write { path: "/etc/crontab".into(), content: "#\n".into(), mode: 0o644 }] {
+            let rec = e.apply(&Plan::new("Cron", "test").step(step)).unwrap();
+            let _ = root.remove("/etc/crontab");
+            // (it says so when somebody else removed it)
+            let _ = e.rollback(&rec.id);
+            assert_eq!(root.read_string("/etc/crontab").as_deref(), Some("0 * * * * root true\n"));
+            assert_eq!(get(c"system.posix_acl_access"), acl, "the ACL of a file that was gone");
+            assert!(!labeled || get(c"security.selinux") == label);
+        }
         let _ = fs::remove_dir_all(&root.0);
     }
 

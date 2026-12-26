@@ -34,7 +34,7 @@ pub const TOOLS: &[Tool] = &[
     Tool { probe: "sfdisk", debian: "fdisk", rhel: "", arch: "", adds: "partition tables in Storage › Disks and `ctrlpanel disk`: reading them, new tables and partitions, deleting" },
     Tool { probe: "lspci", debian: "pciutils", rhel: "pciutils", arch: "pciutils", adds: "PCI devices in Kernel > Hardware" },
     Tool { probe: "lsusb", debian: "usbutils", rhel: "usbutils", arch: "usbutils", adds: "USB devices in Kernel > Hardware" },
-    Tool { probe: "ss", debian: "iproute2", rhel: "iproute", arch: "iproute2", adds: "sockets, listening ports, connections and traffic by process in Network" },
+    Tool { probe: "ss", debian: "iproute2", rhel: "iproute", arch: "iproute2", adds: "TCP health and Egress in Network, the program names in Capture, and the checks for hidden sockets and packet filters in Security" },
     Tool { probe: "ip", debian: "iproute2", rhel: "iproute", arch: "iproute2", adds: "addresses, routes and interface details in Network" },
     Tool { probe: "openssl", debian: "openssl", rhel: "openssl", arch: "openssl", adds: "certificate details and expiry in Security > Certificates" },
     Tool { probe: "sadf", debian: "sysstat", rhel: "sysstat", arch: "sysstat", adds: "performance history (sar) in Troubleshoot › History: what the machine was doing earlier, day by day" },

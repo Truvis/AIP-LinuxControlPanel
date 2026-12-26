@@ -721,6 +721,9 @@ pub fn audit_summary(page: &AuditPage) -> Vec<(Tone, String, String)> {
     let mut v: Vec<(Tone, String, String)> = Vec::new();
     let mut add = |t: Tone, l: &str, s: String| v.push((t, l.to_string(), s));
     match st("enabled").as_deref() {
+        // "on" beside "nothing" would contradict itself
+        Some("1") if page.groups.iter().any(|g| g.off) => add(Tone::Warn, "Auditing", "switched on in the kernel, but a rule stops it (Recording, below)".into()),
+        Some("2") if page.groups.iter().any(|g| g.off) => add(Tone::Bad, "Auditing", "switched on in the kernel, but a rule stops it (Recording, below), and the rules are locked until reboot (-e 2)".into()),
         Some("1") => add(Tone::Good, "Auditing", "on: the kernel records what the rules below select".into()),
         Some("2") => add(Tone::Good, "Auditing", "on, and the rules are locked until reboot (-e 2): none can be added or removed before then".into()),
         Some("0") => add(Tone::Bad, "Auditing", "off in the kernel: nothing below is recorded".into()),
@@ -1626,7 +1629,7 @@ mod tests {
         let p = AuditPage { status_note: "a container can't ask the kernel: auditing belongs to the host".into(), ..Default::default() };
         assert_eq!(line(&p), "unknown: a container can't ask the kernel: auditing belongs to the host");
         assert_eq!(line(&AuditPage::default()), "unknown: the state needs root to read (auditctl -s)");
-        assert!(line(&fedora_page()).starts_with("on:"));
+        assert!(line(&fedora_page()).starts_with("switched on"), "Fedora's rule stops it");
     }
 
     /// The loaded rules grouped by key: "-a task,never" first and stopping every other group,
@@ -1665,12 +1668,15 @@ mod tests {
         let p = fedora_page();
         let s = audit_summary(&p);
         let line = |l: &str| s.iter().find(|(_, x, _)| x == l).map(|(t, _, v)| (*t, v.clone())).unwrap_or_else(|| panic!("no {l} in {s:?}"));
-        assert_eq!(line("Auditing").0, Tone::Good);
+        assert!(line("Auditing").0 == Tone::Warn && line("Auditing").1.contains("a rule stops it"));
         let (t, v) = line("Recording");
         assert_eq!(t, Tone::Bad);
         assert!(v.contains("-a task,never") && v.contains("/etc/audit/rules.d/audit.rules") && v.contains("all 12 rules") && v.contains("e turns"), "{v}");
         assert_eq!(line("Lost").0, Tone::Bad);
         assert!(line("Lost").1.starts_with("3 records dropped"));
+        // the same with the rules locked: nothing is recorded, and nobody can change that before a reboot
+        let locked = AuditPage { status: parse_audit_status("enabled 2\n"), ..fedora_page() };
+        assert!(audit_summary(&locked).iter().any(|(t, l, v)| *t == Tone::Bad && l == "Auditing" && v.contains("a rule stops it") && v.contains("locked until reboot")));
         assert!(line("Empty files").1.starts_with("31-privileged.rules holds") && line("Empty files").1.contains("p generates"), "settings-only files aren't empty");
         assert!(line("Early boot").1.contains("audit=1"));
         assert!(line("Login IDs").1.contains("can change"));

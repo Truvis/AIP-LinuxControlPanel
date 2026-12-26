@@ -22,6 +22,8 @@ mod network;
 // Network › Diagnose and its pages: layered checks, speed, path, compare, LAN, live rates, TCP
 mod netdiag;
 mod netcap;
+// Network › Connections and Traffic: the live list of connections.
+mod netlive;
 mod netmon;
 // updates (security ones flagged), installed packages, search, install and remove
 mod packages;
@@ -69,6 +71,8 @@ use ratatui::text::{Line, Span};
 // app sections are made at run time, as discovery finds the apps
 pub use apps::AppView;
 pub use tuning::takes_words;
+#[cfg(test)]
+pub use network::with_connections;
 
 use crate::app::{Act, Field, Shared, View};
 use crate::ui::*;

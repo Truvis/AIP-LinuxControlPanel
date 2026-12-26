@@ -578,7 +578,7 @@ impl Storage {
         for i in &st.iscsi {
             let dev = if i.disks.is_empty() { "-".to_string() } else { i.disks.iter().map(|d| format!("/dev/{d}")).collect::<Vec<_>>().join(", ") };
             rows.push(
-                TRow::new(format!("iscsi:{}", i.target), vec!["iSCSI".into(), dev, if i.logged_in { "logged in".into() } else { "logged out".into() }, format!("{} at {}", i.target, i.portal), String::new(), if i.boot { "yes".into() } else { "no".into() }, i.mounted.join(", ")])
+                TRow::new(format!("iscsi:{}", i.target), vec!["iSCSI".into(), dev, if i.logged_in { "logged in".into() } else { "logged out".into() }, format!("{} at {}", i.target, i.portal), if i.size > 0 { fmt_bytes(i.size) } else { String::new() }, if i.boot { "yes".into() } else { "no".into() }, i.mounted.join(", ")])
                     .color(2, if i.logged_in { GREEN } else { YELLOW }),
             );
         }
@@ -1029,6 +1029,10 @@ impl View for Storage {
     /// The section's name.
     fn name(&self) -> &'static str {
         "Storage"
+    }
+
+    fn busy(&self) -> bool {
+        self.loader.busy() || self.disks.busy() || self.health.busy()
     }
 
     /// Load mounts, devices and fstab, and rescan when the disk usage browser is shown.

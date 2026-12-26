@@ -564,7 +564,7 @@ impl ControlsView {
         match self.page {
             Page::Overview if self.rows.is_empty() => placeholder(f, area, "Security controls", &format!("{} looking for auditd, AppArmor, SELinux, fail2ban and AIDE…", spinner()), MUTED),
             Page::AppArmor | Page::Selinux => {}
-            Page::Overview => self.table.render(f, area, &title, &["CONTROL", "STATE", "RULES", "AT BOOT", "CHECKS", "WHAT IT DOES"], &[Constraint::Length(10), Constraint::Length(36), Constraint::Length(30), Constraint::Length(18), Constraint::Length(14), Constraint::Min(30)], true),
+            Page::Overview => self.table.render(f, area, &title, &["CONTROL", "STATE", "RULES", "AT BOOT", "CHECKS", "WHAT IT DOES"], &[Constraint::Length(10), self.table.widest(1, 36, 60), Constraint::Length(30), Constraint::Length(18), Constraint::Length(14), Constraint::Min(30)], true),
             Page::Audit => match self.audit_list {
                 AuditList::Rules | AuditList::Raw if self.audit.is_some() => {
                     let rest = self.draw_summary(f, area);

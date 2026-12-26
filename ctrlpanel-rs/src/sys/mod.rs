@@ -51,8 +51,14 @@ pub mod logfwd;
 pub mod links;
 // A set of processes as a tree with their activity, and the raw /proc files of one.
 pub mod proctree;
-// Which processes use the network, and how much (TCP byte counters via sock_diag).
-pub mod traffic;
+// The kernel's list of sockets, asked over netlink, and its messages when one closes.
+pub mod sockdiag;
+// Which program holds a socket, and the container it runs in, from /proc.
+pub mod who;
+// The live list of connections: rows that open, move data and close.
+pub mod conns;
+// The words that pick connections.
+pub mod connfilter;
 // What each kernel parameter does (own-words descriptions keyed to the kernel docs).
 pub mod sysctl_docs;
 // Reboot and power off, now or scheduled; whether a reboot or a service restart is needed.

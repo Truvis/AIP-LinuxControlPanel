@@ -348,6 +348,8 @@ pub struct Detail {
     pub cmdline: Vec<String>,
     /// The control group (on cgroup v2, the single "0::/path" line).
     pub cgroup: String,
+    /// The container that its control groups name, as "docker 3f2a91c04b7e"; None outside one.
+    pub container: Option<String>,
     /// (kind, link target such as `net:[4026531840]`, differs from PID 1's).
     pub namespaces: Vec<(String, String, bool)>,
     /// The effective capabilities.
@@ -434,6 +436,7 @@ pub fn detail(pid: i32, sockets: &HashMap<u64, String>) -> Detail {
         .collect();
     let (args, args_cut) = strings(format!("{base}/cmdline"), ARGS_MAX).unwrap_or_default();
     let caps = decode_caps(&get("CapEff"));
+    let cgroup = text(format!("{base}/cgroup")).unwrap_or_default();
     // Seccomp: 0 disabled, 1 strict, 2 filter; Seccomp_filters counts the filters
     // (proc_pid_status(5)).
     let seccomp = match get("Seccomp").as_str() {
@@ -447,7 +450,8 @@ pub fn detail(pid: i32, sockets: &HashMap<u64, String>) -> Detail {
         exe: link(&format!("{base}/exe")),
         cwd: link(&format!("{base}/cwd")),
         cmdline: args.split(|c| *c == 0).filter(|s| !s.is_empty()).map(|s| sanitize(&String::from_utf8_lossy(s))).chain(args_cut.then(|| cut_at(ARGS_MAX, "arguments"))).collect(),
-        cgroup: sanitize(text(format!("{base}/cgroup")).unwrap_or_default().lines().last().unwrap_or("")),
+        cgroup: sanitize(cgroup.lines().last().unwrap_or("")),
+        container: crate::sys::who::container_text(&cgroup),
         namespaces,
         caps_full: caps.len() >= 40,
         caps_eff: caps,

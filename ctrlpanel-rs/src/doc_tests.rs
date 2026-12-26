@@ -417,3 +417,34 @@ fn a_negative_number_is_an_argument() {
         assert!(crate::is_option(a), "{a}");
     }
 }
+
+/// What the documents show after `net connections ... filter`, and the words docs/OPTIONS.md and the guide
+/// give, can be read. No example says `not host:`: that drops what has the address at either end, so a
+/// machine with an address of its own in that network would be told that nothing leaves it.
+#[test]
+fn the_filters_shown_can_be_read() {
+    let man = MAN.replace("\\-", "-");
+    let top = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md")).unwrap_or_default();
+    let wrong = |words: &str| {
+        // an account that not every distribution has
+        let read = crate::sys::connfilter::Filter::parse(&words.replace("user:www-data", "user:33"));
+        read.err().or_else(|| words.contains("not host:").then(|| "drops this machine's own address too".into()))
+    };
+    let (mut shown, mut bad) = (0, Vec::new());
+    for (name, doc) in [("README.md", README), ("the repository's README.md", &top), ("docs/OPTIONS.md", OPTIONS), ("the man page", &man), ("--help", crate::HELP)] {
+        for words in doc.lines().filter_map(|l| l.split_once("ctrlpanel net connections")?.1.split_once("filter ")).map(|(_, w)| w.split("  ").next().unwrap_or("").split(" --").next().unwrap_or("")) {
+            if words.starts_with(|c: char| c.is_ascii_lowercase()) {
+                shown += 1;
+                bad.extend(wrong(words).map(|e| format!("{name}: {words}: {e}")));
+            }
+        }
+    }
+    assert!(shown >= 9, "{shown} examples found");
+    let table = OPTIONS.split("\n## Words that pick connections\n").nth(1).and_then(|t| t.split("\n\n").nth(1)).unwrap_or("");
+    let guide = crate::guide::text("Network", "Connections");
+    let words: Vec<&str> = [table, guide.as_str()].iter().flat_map(|t| t.split('`').skip(1).step_by(2)).filter(|w| w.contains(':') && !w.ends_with(':')).collect();
+    assert!(words.len() > 30, "{words:?}");
+    bad.extend(words.iter().filter_map(|w| Some(format!("{w}: {}", wrong(w)?))));
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    assert!(wrong("is:out not host:10.0.0.0/8 not port:80,443").is_some() && wrong("port:abc").is_some());
+}

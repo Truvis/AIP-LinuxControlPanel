@@ -638,6 +638,49 @@ identifier ctrlpanel\-capture, facility auth).
 The same from a pcap (microseconds or nanoseconds, either byte order) or pcapng file, as any
 user who may read it.
 .TP
+\fBnet connections\fP [\fBall\fP] [\fBfilter\fP \fIWORDS\fP...] [\fB\-\-json\fP]
+Every TCP connection as the kernel has it now (asked over netlink,
+.BR sock_diag (7);
+no packet is read), and UDP where a program connected its socket, after two looks a second apart for
+the rates: its age (\- for one that was there already), program and PID, direction (\fBin :80\fP came
+in to port 80 here, \fBout :36902\fP went out from that port), other end, state (new: asked for, no
+answer yet; open; ending; closed; failed: it never opened), bytes a second in and out, round trip,
+container and, when a GeoIP database is there, where the other end is. On a terminal the table fits its width (the last line says what went for that), in a pipe it
+is whole. Connections between this
+machine's own programs are counted and left out, unless \fBall\fP or the filter asks for them.
+\fB\-\-json\fP prints one object; its names are in docs/OPTIONS.md.
+.IP
+The last line says what may be missing, and why: without root other users' programs aren't named and
+connections inside containers aren't seen; root in a container needs CAP_SYS_PTRACE to name the
+programs, and the host's network and PID namespaces to see the host; before Linux 4.2 the kernel
+doesn't tell of closed connections, so a close shows at the next look only. What a program sends over
+UDP without connecting its socket
+.RB ( sendto (2):
+many DNS and QUIC servers) has no other end the kernel could name: it isn't here, but Network \(fc
+Listening shows the socket with its program, and \fBnet capture\fP where it sends.
+.IP
+Every word of a filter must hold. A word with a colon looks at one thing:
+\fBprocess:\fP (name, path or script), \fBpid:\fP, \fBunit:\fP, \fBuser:\fP, \fBcontainer:\fP
+(name, start of the ID, engine), \fBport:\fP, \fBsport:\fP, \fBdport:\fP (either end's, this end's,
+the other's: 443, 80,443 or 8000\-8100), \fBhost:\fP, \fBsrc:\fP, \fBdst:\fP (an address, a network
+such as 10.0.0.0/8, or the start of an address), \fBstate:\fP, \fBproto:\fP, \fBwhere:\fP (a
+country's two letters, or part of the network's holder), \fBis:out\fP, \fBis:in\fP, \fBis:local\fP
+(both ends here) and \fBis:ipv6\fP. Ports, PIDs, states and countries take lists. \fBnot host:\fP drops
+what has it at either end, this machine's own address too: \fBnot dst:\fP is about the other end alone.
+\fBnot is:in\fP also keeps those whose direction nobody can tell. Any other word is looked for in
+the program, its path and script, the unit, the container, the state, the protocol, the place, the PID
+and both addresses and ports. A value fits when it
+is in there somewhere, in either case; \fB=\fP before it asks for the whole value, \fB*\fP and
+\fB?\fP are as in a shell, and quotes make it plain text. \fBnot\fP turns the word after it round.
+.TP
+\fBnet connections watch\fP [\fBall\fP] [\fBseconds\fP \fIN\fP] [\fBfilter\fP \fIWORDS\fP...] [\fB\-\-json\fP]
+A line as each connection opens and closes, with how long it lasted and the bytes that went over it,
+until Ctrl\-C or for \fIN\fP seconds; then a sum. \fBnew\fP is asked for, with no answer yet (\fBopened\fP follows if one comes);
+\fBfailed\fP never opened. With \fB\-\-json\fP an event a line, with the names
+of the Elastic Common Schema (https://www.elastic.co/docs/reference/ecs) and the connection's
+Community ID, for a SIEM; the actions are connection\-open (there already when the watch began),
+connection\-opened, connection\-closed and events\-lost, and the sum goes to standard error.
+.TP
 \fBnet geoip\fP [\fIADDRESS\fP|\fINAME\fP...] [\fB\-\-json\fP]
 Where each address is (a host name: each of its addresses): country, AS number and its holder,
 and the network the answer covers, read from MaxMind DB files on this machine (the panel's own
@@ -2214,11 +2257,13 @@ saves the current values,
 .BR e " and " x
 edit and delete a saved one.
 In Network,
+.B Connections
+shows every connection of this machine and its containers, live, as it opens, moves data and closes,
+with its program (asked from the kernel over netlink,
+.BR sock_diag (7);
+no packet is read), and
 .B Traffic
-shows which processes use the network, live, from the kernel's per\-connection TCP byte
-counters (read with
-.BR ss (8);
-no packet capture).
+the same list added up by program.
 In Kernel,
 .B "Could load"
 lists module settings, modprobe.d lines and every module of the running kernel, and
@@ -2345,7 +2390,12 @@ buttons.
 None of its own: Enter opens the selected socket.
 .TP
 .B Connections
-\fBw\fP WHOIS of the remote end.
+The live list, as the kernel has it: Enter everything about the selected one, \fBp\fP its program,
+\fBc\fP hides or shows closed ones (they stay five minutes, at most 2,000 of them, those made from here
+last to go), \fBa\fP hides or shows those between programs of this machine, \fBw\fP WHOIS of the remote
+end; \fB/\fP takes the words of
+.BR "net connections filter" .
+The list stops two minutes after the page is left and then begins anew; its title says what it lacks.
 .TP
 .B "Routes & DNS"
 \fBe\fP edits the resolver settings (systemd-resolved's file when it manages /etc/resolv.conf),
@@ -2365,8 +2415,9 @@ one change with one keep timer), \fBx\fP delete it (on a rule ctrlpanel didn't a
 comes from); \fBp\fP a rule set, by task or what listens now; also as buttons.
 .TP
 .B Traffic
-Enter (or a double click) the process popup (as in Processes, with its keys on the row), \fBo\fP its
-connections (Esc back).
+The live list added up by program, the busiest first: Enter (or a double click) the process popup (as in Processes, with
+its keys on the row), \fBo\fP its connections: the Connections tab with a filter for it, which Esc
+clears.
 .TP
 .B Tools
 \fBf\fP runs ping, a route lookup, a DNS lookup or a TCP port test.
@@ -2859,6 +2910,12 @@ sudo ctrlpanel startup disable cups.service \-\-now
 sudo ctrlpanel net set eth0 static 192.0.2.10/24 gw 192.0.2.1 dns 192.0.2.53
 sudo ctrlpanel net set eth0 static ipv6 static 2001:db8::10/64 gw6 fe80::1
 sudo ctrlpanel net set eth0 static routes '10.20.0.0/16 via 192.0.2.254'
+# what leaves the network on an odd port; what no one answers (a scan, a dead server, a beacon)
+sudo ctrlpanel net connections filter not is:in not dst:10.0.0.0/8 not dport:80,443
+sudo ctrlpanel net connections filter state:new
+# each time the web server's user connects out; an hour of events for a SIEM
+sudo ctrlpanel net connections watch filter user:www\-data not is:in
+sudo ctrlpanel net connections watch seconds 3600 \-\-json > connections.ndjson
 sudo ctrlpanel rollback latest
 journalctl \-t ctrlpanel CTRLPANEL_EVENT=applied \-o json
 .EE
