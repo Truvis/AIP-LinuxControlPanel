@@ -15,6 +15,8 @@ printf '#!/bin/sh\n# inert: only prints\necho would fetch http://203.0.113.9:808
 chmod 755 /tmp/.kworker.sh; touch -d '2024-01-01 00:00:00' /tmp/.kworker.sh
 mkdir -p /etc/cron.d; echo '*/5 * * * * root /tmp/.kworker.sh >/dev/null 2>&1' > /etc/cron.d/apt-compat2
 cp /usr/bin/getent /usr/local/bin/helper; chmod 4755 /usr/local/bin/helper
+# the commands are typed after the account was made, not before
+sleep 95
 now=$(date +%s)
 printf '#%s\nid\n#%s\nfind / -perm -4000 -type f 2>/dev/null\n#%s\ncat /etc/shadow\n#%s\nhistory -c\n' $((now - 90)) $((now - 80)) $((now - 60)) $((now - 5)) > /home/svc-backup/.bash_history
 chown svc-backup /home/svc-backup/.bash_history

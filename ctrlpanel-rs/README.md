@@ -139,8 +139,8 @@ snapshot, an NBD export, an iSCSI target and SELinux enforcing. A few highlights
 
 <table>
 <tr>
-<td width="50%"><img src="screenshots/01-dashboard.png" alt="Dashboard"><br><sub>Dashboard: CPU per core, memory, pressure, network, disks, temperatures, updates, the hardening score</sub></td>
-<td width="50%"><img src="screenshots/03-process-internals.png" alt="A process's internals"><br><sub>Processes: one process down to namespaces, capabilities, seccomp, open files and sockets</sub></td>
+<td width="50%"><img src="screenshots/01-dashboard.png" alt="Dashboard"><br><sub>Dashboard: CPU per core, memory, pressure, network, disks, updates, the hardening score, recent changes and errors</sub></td>
+<td width="50%"><img src="screenshots/03-process-internals.png" alt="A process's internals"><br><sub>Processes: one process down to namespaces, capabilities, seccomp and sockets</sub></td>
 </tr>
 <tr>
 <td><img src="screenshots/06-startup-at-boot.png" alt="Startup, at boot"><br><sub>Startup: everything that starts at boot, with this boot's start times</sub></td>
@@ -168,10 +168,10 @@ snapshot, an NBD export, an iSCSI target and SELinux enforcing. A few highlights
 </tr>
 <tr>
 <td><img src="screenshots/33-investigate.png" alt="Investigate"><br><sub>Investigate: what to do when something looks wrong, in the order that loses the least</sub></td>
-<td><img src="screenshots/27d-tuning-system-settings.png" alt="Tuning, System settings"><br><sub>Tuning › System settings: what a setting does, what each value means, which file decides</sub></td>
+<td><img src="screenshots/27d-tuning-system-settings.png" alt="Tuning, System settings"><br><sub>Tuning › System settings: what a setting does, what each value means, whether a file sets it</sub></td>
 </tr>
 <tr>
-<td><img src="screenshots/29c-troubleshoot-history.png" alt="Troubleshoot History"><br><sub>Troubleshoot › History: what sysstat recorded, day by day, and when the machine started</sub></td>
+<td><img src="screenshots/29c-troubleshoot-history.png" alt="Troubleshoot History"><br><sub>Troubleshoot › History: what sysstat recorded, day by day, sample by sample</sub></td>
 <td><img src="screenshots/14f-storage-disks.png" alt="Storage, Disks"><br><sub>Storage › Disks: each disk drawn to scale, its table, file systems and what uses them (Fedora 44 VM)</sub></td>
 </tr>
 <tr>
@@ -184,7 +184,7 @@ snapshot, an NBD export, an iSCSI target and SELinux enforcing. A few highlights
 </tr>
 <tr>
 <td><img src="screenshots/15j-users-key-pairs.png" alt="Users, Key pairs"><br><sub>Users › Key pairs: each account's private keys, with a passphrase or not, and where they log in here</sub></td>
-<td><img src="screenshots/33f-investigate-evidence.png" alt="Investigate, Evidence"><br><sub>Investigate › Evidence: everything collected into one archive, with checksums and a log of every step</sub></td>
+<td><img src="screenshots/33f-investigate-evidence.png" alt="Investigate, Evidence"><br><sub>Investigate › Evidence: the evidence in one archive, with its checksum, and what could not be collected</sub></td>
 </tr>
 </table>
 

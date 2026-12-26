@@ -726,9 +726,9 @@ The details that make this trustworthy:
    of that can't be "rolled back".
 
 Here is the preview for a single SSH hardening fix. Note the drop-in file, the validate and verify
-steps, the reload, and the warnings about what will break:
+steps, the restart of the SSH service, and the warnings about what will break:
 
-![Fix preview for ssh-x11: drop-in file, sshd -t, sshd -T, reload, and risk notes](ctrlpanel-rs/screenshots/20-fix-preview.png)
+![Fix preview for ssh-x11: drop-in file, sshd -t, sshd -T, service restart, and risk notes](ctrlpanel-rs/screenshots/20-fix-preview.png)
 
 ### Lockout protection
 
@@ -904,14 +904,154 @@ ctrlpanel. Details in [`docs/DEPLOY.md`](ctrlpanel-rs/docs/DEPLOY.md#audit-trail
 
 ## Screenshots
 
-All screenshots come from the project's end-to-end test containers (Ubuntu 26.10 and 24.04 under
-systemd-nspawn, with demo entries created for the capture). The full sets are in
+The screenshots come from the project's test machines, with demo entries made for the capture: Ubuntu
+24.04 in a container booted with systemd (web01), and Fedora 44 in QEMU (fed44) for what needs a kernel of
+its own: disks, RAID, auditd and SELinux. They are all in
 [`ctrlpanel-rs/screenshots/`](ctrlpanel-rs/screenshots/).
+
+### Seeing the system
+
+<table>
+<tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/01-dashboard.png" alt="Dashboard"><br><b>Dashboard.</b> Host, load, CPU, memory with PSI, disks, failed units and recent journal errors.</td>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/02-processes.png" alt="Processes"><br><b>Processes,</b> live, with CPU, memory, threads, state, and signs of what hides itself.</td>
+</tr>
+<tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/04-services.png" alt="Services"><br><b>Services.</b> State, enablement and the <code>systemd-analyze security</code> exposure score per unit.</td>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/06-startup-at-boot.png" alt="Startup at boot"><br><b>Startup, at boot.</b> Every unit that starts at boot with this boot's start time.</td>
+</tr>
+<tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/09-startup-scheduled.png" alt="Scheduled startup"><br><b>Startup, scheduled.</b> Timers and cron lines in one list, with anacron, <code>at</code> jobs and cron.daily scripts after them.</td>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/10-startup-guests.png" alt="VMs and containers"><br><b>VMs and containers.</b> Which guests start with the host: libvirt, LXC, Docker and Podman here; Proxmox and Incus are read too.</td>
+</tr>
+<tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/12-logs.png" alt="Logs"><br><b>Logs.</b> Where logs go and what goes in: the journal with every setting and where it comes from, and the syslog daemon; auditd and rotation follow below.</td>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/13b-network-listening.png" alt="Listening sockets"><br><b>Listening sockets.</b> Owner process and whether each port is reachable from the network.</td>
+</tr>
+<tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/17-kernel.png" alt="Kernel"><br><b>Kernel.</b> Taint, LSMs, lockdown, Secure Boot, mitigations, modules and sysctls.</td>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/15-users.png" alt="Users"><br><b>Users.</b> Accounts with their password state, shell and groups; groups, sudo rules and SSH keys have tabs of their own.</td>
+</tr>
+<tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/29c-troubleshoot-history.png" alt="Troubleshoot History"><br><b>Troubleshoot, History.</b> What sysstat recorded, day by day: CPU, memory, load, the busiest disk and the network, sample by sample.</td>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/29b-troubleshoot-use.png" alt="Troubleshoot USE grid"><br><b>Troubleshoot, right now.</b> Utilization, saturation and errors per resource from 3 s of sampling.</td>
+</tr>
+</table>
+
+### When something looks wrong
+
+<table>
+<tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/33-investigate.png" alt="Investigate, Start here"><br><b>Investigate, Start here.</b> What to do in which order, on the day something looks wrong.</td>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/33b-investigate-timeline.png" alt="Investigate, Timeline"><br><b>Investigate, Timeline.</b> What deserves a look, from a dozen sources on one line of time (a made-up incident).</td>
+</tr>
+<tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/33c-investigate-file.png" alt="One file in depth"><br><b>Investigate, Files.</b> One file in depth: what stands out first, with references that open.</td>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/33f-investigate-evidence.png" alt="Evidence"><br><b>Investigate, Evidence.</b> The evidence in one archive, with its checksum, and what could not be collected.</td>
+</tr>
+<tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/apps/13-kernel-preload.png" alt="Rootkit scan"><br><b>Kernel, Rootkit scan.</b> Preload libraries and <code>LD_PRELOAD</code> in settings and running programs (planted test artifacts).</td>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/apps/12-kernel-could-load.png" alt="Could load"><br><b>Kernel, Could load.</b> Every module that could load and what blocks it.</td>
+</tr>
+<tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/apps/15-security-loader-checks.png" alt="Loader checks"><br><b>Loader and rootkit checks.</b> The audit's view of the same indicators.</td>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/hardening/22-audit-json.png" alt="audit --json"><br><b><code>ctrlpanel audit --json</code>.</b> Machine-readable output for a SIEM or CI gate.</td>
+</tr>
+</table>
+
+### Changing it safely
+
+<table>
+<tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/19-security-check.png" alt="One check"><br><b>One check.</b> What was found, why it matters, what the fix can break, and the references.</td>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/21-bulk-preview.png" alt="Several fixes, previewed"><br><b>Several fixes at once.</b> A reviewed selection of low-risk fixes merged into one plan.</td>
+</tr>
+<tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/07-startup-stop-ssh-preview.png" alt="Stopping SSH, previewed"><br><b>Stopping SSH from Startup.</b> The preview warns, and a keep timer guards the session.</td>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/apps/04-app-nginx-edit-preview.png" alt="nginx edit, previewed"><br><b>App config edit.</b> An nginx edit previewed with its diff, <code>nginx -t</code> and reload.</td>
+</tr>
+<tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/net/04-net-form-preview.png" alt="Netplan change, previewed"><br><b>Network change.</b> A netplan change previewed with its check, apply and keep timer.</td>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/hardening/13-firewall-keep-or-roll-back.png" alt="Keep or roll back"><br><b>Keep or roll back.</b> A change that could lock you out undoes itself unless you keep it.</td>
+</tr>
+<tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/23-history.png" alt="Change history"><br><b>Change history.</b> Every change with its source, actor and state; Enter rolls one back.</td>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/hardening/17-rollback-preview.png" alt="Rollback, previewed"><br><b>Rollback, previewed.</b> Rolling back is previewed like any other change.</td>
+</tr>
+</table>
+
+### Settings, tuning, controls and storage
+
+<table>
+<tr>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/27d-tuning-system-settings.png" alt="A system setting"><br><b>Tuning, System settings.</b> What a setting does, what each value means, whether a file sets it or the default applies, and its manual.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/27-tuning.png" alt="Tuning settings"><br><b>Tuning, Settings.</b> 82 kernel, sysfs and disk settings with their defaults and what each does. A disk setting has a row per disk, so the list is longer.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/27b-tuning-suggestions.png" alt="Tuning suggestions"><br><b>Tuning, Suggestions,</b> from what runs here (Redis, in this picture) and the hardware.</td>
+</tr>
+<tr>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/27c-tuning-profiles.png" alt="Tuning profiles"><br><b>Tuning, Profiles.</b> 15 built in, yours saved beside them.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/17e-kernel-sysctl.png" alt="sysctl"><br><b>Kernel, sysctl.</b> Now, the default, at boot, who set it, and what it does.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/24-cleanup.png" alt="Clean-up"><br><b>Clean-up.</b> 15 tasks, measured before anything runs.</td>
+</tr>
+<tr>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/32-security-controls.png" alt="Controls"><br><b>Security controls.</b> auditd, AppArmor, SELinux, fail2ban and AIDE: installed or not, and their state (Fedora 44).</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/32b-security-controls-auditd.png" alt="auditd"><br><b>auditd, by purpose.</b> What the loaded rules record, and the rule that quietly stops them all. <code>s</code> lists the sample rule sets, <code>S</code> adds the STIG set.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/32c-security-selinux.png" alt="SELinux"><br><b>SELinux.</b> SELinux in words, today's denials, and the narrowest fix first: a port label before a boolean.</td>
+</tr>
+<tr>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/15d-users-ssh-keys.png" alt="SSH keys"><br><b>Users, SSH keys.</b> A row per key with its fingerprint and options; add, remove, fix permissions.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/15j-users-key-pairs.png" alt="Key pairs"><br><b>Users, Key pairs.</b> Each account's private keys: type, fingerprint, passphrase or not, where they log in here.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/15k-users-password-aging.png" alt="Password aging"><br><b>Users, password aging</b> (<code>e</code>), prefilled from <code>/etc/shadow</code>.</td>
+</tr>
+<tr>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/14f-storage-disks.png" alt="Disks"><br><b>Disks.</b> Each disk to scale; tables, partitions and file systems, also from the shell (<code>ctrlpanel disk</code>).</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/14h-storage-raid.png" alt="RAID"><br><b>RAID.</b> md arrays and their members; check, repair, add a disk.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/14l-storage-disk-health.png" alt="Disk health"><br><b>Disk health.</b> Each drive's verdict, temperature, hours, bad sectors, wear and last self-test; Enter explains what was found.</td>
+</tr>
+</table>
+
+### The network
+
+<table>
+<tr>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/13l-network-diagnose.png" alt="Diagnose"><br><b>Diagnose.</b> An interface checked layer by layer; the first failure is the verdict.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/13m-network-egress.png" alt="Egress"><br><b>Egress.</b> Which program connects out, to how many addresses and on which ports, with first and last seen.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/13n-network-capture.png" alt="Capture"><br><b>Capture.</b> Packets as they pass, each decoded into a line; with the program behind them further to the right.</td>
+</tr>
+</table>
+
+### Going deep into a running process
+
+Enter on a process opens everything the kernel says about it, in one scrolling popup: identity
+and memory, the cgroup and every namespace compared with PID 1, seccomp and NoNewPrivs,
+capabilities, its sockets, open files and the names of its environment variables, then how it
+is scheduled and limited. Under the text, **Files it refers to** lists the scripts and
+configuration files it names. Tab and Enter (or a click) open one on top, that file lists the
+files *it* refers to (here the script's `. /etc/shop/backup.conf`), and Esc walks back one level
+at a time. `p` changes the process's priority, policy, I/O class, CPUs, OOM adjustment and
+open-files limit; each change is previewed and records the old value as its undo. The process here is a
+demo script that runs as a test account; the second picture shows the journal's daemon.
+
+<table>
+<tr>
+<td width="34%" rowspan="3"><img src="ctrlpanel-rs/screenshots/03e-process-details-full.png" alt="Every detail of one process"><br><b>Nearly all of it.</b> One process's details on a 160-row terminal.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/03-process-internals.png" alt="Process details"><br><b>The popup</b> as it opens on an ordinary terminal.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/03b-process-linked-files.png" alt="Files it refers to"><br><b>Files it refers to,</b> with the process's actions as buttons.</td>
+</tr>
+<tr>
+<td><img src="ctrlpanel-rs/screenshots/03c-process-linked-file-open.png" alt="A file opened from the list"><br><b>One level down.</b> The script, numbered, with what it sources; <code>e</code> edits it.</td>
+<td><img src="ctrlpanel-rs/screenshots/03d-process-control.png" alt="Process control"><br><b>Process control</b> (<code>p</code>): nice, policy, I/O class, CPUs, OOM adjust, open files.</td>
+</tr>
+<tr>
+<td><img src="ctrlpanel-rs/screenshots/02b-processes-tree.png" alt="Process tree"><br><b>The tree,</b> with who listens on what; connections and signs are further to the right.</td>
+<td><img src="ctrlpanel-rs/screenshots/02d-processes-columns-scrolled.png" alt="Columns scrolled sideways"><br><b>Wide tables scroll sideways</b> by whole columns (→, Shift-wheel, the bottom bar).</td>
+</tr>
+</table>
 
 ### Colour themes
 
-The first eight themes (Settings, `,`, or `T` to cycle; Neon and Starship came later), each with a process's details open. Captured
-with `--dry-run` in a pseudo-terminal rather than the test containers.
+The first eight themes (Settings, `,`, or `T` to cycle; Neon and Starship came later), each with a process's
+details open. The panel runs with `--dry-run` here.
 
 ![Eight of the thirty colour themes](ctrlpanel-rs/screenshots/themes.png)
 
@@ -922,147 +1062,51 @@ terminal's own palette).
 
 ![The ten newest colour themes](ctrlpanel-rs/screenshots/themes-new.png)
 
-### Going deep into a running process
-
-Enter on a process opens everything the kernel says about it, in one scrolling popup: identity
-and memory, the cgroup and every namespace compared with PID 1, seccomp and NoNewPrivs,
-capabilities, its sockets, open files and the names of its environment variables, then how it
-is scheduled and limited. Under the text, **Files it refers to** lists the scripts and
-configuration files it names. Tab and Enter (or a click) open one on top, that file lists the
-files *it* refers to (here the script's `. /etc/default/backup`), and Esc walks back one level
-at a time. `p` changes the process's priority, policy, I/O class, CPUs, OOM adjustment and
-open-files limit; each change is previewed and records the old value as its undo. These
-captures come from `--dry-run` in a pseudo-terminal, with a demo script running as a test
-account.
-
-<table>
-<tr>
-<td width="34%" rowspan="3"><img src="ctrlpanel-rs/screenshots/v07/19-process-details-full.png" alt="Every detail of one process"><br><b>All of it.</b> One process's details on a 160-row terminal, top to bottom.</td>
-<td width="33%"><img src="ctrlpanel-rs/screenshots/02-processes.png" alt="Processes"><br><b>Processes,</b> live, with CPU, memory, threads and state.</td>
-<td width="33%"><img src="ctrlpanel-rs/screenshots/v07/05-linked-files.png" alt="Files it refers to"><br><b>Files it refers to,</b> with the process's actions as buttons.</td>
-</tr>
-<tr>
-<td><img src="ctrlpanel-rs/screenshots/v07/06-linked-file-open.png" alt="A file opened from the list"><br><b>One level down.</b> The script, numbered, with what it sources; <code>e</code> edits it.</td>
-<td><img src="ctrlpanel-rs/screenshots/v07/07-process-control.png" alt="Process control"><br><b>Process control</b> (<code>p</code>): nice, policy, I/O class, CPUs, OOM adjust, open files.</td>
-</tr>
-<tr>
-<td><img src="ctrlpanel-rs/screenshots/03-process-internals.png" alt="Process details"><br><b>The popup</b> as it opens on an ordinary terminal.</td>
-<td><img src="ctrlpanel-rs/screenshots/v07/20-horizontal-scroll.png" alt="Horizontal scroll"><br><b>Wide tables scroll sideways</b> by whole columns (→, Shift-wheel, the bottom bar).</td>
-</tr>
-</table>
-
-### Tuning, clean-up and accounts
-
-<table>
-<tr>
-<td width="33%"><img src="ctrlpanel-rs/screenshots/27-tuning.png" alt="Tuning settings"><br><b>Tuning, settings:</b> 82 kernel, sysfs and per-disk settings with their defaults and what each does.</td>
-<td width="33%"><img src="ctrlpanel-rs/screenshots/27b-tuning-suggestions.png" alt="Tuning suggestions"><br><b>Tuning, suggestions,</b> from what runs here and the hardware.</td>
-<td width="33%"><img src="ctrlpanel-rs/screenshots/27c-tuning-profiles.png" alt="Tuning profiles"><br><b>Tuning, profiles.</b> 15 built in, yours saved beside them.</td>
-</tr>
-<tr>
-<td><img src="ctrlpanel-rs/screenshots/17e-kernel-sysctl.png" alt="sysctl"><br><b>Kernel, sysctl.</b> Now, the default, at boot, who set it, and what it does.</td>
-<td><img src="ctrlpanel-rs/screenshots/24-cleanup.png" alt="Clean-up"><br><b>Clean-up.</b> 15 tasks, each measured before anything runs.</td>
-<td><img src="ctrlpanel-rs/screenshots/18-security.png" alt="Security"><br><b>Security.</b> The hardening audit: 191 checks.</td>
-</tr>
-<tr>
-<td><img src="ctrlpanel-rs/screenshots/15d-users-ssh-keys.png" alt="SSH keys"><br><b>Users, SSH keys.</b> A row per key with its fingerprint and options; add, remove, fix permissions.</td>
-<td><img src="ctrlpanel-rs/screenshots/v07/17-password-aging.png" alt="Password aging"><br><b>Users, password aging</b> (<code>e</code>), prefilled from <code>/etc/shadow</code>.</td>
-<td><img src="ctrlpanel-rs/screenshots/32c-security-access-control.png" alt="Controls, SELinux"><br><b>Controls › SELinux.</b> SELinux in words, today's denials, and the narrowest fix first: a port label before a boolean.</td>
-</tr>
-<tr>
-<td><img src="ctrlpanel-rs/screenshots/32b-security-controls-auditd.png" alt="auditd"><br><b>auditd, by purpose.</b> What the loaded rules record, and the rule that quietly stops them all.</td>
-<td><img src="ctrlpanel-rs/screenshots/14f-storage-disks.png" alt="Disks"><br><b>Disks.</b> Each disk to scale; tables, partitions and file systems, also from the shell (<code>ctrlpanel disk</code>).</td>
-<td><img src="ctrlpanel-rs/screenshots/14h-storage-raid.png" alt="RAID"><br><b>RAID.</b> md arrays and their members; check, repair, add a disk.</td>
-</tr>
-</table>
-
-### Seeing the system
-
-<table>
-<tr>
-<td width="50%"><img src="ctrlpanel-rs/screenshots/01-dashboard.png" alt="Dashboard"><br><b>Dashboard.</b> Host, load, CPU, memory with PSI, disks, failed units and recent journal errors.</td>
-<td width="50%"><img src="ctrlpanel-rs/screenshots/03-process-internals.png" alt="Process internals"><br><b>Process internals.</b> cgroup, every namespace compared with PID 1, seccomp, NoNewPrivs, capabilities, sockets.</td>
-</tr>
-<tr>
-<td><img src="ctrlpanel-rs/screenshots/04-services.png" alt="Services"><br><b>Services.</b> State, enablement and the <code>systemd-analyze security</code> exposure score per unit.</td>
-<td><img src="ctrlpanel-rs/screenshots/06-startup-at-boot.png" alt="Startup at boot"><br><b>Startup, at boot.</b> Every unit that starts at boot with this boot's start time.</td>
-</tr>
-<tr>
-<td><img src="ctrlpanel-rs/screenshots/09-startup-scheduled.png" alt="Scheduled startup"><br><b>Startup, scheduled.</b> Timers, cron, anacron, <code>at</code> jobs and cron.daily scripts in one list.</td>
-<td><img src="ctrlpanel-rs/screenshots/10-startup-guests.png" alt="VMs and containers"><br><b>VMs and containers.</b> Proxmox, libvirt, LXC, Incus, Docker and Podman guests that start with the host.</td>
-</tr>
-<tr>
-<td><img src="ctrlpanel-rs/screenshots/12-logs.png" alt="Logs"><br><b>Logs (0.6.0).</b> The journal viewer this section was before it became "where logs go and what is logged"; a new screenshot is due.</td>
-<td><img src="ctrlpanel-rs/screenshots/13b-network-listening.png" alt="Listening sockets"><br><b>Listening sockets.</b> Owner process and whether each port is reachable from the network.</td>
-</tr>
-<tr>
-<td><img src="ctrlpanel-rs/screenshots/17-kernel.png" alt="Kernel"><br><b>Kernel.</b> Taint, LSMs, lockdown, Secure Boot, mitigations, modules and sysctls.</td>
-<td><img src="ctrlpanel-rs/screenshots/15-users.png" alt="Users"><br><b>Users.</b> Password state, privileged groups and why they matter, sudo rules, SSH keys.</td>
-</tr>
-<tr>
-<td><img src="ctrlpanel-rs/screenshots/33b-investigate-timeline.png" alt="Investigate Timeline"><br><b>Investigate, Timeline.</b> What deserves a look, from a dozen sources on one line of time (a made-up incident).</td>
-<td><img src="ctrlpanel-rs/screenshots/33c-investigate-file.png" alt="Investigate one file"><br><b>Investigate, Files.</b> One file in depth: what stands out first, with references that open.</td>
-</tr>
-<tr>
-<td><img src="ctrlpanel-rs/screenshots/29c-troubleshoot-history.png" alt="Troubleshoot History"><br><b>Troubleshoot, History.</b> What sysstat recorded, day by day: CPU, memory, load, the busiest disk and the network over the day, the samples, and when the machine started.</td>
-<td><img src="ctrlpanel-rs/screenshots/29b-troubleshoot-use.png" alt="Troubleshoot USE grid"><br><b>Troubleshoot, right now.</b> Utilization, saturation and errors per resource from 3 s of sampling.</td>
-</tr>
-</table>
-
-### Changing it safely
-
-<table>
-<tr>
-<td width="50%"><img src="ctrlpanel-rs/screenshots/32-security-controls.png" alt="Security controls"><br><b>Security controls.</b> auditd, AppArmor, SELinux, fail2ban and AIDE: installed or not, their state and rules (Fedora 44: its default rules turn system-call auditing off, and the panel says so).</td>
-<td width="50%"><img src="ctrlpanel-rs/screenshots/32b-security-controls-auditd.png" alt="auditd sample rule sets"><br><b>auditd's sample rule sets.</b> Each with its header; <code>a</code> adds one, <code>S</code> the STIG set, loaded with augenrules.</td>
-</tr>
-<tr>
-<td width="50%"><img src="ctrlpanel-rs/screenshots/19-security-check.png" alt="Check detail"><br><b>Check detail.</b> Evidence, why it matters, the fix, and CIS/STIG references.</td>
-<td width="50%"><img src="ctrlpanel-rs/screenshots/21-bulk-preview.png" alt="Bulk fix preview"><br><b>Bulk fix preview.</b> A reviewed selection of low-risk fixes merged into one plan.</td>
-</tr>
-<tr>
-<td><img src="ctrlpanel-rs/screenshots/07-startup-stop-ssh-preview.png" alt="Stopping SSH preview"><br><b>Stopping SSH from Startup.</b> The preview warns, and a keep timer guards the session.</td>
-<td><img src="ctrlpanel-rs/screenshots/apps/04-app-nginx-edit-preview.png" alt="nginx edit preview"><br><b>App config edit.</b> An nginx edit previewed with its diff, <code>nginx -t</code> and reload.</td>
-</tr>
-<tr>
-<td><img src="ctrlpanel-rs/screenshots/net/04-net-form-preview.png" alt="Netplan change preview"><br><b>Network change.</b> A netplan change previewed with its check, apply and keep timer.</td>
-<td><img src="ctrlpanel-rs/screenshots/23-history.png" alt="Change history"><br><b>Change history.</b> Every change with its source, actor and state; Enter rolls one back.</td>
-</tr>
-<tr>
-<td><img src="ctrlpanel-rs/screenshots/hardening/17-rollback-preview.png" alt="Rollback preview"><br><b>Rollback preview.</b> Rollbacks are previewed like any other change.</td>
-<td><img src="ctrlpanel-rs/screenshots/24-cleanup.png" alt="Clean-up"><br><b>Clean-up.</b> What each task would free, measured before anything runs.</td>
-</tr>
-</table>
-
-### Detection and response views
-
-<table>
-<tr>
-<td width="50%"><img src="ctrlpanel-rs/screenshots/apps/13-kernel-preload.png" alt="Preload"><br><b>Kernel, Preload.</b> Preload libraries and <code>LD_PRELOAD</code> in settings and running programs (planted test artifacts).</td>
-<td width="50%"><img src="ctrlpanel-rs/screenshots/apps/12-kernel-could-load.png" alt="Could load"><br><b>Kernel, Could load.</b> Every module that could load and what blocks it.</td>
-</tr>
-<tr>
-<td><img src="ctrlpanel-rs/screenshots/apps/15-security-loader-checks.png" alt="Loader checks"><br><b>Loader and rootkit checks.</b> The audit's view of the same indicators.</td>
-<td><img src="ctrlpanel-rs/screenshots/hardening/22-audit-json.png" alt="audit --json"><br><b><code>ctrlpanel audit --json</code>.</b> Machine-readable output for a SIEM or CI gate.</td>
-</tr>
-</table>
-
 <details>
 <summary><b>Every screenshot</b> (click to expand)</summary>
 
-**Sections** ([`screenshots/`](ctrlpanel-rs/screenshots/), Ubuntu 26.10)
+**Sections** ([`screenshots/`](ctrlpanel-rs/screenshots/))
 
 | | | |
 |---|---|---|
-| ![](ctrlpanel-rs/screenshots/01-dashboard.png) Dashboard | ![](ctrlpanel-rs/screenshots/02-processes.png) Processes | ![](ctrlpanel-rs/screenshots/03-process-internals.png) Process internals |
-| ![](ctrlpanel-rs/screenshots/04-services.png) Services | ![](ctrlpanel-rs/screenshots/05-service-details.png) Service details | ![](ctrlpanel-rs/screenshots/06-startup-at-boot.png) Startup, at boot |
-| ![](ctrlpanel-rs/screenshots/07-startup-stop-ssh-preview.png) Stop SSH preview | ![](ctrlpanel-rs/screenshots/08-startup-apps.png) Startup, apps and scripts | ![](ctrlpanel-rs/screenshots/09-startup-scheduled.png) Startup, scheduled |
-| ![](ctrlpanel-rs/screenshots/10-startup-guests.png) VMs and containers | ![](ctrlpanel-rs/screenshots/11-startup-boot.png) Boot | ![](ctrlpanel-rs/screenshots/12-logs.png) Logs |
-| ![](ctrlpanel-rs/screenshots/13b-network-listening.png) Listening sockets | ![](ctrlpanel-rs/screenshots/14-storage.png) Storage | ![](ctrlpanel-rs/screenshots/15-users.png) Users |
-| ![](ctrlpanel-rs/screenshots/16-packages.png) Packages | ![](ctrlpanel-rs/screenshots/17-kernel.png) Kernel | ![](ctrlpanel-rs/screenshots/18-security.png) Security |
-| ![](ctrlpanel-rs/screenshots/19-security-check.png) Check detail | ![](ctrlpanel-rs/screenshots/20-fix-preview.png) Fix preview | ![](ctrlpanel-rs/screenshots/21-bulk-preview.png) Bulk preview |
-| ![](ctrlpanel-rs/screenshots/22-firewall-preview.png) Firewall preview | ![](ctrlpanel-rs/screenshots/23-history.png) History | ![](ctrlpanel-rs/screenshots/24-cleanup.png) Clean-up |
-| ![](ctrlpanel-rs/screenshots/25-help.png) Help | | |
+| ![](ctrlpanel-rs/screenshots/01-dashboard.png) Dashboard | ![](ctrlpanel-rs/screenshots/02-processes.png) Processes | ![](ctrlpanel-rs/screenshots/02b-processes-tree.png) Process tree |
+| ![](ctrlpanel-rs/screenshots/02c-processes-disk-io.png) Disk I/O by process | ![](ctrlpanel-rs/screenshots/02d-processes-columns-scrolled.png) A wide table, scrolled | ![](ctrlpanel-rs/screenshots/03-process-internals.png) Process internals |
+| ![](ctrlpanel-rs/screenshots/03b-process-linked-files.png) Files it refers to | ![](ctrlpanel-rs/screenshots/03c-process-linked-file-open.png) One of them, opened | ![](ctrlpanel-rs/screenshots/03d-process-control.png) Process control |
+| ![](ctrlpanel-rs/screenshots/03e-process-details-full.png) All of a process | ![](ctrlpanel-rs/screenshots/04-services.png) Services | ![](ctrlpanel-rs/screenshots/04b-services-timers.png) Timers |
+| ![](ctrlpanel-rs/screenshots/04c-services-sockets.png) Sockets | ![](ctrlpanel-rs/screenshots/05-service-details.png) Service details | ![](ctrlpanel-rs/screenshots/06-startup-at-boot.png) Startup, at boot |
+| ![](ctrlpanel-rs/screenshots/07-startup-stop-ssh-preview.png) Stopping SSH, preview | ![](ctrlpanel-rs/screenshots/08-startup-apps.png) Startup, apps and scripts | ![](ctrlpanel-rs/screenshots/09-startup-scheduled.png) Startup, scheduled |
+| ![](ctrlpanel-rs/screenshots/09b-startup-new-job-form.png) A new job | ![](ctrlpanel-rs/screenshots/10-startup-guests.png) VMs and containers | ![](ctrlpanel-rs/screenshots/11-startup-boot.png) Startup, boot time |
+| ![](ctrlpanel-rs/screenshots/12-logs.png) Logs, overview | ![](ctrlpanel-rs/screenshots/12b-logs-files.png) Log files | ![](ctrlpanel-rs/screenshots/12c-logs-rules.png) Logging rules |
+| ![](ctrlpanel-rs/screenshots/12d-logs-sources.png) Log sources | ![](ctrlpanel-rs/screenshots/12e-logs-journal.png) Journal | ![](ctrlpanel-rs/screenshots/12f-logs-crashes.png) Crashes |
+| ![](ctrlpanel-rs/screenshots/12g-logs-forwarding.png) Forwarding logs | ![](ctrlpanel-rs/screenshots/13-network-interfaces.png) Interfaces | ![](ctrlpanel-rs/screenshots/13b-network-listening.png) Listening sockets |
+| ![](ctrlpanel-rs/screenshots/13c-network-connections.png) Connections | ![](ctrlpanel-rs/screenshots/13d-network-routes-dns.png) Routes and DNS | ![](ctrlpanel-rs/screenshots/13e-network-firewall.png) Firewall |
+| ![](ctrlpanel-rs/screenshots/13f-network-rules.png) Firewall rules | ![](ctrlpanel-rs/screenshots/13g-network-traffic.png) Traffic by process | ![](ctrlpanel-rs/screenshots/13h-network-tools.png) Network tools |
+| ![](ctrlpanel-rs/screenshots/13i-network-processes.png) Processes on the network | ![](ctrlpanel-rs/screenshots/13j-network-forwarding.png) Port forwarding | ![](ctrlpanel-rs/screenshots/13k-network-port-forward-form.png) A new port forward |
+| ![](ctrlpanel-rs/screenshots/13l-network-diagnose.png) Diagnose | ![](ctrlpanel-rs/screenshots/13m-network-egress.png) Egress | ![](ctrlpanel-rs/screenshots/13n-network-capture.png) Capture |
+| ![](ctrlpanel-rs/screenshots/13o-network-usage.png) Usage | ![](ctrlpanel-rs/screenshots/13p-network-alerts.png) Alerts | ![](ctrlpanel-rs/screenshots/14-storage.png) Storage, mounts |
+| ![](ctrlpanel-rs/screenshots/14b-storage-block-devices.png) Block devices | ![](ctrlpanel-rs/screenshots/14c-storage-disk-usage.png) Disk usage | ![](ctrlpanel-rs/screenshots/14d-storage-fstab.png) fstab |
+| ![](ctrlpanel-rs/screenshots/14f-storage-disks.png) Disks | ![](ctrlpanel-rs/screenshots/14g-storage-automount.png) Automount | ![](ctrlpanel-rs/screenshots/14h-storage-raid.png) RAID |
+| ![](ctrlpanel-rs/screenshots/14i-storage-btrfs.png) Btrfs | ![](ctrlpanel-rs/screenshots/14j-storage-backups.png) Backups | ![](ctrlpanel-rs/screenshots/14k-storage-network-disks.png) Network disks |
+| ![](ctrlpanel-rs/screenshots/14l-storage-disk-health.png) Disk health | ![](ctrlpanel-rs/screenshots/14m-storage-shares.png) Shares | ![](ctrlpanel-rs/screenshots/15-users.png) Accounts |
+| ![](ctrlpanel-rs/screenshots/15b-users-groups.png) Groups | ![](ctrlpanel-rs/screenshots/15c-users-sudo.png) sudo rules | ![](ctrlpanel-rs/screenshots/15d-users-ssh-keys.png) SSH keys |
+| ![](ctrlpanel-rs/screenshots/15e-users-recent-logins.png) Recent logins | ![](ctrlpanel-rs/screenshots/15f-users-failed-logins.png) Failed logins | ![](ctrlpanel-rs/screenshots/15g-users-login-environment.png) Login environment |
+| ![](ctrlpanel-rs/screenshots/15h-users-directory.png) Directory | ![](ctrlpanel-rs/screenshots/15i-users-ldap-join-form.png) Joining LDAP | ![](ctrlpanel-rs/screenshots/15j-users-key-pairs.png) Key pairs |
+| ![](ctrlpanel-rs/screenshots/15k-users-password-aging.png) Password aging | ![](ctrlpanel-rs/screenshots/16-packages.png) Updates | ![](ctrlpanel-rs/screenshots/16b-packages-installed.png) Installed packages |
+| ![](ctrlpanel-rs/screenshots/16c-packages-search.png) Package search | ![](ctrlpanel-rs/screenshots/16d-packages-sources.png) Package sources | ![](ctrlpanel-rs/screenshots/16e-packages-catalog.png) Repository catalog |
+| ![](ctrlpanel-rs/screenshots/16f-packages-recommended.png) Recommended tools | ![](ctrlpanel-rs/screenshots/16g-packages-flatpak.png) Flatpak | ![](ctrlpanel-rs/screenshots/17-kernel.png) Kernel |
+| ![](ctrlpanel-rs/screenshots/17c-kernel-could-load.png) Could load | ![](ctrlpanel-rs/screenshots/17d-kernel-rootkit-scan.png) Rootkit scan | ![](ctrlpanel-rs/screenshots/17e-kernel-sysctl.png) sysctl |
+| ![](ctrlpanel-rs/screenshots/17f-kernel-cgroups.png) cgroups | ![](ctrlpanel-rs/screenshots/17g-kernel-boot.png) Kernel, boot | ![](ctrlpanel-rs/screenshots/17h-kernel-hardware.png) Hardware |
+| ![](ctrlpanel-rs/screenshots/18-security.png) Security checks | ![](ctrlpanel-rs/screenshots/18b-security-certificates.png) Certificates | ![](ctrlpanel-rs/screenshots/19-security-check.png) One check |
+| ![](ctrlpanel-rs/screenshots/20-fix-preview.png) Fix, preview | ![](ctrlpanel-rs/screenshots/21-bulk-preview.png) Several fixes, preview | ![](ctrlpanel-rs/screenshots/22-firewall-preview.png) Firewall fix, preview |
+| ![](ctrlpanel-rs/screenshots/23-history.png) Change history | ![](ctrlpanel-rs/screenshots/24-cleanup.png) Clean-up | ![](ctrlpanel-rs/screenshots/25-help.png) The guide to a page (<code>?</code>) |
+| ![](ctrlpanel-rs/screenshots/26-theme-day.png) The Day theme | ![](ctrlpanel-rs/screenshots/27-tuning.png) Tuning | ![](ctrlpanel-rs/screenshots/27b-tuning-suggestions.png) Suggestions |
+| ![](ctrlpanel-rs/screenshots/27c-tuning-profiles.png) Profiles | ![](ctrlpanel-rs/screenshots/27d-tuning-system-settings.png) A system setting | ![](ctrlpanel-rs/screenshots/28-containers.png) Containers |
+| ![](ctrlpanel-rs/screenshots/29-troubleshoot.png) Troubleshoot | ![](ctrlpanel-rs/screenshots/29b-troubleshoot-use.png) Right now | ![](ctrlpanel-rs/screenshots/29c-troubleshoot-history.png) History of a day |
+| ![](ctrlpanel-rs/screenshots/30-app.png) An app: nginx | ![](ctrlpanel-rs/screenshots/30b-app-activity.png) An app's activity | ![](ctrlpanel-rs/screenshots/31-settings.png) Settings |
+| ![](ctrlpanel-rs/screenshots/31b-settings-report.png) Report | ![](ctrlpanel-rs/screenshots/31c-settings-about.png) About | ![](ctrlpanel-rs/screenshots/32-security-controls.png) Controls |
+| ![](ctrlpanel-rs/screenshots/32b-security-controls-auditd.png) auditd, by purpose | ![](ctrlpanel-rs/screenshots/32c-security-selinux.png) SELinux | ![](ctrlpanel-rs/screenshots/32d-security-auditd-samples.png) auditd, sample rules |
+| ![](ctrlpanel-rs/screenshots/33-investigate.png) Investigate, Start here | ![](ctrlpanel-rs/screenshots/33b-investigate-timeline.png) Time line | ![](ctrlpanel-rs/screenshots/33c-investigate-file.png) One file in depth |
+| ![](ctrlpanel-rs/screenshots/33d-investigate-commands.png) Commands | ![](ctrlpanel-rs/screenshots/33e-investigate-indicators.png) Indicators | ![](ctrlpanel-rs/screenshots/33f-investigate-evidence.png) Evidence |
 
 **Network, hardening and audit** ([`screenshots/hardening/`](ctrlpanel-rs/screenshots/hardening/), Ubuntu 24.04)
 
@@ -1085,7 +1129,7 @@ account.
 | ![](ctrlpanel-rs/screenshots/apps/04-app-nginx-edit-preview.png) Edit preview | ![](ctrlpanel-rs/screenshots/apps/05-app-nginx-edit-applied.png) Edit applied | ![](ctrlpanel-rs/screenshots/apps/06-app-nginx-effective.png) `nginx -T` |
 | ![](ctrlpanel-rs/screenshots/apps/07-app-nginx-logs.png) nginx log | ![](ctrlpanel-rs/screenshots/apps/08-app-sshd-overview.png) sshd overview | ![](ctrlpanel-rs/screenshots/apps/09-app-sshd-edit-preview.png) sshd edit preview |
 | ![](ctrlpanel-rs/screenshots/apps/10-app-sshd-keep-or-roll-back.png) sshd keep or roll back | ![](ctrlpanel-rs/screenshots/apps/11-app-sshd-rolled-back.png) sshd rolled back | ![](ctrlpanel-rs/screenshots/apps/12-kernel-could-load.png) Could load |
-| ![](ctrlpanel-rs/screenshots/apps/13-kernel-preload.png) Preload | ![](ctrlpanel-rs/screenshots/apps/14-kernel-preload-detail.png) Preload detail | ![](ctrlpanel-rs/screenshots/apps/15-security-loader-checks.png) Loader checks |
+| ![](ctrlpanel-rs/screenshots/apps/13-kernel-preload.png) Rootkit scan: preload | ![](ctrlpanel-rs/screenshots/apps/14-kernel-preload-detail.png) A preload finding | ![](ctrlpanel-rs/screenshots/apps/15-security-loader-checks.png) Loader checks |
 | ![](ctrlpanel-rs/screenshots/apps/16-history.png) History | ![](ctrlpanel-rs/screenshots/apps/20-apps.png) `apps` | ![](ctrlpanel-rs/screenshots/apps/21-apps-show-nginx.png) `apps show nginx` |
 | ![](ctrlpanel-rs/screenshots/apps/22-apps-check.png) `apps check` | ![](ctrlpanel-rs/screenshots/apps/23-preload.png) `preload` | ![](ctrlpanel-rs/screenshots/apps/24-modules.png) `modules` |
 
