@@ -367,7 +367,9 @@ def picked(code):
     w, (field, called) = Watch("w.out"), inside()
     ends = lambda e: (at(e, "network.transport"), at(e, "source.ip"), at(e, "source.port"), at(e, "destination.ip"), at(e, "destination.port"), at(e, "ctrlpanel.network_namespace.inode"))
     # the watches with a filter began after the first mark and ended after the last: 40 to 49 aren't compared
-    mine = lambda x: [c for c in x.conns.values() if re.match(r"10\.93\.0\.(2\d|78)$", str(at(c[-1], "destination.ip")))]
+    # (nor the two with the same two ends: whether the first still gets its name is another check's business)
+    twice = lab("twice.out")["port"]
+    mine = lambda x: [c for c in x.conns.values() if re.match(r"10\.93\.0\.(2\d|78)$", str(at(c[-1], "destination.ip"))) and at(c[-1], "source.port") != twice]
     proto = lambda e: at(e, "network.protocol")
     name = lambda e: at(e, "tls.client.server_name") or at(e, "url.domain") or at(e, "dns.question.name") or at(e, "destination.domain") or ""
     for f, words, picks in (

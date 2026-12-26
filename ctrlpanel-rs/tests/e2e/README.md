@@ -1901,7 +1901,7 @@ five to eight minutes, and python3.12 on AlmaLinux 8 (pyte needs 3.8).
 Run them one at a time on one machine: they use the same addresses, and each sees the other's namespaces.
 
 Results (0.6.6 and the closer look, the release build for glibc 2.17): `e2e-closer.sh` 132 passed, none failed, on
-AlmaLinux 8. In virtual machines, where the kernel is the distribution's own, 200 clients of each of ten kinds (UDP connected
+AlmaLinux 8, and `closer_ui.py` 47, none failed, on Ubuntu 24.04. In virtual machines, where the kernel is the distribution's own, 200 clients of each of ten kinds (UDP connected
 and not, TCP, refused TCP, over IPv4, IPv6 and IPv4 inside IPv6), all gone at once: none of 2,000 with a wrong program or a wrong
 count on AlmaLinux 8.10 (4.18), Debian 12 (6.1), Ubuntu 24.04 (6.8) and Fedora 44 (6.19), and no process, eBPF program or packet
 socket left after `kill -9`.
