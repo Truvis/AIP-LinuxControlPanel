@@ -14,13 +14,18 @@
 //! | `port:443`, `sport:`, `dport:` | either end's port, this end's, the other end's; lists and ranges: `port:80,443,8000-8100` |
 //! | `host:10.0.0.0/8`, `src:`, `dst:` | either end's address, this end's, the other end's; an address, a network, or its start |
 //! | `state:closed`, `proto:udp` | |
+//! | `app:tls`, `app:dns,quic` | its bytes were recognised as this protocol (`proto:` takes these words too) |
+//! | `name:example.com`, `sni:`, `domain:` | the site or host it asked for; `name:.example.com` that domain and all in it |
+//! | `iface:eth0`, `vlan:12` | the interface it was seen on, and its VLAN |
 //! | `is:out`, `is:in`, `is:local`, `is:ipv6` | who started it; both ends on this machine; IPv6 |
 //! | `not WORD`, `-WORD`, `!WORD` | the word doesn't hold |
 //! | `where:DE`, `where:DE,FR`, `where:hetzner` | the country, one of several, or part of the network shown |
 //!
 //! Values: "contains", in either case; `=curl` the whole value; `*` and `?` as in a shell. Quotes keep
 //! blanks together and take the meaning out of everything inside: `"a b"`, `process:"=x"`. What isn't
-//! known (a program that was gone, a direction nobody can tell) fits no word, and so every `not`.
+//! known (a program that was gone, a direction nobody can tell) fits no word, and so every `not`. Protocols, names,
+//! interfaces and VLANs are known only of connections whose packets were read; a protocol that only the port
+//! suggests isn't known, so `port:443 not app:tls` finds what goes there and isn't TLS.
 //!
 //! A filter is asked for every row once a second, so it is read once ([`Filter::parse`]) and
 //! [`Filter::matches`] allocates nothing: numbers and addresses are written on the stack.
@@ -28,14 +33,15 @@
 use std::fmt::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use crate::sys::conns::{Conn, State};
+use crate::sys::conns::{Conn, Seen, State};
+use crate::sys::proto::APPS;
 use crate::sys::sockdiag::{TCP, UDP};
 use crate::sys::who::How;
 use crate::util::{ellipsize, sanitize};
 
 /// The words that take a value after a colon.
-pub const WORDS: [&str; 15] = ["process", "pid", "unit", "user", "container", "port", "sport", "dport", "host", "src", "dst", "state", "proto", "is", "where"];
-const STATES: [State; 5] = [State::New, State::Open, State::Ending, State::Closed, State::Failed];
+pub const WORDS: [&str; 21] = ["process", "pid", "unit", "user", "container", "port", "sport", "dport", "host", "src", "dst", "state", "proto", "app", "name", "sni", "domain", "iface", "vlan", "is", "where"];
+const STATES: [State; 6] = [State::New, State::Open, State::Ending, State::Closed, State::Failed, State::Idle];
 /// The kernel's own words, which `state:` takes too: all but TIME-WAIT, which no list here has.
 const KERNEL: [&str; 8] = ["ESTAB", "SYN-SENT", "SYN-RECV", "FIN-WAIT-1", "FIN-WAIT-2", "CLOSE-WAIT", "LAST-ACK", "CLOSING"];
 const WORDS_MAX: usize = 64;
@@ -63,6 +69,11 @@ enum Word {
     Local,
     V6,
     Proto(u8),
+    /// Words of [`APPS`].
+    App(Vec<&'static str>),
+    Name(Text),
+    Iface(Text),
+    Vlan(Vec<(u32, u32)>),
     State(Vec<State>, Vec<&'static str>),
     Port(End, Vec<(u32, u32)>),
     Pid(Vec<(u32, u32)>),
@@ -329,8 +340,12 @@ fn word(t: &[(char, bool)], passwd: &dyn Fn() -> String) -> Result<Word, String>
         "proto" => match bare.as_str() {
             "tcp" => Ok(Word::Proto(TCP)),
             "udp" => Ok(Word::Proto(UDP)),
-            _ => Err("tcp or udp".into()),
+            _ => apps(&bare).map_err(|m| format!("tcp or udp, or {m}")),
         },
+        "app" => apps(&bare),
+        "name" | "sni" | "domain" => one().map(Word::Name),
+        "iface" => one().map(Word::Iface),
+        "vlan" => numbers(&bare, 0, 4095).map(Word::Vlan).map_err(|m| m.unwrap_or("the number of a VLAN (12), a list (12,20) or a range (1-4094)".into())),
         _ => match bare.as_str() {
             "out" | "in" => Ok(Word::Out(bare == "out")),
             "local" => Ok(Word::Local),
@@ -355,8 +370,14 @@ fn example(key: &str) -> &'static str {
         "host" => "host:10.0.0.5, host:10.0.0.0/8, host:10.0.",
         "src" => "src:10.0.0.5 (this end's address)",
         "dst" => "dst:10.0.0.0/8 (the other end's address)",
-        "state" => "state:closed (new, open, ending, closed, failed)",
-        "proto" => "proto:udp, proto:tcp",
+        "state" => "state:closed (new, open, ending, closed, failed, idle)",
+        "proto" => "proto:udp, proto:tcp, proto:tls",
+        "app" => "app:tls, app:dns,quic",
+        "name" => "name:example.com",
+        "sni" => "sni:example.com",
+        "domain" => "domain:example.com",
+        "iface" => "iface:eth0",
+        "vlan" => "vlan:12",
         "is" => "is:out, is:in, is:local, is:ipv6",
         _ => "where:DE, where:hetzner",
     }
@@ -430,7 +451,22 @@ fn numbers(s: &str, lo: u32, hi: u32) -> Result<Vec<(u32, u32)>, Option<String>>
         .collect()
 }
 
-/// `state:`: one of the five words or its start, or the kernel's.
+/// `app:`: protocols by their words or the start of one; the whole word is only that one (`http`).
+fn apps(s: &str) -> Result<Word, String> {
+    let mut v = Vec::new();
+    for w in s.split(',') {
+        let whole = APPS.iter().filter(|a| a.word == w);
+        let start = APPS.iter().filter(|a| !w.is_empty() && a.word.starts_with(w));
+        let found: Vec<&str> = if whole.clone().next().is_some() { whole.map(|a| a.word).collect() } else { start.map(|a| a.word).collect() };
+        if found.is_empty() {
+            return Err(format!("a protocol, or several with commas: {}", APPS.iter().map(|a| a.word).collect::<Vec<_>>().join(", ")));
+        }
+        v.extend(found);
+    }
+    Ok(Word::App(v))
+}
+
+/// `state:`: one of the six words or its start, or the kernel's.
 fn states(s: &str) -> Result<Word, String> {
     let (mut ours, mut kernel) = (Vec::new(), Vec::new());
     for w in s.split(',') {
@@ -529,10 +565,10 @@ impl Word {
     fn cost(&self) -> u8 {
         match self {
             Word::Out(_) | Word::Local | Word::V6 | Word::Proto(_) | Word::State(..) => 0,
-            Word::Port(..) | Word::Pid(_) | Word::User(_) | Word::Country(_) => 1,
+            Word::Port(..) | Word::Pid(_) | Word::User(_) | Word::Country(_) | Word::App(_) | Word::Vlan(_) => 1,
             Word::Host(_, Addr::Start(_) | Addr::Like(_)) => 3,
             Word::Host(..) => 1,
-            Word::Process(_) | Word::Unit(_) | Word::Container(_) | Word::Where(_) => 2,
+            Word::Process(_) | Word::Unit(_) | Word::Container(_) | Word::Where(_) | Word::Name(_) | Word::Iface(_) => 2,
             Word::Any(_) => 4,
         }
     }
@@ -553,6 +589,10 @@ impl Word {
             // the kernel forgets this end's address with the port
             Word::Host(End::Here, _) => c.local.ip().is_unspecified(),
             Word::Out(_) => c.out.is_none(),
+            Word::App(_) => app(c).is_none(),
+            Word::Name(_) => c.seen.as_ref().is_none_or(|s| s.name.is_empty()),
+            Word::Iface(_) => c.seen.as_ref().is_none_or(|s| s.iface.is_empty()),
+            Word::Vlan(_) => c.seen.is_none(),
             // what can be a number or an address is looked for there, and those are known
             Word::Any(f) => program && !f.number && !f.address && f.addr.is_none(),
             _ => false,
@@ -567,6 +607,10 @@ impl Word {
             Word::Local => c.local_only(),
             Word::V6 => c.remote.is_ipv6(),
             Word::Proto(p) => c.l4 == *p,
+            Word::App(v) => app(c).is_some_and(|a| v.contains(&a)),
+            Word::Name(t) => c.seen.as_ref().is_some_and(|s| t.names(&s.name)),
+            Word::Iface(t) => c.seen.as_ref().is_some_and(|s| t.fits(&s.iface)),
+            Word::Vlan(v) => c.seen.as_ref().and_then(|s| s.vlan).is_some_and(|n| within(v, u32::from(n))),
             Word::State(ours, kernel) => ours.contains(&c.state) || kernel.iter().any(|k| c.kernel_state.eq_ignore_ascii_case(k)),
             Word::Port(e, v) => e.any(c, |a| within(v, u32::from(a.port()))),
             Word::Pid(v) => w.pid.is_some_and(|p| within(v, p)),
@@ -585,6 +629,7 @@ impl Word {
                     || t.fits(c.state.word())
                     || t.fits(c.kernel_state)
                     || t.fits(c.proto())
+                    || c.seen.as_ref().is_some_and(|s| shows(t, s))
                     || t.fits(place)
                     || f.number && w.pid.is_some_and(|p| t.fits(Small::of(format_args!("{p}")).text()))
                     || f.addr.as_ref().is_some_and(|a| End::Either.any(c, |s| a.fits(s.ip())))
@@ -592,6 +637,16 @@ impl Word {
             }
         }
     }
+}
+
+/// The protocol its bytes were recognised as.
+fn app(c: &Conn) -> Option<&'static str> {
+    c.seen.as_ref().filter(|s| s.sure && !s.app.is_empty()).map(|s| s.app)
+}
+
+/// The columns that packets fill: the protocol by its word and as it is shown, the name, the interface.
+fn shows(t: &Text, s: &Seen) -> bool {
+    t.fits(s.app) || APPS.iter().any(|a| a.word == s.app && t.fits(a.label)) || t.fits(&s.name) || t.fits(&s.iface) || matches!(t, Text::Has(_)) && t.fits(&s.note)
 }
 
 /// The program's name, its path and its script, each whole and by its last part.
@@ -656,6 +711,11 @@ impl Addr {
 }
 
 impl Text {
+    /// The same for the name of a site: ".example.com" is the domain itself too.
+    fn names(&self, h: &str) -> bool {
+        self.fits(h) || matches!(self, Text::Has(n) if n.strip_prefix('.').is_some_and(|n| !n.is_empty() && h.eq_ignore_ascii_case(n)))
+    }
+
     /// Whether the column fits it, in either case. What isn't known is empty, and fits nothing.
     fn fits(&self, h: &str) -> bool {
         if h.is_empty() {
@@ -960,11 +1020,64 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// The words for what packets show, on the list looked at closer.
+    #[test]
+    fn words_for_what_packets_show() {
+        let s = crate::sys::conns::sample_closer();
+        let ids = |f: &str| {
+            let f = filter(f);
+            s.rows.iter().filter(|c| f.matches(c, place(c))).map(|c| c.id).collect::<Vec<_>>()
+        };
+        let cases: Vec<(&str, Vec<u64>)> = vec![
+            ("app:tls", vec![2]),
+            ("app:TLS", vec![2]),
+            ("app:=tls", vec![2]),
+            ("app:tls,dns", vec![2, 10]),
+            // the whole word is that one; the start of one may be several
+            ("app:http", vec![3]),
+            ("app:s", vec![7]),
+            ("proto:ssh", vec![7]),
+            // only its port says that 9 is QUIC: that isn't known
+            ("app:quic", vec![]),
+            ("proto:udp not app:quic", vec![10]),
+            ("quic", vec![9]),
+            ("ssh", vec![7, 8]),
+            // the word in the column, too
+            ("=DNS", vec![10]),
+            ("name:example", vec![2, 3, 10]),
+            ("name:=www.example.com", vec![2]),
+            ("sni:example.com", vec![2]),
+            ("domain:*.example", vec![3, 10]),
+            ("name:.example.com", vec![2]),
+            ("name:.www.example.com", vec![2]),
+            ("name:.ample.com", vec![]),
+            ("not name:example port:443", vec![4, 9]),
+            ("www.example", vec![2]),
+            ("iface:eth0", vec![2, 3, 7, 9, 10]),
+            ("iface:=eth", vec![]),
+            ("vlan:12", vec![9]),
+            ("vlan:1-4094", vec![9]),
+            ("vlan:13,14", vec![]),
+            ("not vlan:12 iface:eth", vec![2, 3, 7, 10]),
+        ];
+        let wrong: Vec<String> = cases.iter().filter(|(f, want)| ids(f) != *want).map(|(f, want)| format!("{f}: {:?}, expected {want:?}", ids(f))).collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        let mut idle = (*s.rows[9]).clone();
+        idle.state = State::Idle;
+        assert!(filter("state:idle").matches(&idle, "") && filter("state:i").matches(&idle, "") && !filter("state:open").matches(&idle, ""));
+        // which rows are left out only because nobody knows
+        let unsure = |f: &str| s.rows.iter().filter(|c| filter(f).unsure(c, place(c))).map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(unsure("app:tls state:open"), [8, 9, 12]);
+        assert_eq!(unsure("name:x state:open"), [8, 9, 12]);
+        assert_eq!((unsure("iface:x state:open"), unsure("vlan:9 state:open")), (vec![8, 12], vec![8, 12]));
+        assert!(unsure("not app:tls").is_empty());
+    }
+
     #[test]
     fn each_mistake_has_its_sentence() {
         let mut wrong = Vec::new();
         for (s, want) in [
-            ("proces:curl", "proces:curl: not a word known here. Known: process: pid: unit: user: container: port: sport: dport: host: src: dst: state: proto: is: where:. To look for the text itself, quote it"),
+            ("proces:curl", "proces:curl: not a word known here. Known: process: pid: unit: user: container: port: sport: dport: host: src: dst: state: proto: app: name: sni: domain: iface: vlan: is: where:. To look for the text itself, quote it"),
             ("web01:443", "not a word known here"),
             ("http://x", "not a word known here"),
             ("port:abc", "port:abc: a port (443), a list (80,443) or a range (8000-8100), from 1 to 65535"),
@@ -998,14 +1111,21 @@ mod tests {
             ("dst:[::1]:443", "an address without its port: host:::1 port:443"),
             ("host:fe80::1%eth0", "without its zone"),
             ("fe80::1%eth0", "without its zone"),
-            ("state:lost", "state:lost: new, open, ending, closed, failed, or the kernel's word (ESTAB, SYN-SENT"),
+            ("state:lost", "state:lost: new, open, ending, closed, failed, idle, or the kernel's word (ESTAB, SYN-SENT"),
             ("state:open,", "new, open, ending"),
             ("state:time-wait", "state:time-wait: TIME-WAIT isn't listed: both ends have closed"),
             ("state:t", "TIME-WAIT isn't listed"),
             ("state:TIME_W", "TIME-WAIT isn't listed"),
             ("state:timewait", "state:closed has those that closed while the list ran"),
             ("state:open,time-wait", "TIME-WAIT isn't listed"),
-            ("proto:icmp", "proto:icmp: tcp or udp"),
+            ("proto:icmp", "proto:icmp: tcp or udp, or a protocol, or several with commas: dns, mdns"),
+            ("app:https", "app:https: a protocol, or several with commas: dns, mdns, llmnr, tls, http, ssh"),
+            ("app:tls,", "a protocol, or several with commas"),
+            ("app:", "app:: needs a value: app:tls, app:dns,quic"),
+            ("name:a,b", "one at a time"),
+            ("vlan:x", "vlan:x: the number of a VLAN (12)"),
+            ("vlan:4096", "the number of a VLAN (12)"),
+            ("app tls", "app: the value goes right after a colon: app:tls, app:dns,quic"),
             // what other filters take, which was looked for as text and never found
             ("port:80 or port:443", "or: every word must hold; ports go in a list: port:80,443. Quote it to look for the text itself"),
             ("port:80 AND is:out", "AND: every word must hold"),
@@ -1172,8 +1292,8 @@ mod tests {
     /// Whatever is typed is read or refused, and what is read can be asked: random pieces of filters.
     #[test]
     fn nothing_typed_makes_it_panic() {
-        const PIECES: [&str; 49] = ["and ", "(", "port ", "process", "pid", "user", "container", "port", "host", "src", "state", "is", "where", "proto", ":", ":", ":", "::", "=", "*", "?", "-", "!", "not ", "\"", " ", " ", ",", "/", "/8", "/129", "[", "]", ".", "10.", "255", "4294967296", "fe80", "2001:db8", "%", "\u{130}", "\u{df}", "\u{1f642}", "\u{0}", "\u{1b}", "syn", "closed", "out", "a"];
-        let s = sample();
+        const PIECES: [&str; 57] = ["app", "name", "domain", "iface", "vlan", "tls", "dns", ".example.com", "and ", "(", "port ", "process", "pid", "user", "container", "port", "host", "src", "state", "is", "where", "proto", ":", ":", ":", "::", "=", "*", "?", "-", "!", "not ", "\"", " ", " ", ",", "/", "/8", "/129", "[", "]", ".", "10.", "255", "4294967296", "fe80", "2001:db8", "%", "\u{130}", "\u{df}", "\u{1f642}", "\u{0}", "\u{1b}", "syn", "closed", "out", "a"];
+        let s = crate::sys::conns::sample_closer();
         let (mut x, mut read) = (0x9E37_79B9_7F4A_7C15u64, 0);
         for _ in 0..30_000 {
             let mut t = String::new();

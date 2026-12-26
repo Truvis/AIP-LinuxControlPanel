@@ -20,6 +20,7 @@
 //! | its container | /proc/PID/cgroup | cgroups(7), and the engines' sources (see [`container_of`]) |
 //! | a namespace's name | the files `ip netns` keeps in /run/netns | ip-netns(8) |
 //! | a container's name | `docker ps`, `podman ps`, in a thread of its own | docker container(1), podman-ps(1) |
+//! | who made a socket, also when that process has gone | [`crate::sys::connhook`]; its container by its cgroup's number, the inode of the directory | [`Finder::born`] |
 //! | whether every process is seen from here | /proc/self/ns/pid: the first PID namespace has a fixed number | include/linux/proc_ns.h, pid_namespaces(7) |
 
 use std::cell::Cell;
@@ -29,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::sys::connhook::Birth;
 use crate::sys::{containers, netegress, proc, sockdiag::Way};
 use crate::util::sanitize;
 
@@ -37,6 +39,10 @@ use crate::util::sanitize;
 pub enum How {
     /// A process has the socket open.
     Holder,
+    /// The kernel noted which process made it ([`crate::sys::connhook`]). `Who::program` is "" when that process
+    /// was gone before it could be looked into: then `Who::name` is only what it called itself, or a thread of it
+    /// ("NAME (thread)").
+    Maker,
     /// Nobody saw in time which process took it: the program that listens on the port it came in on.
     Listener,
     /// Nobody looked in time: it was closed before its program could be looked up.
@@ -143,6 +149,8 @@ const NEWEST: usize = 64;
 const AGAIN: [u64; 4] = [2, 8, 30, 120];
 /// Processes of one namespace that are asked for their container.
 const ASKED: usize = 200;
+/// Threads of a process that are asked for their names.
+const THREADS: usize = 256;
 /// Sockets found before that a look checks at least, however little time there is.
 const CHECKED: usize = 100;
 /// Descriptors that make a process a slow one before it was ever read.
@@ -397,6 +405,12 @@ pub struct Finder {
     full: Budget,
     walk: Option<Walk>,
     seen: HashMap<u64, Seen>,
+    /// The program that a process was when it made a socket, by its PID: when it started, and since when (in
+    /// nanoseconds after boot) it was that program.
+    makers: HashMap<u32, (u64, String, u64)>,
+    /// The lines of /proc/PID/cgroup by the number of the cgroup, and when they may be read again.
+    groups: HashMap<u64, String>,
+    groups_again: Duration,
     names: Names,
     /// Walks over every process that came to their end.
     #[cfg(test)]
@@ -435,6 +449,9 @@ impl Finder {
             full: Budget { share: 0.03, most: 0.1, least: -3.0, have: 1.0, at: Duration::ZERO },
             walk: None,
             seen: HashMap::new(),
+            makers: HashMap::new(),
+            groups: HashMap::new(),
+            groups_again: Duration::ZERO,
             names: Names { known: Default::default(), open: HashMap::new(), asked: HashMap::new(), job: None, ask: (proc == Path::new("/proc")).then_some(ask) },
             #[cfg(test)]
             walks: 0,
@@ -444,6 +461,15 @@ impl Finder {
     /// Somebody waits for one list, and that is the end of it: most of the time may go into it.
     pub fn hurry(&mut self) {
         (self.full.share, self.full.most, self.full.have) = (0.7, 4.0, 4.0);
+    }
+
+    /// The processes to look into first: those the kernel says have made sockets lately.
+    pub fn likely(&mut self, pids: &[u32]) {
+        for pid in pids.iter().take(RECENT).filter(|p| **p > 1) {
+            self.recent.retain(|p| p != pid);
+            self.recent.insert(0, *pid);
+        }
+        self.recent.truncate(2 * RECENT);
     }
 
     /// Look for the holders of these sockets (inodes). Bounded in time: what it didn't get to is found
@@ -766,6 +792,60 @@ impl Finder {
         Some(w)
     }
 
+    /// Who made a socket, by what the kernel noted at that moment. The process says more, as long as it still is
+    /// what made it: not one that got its number since, nor the program that it has become since, as far as that shows
+    /// (one that takes the name of another before it becomes that can't be told). Of one that has
+    /// gone there is what it called itself, which is no proof: [`Who::program`] is "" then, and "(thread)" stands after
+    /// the name of a thread, which says little about the program. Its container is that
+    /// of its cgroup, if others are left in there.
+    pub fn born(&mut self, b: &Birth) -> Who {
+        let life = self.life(b.pid).filter(|l| b.fits(l.0));
+        if life.is_some() && self.exe(b.pid).is_empty() {
+            self.find_head(b.pid);
+        }
+        let held = life.and_then(|l| self.confirm(b.pid, l.0)).filter(|h| !h.who.program.is_empty());
+        if let Some(h) = held.filter(|h| self.was(b, h)) {
+            return Who { uid: Some(b.uid), how: How::Maker, ..h.who };
+        }
+        let line = b.cgroup.and_then(|id| self.group(id, self.began.elapsed())).unwrap_or_default();
+        let place = self.container_in(&line).map_or_else(Place::default, |c| self.contained(0, c).0);
+        let name = if b.thread { format!("{} (thread)", sanitize(&b.comm)) } else { sanitize(&b.comm) };
+        Who { pid: Some(b.pid), name, unit: unit_of(&line), uid: Some(b.uid), place, how: How::Maker, ..Default::default() }
+    }
+
+    /// Whether the process had this program already when it made the socket. A new program (execve(2)) leaves it the PID
+    /// and the start time, and begins with a name and a thread of its own: so the name that the kernel noted has to be
+    /// that of one of its threads. One that names its threads and ends them is known by a socket it made before.
+    fn was(&mut self, b: &Birth, h: &Held) -> bool {
+        let before = self.makers.get(&b.pid).filter(|m| m.0 == h.start && m.1 == h.who.program).map(|m| m.2);
+        if before.is_some_and(|since| since <= b.boot_ns) {
+            return true;
+        }
+        let same = |t: String| sanitize(t.trim_end_matches('\n')) == b.comm;
+        let threads = || std::fs::read_dir(self.proc.join(format!("{}/task", b.pid))).into_iter().flatten().flatten().take(THREADS);
+        let fits = same(self.text(b.pid, "comm")) || threads().any(|t| proc::text(t.path().join("comm")).is_ok_and(same));
+        if fits {
+            if self.makers.len() >= 1000 {
+                self.makers.clear();
+            }
+            self.makers.insert(b.pid, (h.start, h.who.program.clone(), b.boot_ns));
+        }
+        fits
+    }
+
+    /// The line of /proc/PID/cgroup for the cgroup with this number, by the processes that are in it now.
+    fn group(&mut self, id: u64, now: Duration) -> Option<String> {
+        if !self.groups.contains_key(&id) && now >= self.groups_again {
+            let t = Instant::now();
+            let root = Some(self.cgroups.join("unified")).filter(|d| d.is_dir()).unwrap_or_else(|| self.cgroups.clone());
+            let texts: Vec<String> = self.pids().into_iter().map(|p| self.text(p, "cgroup")).collect();
+            let lines: HashSet<&str> = texts.iter().filter_map(|t| t.lines().find(|l| l.starts_with("0::"))).collect();
+            self.groups = lines.into_iter().filter_map(|l| Some((std::fs::metadata(root.join(path_of(l).trim_start_matches('/'))).ok()?.ino(), l.to_string()))).collect();
+            self.groups_again = now + Duration::from_secs(1).max(t.elapsed() * 30);
+        }
+        self.groups.get(&id).cloned()
+    }
+
     /// Why there is a [`How::Unseen`]; None while there is no reason for one.
     pub fn unseen(&self) -> Option<&'static str> {
         match (self.whole, self.shut, self.ptrace) {
@@ -943,11 +1023,17 @@ impl Finder {
     /// a container itself. With the container around it, if it is inside another, and the user who made it,
     /// if that isn't root.
     fn container(&mut self, pid: u32) -> Option<(Container, Option<Container>, Option<u32>)> {
+        let text = self.text(pid, "cgroup");
+        self.container_in(&text)
+    }
+
+    /// The same by its /proc/PID/cgroup.
+    fn container_in(&mut self, text: &str) -> Option<(Container, Option<Container>, Option<u32>)> {
         if self.home.is_none() {
             self.home = Some(in_cgroup(&self.text(1, "cgroup")));
         }
         let home = self.home.iter().flatten().next();
-        let c = in_cgroup(&self.text(pid, "cgroup")).filter(|c| home.is_none_or(|h| (h.engine, &h.id) != (c.engine, &c.id)))?;
+        let c = in_cgroup(text).filter(|c| home.is_none_or(|h| (h.engine, &h.id) != (c.engine, &c.id)))?;
         // The outermost in here is the one that an engine in here made. The one inside another has an engine
         // of its own, and the cgroup name that was given to it in there
         let outer = c.around.get(home.map_or(0, |h| h.depth)).cloned();
@@ -2293,5 +2379,89 @@ mod tests {
             f.look(&[inode]);
             f.holder(inode).is_none()
         }));
+    }
+
+    fn birth(pid: u32, comm: &str, cgroup: Option<u64>) -> Birth {
+        // (made just now: every process of the invented /proc was there by then)
+        Birth { pid, uid: 1000, cgroup, boot_ns: 1 << 60, comm: comm.into(), thread: comm.contains('#') }
+    }
+
+    /// The program that made a socket is looked up only as long as it is the one that made it.
+    #[test]
+    fn who_made_a_socket() {
+        let t = Tree::new("born");
+        let docker = format!("0::/system.slice/docker-{A}.scope\n");
+        t.process(10, 1, 100, "/usr/bin/curl", "0::/system.slice/get.service\n", HOST);
+        t.process(11, 1, 100, "/usr/sbin/nginx", &docker, 77);
+        t.process(12, 1, u64::MAX, "/usr/bin/later", "0::/\n", HOST);
+        t.process(16, 1, u64::MAX, "/usr/bin/sh", "0::/\n", HOST);
+        t.process(13, 1, 100, "/usr/bin/ssh", "0::/\n", HOST);
+        t.process(14, 1, 100, "/usr/lib/firefox/firefox", "0::/\n", HOST);
+        std::fs::create_dir_all(t.0.join("14/task/15")).unwrap();
+        std::fs::write(t.0.join("14/task/15/comm"), "DNS Resolver #3\n").unwrap();
+        let mut f = t.finder();
+        let w = f.born(&birth(10, "curl", None));
+        assert_eq!((w.how, w.pid, w.name.as_str(), w.program.as_str(), w.unit.as_str(), w.uid, w.place.engine), (How::Maker, Some(10), "curl", "/usr/bin/curl", "get.service", Some(1000), ""));
+        let w = f.born(&birth(11, "nginx", None));
+        assert_eq!((w.name.as_str(), w.place.engine, w.place.id.as_str(), w.place.ns), ("nginx", "docker", A, 77));
+        // a PID used again; a program that ended; one that has become another since: only the name it gave itself
+        // (16 has the same name as the one that had its number before)
+        for (pid, comm) in [(12, "sh"), (16, "sh"), (99, "gone"), (13, "sh")] {
+            let w = f.born(&birth(pid, comm, None));
+            assert_eq!((w.how, w.pid, w.name.as_str(), w.program.as_str(), w.start), (How::Maker, Some(pid), comm, "", 0));
+        }
+        // a thread's own name; and once that thread has ended, by what was seen of the process before
+        assert_eq!(f.born(&birth(14, "DNS Resolver #3", None)).program, "/usr/lib/firefox/firefox");
+        std::fs::remove_dir_all(t.0.join("14/task")).unwrap();
+        let ended = f.born(&birth(14, "DNS Resolver #4", None));
+        assert_eq!((ended.name.as_str(), ended.program.as_str()), ("firefox", "/usr/lib/firefox/firefox"));
+        // not one from before that
+        let before = f.born(&Birth { boot_ns: (1 << 60) - 1, ..birth(14, "DNS Resolver #5", None) });
+        assert_eq!((before.name.as_str(), before.program.as_str()), ("DNS Resolver #5 (thread)", ""));
+        assert_eq!(f.born(&birth(99, "a\u{1b}b", None)).name, "a\u{fffd}b");
+    }
+
+    /// A container is known by the number of its cgroup when the process has gone, as long as another one is in there.
+    #[test]
+    fn the_container_of_a_process_that_has_gone() {
+        let t = Tree::new("group");
+        let path = format!("system.slice/docker-{A}.scope");
+        t.process(10, 1, 100, "/usr/sbin/nginx", &format!("4:memory:/x\n0::/{path}\n"), 77);
+        std::fs::create_dir_all(t.0.join("cgroups").join(&path)).unwrap();
+        std::fs::create_dir_all(t.0.join("cgroups/system.slice/cron.service")).unwrap();
+        let id = |p: &str| Some(std::fs::metadata(t.0.join("cgroups").join(p)).unwrap().ino());
+        let mut f = t.finder();
+        let w = f.born(&birth(99, "sh", id(&path)));
+        assert_eq!((w.name.as_str(), w.place.engine, w.place.id.as_str(), w.place.name.as_str(), w.program.as_str()), ("sh", "docker", A, &A[..12], ""));
+        // nobody is in that one now; a process that comes says which it is, and is looked for once a second at most
+        assert_eq!(f.born(&birth(98, "sh", id("system.slice/cron.service"))).unit, "");
+        t.process(11, 1, 100, "/usr/sbin/cron", "0::/system.slice/cron.service\n", HOST);
+        assert_eq!(f.group(id("system.slice/cron.service").unwrap(), Duration::ZERO), None);
+        assert_eq!(f.group(id("system.slice/cron.service").unwrap(), s(100)).as_deref(), Some("0::/system.slice/cron.service"));
+        assert_eq!(f.born(&birth(98, "sh", id("system.slice/cron.service"))).unit, "cron.service");
+        // beside cgroup v1 they are in a folder of their own
+        std::fs::create_dir_all(t.0.join("cgroups/unified").join(&path)).unwrap();
+        let mut f = t.finder();
+        assert_eq!(f.born(&birth(99, "sh", id(&format!("unified/{path}")))).place.engine, "docker");
+    }
+
+    /// The process that the kernel names is looked into before all others.
+    #[test]
+    fn the_maker_is_looked_into_first() {
+        let t = Tree::new("likely");
+        for pid in 2..400 {
+            t.process(pid, 1, 100, "/usr/bin/x", "0::/\n", HOST);
+        }
+        t.open(50, 3, 7);
+        std::fs::write(t.0.join("loadavg"), "0 0 0 1/2 399\n").unwrap();
+        let mut f = t.finder();
+        f.full.have = -1.0;
+        f.full.share = 0.0;
+        f.look_at(&[7], Duration::ZERO);
+        assert_eq!(pid(&f, 7), None, "not among the newest, and there is no time for all");
+        f.near.have = 1.0;
+        f.likely(&[1, 50]);
+        f.look_at(&[7], Duration::ZERO);
+        assert_eq!(pid(&f, 7), Some(50));
     }
 }

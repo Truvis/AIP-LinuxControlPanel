@@ -620,21 +620,25 @@ mode 0600); other users get the counts.
 The monitor's metrics in Prometheus's text format; with \fB\-\-http\fP, answer one HTTP
 request on standard input and output (what the socket's service runs).
 .TP
-\fBnet capture\fP [\fIIFACE\fP|\fBany\fP] [\fBseconds\fP \fIN\fP] [\fBcount\fP \fIN\fP] [\fBsnap\fP \fIBYTES\fP] [\fBsize\fP \fIMB\fP] [\fBwrite\fP \fIFILE\fP] [\fBpromisc\fP] [\fBquiet\fP] [\fBfilter\fP \fIWORDS\fP...] [\fB\-\-json\fP]
-Capture packets (root: an AF_PACKET socket in cooked mode) and print a line for each: ARP,
-IPv4, IPv6, TCP, UDP, ICMP, DNS names and answers, the TLS ClientHello's server name and ALPN,
-HTTP requests and their Host, DHCP, SSH identification lines, NTP and QUIC's version, with the
-local program behind the packet; then the conversations, names, hosts and protocols. 30 seconds
+\fBnet capture\fP [\fIIFACE\fP|\fBany\fP] [\fBseconds\fP \fIN\fP] [\fBcount\fP \fIN\fP] [\fBsnap\fP \fIBYTES\fP] [\fBsize\fP \fIMB\fP] [\fBwrite\fP \fIFILE\fP] [\fBpromisc\fP] [\fBquiet\fP] [\fBwhole\fP] [\fBfilter\fP \fIWORDS\fP...] [\fB\-\-json\fP]
+Capture packets (root: an AF_PACKET socket in cooked mode, read by a process without any rights) and
+print a line for each: ARP, IPv4, IPv6, TCP, UDP, ICMP, DNS names and answers, the server name and
+ALPN of a TLS or QUIC client, HTTP requests and their Host, DHCP, SSH identification lines, NTP, and
+MySQL, PostgreSQL, Redis, MQTT, FTP, WireGuard, OpenVPN, SNMP, STUN, BitTorrent, SSDP and NetBIOS by
+their messages, with the local program behind the packet; then the conversations, names, hosts and
+protocols. A request line ends at its ?, as passwords and tokens stand after it; \fBwhole\fP shows all
+of it. What is saved is always complete. 30 seconds
 unless told (\fBseconds 0\fP: until Ctrl-C). \fBwrite\fP saves the packets that pass the filter to
 a new pcap file (link type LINUX_SLL2), mode 0600, 100 MB unless \fBsize\fP says otherwise.
 \fBpromisc\fP puts one interface in promiscuous mode while the capture runs. A filter uses
 \fBhost\fP \fIA\fP, \fBnet\fP \fIA\fP/\fIN\fP, \fBport\fP \fIN\fP, \fBportrange\fP \fIN\fP\-\fIM\fP, \fBsrc\fP and
-\fBdst\fP, the words tcp, udp, icmp, icmp6, arp, ip, ip6, dns, tls, http, dhcp, ssh, quic, ntp
-and mdns, joined by \fBand\fP (or nothing), \fBor\fP, \fBnot\fP and parentheses; addresses are
+\fBdst\fP, the words tcp, udp, icmp, icmp6, arp, ip, ip6 and those of the protocols (dns, mdns, llmnr,
+tls, http, ssh, dhcp, ntp, quic, mysql, postgresql, redis, mqtt, ftp, wireguard, openvpn, snmp, stun,
+bittorrent, ssdp, netbios), joined by \fBand\fP (or nothing), \fBor\fP, \fBnot\fP and parentheses; addresses are
 numbers, nothing is looked up. Each capture is logged when it starts and ends (syslog
 identifier ctrlpanel\-capture, facility auth).
 .TP
-\fBnet capture read\fP \fIFILE\fP [\fBcount\fP \fIN\fP] [\fBquiet\fP] [\fBfilter\fP \fIWORDS\fP...] [\fB\-\-json\fP]
+\fBnet capture read\fP \fIFILE\fP [\fBcount\fP \fIN\fP] [\fBquiet\fP] [\fBwhole\fP] [\fBfilter\fP \fIWORDS\fP...] [\fB\-\-json\fP]
 The same from a pcap (microseconds or nanoseconds, either byte order) or pcapng file, as any
 user who may read it.
 .TP
@@ -657,7 +661,8 @@ doesn't tell of closed connections, so a close shows at the next look only. What
 UDP without connecting its socket
 .RB ( sendto (2):
 many DNS and QUIC servers) has no other end the kernel could name: it isn't here, but Network \(fc
-Listening shows the socket with its program, and \fBnet capture\fP where it sends.
+Listening shows the socket with its program, and \fBnet connections watch packets\fP or \fBnet
+capture\fP where it sends.
 .IP
 Every word of a filter must hold. A word with a colon looks at one thing:
 \fBprocess:\fP (name, path or script), \fBpid:\fP, \fBunit:\fP, \fBuser:\fP, \fBcontainer:\fP
@@ -665,7 +670,9 @@ Every word of a filter must hold. A word with a colon looks at one thing:
 the other's: 443, 80,443 or 8000\-8100), \fBhost:\fP, \fBsrc:\fP, \fBdst:\fP (an address, a network
 such as 10.0.0.0/8, or the start of an address), \fBstate:\fP, \fBproto:\fP, \fBwhere:\fP (a
 country's two letters, or part of the network's holder), \fBis:out\fP, \fBis:in\fP, \fBis:local\fP
-(both ends here) and \fBis:ipv6\fP. Ports, PIDs, states and countries take lists. \fBnot host:\fP drops
+(both ends here) and \fBis:ipv6\fP; and while packets are read \fBapp:\fP (the protocol: app:tls),
+\fBname:\fP, \fBsni:\fP or \fBdomain:\fP (the site; name:.example.com is the domain and all in it),
+\fBiface:\fP and \fBvlan:\fP. Ports, PIDs, states and countries take lists. \fBnot host:\fP drops
 what has it at either end, this machine's own address too: \fBnot dst:\fP is about the other end alone.
 \fBnot is:in\fP also keeps those whose direction nobody can tell. Any other word is looked for in
 the program, its path and script, the unit, the container, the state, the protocol, the place, the PID
@@ -673,13 +680,26 @@ and both addresses and ports. A value fits when it
 is in there somewhere, in either case; \fB=\fP before it asks for the whole value, \fB*\fP and
 \fB?\fP are as in a shell, and quotes make it plain text. \fBnot\fP turns the word after it round.
 .TP
-\fBnet connections watch\fP [\fBall\fP] [\fBseconds\fP \fIN\fP] [\fBfilter\fP \fIWORDS\fP...] [\fB\-\-json\fP]
+\fBnet connections watch\fP [\fBall\fP] [\fBseconds\fP \fIN\fP] [\fBpackets\fP [\fIIFACE\fP]] [\fBhook\fP] [\fBfilter\fP \fIWORDS\fP...] [\fB\-\-json\fP]
 A line as each connection opens and closes, with how long it lasted and the bytes that went over it,
 until Ctrl\-C or for \fIN\fP seconds; then a sum. \fBnew\fP is asked for, with no answer yet (\fBopened\fP follows if one comes);
 \fBfailed\fP never opened. With \fB\-\-json\fP an event a line, with the names
 of the Elastic Common Schema (https://www.elastic.co/docs/reference/ecs) and the connection's
 Community ID, for a SIEM; the actions are connection\-open (there already when the watch began),
 connection\-opened, connection\-closed and events\-lost, and the sum goes to standard error.
+.IP
+Two words look closer for as long as it runs; both need root, and the system log has their start and end
+(identifier ctrlpanel\-capture). \fBpackets\fP reads packets, on every interface or on \fIIFACE\fP: they
+name the protocol (with a question mark where only the port says so) and the site, and count the bytes
+of UDP, also of UDP whose socket isn't connected. A process without any rights reads them; nothing is
+saved. \fBhook\fP has the kernel note which process makes or connects each socket, by an eBPF program of
+24 instructions
+.RB ( bpf (2);
+Linux 5.8, or RHEL 8.10), so a connection of a millisecond still has its program; one in quotes is only
+what a process that has ended had called itself. It takes about half a microsecond for each socket and goes
+with the watch. The audit rules of this panel record them as cp_c2_sockfilter, cp_rootkit_bpf and
+cpb_rootkit_bpf, and a detection agent may report either. Where only cgroup v1 is mounted (RHEL 8) also
+cpb_escape_ns and cpb_escape_mount, and /proc/PID/cgroup has a line 0::/ until a restart.
 .TP
 \fBnet geoip\fP [\fIADDRESS\fP|\fINAME\fP...] [\fB\-\-json\fP]
 Where each address is (a host name: each of its addresses): country, AS number and its holder,
@@ -2261,7 +2281,7 @@ In Network,
 shows every connection of this machine and its containers, live, as it opens, moves data and closes,
 with its program (asked from the kernel over netlink,
 .BR sock_diag (7);
-no packet is read), and
+no packet is read unless \fBs\fP is pressed, which looks closer), and
 .B Traffic
 the same list added up by program.
 In Kernel,
@@ -2393,9 +2413,12 @@ None of its own: Enter opens the selected socket.
 The live list, as the kernel has it: Enter everything about the selected one, \fBp\fP its program,
 \fBc\fP hides or shows closed ones (they stay five minutes, at most 2,000 of them, those made from here
 last to go), \fBa\fP hides or shows those between programs of this machine, \fBw\fP WHOIS of the remote
-end; \fB/\fP takes the words of
+end; \fBs\fP looks closer, after a form, and stops that again (root: it reads packets and has the kernel
+note who makes each socket, as \fBnet connections watch packets hook\fP does), \fBt\fP who tried ports
+here, once that is known; \fB/\fP takes the words of
 .BR "net connections filter" .
-The list stops two minutes after the page is left and then begins anew; its title says what it lacks.
+The list stops two minutes after the page is left, with the closer look, and begins anew without it; its
+title says what it lacks.
 .TP
 .B "Routes & DNS"
 \fBe\fP edits the resolver settings (systemd-resolved's file when it manages /etc/resolv.conf),
@@ -2417,7 +2440,7 @@ comes from); \fBp\fP a rule set, by task or what listens now; also as buttons.
 .B Traffic
 The live list added up by program, the busiest first: Enter (or a double click) the process popup (as in Processes, with
 its keys on the row), \fBo\fP its connections: the Connections tab with a filter for it, which Esc
-clears.
+clears. It has the bytes of UDP while Connections looks closer.
 .TP
 .B Tools
 \fBf\fP runs ping, a route lookup, a DNS lookup or a TCP port test.
@@ -2472,7 +2495,8 @@ monitoring on or off, \fBP\fP metrics for Prometheus, \fBr\fP read again.
 .TP
 .B Capture
 \fBs\fP capture (a form first) or stop, \fBo\fP open a pcap or pcapng file, \fB[\fP \fB]\fP packets,
-conversations, names, hosts and protocols, Enter details, \fBw\fP WHOIS, \fBc\fP clear.
+conversations, names, hosts and protocols, Enter details, \fBa\fP the packet with all its bytes, also
+those that can be a secret (Enter leaves them out and says so), \fBw\fP WHOIS, \fBc\fP clear.
 .RE
 .TP
 .BR Storage " (" 7 )
@@ -2916,6 +2940,8 @@ sudo ctrlpanel net connections filter state:new
 # each time the web server's user connects out; an hour of events for a SIEM
 sudo ctrlpanel net connections watch filter user:www\-data not is:in
 sudo ctrlpanel net connections watch seconds 3600 \-\-json > connections.ndjson
+# which sites and names this machine asks for, and which program does
+sudo ctrlpanel net connections watch packets hook filter app:tls,quic,dns not is:in
 sudo ctrlpanel rollback latest
 journalctl \-t ctrlpanel CTRLPANEL_EVENT=applied \-o json
 .EE

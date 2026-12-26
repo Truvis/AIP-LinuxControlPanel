@@ -591,16 +591,20 @@ _ctrlpanel() {
                         cand=()
                     else
                         cand=(/sys/class/net/*)
-                        cand=("${cand[@]##*/}" any read seconds count snap size write promisc quiet filter)
+                        cand=("${cand[@]##*/}" any read seconds count snap size write promisc quiet whole filter)
                     fi
                 elif ((n >= 2)) && [[ $sub == connections ]]; then
                     if [[ " ${args[*]:2} " == *" filter "* ]]; then
                         # the words that pick connections: a value goes right after the colon
                         compopt -o nospace 2>/dev/null
-                        cand=(process: pid: unit: user: container: port: sport: dport: host: src: dst: state: proto: where: is:out is:in is:local is:ipv6 state:new state:open state:ending state:closed state:failed proto:tcp proto:udp not)
+                        cand=(process: pid: unit: user: container: port: sport: dport: host: src: dst: state: proto: app: name: sni: domain: iface: vlan: where: is:out is:in is:local is:ipv6 state:new state:open state:idle state:ending state:closed state:failed proto:tcp proto:udp app:dns app:mdns app:llmnr app:tls app:http app:ssh app:dhcp app:ntp app:quic app:mysql app:postgresql app:redis app:mqtt app:ftp app:wireguard app:openvpn app:snmp app:stun app:bittorrent app:ssdp app:netbios not)
                     elif [[ ${args[2]-} == watch ]]; then
-                        # the number after seconds is free
-                        [[ ${args[n-1]} == seconds ]] || cand=(all seconds filter)
+                        # the number after seconds is free; packets takes an interface, or none for all
+                        [[ ${args[n-1]} == seconds ]] || cand=(all seconds packets hook filter)
+                        if [[ ${args[n-1]} == packets ]]; then
+                            cand=(/sys/class/net/*)
+                            cand=("${cand[@]##*/}" any all seconds hook filter)
+                        fi
                     else
                         cand=(all filter)
                         ((n == 2)) && cand+=(watch)

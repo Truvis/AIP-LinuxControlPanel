@@ -9,6 +9,9 @@
 //! The list comes from [`crate::sys::conns`]; here it is only picked from and printed. `watch --json`
 //! writes a line per event with the names of the Elastic Common Schema
 //! (<https://www.elastic.co/docs/reference/ecs>), what that has no name for under `ctrlpanel`.
+//!
+//! Only `watch` looks closer, and only when told to: `packets` reads packets, `hook` has the kernel note who
+//! makes each socket ([`Look`]). Both end with it.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal, Write};
@@ -23,13 +26,14 @@ use serde_json::{Map, Value, json};
 
 use crate::paint;
 use crate::sys::connfilter::Filter;
-use crate::sys::conns::{Change, Conn, End, Engine, NO_PROCESS, ROWS_MAX, Snapshot, State, Status, Want};
+use crate::sys::conns::{Change, Conn, End, Engine, Look, Looking, NO_PROCESS, ROWS_MAX, Snapshot, State, Status, Try, Want};
+use crate::sys::decode::NameBy;
 use crate::sys::sockdiag::UDP;
 use crate::sys::who::{How, Who};
 use crate::sys::{geo, netcap, sshpairs};
 use crate::util::{ellipsize, fmt_bytes, fmt_duration, iso_utc, plain_io, sanitize, short_addr};
 
-const USAGE: &str = "usage: ctrlpanel net connections [all] [filter WORDS...] [--json]\n       ctrlpanel net connections watch [all] [seconds N] [filter WORDS...] [--json]\n(words: process: pid: unit: user: container: port: sport: dport: host: src: dst: state: proto: is: where:, or any text; `not` before one turns it round)";
+const USAGE: &str = "usage: ctrlpanel net connections [all] [filter WORDS...] [--json]\n       ctrlpanel net connections watch [all] [seconds N] [packets [IFACE]] [hook] [filter WORDS...] [--json]\n(words: process: pid: unit: user: container: port: sport: dport: host: src: dst: state: proto: is: where:, and with packets app: name: iface: vlan:, or any text; `not` before one turns it round)";
 
 /// The version of the Elastic Common Schema the names of `watch --json` are from.
 const ECS: &str = "9.6.0";
@@ -58,8 +62,15 @@ struct Ask {
     all: bool,
     /// How long to watch; 0 until Ctrl-C.
     seconds: u64,
+    /// `packets [IFACE]` and `hook`.
+    look: Look,
     filter: Filter,
+    /// The filter asks for what only packets tell.
+    of_packets: bool,
 }
+
+/// The words that stand for themselves: an interface after `packets` is none of them.
+const KEYWORDS: [&str; 6] = ["watch", "all", "seconds", "packets", "hook", "filter"];
 
 /// The command, after `net connections`.
 pub fn run(rest: &[String], json: bool) -> ExitCode {
@@ -86,8 +97,13 @@ fn read(words: &[&str]) -> Result<Ask, String> {
             // an empty variable in a script isn't the wish for everything
             ["filter", rest @ ..] if rest.iter().all(|w| w.trim().is_empty()) => return Err(format!("filter needs words after it\n{USAGE}")),
             ["filter", rest @ ..] => {
+                // those that belong before it would only be texts to look for
+                if let Some(w) = rest.iter().find(|w| a.watch && matches!(**w, "packets" | "hook")) {
+                    return Err(format!("{w} goes before filter: ctrlpanel net connections watch {w} filter ... (to look for that text itself, quote it twice: '\"{w}\"')"));
+                }
                 a.filter = Filter::parse(&rest.join(" ")).map_err(|e| format!("filter: {e}"))?;
                 a.all |= a.filter.wants_local();
+                a.of_packets = asks_packets(&rest.join(" "));
                 return Ok(a);
             }
             ["all", rest @ ..] => {
@@ -99,10 +115,35 @@ fn read(words: &[&str]) -> Result<Ask, String> {
                 a.seconds = n.parse().ok().filter(|n| *n <= 86_400).ok_or_else(|| format!("seconds {}: a number from 0 (until Ctrl-C) to 86400", ellipsize(&sanitize(n), 40)))?;
                 &rest[1..]
             }
-            ["seconds", ..] => return Err(format!("seconds goes with watch\n{USAGE}")),
+            ["packets", rest @ ..] if a.watch => {
+                a.look.packets = true;
+                match rest {
+                    [name, more @ ..] if !KEYWORDS.contains(name) => {
+                        a.look.iface = Some(name.to_string()).filter(|n| n != "any");
+                        more
+                    }
+                    _ => rest,
+                }
+            }
+            ["hook", rest @ ..] if a.watch => {
+                a.look.makers = true;
+                rest
+            }
+            [w @ ("seconds" | "packets" | "hook"), ..] => return Err(format!("{w} goes with watch: ctrlpanel net connections watch {w}\n{USAGE}")),
+            ["watch", ..] if !a.watch => return Err(format!("watch comes first: ctrlpanel net connections watch\n{USAGE}")),
+            [name, "packets", ..] => return Err(format!("{}: an interface goes after packets: packets {0}\n{USAGE}", ellipsize(&sanitize(name), 40))),
             [other, ..] => return Err(format!("{}: not a word this takes{}\n{USAGE}", ellipsize(&sanitize(other), 40), if other.contains(':') { "; the words that pick connections go after `filter`" } else { "" })),
         };
     }
+}
+
+/// Whether a word of the filter asks for what only packets tell: the protocol, the name, the interface.
+pub(crate) fn asks_packets(filter: &str) -> bool {
+    filter.split_whitespace().filter_map(|w| w.trim_start_matches(['-', '!']).split_once(':')).any(|(k, v)| match k.to_ascii_lowercase().as_str() {
+        "app" | "name" | "sni" | "domain" | "iface" | "vlan" => true,
+        "proto" => v.split(',').any(|v| !matches!(v.trim_start_matches('=').to_ascii_lowercase().as_str(), "tcp" | "udp")),
+        _ => false,
+    })
 }
 
 // ------------------------------------------------------------------------------- the list
@@ -219,10 +260,12 @@ struct Picked<'a> {
     unnamed: bool,
     /// Why `where:` can't find some.
     unplaced: Option<&'static str>,
+    /// The filter asks for what only packets tell.
+    of_packets: bool,
 }
 
 fn pick<'a>(s: &'a Snapshot, ask: &Ask, bases: Bases, place: &mut dyn FnMut(&Conn) -> String) -> Picked<'a> {
-    let mut p = Picked::default();
+    let mut p = Picked { of_packets: ask.of_packets, ..Default::default() };
     for c in &s.rows {
         let left_out = !ask.all && c.local_only();
         let at = place(c);
@@ -286,6 +329,27 @@ fn missing(st: &Status) -> Vec<String> {
     if st.left_out > 0 {
         v.push(format!("{} more than the {ROWS_MAX} kept", many(st.left_out, "open connection")));
     }
+    v.extend(st.closer.as_ref().map(missing_closer).unwrap_or_default());
+    v
+}
+
+/// What a closer look couldn't do, or not wholly.
+fn missing_closer(l: &Looking) -> Vec<String> {
+    let because = |e: &String| sanitize(e).trim_end_matches('.').to_string();
+    let count = |n: u64, what| many(usize::try_from(n).unwrap_or(usize::MAX), what);
+    let mut v = Vec::new();
+    v.extend(l.no_packets.as_ref().filter(|_| l.look.packets).map(|e| format!("protocols, names and the bytes of UDP: no packets are read: {}", because(e))));
+    v.extend(l.no_makers.as_ref().filter(|_| l.look.makers).map(|e| format!("the programs of connections soon over: the kernel doesn't note who makes each socket: {}", because(e))));
+    v.extend(l.no_tracks.as_ref().map(|e| format!("which addresses are translated, so a connection to a container's published port can be told of twice: {}", because(e))));
+    if let Some(t) = l.forgot_at {
+        v.push(format!("the programs of some connections soon over: so many sockets were opened at once that the kernel forgot who had made others, last at {}", hms(t)));
+    }
+    if l.dropped > 0 {
+        v.push(format!("some names, protocols and bytes of UDP: the kernel dropped {} before they were read", count(l.dropped, "packet")));
+    }
+    if l.left_out > 0 {
+        v.push(format!("{} seen in packets, for which there was no room", count(l.left_out, "connection")));
+    }
     v
 }
 
@@ -296,9 +360,14 @@ fn unseen(st: &Status, n: usize) -> Option<String> {
     (n > 0).then(|| format!("the program of {}: {}", many(n, "connection"), st.unseen.unwrap_or("its process can't be looked into from here")))
 }
 
-/// So many a filter left out only because it can't tell.
-fn unsure(n: usize) -> Option<String> {
-    (n > 0).then(|| format!("{n} more whose program, user, port or direction isn't known: leave that word out to see them"))
+/// So many a filter left out only because it can't tell; `of_packets`: it asks for what only packets tell, and
+/// whether they are read.
+pub(crate) fn unsure(n: usize, of_packets: Option<bool>) -> Option<String> {
+    (n > 0).then(|| match of_packets {
+        None => format!("{n} more whose program, user, port or direction isn't known: leave that word out to see them"),
+        Some(true) => format!("{n} more whose protocol, name, program, user, port or direction isn't known: leave that word out to see them"),
+        Some(false) => format!("{n} more whose protocol, name and interface aren't known, as only packets tell them and none are read"),
+    })
 }
 
 /// The same for a list, with what its own rows lack.
@@ -315,7 +384,7 @@ fn missing_here(s: &Snapshot, p: &Picked) -> Vec<String> {
             v.push(format!("the program of {}: {why}", many(n, "connection")));
         }
     }
-    v.extend(unsure(p.unsure));
+    v.extend(unsure(p.unsure, p.of_packets.then_some(false)));
     let mut counted = p.rows.iter().filter(|(c, _)| c.l4 != UDP && c.state == State::Open).peekable();
     if s.status.no_diag.is_none() && counted.peek().is_some() && counted.all(|(c, _)| c.rx_rate.is_none()) {
         v.push("the rates: no second look came in time".into());
@@ -514,6 +583,8 @@ fn program(w: &Who) -> String {
         },
         // its own process was gone: this one listens on the port it came in on
         How::Listener => format!("{name} (listener)"),
+        // the kernel noted it, and it was gone before anybody could look: it is only what it called itself
+        How::Maker if w.program.is_empty() => self_given(&name),
         _ => match executable(&w.program).script {
             Some(s) => {
                 let s = one(s.rsplit('/').next().unwrap_or(&s));
@@ -521,6 +592,51 @@ fn program(w: &Who) -> String {
             }
             None => name,
         },
+    }
+}
+
+/// How a protocol's word is written: "TLS"; "" for one that isn't known.
+pub(crate) fn label(word: &str) -> &'static str {
+    crate::sys::proto::APPS.iter().find(|a| a.word == word).map_or("", |a| a.label)
+}
+
+/// The protocol its packets said: "TLS", or "QUIC?" when only its port is that one's; "" when they said none.
+pub(crate) fn protocol(c: &Conn) -> String {
+    let Some(s) = c.seen.as_deref() else { return String::new() };
+    match label(s.app) {
+        "" => String::new(),
+        l => format!("{l}{}", if s.sure { "" } else { "?" }),
+    }
+}
+
+/// Whether what is known of a protocol says that a login went unencrypted (the words of sys::proto).
+pub(crate) fn in_the_clear(note: &str) -> bool {
+    note.contains("in the clear")
+}
+
+/// Whether it is a DNS connection, whose name is the one it asks for and not that of its other end.
+pub(crate) fn asks_names(app: &str) -> bool {
+    matches!(app, "dns" | "mdns" | "llmnr")
+}
+
+/// What its packets said, for a line: "TLS www.example.com". Of a long name the end counts: it says whose it is.
+fn said(c: &Conn) -> String {
+    let name = c.seen.as_deref().map(|s| one(&sanitize(&s.name))).unwrap_or_default();
+    let skip = name.chars().count().saturating_sub(NAME_MAX);
+    let name = if skip > 0 { format!("…{}", name.chars().skip(skip + 1).collect::<String>()) } else { name };
+    let said = [protocol(c), name].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+    if c.seen.as_deref().is_some_and(|s| in_the_clear(&s.note)) { format!("{said}, login in the clear") } else { said }
+}
+
+/// Characters of a name in a line.
+const NAME_MAX: usize = 60;
+
+/// What a process that was gone before anybody could look called itself, in quotes: a name of its own choice; or
+/// what one of its threads did (then who.rs says so after it).
+pub(crate) fn self_given(name: &str) -> String {
+    match name.strip_suffix(" (thread)") {
+        Some(n) => format!("\"{n}\" (thread)"),
+        None => format!("\"{name}\""),
     }
 }
 
@@ -604,6 +720,7 @@ fn known(s: &str) -> Value {
 fn how(h: How) -> &'static str {
     match h {
         How::Holder => "holder",
+        How::Maker => "maker",
         How::Listener => "listener",
         How::Gone => "gone",
         How::NeedsRoot => "needs-root",
@@ -613,9 +730,21 @@ fn how(h: How) -> &'static str {
     }
 }
 
+/// A UDP socket that isn't connected, with one of those it exchanges packets with: only these tell of that one.
+pub(crate) fn by_packets(c: &Conn) -> bool {
+    c.l4 == UDP && matches!(c.kernel_state, "" | "UNCONN")
+}
+
+/// Over only because no more packets of it came, or were read: UDP has no end of its own, and its socket can still be
+/// open, with packets going.
+pub(crate) fn unheard(c: &Conn) -> bool {
+    by_packets(c) && c.state.over() && c.end == End::Missed
+}
+
 /// How its end is known.
-fn end(e: End) -> Option<&'static str> {
-    match e {
+fn end(c: &Conn) -> Option<&'static str> {
+    match c.end {
+        _ if unheard(c) => Some("silent"),
         End::Not => None,
         End::Told => Some("told"),
         End::Reset => Some("reset"),
@@ -679,7 +808,7 @@ fn conn_json(c: &Conn, place: &str, at: i64) -> Value {
         "kernel_state": known(c.kernel_state),
         "opened": c.opened.map(iso),
         "closed": c.closed.map(iso),
-        "end": end(c.end),
+        "end": end(c),
         "seconds": age(c, at),
         "bytes_in": c.rx,
         "bytes_out": c.tx,
@@ -744,12 +873,21 @@ enum Ended {
 
 /// A line as each connection opens and closes, then a sum.
 fn watch(ask: Ask, json: bool) -> Result<(), String> {
-    on_ctrl_c();
+    let look = Some(ask.look.clone()).filter(|l| l.packets || l.makers);
+    if let Some(l) = &look {
+        may_look(l, crate::util::is_root(), &crate::sys::pktsock::links().unwrap_or_default().into_iter().map(|l| l.name).collect::<Vec<_>>())?;
+        if crate::util::dry_run() {
+            let _ = crate::dry(&format!("watch connections open and close, {}", doing(l)));
+            return Ok(());
+        }
+    }
+    // a closer look has its end in the system log, also when somebody else ends it or the terminal goes
+    end_on(if look.is_some() { &[libc::SIGINT, libc::SIGTERM, libc::SIGHUP] } else { &[libc::SIGINT] });
     let (tx, rx) = sync_channel(WAITING);
-    let engine = Engine::start(Want { changes: Some(tx), ..Default::default() });
+    let engine = Engine::start(Want { changes: Some(tx), look: look.clone(), ..Default::default() });
     let seconds = ask.seconds;
     if !json {
-        let _ = note(&format!("watching connections open and close{} (Ctrl-C stops)", if seconds > 0 { format!(" for {seconds} s") } else { String::new() }));
+        let _ = note(&format!("watching connections open and close{}{} (Ctrl-C stops)", if seconds > 0 { format!(" for {seconds} s") } else { String::new() }, look.map(|l| format!(", {}", doing(&l))).unwrap_or_default()));
     }
     let mut w = Watch::new(ask, json);
     let look = || engine.snapshot(u64::MAX);
@@ -779,20 +917,51 @@ fn watch(ask: Ask, json: bool) -> Result<(), String> {
     }
 }
 
+/// What a closer look does, in words.
+fn doing(l: &Look) -> String {
+    let packets = l.packets.then(|| format!("reading packets on {}", l.iface.as_deref().map_or("every interface".into(), sanitize)));
+    let makers = l.makers.then(|| "having the kernel note who makes each socket".to_string());
+    packets.into_iter().chain(makers).collect::<Vec<_>>().join(", ")
+}
+
+/// Whether that can begin: only as root, and on an interface there is (`ifaces`; none: not known).
+fn may_look(l: &Look, root: bool, ifaces: &[String]) -> Result<(), String> {
+    if !root {
+        let words = [l.packets.then_some("packets"), l.makers.then_some("hook")].into_iter().flatten().collect::<Vec<_>>();
+        let what = match (l.packets, l.makers) {
+            (true, false) => "reading packets needs",
+            (false, _) => "loading the eBPF program that notes who makes each socket needs",
+            (true, true) => "reading packets, and loading the eBPF program that notes who makes each socket, need",
+        };
+        return Err(format!("{what} root: sudo ctrlpanel net connections watch {}\nwithout {} it runs as anyone", words.join(" "), words.join(" and ")));
+    }
+    match &l.iface {
+        Some(i) if !ifaces.is_empty() && !ifaces.contains(i) => Err(format!("packets {}: no interface here has that name; there are {}", ellipsize(&sanitize(i), 40), ifaces.iter().map(|i| sanitize(i)).collect::<Vec<_>>().join(", "))),
+        _ => Ok(()),
+    }
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 /// Ctrl-C asks for the end, once: another one doesn't wait for it. A write that the first one interrupts
-/// isn't taken up again (no SA_RESTART).
-fn on_ctrl_c() {
-    // SAFETY: sigaction with a pointer to an initialized struct; the handler only stores to an atomic.
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = crate::capture_sigint as *const () as libc::sighandler_t;
-        sa.sa_flags = libc::SA_RESETHAND;
-        libc::sigemptyset(&mut sa.sa_mask);
-        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+/// isn't taken up again (no SA_RESTART). The other signals do the same, unless whoever started this ignores them
+/// (nohup).
+fn end_on(signals: &[libc::c_int]) {
+    for sig in signals {
+        // SAFETY: sigaction with pointers to initialized structs; the handler only stores to an atomic.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if *sig != libc::SIGINT && (libc::sigaction(*sig, std::ptr::null(), &mut old) != 0 || old.sa_sigaction != libc::SIG_DFL) {
+                continue;
+            }
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = crate::capture_sigint as *const () as libc::sighandler_t;
+            sa.sa_flags = libc::SA_RESETHAND;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(*sig, &sa, std::ptr::null_mut());
+        }
     }
 }
 
@@ -904,6 +1073,8 @@ struct Watch {
     before: HashSet<u64>,
     /// Those only asked for that the filter didn't pick: `state:open` can, once they are answered.
     passed: HashSet<u64>,
+    /// Those that the filter can't tell yet, as their packets are still to be read.
+    waits: HashSet<u64>,
     /// The number of the list that was last asked for answers; 0 when there is somebody new to ask for.
     asked_of: u64,
     /// Once it is over: when that was, how long it had watched, and when the first look after it was. What
@@ -916,6 +1087,8 @@ struct Watch {
     lacked: Status,
     /// The reader took nothing any more, before it had everything.
     stalled: bool,
+    /// What was said already of a closer look: its eBPF program, what it can't do.
+    said: HashSet<String>,
     /// What the end is missing.
     cut: Option<String>,
     unplaced: Option<&'static str>,
@@ -925,7 +1098,7 @@ struct Watch {
 impl Watch {
     fn new(ask: Ask, json: bool) -> Watch {
         let bases = Bases::here(&ask.filter);
-        Watch { ask, json, host: sanitize(crate::util::read_trim("/proc/sys/kernel/hostname").as_str()), run: now_ms(), bases, place: Box::new(|c| geo::shared().lookup(c.remote.ip())), user: Box::new(account_names()), told: HashMap::new(), before: HashSet::new(), passed: HashSet::new(), asked_of: 0, until: None, took: Duration::ZERO, last_look: None, lacked: Status::default(), stalled: false, cut: None, unplaced: None, sum: Sum::default() }
+        Watch { ask, json, host: sanitize(crate::util::read_trim("/proc/sys/kernel/hostname").as_str()), run: now_ms(), bases, place: Box::new(|c| geo::shared().lookup(c.remote.ip())), user: Box::new(account_names()), told: HashMap::new(), before: HashSet::new(), passed: HashSet::new(), waits: HashSet::new(), asked_of: 0, until: None, took: Duration::ZERO, last_look: None, lacked: Status::default(), stalled: false, said: HashSet::new(), cut: None, unplaced: None, sum: Sum::default() }
     }
 
     /// Print what comes until it is stopped, the time is up or nobody reads. A change comes with the look
@@ -996,6 +1169,10 @@ impl Watch {
                 if !v.is_empty() {
                     let _ = note(&format!("may be missing: {}", v.join("; ")));
                 }
+                self.said.extend(v);
+            }
+            for l in self.news(&s.status) {
+                let _ = note(&l);
             }
         };
         // what had come by then, but not what comes meanwhile
@@ -1012,6 +1189,22 @@ impl Watch {
         why
     }
 
+    /// What there is to say of a closer look that hasn't been said: it begins a moment after the watch.
+    fn news(&mut self, st: &Status) -> Vec<String> {
+        let Some(l) = &st.closer else { return Vec::new() };
+        let program = l.program.map(|n| format!("eBPF program {n} notes who makes each socket until this ends (audit keys cp_rootkit_bpf and cpb_rootkit_bpf)"));
+        // (how much was dropped or forgotten is said at the end: it goes on)
+        let gone = missing_closer(&Looking { dropped: 0, left_out: 0, forgot_at: None, ..l.clone() });
+        let mut v: Vec<String> = program.into_iter().filter(|l| self.said.insert(l.clone())).collect();
+        v.extend(gone.into_iter().filter(|l| self.said.insert(l.clone())).map(|l| format!("may be missing: {l}")));
+        v
+    }
+
+    /// Whether packets were dropped: the bytes of UDP are "at least" then.
+    fn dropped(&self) -> bool {
+        self.lacked.closer.as_ref().is_some_and(|l| l.dropped > 0)
+    }
+
     /// Remember what a look lacked. A look that failed is made up for by the next one, so whether the
     /// kernel can be asked at all is as the last one says.
     fn keep(&mut self, st: &Status) {
@@ -1025,6 +1218,19 @@ impl Watch {
         (k.not_root, k.no_udp) = (k.not_root | st.not_root, k.no_udp | st.no_udp);
         for (kept, now) in [(&mut k.spaces_missed, st.spaces_missed), (&mut k.refused, st.refused), (&mut k.deaf, st.deaf), (&mut k.left_out, st.left_out)] {
             *kept = now.max(*kept);
+        }
+        if let Some(l) = &st.closer {
+            let k = k.closer.get_or_insert_with(|| l.clone());
+            for (kept, now) in [(&mut k.no_packets, &l.no_packets), (&mut k.no_makers, &l.no_makers), (&mut k.no_tracks, &l.no_tracks)] {
+                if kept.is_none() {
+                    kept.clone_from(now);
+                }
+            }
+            (k.dropped, k.left_out, k.forgot_at, k.program) = (k.dropped.max(l.dropped), k.left_out.max(l.left_out), k.forgot_at.max(l.forgot_at), k.program.or(l.program));
+            if !l.tries.is_empty() {
+                k.tries.clone_from(&l.tries);
+                k.more_tries = l.more_tries;
+            }
         }
     }
 
@@ -1094,7 +1300,12 @@ impl Watch {
         }
         let told = self.told.get(&c.id).copied();
         self.passed.remove(&c.id);
+        self.waits.remove(&c.id);
         if told.is_none() && !self.ask.filter.matches(c, &label) {
+            if !over && !left_out && self.may_tell(c, &label) {
+                self.waits.insert(c.id);
+                self.asked_of = 0;
+            }
             if !over && !left_out && c.state == State::New {
                 self.passed.insert(c.id);
                 self.asked_of = 0;
@@ -1128,8 +1339,39 @@ impl Watch {
                 self.told.insert(c.id, Told::Open);
             }
             _ => {
-                self.sum.close(c);
+                self.sum.close(c, self.dropped());
                 self.told.remove(&c.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether packets that are still to come can say that the filter picks it.
+    fn may_tell(&self, c: &Conn, label: &str) -> bool {
+        self.ask.of_packets && self.ask.look.packets && self.ask.filter.unsure(c, label)
+    }
+
+    /// Tell of those that the filter picks by now, as their packets have said what they are.
+    fn waited(&mut self, s: &Snapshot, out: &mut dyn Write) -> io::Result<()> {
+        if self.waits.is_empty() {
+            return Ok(());
+        }
+        for c in s.rows.iter().filter(|c| c.closed.is_none()) {
+            if !self.waits.contains(&c.id) {
+                continue;
+            }
+            let place = if self.json || self.ask.filter.needs_place() { (self.place)(c) } else { geo::Place::default() };
+            if !self.ask.filter.matches(c, &place.label()) {
+                continue;
+            }
+            self.waits.remove(&c.id);
+            self.passed.remove(&c.id);
+            if self.before.contains(&c.id) {
+                self.write(&Change::Already(c.clone()), &place, s.at, false, out)?;
+                self.sum.already += 1;
+                self.told.insert(c.id, Told::Open);
+            } else {
+                self.opened(c, None, &place, s.at, out)?;
             }
         }
         Ok(())
@@ -1153,10 +1395,13 @@ impl Watch {
             let mut e = ecs(change, self.run, &self.host, now);
             if let Change::Already(c) | Change::Opened(c) | Change::Closed(c) = change {
                 add_known(&mut e, c, place, &own_uid(&c.who).map(&mut self.user).unwrap_or_default());
+                if matches!(change, Change::Closed(_)) && c.l4 == UDP && at_least(c, self.dropped()) {
+                    e["ctrlpanel"]["connection"]["bytes_at_least"] = true.into();
+                }
             }
             Some(e.to_string())
         } else {
-            change_line(change, now, before)
+            change_line(change, now, before, self.dropped())
         };
         line.map_or(Ok(()), |l| say(out, &l))
     }
@@ -1168,20 +1413,23 @@ impl Watch {
             return Ok(());
         }
         self.asked_of = s.seq;
+        self.waited(s, out)?;
         if !self.passed.is_empty() || self.told.values().any(|t| *t == Told::Asked) {
             for c in &s.rows {
                 let open = match c.state {
                     State::New | State::Failed => false,
                     State::Closed => end,
-                    State::Open | State::Ending => true,
+                    State::Open | State::Idle | State::Ending => true,
                 };
                 if open && self.told.get(&c.id) == Some(&Told::Asked) {
                     self.opened(c, Some(s.at), &geo::Place::default(), s.at, out)?;
                 } else if open && c.closed.is_none() && self.passed.remove(&c.id) {
                     let place = if self.json || self.ask.filter.needs_place() { (self.place)(c) } else { geo::Place::default() };
                     if !self.ask.filter.matches(c, &place.label()) {
+                        // (one whose packets can still tell is in `waits` too)
                         continue;
                     }
+                    self.waits.remove(&c.id);
                     // asked for before the watch began: open before, as it is without the filter
                     if self.before.contains(&c.id) {
                         self.write(&Change::Already(c.clone()), &place, s.at, false, out)?;
@@ -1225,7 +1473,7 @@ impl Watch {
         v.extend((end && s.status.naming && nameless).then(|| NAMING.into()));
         v.extend(unseen(&self.lacked, hidden));
         v.extend((end && self.sum.gone > 0).then(|| format!("the program of {}: gone before it could be looked up", many(self.sum.gone, "connection"))));
-        v.extend(unsure(open).filter(|_| end));
+        v.extend(unsure(open, self.ask.of_packets.then_some(self.ask.look.packets)).filter(|_| end));
         v.extend(self.cut.clone());
         v
     }
@@ -1233,8 +1481,26 @@ impl Watch {
     /// The sum, with what may be missing.
     fn last_line(&mut self, why: &Ended, s: Option<&Snapshot>) -> String {
         let v = self.lacks(s.unwrap_or(&Snapshot::default()), true);
-        self.sum.line(self.took, why, &v)
+        let tries = self.lacked.closer.as_ref().map(|l| tried(&l.tries, l.more_tries)).unwrap_or_default();
+        self.sum.line(self.took, why, &tries, &v)
     }
+}
+
+/// Who tried ports here without an answer, those with the most ports first: no connections, so the lines say
+/// nothing of them. `besides`: so many more did.
+fn tried(v: &[Try], besides: usize) -> String {
+    const NAMED: usize = 3;
+    if v.is_empty() {
+        return String::new();
+    }
+    let more = if v.len() + besides > NAMED { format!(" and {} more", v.len() + besides - NAMED) } else { String::new() };
+    format!(" Tried here without an answer: {}{more}.", v.iter().take(NAMED).map(|t| format!("{} ({})", t.from, many(t.ports as usize, "port"))).collect::<Vec<_>>().join(", "))
+}
+
+/// Whether more can have gone over it than was counted. TCP is counted by the kernel, UDP by its packets: not
+/// those from before they were read, nor those the kernel dropped.
+fn at_least(c: &Conn, dropped: bool) -> bool {
+    if c.l4 == UDP { c.rx.is_some() && (dropped || c.opened.is_none()) } else { matches!(c.end, End::Reset | End::Missed) }
 }
 
 fn ended(e: &io::Error) -> Ended {
@@ -1273,7 +1539,7 @@ struct Sum {
 
 impl Sum {
     /// Add one that is over. Nothing went over one that failed.
-    fn close(&mut self, c: &Conn) {
+    fn close(&mut self, c: &Conn, dropped: bool) {
         self.unseen += usize::from(c.who.how == How::Unseen);
         self.gone += usize::from(matches!(c.who.how, How::Gone | How::NotYet));
         if c.state == State::Failed {
@@ -1285,12 +1551,12 @@ impl Sum {
         self.tx = self.tx.saturating_add(c.tx.unwrap_or(0));
         if c.rx.is_none() && c.tx.is_none() {
             self.uncounted += 1;
-        } else if matches!(c.end, End::Reset | End::Missed) {
+        } else if at_least(c, dropped) {
             self.at_least += 1;
         }
     }
 
-    fn line(&self, took: Duration, why: &Ended, missing: &[String]) -> String {
+    fn line(&self, took: Duration, why: &Ended, tries: &str, missing: &[String]) -> String {
         let mut l = format!("{} {:.1} s{}: {} opened, {} closed, {} failed", paint("Watched", "1"), took.as_secs_f64(), if *why == Ended::Stopped { " (stopped)" } else { "" }, self.opened, self.closed, self.failed);
         if self.asked > 0 {
             l.push_str(&format!(", {} asked for, no answer yet", self.asked));
@@ -1311,7 +1577,7 @@ impl Sum {
         if self.lost > 0 {
             l.push_str(&format!(" Messages were lost {}.", if self.lost == 1 { "once".into() } else { format!("{} times", self.lost) }));
         }
-        l + &missing_text(missing)
+        l + tries + &missing_text(missing)
     }
 }
 
@@ -1326,16 +1592,16 @@ fn clock(ms: i64) -> String {
 }
 
 /// A change as a line for people; None for a connection that was there before, which only counts.
-/// `before`: the watch has found this one there when it began.
-fn change_line(change: &Change, now: i64, before: bool) -> Option<String> {
+/// `before`: the watch has found this one there when it began; `dropped`: some packets were lost.
+fn change_line(change: &Change, now: i64, before: bool, dropped: bool) -> Option<String> {
     Some(match change {
         Change::Already(_) => return None,
         Change::Lost => format!("{}  {}  messages were lost: some that closed, and short ones, aren't here", clock(now), paint("lost  ", "33")),
         // it may never open
         Change::Opened(c) if c.state == State::New => line(c.opened.unwrap_or(now), ("new   ", "33"), c, "no answer yet"),
         Change::Opened(c) => line(c.opened.unwrap_or(now), OPENED, c, ""),
-        Change::Closed(c) if c.state == State::Failed => line(c.closed.unwrap_or(now), ("failed", "31"), c, &format!("no connection{}", age(c, now).map_or(String::new(), |s| format!(" after {}", fmt_duration(s.max(1)))))),
-        Change::Closed(c) => line(c.closed.unwrap_or(now), ("closed", "2"), c, &format!("{}, {}", lasted(c, now, before), totals(c))),
+        Change::Closed(c) if c.state == State::Failed => line(c.closed.unwrap_or(now), ("failed", "31"), c, &format!("no connection{}", age(c, now).filter(|s| *s > 0).map_or(String::new(), |s| format!(" after {}", fmt_duration(s))))),
+        Change::Closed(c) => line(c.closed.unwrap_or(now), (if unheard(c) { "silent" } else { "closed" }, "2"), c, &format!("{}, {}", lasted(c, now, before), totals(c, dropped))),
     })
 }
 
@@ -1344,6 +1610,7 @@ const OPENED: (&str, &str) = ("opened", "32");
 /// When, what (a word and its colour), which connection, and what else there is to say.
 fn line(at: i64, (word, colour): (&str, &str), c: &Conn, more: &str) -> String {
     let mut l = format!("{}  {}  {:<18} {:>7}  {:<10}  {:<21}", clock(at), paint(word, colour), program(&c.who), c.who.pid.map_or("-".into(), |p| p.to_string()), direction(c), remote(c));
+    let more = [said(c).as_str(), more].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ");
     if !more.is_empty() {
         l.push_str(&format!("  {more}"));
     }
@@ -1355,10 +1622,11 @@ fn line(at: i64, (word, colour): (&str, &str), c: &Conn, more: &str) -> String {
 }
 
 /// How long a connection that closed had lasted, from the look that found it first: a second or so less
-/// than it was. No start is known of one that was there `before`, and of one in a namespace that isn't
-/// read or that was left out of the list.
+/// than it was; where packets were read, from its first packet. No start is known of one that was there `before`, and of one in a
+/// namespace that isn't read or that was left out of the list.
 fn lasted(c: &Conn, now: i64, before: bool) -> String {
     match age(c, now) {
+        Some(0) if c.seen.is_some() => "lasted less than a second".into(),
         Some(0) => "lasted about 1s".into(),
         Some(s) => format!("lasted {}", fmt_duration(s)),
         None if c.opened.is_some() => "over between two looks".into(),
@@ -1368,8 +1636,8 @@ fn lasted(c: &Conn, now: i64, before: bool) -> String {
 }
 
 /// What went over it, as far as that is known.
-fn totals(c: &Conn) -> String {
-    let least = if matches!(c.end, End::Reset | End::Missed) { "at least " } else { "" };
+fn totals(c: &Conn, dropped: bool) -> String {
+    let least = if at_least(c, dropped) { "at least " } else { "" };
     match (c.rx, c.tx) {
         (None, None) if c.l4 == UDP => "bytes not counted (UDP)".into(),
         (None, None) if c.end == End::Reset => "reset by its program, bytes not known".into(),
@@ -1426,6 +1694,32 @@ fn ecs(change: &Change, run: i64, host: &str, now: i64) -> Value {
         // at the end only: a sum over all lines counts each byte once
         put(&[side, "bytes"], bytes.filter(|_| over).map(Value::from));
     }
+    if let Some(s) = c.seen.as_deref() {
+        let app = Some(s.app).filter(|a| !a.is_empty());
+        // what only the port says is no protocol that was seen
+        put(&["network", "protocol"], app.filter(|_| s.sure).map(Value::from));
+        put(&["ctrlpanel", "protocol", "by_port"], app.filter(|_| !s.sure).map(Value::from));
+        put(&["ctrlpanel", "protocol", "note"], Some(known(&s.note)));
+        let other = if mine { "destination" } else { "source" };
+        put(
+            match s.name_by {
+                Some(NameBy::Tls | NameBy::Quic) => &["tls", "client", "server_name"],
+                Some(NameBy::Http) => &["url", "domain"],
+                Some(NameBy::Dns) if asks_names(s.app) => &["dns", "question", "name"],
+                // the name whose address was looked up before
+                _ => if mine { &["destination", "domain"] } else { &["source", "domain"] },
+            },
+            Some(known(&s.name)),
+        );
+        put(&["network", "vlan", "id"], s.vlan.map(|v| v.to_string().into()));
+        // "single armed monitoring ... should only use observer.ingress" (ECS, observer fields)
+        put(&["observer", "ingress", "interface", "name"], Some(known(&s.iface)));
+        // all of them for UDP only: of TCP the large ones aren't read
+        if over && c.l4 == UDP {
+            put(&[other, "packets"], Some(s.packets[0].into()));
+            put(&[if mine { "source" } else { "destination" }, "packets"], Some(s.packets[1].into()));
+        }
+    }
     put(&["process", "pid"], w.pid.map(Value::from));
     put(&["process", "name"], Some(known(&w.name)));
     put(&["process", "executable"], x.path.clone().map(Value::from));
@@ -1440,7 +1734,7 @@ fn ecs(change: &Change, run: i64, host: &str, now: i64) -> Value {
         ("state", c.state.word().into()),
         ("kernel_state", known(c.kernel_state)),
         ("local_only", c.local_only().into()),
-        ("end", json!(end(c.end))),
+        ("end", json!(end(c))),
         ("rtt_ms", json!(c.rtt_us.map(|u| f64::from(u) / 1000.0))),
         ("segments_resent", json!(c.resent)),
         ("bytes_in_so_far", json!(c.rx.filter(|_| !over))),
@@ -1506,12 +1800,37 @@ fn account_names() -> impl FnMut(u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sys::conns::sample;
+    use crate::sys::conns::{Seen, sample, sample_closer};
     use crate::sys::who::Place;
     use std::cell::Cell;
 
     fn ask(words: &str) -> Ask {
         read(&words.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>()).unwrap_or_else(|e| panic!("{words}: {e}"))
+    }
+
+    /// A closer look says in the system log when it ended, so SIGTERM and a terminal that goes away ask for the end as
+    /// Ctrl-C does. One that is ignored (nohup) stays so.
+    #[test]
+    fn signals_ask_for_the_end() {
+        for (sig, ignored) in [(libc::SIGINT, false), (libc::SIGTERM, false), (libc::SIGHUP, false), (libc::SIGHUP, true)] {
+            // SAFETY: the child calls only what is async-signal-safe (signal, sigaction, raise, _exit).
+            let status = unsafe {
+                match libc::fork() {
+                    0 => {
+                        libc::signal(sig, if ignored { libc::SIG_IGN } else { libc::SIG_DFL });
+                        end_on(&[libc::SIGINT, libc::SIGTERM, libc::SIGHUP]);
+                        libc::raise(sig);
+                        libc::_exit(if crate::CAPTURE_STOP.load(Ordering::Relaxed) { 7 } else { 8 })
+                    }
+                    pid => {
+                        let mut s = 0;
+                        assert_eq!(libc::waitpid(pid, &mut s, 0), pid);
+                        s
+                    }
+                }
+            };
+            assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == if ignored { 8 } else { 7 }, "signal {sig}, ignored: {ignored}: {status}");
+        }
     }
 
     /// Without the colours: a test run in a terminal has them.
@@ -1548,6 +1867,10 @@ mod tests {
         assert_eq!(ask("all"), Ask { all: true, ..Default::default() });
         assert_eq!(ask("watch"), Ask { watch: true, ..Default::default() });
         assert_eq!(ask("watch seconds 5 all"), Ask { watch: true, all: true, seconds: 5, ..Default::default() });
+        let look = |packets, iface: &str, makers| Look { packets, iface: Some(iface.to_string()).filter(|i| !i.is_empty()), makers };
+        for (words, want) in [("packets", look(true, "", false)), ("packets eth0", look(true, "eth0", false)), ("packets any hook", look(true, "", true)), ("hook packets", look(true, "", true)), ("packets seconds 5", look(true, "", false)), ("packets br-1.12 seconds 5 hook all", look(true, "br-1.12", true)), ("hook", look(false, "", true)), ("packets filter port:443", look(true, "", false))] {
+            assert_eq!(ask(&format!("watch {words}")).look, want, "{words}");
+        }
         let f = ask("watch all seconds 0 filter port:443 not process:curl all");
         assert_eq!((f.watch, f.all, f.seconds, f.filter), (true, true, 0, Filter::parse("port:443 not process:curl all").unwrap()));
         // asked for by name, they aren't left out
@@ -1556,10 +1879,18 @@ mod tests {
             ("filter", "filter needs words after it"),
             ("filter ", "filter needs words after it"),
             ("watch filter   ", "filter needs words after it"),
+            // in the wrong order, or without watch: what would be right
+            ("packets", "packets goes with watch: ctrlpanel net connections watch packets"),
+            ("hook", "hook goes with watch: ctrlpanel net connections watch hook"),
+            ("seconds 5", "seconds goes with watch: ctrlpanel net connections watch seconds"),
+            ("all watch", "watch comes first: ctrlpanel net connections watch"),
+            ("watch eth0 packets", "eth0: an interface goes after packets: packets eth0"),
+            ("watch packets eth0 lo", "lo: not a word this takes"),
+            ("watch filter port:443 packets eth0", "packets goes before filter: ctrlpanel net connections watch packets filter"),
+            ("watch filter hook", "hook goes before filter: "),
             ("filter port:x", "filter: port:x: a port (443)"),
             ("port:443", "port:443: not a word this takes; the words that pick connections go after `filter`"),
             ("curl", "curl: not a word this takes\nusage: "),
-            ("seconds 5", "seconds goes with watch"),
             ("watch seconds", "seconds needs a number"),
             ("watch seconds -1", "seconds -1: a number from 0"),
             ("watch seconds 86401", "seconds 86401: a number"),
@@ -1855,11 +2186,13 @@ AGE  PROGRAM           PID  DIR         REMOTE                                  
 
     /// The names used that aren't our own, each one of the Elastic Common Schema 9.6.0
     /// (generated/csv/fields.csv of github.com/elastic/ecs).
-    const ECS_NAMES: [&str; 39] = [
+    const ECS_NAMES: [&str; 49] = [
         "@timestamp", "container.id", "container.name", "container.runtime", "destination.bytes", "destination.ip", "destination.port", "ecs.version", "event.action", "event.category", "event.dataset", "event.duration", "event.end", "event.kind", "event.module",
         "destination.as.number", "destination.as.organization.name", "destination.geo.country_iso_code", "source.as.number", "source.as.organization.name", "source.geo.country_iso_code", "user.name",
         "event.outcome", "event.start", "event.type", "host.name", "message", "network.community_id", "network.direction", "network.transport", "network.type", "process.executable", "process.name", "process.pid", "source.bytes", "source.ip", "source.port", "user.id",
-        // the root of ours
+        // of a closer look
+        "destination.domain", "destination.packets", "dns.question.name", "network.protocol", "network.vlan.id", "observer.ingress.interface.name", "source.domain", "source.packets", "tls.client.server_name", "url.domain",
+        // the roots of ours
         "ctrlpanel",
     ];
 
@@ -1876,7 +2209,13 @@ AGE  PROGRAM           PID  DIR         REMOTE                                  
     fn events_have_the_names_of_the_common_schema() {
         let s = sample();
         let mut used = std::collections::BTreeSet::new();
-        for c in &s.rows {
+        // a name looked up before, of either end
+        let mut looked_up = sample_closer();
+        for i in [1, 2] {
+            let c = Arc::make_mut(&mut looked_up.rows[i]);
+            c.seen = Some(Arc::new(Seen { name_by: Some(NameBy::Dns), ..(**c.seen.as_ref().unwrap()).clone() }));
+        }
+        for c in s.rows.iter().chain(&sample_closer().rows).chain(&looked_up.rows) {
             for ch in [Change::Already(c.clone()), Change::Opened(c.clone()), Change::Closed(c.clone())] {
                 let mut e = ecs(&ch, 1, "web01", s.at);
                 add_known(&mut e, c, &geo::Place { country: "US".into(), asn: Some(1), org: "x".into(), ..Default::default() }, "alex");
@@ -1926,6 +2265,173 @@ AGE  PROGRAM           PID  DIR         REMOTE                                  
         assert_eq!(ecs(&Change::Opened(Arc::new(c)), 1, "h", 0)["ctrlpanel"]["network_namespace"]["name"], "blue");
     }
 
+    /// What packets said has the names the schema has for it: who named the site decides which. What only the port
+    /// says is no protocol, and TCP's packets aren't counted, as not all of them are read.
+    #[test]
+    fn events_have_what_packets_said() {
+        let s = sample_closer();
+        let closed = |c: &Conn| ecs(&Change::Closed(Arc::new(Conn { state: State::Closed, closed: Some(s.at), ..c.clone() })), 1, "h", s.at);
+        let e = closed(&s.rows[1]);
+        assert_eq!((&e["network"]["protocol"], &e["tls"], &e["observer"], &e["ctrlpanel"]["protocol"]), (&json!("tls"), &json!({"client": {"server_name": "www.example.com"}}), &json!({"ingress": {"interface": {"name": "eth0"}}}), &json!({"note": "1.3 offered"})));
+        assert!(e["destination"].get("packets").is_none() && e.get("url").is_none() && e["network"].get("vlan").is_none(), "{e}");
+        assert_eq!(closed(&s.rows[2])["url"], json!({"domain": "shop.example"}));
+        let e = closed(&s.rows[8]);
+        assert_eq!((e["network"].get("protocol"), &e["ctrlpanel"]["protocol"], &e["network"]["vlan"]), (None, &json!({"by_port": "quic"}), &json!({"id": "12"})));
+        let e = closed(&s.rows[9]);
+        assert_eq!((&e["dns"], &e["source"], &e["destination"]), (&json!({"question": {"name": "nope.example"}}), &json!({"ip": "10.0.0.5", "port": 41000, "bytes": 310, "packets": 8}), &json!({"ip": "9.9.9.9", "port": 53, "bytes": 1204, "packets": 8})));
+        // while it is open neither has bytes nor packets: they are counted once
+        let e = ecs(&Change::Opened(s.rows[9].clone()), 1, "h", s.at);
+        assert!(e["source"].get("packets").is_none() && e["dns"]["question"]["name"] == "nope.example");
+        // QUIC has TLS inside, and a looked up name is the other end's, whichever that is
+        let with = |i: usize, f: &dyn Fn(&mut Seen)| {
+            let mut c = (*s.rows[i]).clone();
+            let mut seen = (**c.seen.as_ref().unwrap()).clone();
+            f(&mut seen);
+            c.seen = Some(Arc::new(seen));
+            c
+        };
+        let e = closed(&with(1, &|s| (s.app, s.name_by) = ("quic", Some(NameBy::Quic))));
+        assert_eq!((&e["network"]["protocol"], &e["tls"]["client"]["server_name"]), (&json!("quic"), &json!("www.example.com")));
+        let e = closed(&with(1, &|s| s.name_by = Some(NameBy::Dns)));
+        assert_eq!((&e["destination"]["domain"], e.get("tls"), e.get("dns")), (&json!("www.example.com"), None, None));
+        assert_eq!(closed(&with(2, &|s| s.name_by = Some(NameBy::Dns)))["source"]["domain"], "shop.example");
+        // nothing recognised, and a name of control characters
+        let e = closed(&with(1, &|s| (s.app, s.name, s.iface) = ("", "a\x1b[2Jb".into(), String::new())));
+        assert_eq!((e["network"].get("protocol"), e.get("observer"), &e["tls"]["client"]["server_name"]), (None, None, &json!("a\u{fffd}[2Jb")));
+        // made by a process that was gone: its name is what it called itself, and no file is named
+        let e = closed(&s.rows[4]);
+        assert_eq!((&e["process"], &e["ctrlpanel"]["process"]["known_by"]), (&json!({"pid": 5002, "name": "sh"}), &json!("maker")));
+        // who knows the bytes of UDP only from packets says when some were lost
+        for (dropped, opened, want) in [(0, Some(s.at - 1), false), (5, Some(s.at - 1), true), (0, None, true)] {
+            let mut st = s.status.clone();
+            st.closer.as_mut().unwrap().dropped = dropped;
+            let mut w = a_watch("watch packets", true);
+            w.keep(&st);
+            let mut out = Pipe { got: vec![], room: 9, kind: io::ErrorKind::Other };
+            for i in [9, 5] {
+                w.write(&Change::Closed(Arc::new(Conn { opened, ..(*s.rows[i]).clone() })), &geo::Place::default(), s.at, false, &mut out).unwrap();
+            }
+            let e: Vec<Value> = String::from_utf8(out.got).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+            assert_eq!([0, 1].map(|i| e[i]["ctrlpanel"]["connection"].get("bytes_at_least").is_some()), [want, false], "{dropped} {opened:?}");
+        }
+    }
+
+    /// The lines with what packets said: the protocol, and its name; a guess has a question mark, a name that a
+    /// process gave itself stands in quotes.
+    #[test]
+    fn a_line_has_the_protocol_and_the_name() {
+        let s = sample_closer();
+        let end = |c: &Conn, closed: bool, dropped| {
+            let c = Arc::new(Conn { closed: closed.then_some(s.at), state: if closed { State::Closed } else { c.state }, ..c.clone() });
+            let l = plain(&change_line(&if closed { Change::Closed(c) } else { Change::Opened(c) }, s.at, false, dropped).unwrap());
+            l.split_once("  ").unwrap().1.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(end(&s.rows[1], false, false), "opened curl 4121 out :54321 93.184.216.34:443 TLS www.example.com");
+        assert_eq!(end(&s.rows[1], true, true), "closed curl 4121 out :54321 93.184.216.34:443 TLS www.example.com, lasted 14s, received 1.1 GiB, sent 1.8 KiB");
+        assert_eq!(end(&s.rows[2], false, false), "opened nginx 3300 in :80 198.51.100.7:51234 HTTP shop.example in web");
+        assert!(end(&s.rows[8], false, false).ends_with(":443 QUIC?"));
+        assert_eq!(end(&s.rows[0], false, false), "new python3 x.py 5001 out :54330 198.51.100.77:4444 no answer yet");
+        assert_eq!(end(&Conn { opened: Some(s.at - 9_000), ..(*s.rows[9]).clone() }, true, false), "closed systemd-resolve 601 out :41000 9.9.9.9:53/udp DNS nope.example, lasted 9s, received 1.2 KiB, sent 310 B");
+        assert!(end(&Conn { opened: Some(s.at - 9_000), ..(*s.rows[9]).clone() }, true, true).ends_with("received at least 1.2 KiB, sent at least 310 B"));
+        assert!(end(&s.rows[9], true, false).ends_with("received at least 1.2 KiB, sent at least 310 B"), "it was there before its packets were read");
+        // nobody said that it closed, only that no packet of it came: a socket that isn't connected can still be open
+        let quiet = Conn { opened: Some(s.at - 9_000), kernel_state: "UNCONN", state: State::Closed, end: End::Missed, ..(*s.rows[9]).clone() };
+        assert_eq!(end(&quiet, true, false), "silent systemd-resolve 601 out :41000 9.9.9.9:53/udp DNS nope.example, lasted 9s, received 1.2 KiB, sent 310 B");
+        assert_eq!((super::end(&quiet), super::end(&Conn { end: End::Told, ..quiet.clone() }), super::end(&Conn { kernel_state: "ESTAB", ..quiet.clone() })), (Some("silent"), Some("told"), Some("missed")));
+        assert_eq!(end(&s.rows[4], true, false), "closed \"sh\" 5002 out :54299 203.0.113.10:22 lasted 1m, received 0 B, sent 0 B");
+        assert_eq!(program(&Who { program: "/usr/bin/dash".into(), ..s.rows[4].who.clone() }), "sh");
+        // a long name keeps its end, and can't look like more of the line
+        let long = format!("{}.evil.test", "www.example.com lasted ".repeat(8));
+        let mut c = (*s.rows[1]).clone();
+        c.seen = Some(Arc::new(Seen { name: long, ..(**c.seen.as_ref().unwrap()).clone() }));
+        let t = said(&c);
+        assert!(t.starts_with("TLS …") && t.ends_with("lasted .evil.test") && t.chars().count() == 4 + NAME_MAX, "{t}");
+    }
+
+    /// A filter for what only packets tell: whether any are read decides what is said of those it can't tell; and
+    /// one that is recognised a moment after it opened is told of then, not only at its end.
+    #[test]
+    fn a_filter_for_what_packets_tell() {
+        for (f, want) in [("app:tls", true), ("not name:example.com", true), ("-iface:eth0", true), ("proto:udp,tls", true), ("VLAN:12", true), ("proto:=TCP", false), ("process:curl port:443", false), ("\"app:tls\"", false), ("app", false)] {
+            assert_eq!(asks_packets(f), want, "{f}");
+        }
+        assert!(unsure(3, None).unwrap().contains("program, user, port or direction isn't known") && unsure(3, Some(true)).unwrap().contains("whose protocol, name, program") && unsure(3, Some(false)).unwrap().ends_with("as only packets tell them and none are read") && unsure(0, Some(false)).is_none());
+        // (the words themselves are sys::connfilter's: where it doesn't read them yet there is nothing to filter)
+        if Filter::parse("app:tls").is_err() {
+            return;
+        }
+        let s = sample_closer();
+        let bare = |i: usize| Arc::new(Conn { seen: None, ..(*s.rows[i]).clone() });
+        assert!(text(&sample(), "filter app:tls", None)[0].contains("whose protocol, name and interface aren't known"));
+        for words in ["watch packets filter app:tls", "watch filter app:tls"] {
+            let mut w = a_watch(words, false);
+            let mut out = Pipe { got: vec![], room: 99, kind: io::ErrorKind::Other };
+            // curl opened, a shell on another machine was open before: neither has said what it is
+            for c in [Change::Opened(bare(1)), Change::Already(bare(7)), Change::Opened(bare(2))] {
+                w.change(&c, &mut out).unwrap();
+            }
+            w.answers(&Snapshot { seq: 1, rows: vec![bare(1), bare(7), bare(2)], ..s.clone() }, false, &mut out).unwrap();
+            assert!(out.got.is_empty());
+            let tls = |i: usize| Arc::new(Conn { seen: s.rows[1].seen.clone(), ..(*s.rows[i]).clone() });
+            w.answers(&Snapshot { seq: 2, rows: vec![tls(1), tls(7), s.rows[2].clone()], ..s.clone() }, false, &mut out).unwrap();
+            w.change(&Change::Closed(Arc::new(Conn { state: State::Closed, closed: Some(s.at), ..(*tls(1)).clone() })), &mut out).unwrap();
+            let lines: Vec<String> = String::from_utf8(out.got).unwrap().lines().map(plain).collect();
+            let reads = words.contains("packets");
+            assert_eq!((lines.len(), w.sum.opened, w.sum.closed, w.sum.already), (2, 1, 1, usize::from(reads)), "{words}: {lines:?}");
+            assert!(lines[0].starts_with(&clock(s.at - 14_000)) && lines[0].contains("  opened  curl") && lines[0].ends_with("TLS www.example.com"), "{lines:?}");
+        }
+    }
+
+    /// Looking closer takes root, and an interface that is there; the refusal says what to type.
+    #[test]
+    fn a_closer_watch_is_refused_in_plain_words() {
+        let ifaces = ["lo".to_string(), "eth0".to_string()];
+        let look = |words: &str| ask(words).look;
+        let no = |words: &str, root| may_look(&look(words), root, &ifaces).unwrap_err();
+        assert_eq!(no("watch packets eth0", false), "reading packets needs root: sudo ctrlpanel net connections watch packets\nwithout packets it runs as anyone");
+        assert!(no("watch hook", false).starts_with("loading the eBPF program that notes who makes each socket needs root: sudo ctrlpanel net connections watch hook\n"));
+        assert!(no("watch packets hook", false).contains(" need root: sudo ctrlpanel net connections watch packets hook\nwithout packets and hook it"));
+        assert_eq!(no("watch packets eth9", true), "packets eth9: no interface here has that name; there are lo, eth0");
+        assert!(may_look(&look("watch packets eth0 hook"), true, &ifaces).is_ok() && may_look(&look("watch packets eth9"), true, &[]).is_ok());
+        assert_eq!(doing(&look("watch packets eth0 hook")), "reading packets on eth0, having the kernel note who makes each socket");
+        assert_eq!((doing(&look("watch packets")), doing(&look("watch hook"))), ("reading packets on every interface".into(), "having the kernel note who makes each socket".into()));
+    }
+
+    /// What a closer look does and can't do is said once, when it is known; the end says what was dropped at any
+    /// time, and who tried ports here.
+    #[test]
+    fn a_closer_watch_says_how_it_goes() {
+        let st = |f: &dyn Fn(&mut Looking)| {
+            let mut st = sample_closer().status;
+            f(st.closer.as_mut().unwrap());
+            st
+        };
+        let mut w = a_watch("watch packets hook", false);
+        let first = st(&|l| (l.program, l.dropped) = (None, 0));
+        w.keep(&first);
+        assert!(w.news(&first).is_empty() && w.news(&Status::default()).is_empty());
+        w.keep(&st(&|_| ()));
+        assert_eq!(w.news(&st(&|_| ())), ["eBPF program 1111 notes who makes each socket until this ends (audit keys cp_rootkit_bpf and cpb_rootkit_bpf)"]);
+        let gone = st(&|l| (l.no_packets, l.dropped, l.tries) = (Some("the process that reads packets says: x\x1b.".into()), 0, vec![]));
+        w.keep(&gone);
+        assert_eq!(w.news(&gone), ["may be missing: protocols, names and the bytes of UDP: no packets are read: the process that reads packets says: x\u{fffd}"]);
+        assert!(w.news(&gone).is_empty(), "once");
+        let l = plain(&w.last_line(&Ended::Stopped, Some(&Snapshot { status: first, ..sample_closer() })));
+        assert!(l.contains(" Tried here without an answer: 203.0.113.77 (4211 ports), 198.51.100.20 (1 port). May be missing: ") && l.contains("the kernel dropped 12 packets before") && l.contains("no packets are read: the process"), "{l}");
+        let many: Vec<Try> = (0..5).map(|i| Try { from: [192, 0, 2, i].into(), ports: 9, packets: 9, first: 0, last: 0 }).collect();
+        assert!(tried(&many, 0).ends_with("192.0.2.2 (9 ports) and 2 more.") && tried(&many, 1800).ends_with(" and 1802 more."));
+        // nothing of it where nobody asked
+        let mut w = a_watch("watch", false);
+        assert!(!plain(&w.last_line(&Ended::Stopped, Some(&sample()))).contains("Tried"));
+        // the sum of UDP's bytes is what was read
+        let s = sample_closer();
+        for (dropped, opened, want) in [(false, Some(1), "received 1.2 KiB and sent 310 B"), (true, Some(1), "received at least 1.2 KiB and sent at least 310 B"), (false, None, "at least")] {
+            let mut m = Sum::default();
+            m.close(&Conn { state: State::Closed, opened, ..(*s.rows[9]).clone() }, dropped);
+            assert!(m.line(Duration::ZERO, &Ended::Time, "", &[]).contains(want));
+        }
+    }
+
     /// One that only a close message told of, in a namespace that isn't read: not this machine's own.
     #[test]
     fn a_namespace_known_by_its_number_only() {
@@ -1933,7 +2439,7 @@ AGE  PROGRAM           PID  DIR         REMOTE                                  
         let c = Conn { who, opened: None, ..(*sample().rows[3]).clone() };
         assert_eq!(conn_json(&c, "", 0)["network_namespace"], json!({"inode": null, "name": "nsid 3"}));
         assert_eq!(ecs(&Change::Closed(Arc::new(c.clone())), 1, "h", 0)["ctrlpanel"]["network_namespace"], json!({"name": "nsid 3"}));
-        let l = plain(&change_line(&Change::Closed(Arc::new(c)), 0, false).unwrap());
+        let l = plain(&change_line(&Change::Closed(Arc::new(c)), 0, false, false).unwrap());
         assert!(l.ends_with("  its start wasn't seen, received 52.3 KiB, sent 420 B  in nsid 3"), "{l}");
         assert_eq!(namespace(&Who::default()), None);
     }
@@ -1985,7 +2491,7 @@ AGE  PROGRAM           PID  DIR         REMOTE                                  
     #[test]
     fn a_line_as_each_opens_and_closes() {
         let s = sample();
-        let line = |ch: Change| plain(&change_line(&ch, s.at, false).unwrap_or_default());
+        let line = |ch: Change| plain(&change_line(&ch, s.at, false, false).unwrap_or_default());
         let (open, close) = (|i: usize| line(Change::Opened(s.rows[i].clone())), |i: usize| line(Change::Closed(s.rows[i].clone())));
         let cut = |l: String| l.split_once(' ').unwrap().1.trim().to_string();
         assert!(open(1).starts_with(&clock(s.at - 14_000)), "{}", open(1));
@@ -2001,12 +2507,18 @@ AGE  PROGRAM           PID  DIR         REMOTE                                  
         assert_eq!(cut(close(6)), "closed  sshd (listener)        812  in :22      192.0.2.200:40000      over between two looks, received 21 B, sent 41 B");
         // there before: only counted, and its age isn't known; nor is it of one nobody saw begin
         assert_eq!(line(Change::Already(s.rows[7].clone())), "");
-        let of = |c: &Conn, end, closed: i64, before| plain(&change_line(&Change::Closed(Arc::new(Conn { state: State::Closed, end, closed: Some(closed), ..c.clone() })), s.at, before).unwrap());
+        let of = |c: &Conn, end, closed: i64, before| plain(&change_line(&Change::Closed(Arc::new(Conn { state: State::Closed, end, closed: Some(closed), ..c.clone() })), s.at, before, false).unwrap());
         let over = |c: &Conn, end, closed| of(c, end, closed, true);
         assert!(of(&s.rows[7], End::Missed, s.at, false).ends_with("  its start wasn't seen, received at least 117.2 KiB, sent at least 1.3 MiB"));
         assert!(over(&s.rows[7], End::Missed, s.at).ends_with("  was open before, received at least 117.2 KiB, sent at least 1.3 MiB"), "{}", over(&s.rows[7], End::Missed, s.at));
         assert!(over(&s.rows[9], End::Told, s.at).ends_with("  was open before, bytes not counted (UDP)"));
         assert!(over(&s.rows[1], End::Told, s.at - 13_600).contains("lasted about 1s, "));
+        // packets say when it began, and a look finds it up to a second later; one refused at once wasn't refused after a second
+        let short = |state| Conn { state, opened: Some(s.at - 20), closed: Some(s.at - 8), seen: sample_closer().rows[1].seen.clone(), ..(*s.rows[1]).clone() };
+        assert!(line(Change::Closed(Arc::new(short(State::Closed)))).contains("lasted less than a second, "), "{}", line(Change::Closed(Arc::new(short(State::Closed)))));
+        assert!(line(Change::Closed(Arc::new(short(State::Failed)))).ends_with("no connection"), "{}", line(Change::Closed(Arc::new(short(State::Failed)))));
+        // its first packet said when it began: no second is missing
+        assert!(over(&crate::sys::conns::sample_closer().rows[1], End::Told, s.at - 13_998).contains("lasted less than a second, "));
         let late = Conn { state: State::Failed, closed: Some(s.at + 126_000), ..(*s.rows[0]).clone() };
         assert!(line(Change::Closed(Arc::new(late))).ends_with("  no connection after 2m"));
         assert!(line(Change::Lost).contains("  lost    messages were lost"));
@@ -2053,7 +2565,7 @@ AGE  PROGRAM           PID  DIR         REMOTE                                  
         let p = picked(&s, "");
         let mut out = text(&s, "", None);
         out.extend(text(&s, "", Some(80)));
-        out.push(plain(&change_line(&Change::Closed(s.rows[0].clone()), 0, false).unwrap()));
+        out.push(plain(&change_line(&Change::Closed(s.rows[0].clone()), 0, false, false).unwrap()));
         out.push(ecs(&Change::Closed(s.rows[0].clone()), 1, "h", 0).to_string());
         // JSON writes a control character as \u001b, which `jq -r` turns back into one
         let v = list_json(&s, &p);
@@ -2158,9 +2670,9 @@ AGE  PROGRAM           PID  DIR         REMOTE                                  
         // Ctrl-C: what had come by then is printed, and the sum
         let (why, out, sum) = follow("watch", false, all(), 99, ok, "Ctrl-C");
         assert_eq!((why, out.len()), (Ended::Stopped, 12));
-        let line = |sum: &Sum, why: &Ended| plain(&sum.line(Duration::from_millis(12_345), why, &[]));
+        let line = |sum: &Sum, why: &Ended| plain(&sum.line(Duration::from_millis(12_345), why, "", &[]));
         assert_eq!(line(&sum, &Ended::Stopped), "Watched 12.3 s (stopped): 6 opened, 3 closed, 1 failed, 1 asked for, no answer yet; those that closed received at least 52.3 KiB and sent at least 461 B (1 of them without a count); 4 open before. 1 more between this machine's own programs: watch all. Messages were lost once.");
-        assert!(sum.line(Duration::ZERO, &Ended::Time, &["a".into(), "b".into()]).contains(" May be missing: a; b."));
+        assert!(sum.line(Duration::ZERO, &Ended::Time, "", &["a".into(), "b".into()]).contains(" May be missing: a; b."));
         assert_eq!(line(&Sum::default(), &Ended::Time), "Watched 12.3 s: 0 opened, 0 closed, 0 failed; 0 open before.");
         // as JSON those there before are events too, and each line is one
         let (_, out, _) = follow("watch all", true, all(), 99, ok, "Ctrl-C");
@@ -2227,7 +2739,7 @@ AGE  PROGRAM           PID  DIR         REMOTE                                  
     /// The words of the lines ("opened"), and the sum's numbers in the same words.
     fn words_and_sum(lines: &[String], w: &Watch) -> (Vec<String>, String) {
         let words = lines.iter().map(|l| l.split_whitespace().nth(1).unwrap().to_string()).collect();
-        (words, plain(&w.sum.line(Duration::ZERO, &Ended::Time, &[])).split_once(": ").unwrap().1.split(';').next().unwrap().to_string())
+        (words, plain(&w.sum.line(Duration::ZERO, &Ended::Time, "", &[])).split_once(": ").unwrap().1.split(';').next().unwrap().to_string())
     }
 
     /// One that is asked for is "new", and opened only once there is an answer: so none closes that didn't
@@ -2401,9 +2913,10 @@ AGE  PROGRAM           PID  DIR         REMOTE                                  
         s.rows.iter_mut().for_each(|c| Arc::make_mut(c).rx_rate = None);
         let p = Picked { unnamed: true, unplaced: Bases::None.lack(&Filter::parse("where:de").unwrap(), ""), ..picked(&s, "") };
         let mut all = missing_here(&Snapshot { status: st, ..s.clone() }, &p);
-        all.extend(missing(&Status { no_diag: why, ..Default::default() }));
+        let closer = Looking { look: Look { packets: true, iface: None, makers: true }, no_packets: why.clone(), no_makers: why.clone(), no_tracks: why.clone(), forgot_at: Some(0), dropped: 7, left_out: 7, ..Default::default() };
+        all.extend(missing(&Status { no_diag: why, closer: Some(closer), ..Default::default() }));
         all.extend(crate::sys::who::UNSEEN.map(|w| format!("the program of 7 connections: {w}")));
-        assert!(all.len() >= 16, "{all:#?}");
+        assert!(all.len() >= 22, "{all:#?}");
         // the row has all of it, or what stands before a reason
         let has = |l: &String| {
             let l = l.replace('7', "N").replace("the program of 1 connection:", "the program of N connections:").replace("the program of 2 connections:", "the program of N connections:");
@@ -2420,9 +2933,9 @@ AGE  PROGRAM           PID  DIR         REMOTE                                  
         let sum = |rows: &[(usize, End)]| {
             let mut m = Sum::default();
             for (i, end) in rows {
-                m.close(&Conn { state: if *i == 4 { State::Failed } else { State::Closed }, end: *end, ..(*s.rows[*i]).clone() });
+                m.close(&Conn { state: if *i == 4 { State::Failed } else { State::Closed }, end: *end, ..(*s.rows[*i]).clone() }, false);
             }
-            let l = plain(&m.line(Duration::ZERO, &Ended::Time, &[]));
+            let l = plain(&m.line(Duration::ZERO, &Ended::Time, "", &[]));
             l.split_once(" failed").unwrap().1.strip_suffix("; 0 open before.").unwrap().to_string()
         };
         let (told, reset, missed) = (End::Told, End::Reset, End::Missed);

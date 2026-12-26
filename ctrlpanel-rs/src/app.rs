@@ -2385,6 +2385,8 @@ impl App {
                 // one of the row's actions: the popup closes and the view does it, on the same row
                 code if actions.iter().any(|(_, c)| *c == code) => {
                     let k = KeyEvent::new(code, KeyModifiers::NONE);
+                    // what it opens doesn't offer it again
+                    self.asked = code;
                     let a = if self.back_to_row() {
                         let a = self.views[self.cur].key(k, &self.sh);
                         self.about_key = self.row_key();
@@ -3021,8 +3023,14 @@ impl App {
         // the key bar, and the key that opened the box isn't offered in it
         let toggles: Vec<KeyCode> = self.views[self.cur].chips().iter().filter(|c| !c.button).map(|c| c.key).collect();
         let asked = self.asked;
+        let all = hint_actions(&hints);
+        let words = |l: &str| l.split_once("  ").map_or(String::new(), |(_, t)| t.to_string());
+        // nor is a box about the row that a key of the page opened
+        if asked != KeyCode::Enter && all.iter().any(|(l, c)| *c == asked && page_action(&words(l))) {
+            return Vec::new();
+        }
         // (several keys on one cap show the page's lists: "l L m f s")
-        hint_actions(&hints).into_iter().filter(|(l, _)| !l.split("  ").next().is_some_and(|k| k.contains(' '))).filter(|(l, c)| *c != KeyCode::Esc && *c != asked && !toggles.contains(c) && !page_action(l.split_once("  ").map_or("", |(_, t)| t)) && !(*c == KeyCode::Enter && asked == KeyCode::Enter)).collect()
+        all.into_iter().filter(|(l, _)| !l.split("  ").next().is_some_and(|k| k.contains(' '))).filter(|(l, c)| *c != KeyCode::Esc && *c != asked && !toggles.contains(c) && !page_action(&words(l)) && !(*c == KeyCode::Enter && asked == KeyCode::Enter)).collect()
     }
 
     /// The popup for a row its view opens nothing for: each column's header and value, and the
@@ -5057,6 +5065,7 @@ fn form_verb(tag: &str) -> &'static str {
         "nd-speed" | "nd-lan" | "tool" => "run",
         "nd-iface" => "use it",
         "cap-start" => "capture",
+        "cx-look" => "start",
         "cap-open" => "open",
         "ldap-lookup" => "look up",
         // it downloads the databases or deletes them, as chosen
@@ -5097,7 +5106,7 @@ fn page_action(what: &str) -> bool {
         // every package, not the one the box is about
         "upgrade all", "full upgrade", "update all", "remove unused", "refresh the package lists", "finish an interrupted",
         // the page's own settings, and what it measures or watches as a whole
-        "filters", "test message", "geoip", "rule set", "by interface", "masquerade", "ip forwarding", "what is left", "run the checks", "compare all", "target", "monitoring", "prometheus", "alert log", "open a file", "deep scan", "what was checked", "next group", "start recording", "stop recording", "every n", "keep ", "apply all", "save current", "fail2ban bans",
+        "filters", "test message", "geoip", "rule set", "by interface", "masquerade", "ip forwarding", "what is left", "run the checks", "compare all", "who tried ports", "target", "monitoring", "prometheus", "alert log", "open a file", "deep scan", "what was checked", "next group", "start recording", "stop recording", "every n", "keep ", "apply all", "save current", "fail2ban bans",
     ];
     const WHOLE: &[&str] = &["new", "add", "interface", "window", "export", "capture / stop", "clear"];
     let w = what.to_lowercase();

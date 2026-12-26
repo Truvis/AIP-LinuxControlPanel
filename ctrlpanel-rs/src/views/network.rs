@@ -953,6 +953,9 @@ impl View for Network {
         if tag.starts_with("cap-") {
             return self.cap.form(tag, v);
         }
+        if tag.starts_with("cx-") {
+            return self.live.form(tag, &v, sh);
+        }
         if tag == "geo-db" {
             let remove = v.first().is_some_and(|x| x.starts_with("remove"));
             if sh.dry_run {
@@ -1196,7 +1199,7 @@ impl View for Network {
             return self.diag.note(sh.is_root);
         }
         if self.is_live() {
-            return self.live.note();
+            return self.live.note(sh.is_root);
         }
         match self.sub {
             0 if !self.net.pending.is_empty() => "changes are waiting in Proxmox VE: interfaces are locked",
