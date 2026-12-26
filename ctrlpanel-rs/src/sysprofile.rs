@@ -238,13 +238,23 @@ pub fn list(dir: &str) -> Result<Vec<(String, SysProfile)>, String> {
 }
 
 /// Add one sub-plan to the combined one: its steps (on the writes before it), follow-ups, notes
-/// and restarts.
+/// and restarts, and its lockout guard. Its first step starts the timer that undoes it: with the
+/// guard lost, nobody was asked to keep the change, and a firewall that loading a profile had
+/// turned on went off again three minutes later without a word.
 fn merge(ctx: &Ctx, into: &mut Plan, p: Plan) {
     ctx.absorb(&p);
     into.steps.extend(p.steps);
-    into.after.extend(p.after);
+    for a in p.after {
+        if !into.after.contains(&a) {
+            into.after.push(a);
+        }
+    }
     into.notes.extend(p.notes);
     into.restart.extend(p.restart);
+    // one at most: of the parts of a profile only the checks can bring one (plan_fix sees to that)
+    if p.keep.is_some() {
+        into.keep = p.keep;
+    }
 }
 
 /// The plan that brings this machine to the profile, everything but the firewall: tuning values
@@ -354,6 +364,20 @@ pub fn firewall_plan(ctx: &Ctx, p: &SysProfile) -> Result<Plan, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A profile that turns the firewall on waits to be kept, as the fix by itself does.
+    #[test]
+    fn a_profile_that_turns_the_firewall_on_waits_to_be_kept() {
+        let root = crate::fsys::Root(std::env::temp_dir().join(format!("cp-profile-fw-{}", std::process::id())));
+        root.write_atomic("/etc/default/ufw", b"DEFAULT_INPUT_POLICY=\"DROP\"\n", 0o644, None).unwrap();
+        root.write_atomic("/etc/ssh/sshd_config", b"", 0o644, None).unwrap();
+        let ctx = Ctx::fake(root.clone(), Family::Debian, &[("ufw status verbose", 0, "Status: inactive\n"), ("ufw show added", 0, "(None)\n"), ("sshd -T", 0, "port 22\n")]);
+        let p = SysProfile { ctrlpanel_profile: 1, name: "t".into(), checks: vec!["svc-firewall".into()], ..SysProfile::default() };
+        let plan = load_plan(&ctx, Family::Debian, &p).unwrap();
+        let timers = plan.steps.iter().filter(|s| matches!(s, Step::Guard { argv } if argv[0] == "systemd-run")).count();
+        assert_eq!((timers, plan.keep.as_ref().map(|k| k.secs)), (1, Some(180)));
+        let _ = std::fs::remove_dir_all(&root.0);
+    }
 
     /// A directory of profiles that can't be read says so: "none saved" is only for one that isn't
     /// there or is empty. A user got the latter, as the directory is root's (0750).

@@ -1918,10 +1918,10 @@ dialogs and previews worth showing (each declined), in web01, a booted Ubuntu 24
 
 ```bash
 sh tests/e2e/capture-web01.sh target/release/ctrlpanel cap2404    # about 5 minutes
-docker exec cap2404 python3 /work/capture.py                      # the tour, about 12 minutes
+docker exec cap2404 python3 /work/capture.py                      # the tour, about 10 minutes
 docker exec cap2404 sh /work/incident-demo.sh                     # a made-up incident, then Investigate
 docker exec cap2404 python3 /work/capture.py --only investigate
-docker exec cap2404 sh /work/perfhist-demo.sh                     # a day of sysstat samples, about 8 minutes
+docker exec cap2404 sh /work/perfhist-demo.sh                     # a day of sysstat samples, about 6 minutes
 docker exec cap2404 python3 /work/capture.py --only history
 docker cp cap2404:/work/shots work-cap
 python3 tests/e2e/render.py work-cap work-cap/out                 # needs pyte, rsvg-convert and Pillow

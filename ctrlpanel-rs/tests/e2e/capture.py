@@ -15,7 +15,7 @@ Run as root in web01, the booted container capture-web01.sh makes (it runs `--se
   python3 capture.py --only NAME[,NAME] # some parts of it: dashboard processes services startup
                                         # logs network storage users packages kernel security
                                         # cleanup tuning containers troubleshoot apps settings
-  python3 capture.py --only investigate # Investigate on incident-demo.sh's traces, and System settings
+  python3 capture.py --only investigate # Investigate on the traces incident-demo.sh leaves
   python3 capture.py --only history     # Troubleshoot › History on perfhist-demo.sh's day
   python3 capture.py --only storage-vm  # the kernel-backed Storage tabs only, for a VM
   python3 capture.py --only security-vm # Security's Controls, for a VM with SELinux
@@ -389,6 +389,12 @@ def page(section, tab="", want="", secs=20):
         wait(want, secs)
 
 
+def dim():
+    """A message on the status line dims 12 s after it came: without this, one that announced work
+    ("reading ...", "looking for ...") stands out in the picture though the work is done."""
+    pump(13)
+
+
 def shot(name):
     """Save the stream so far as OUT/NAME.raw, after 0.6 s more for the last redraw."""
     pump(0.6)
@@ -455,7 +461,7 @@ def processes():
     # something that takes CPU time
     subprocess.run("systemd-run -q --collect --unit=compress --uid=bob -p StandardOutput=null xz -9 -c /srv/media/video/video.tar", shell=True)
     panel()
-    page("2", "List", r"[1-9]\d\.\d .* xz -9"); key(HOME); shot("02-processes")
+    page("2", "List", r"[1-9]\d\.\d .*xz -9"); key(HOME); shot("02-processes")
     subprocess.run(["systemctl", "stop", "compress"], stderr=subprocess.DEVNULL)
     page("2", "Tree"); shot("02b-processes-tree")
     # two copies at a steady pace (dd drops the files from the page cache, so they are read again)
@@ -547,7 +553,7 @@ def network():
     # six seconds of packets, with names looked up, a page over HTTPS and one over HTTP among them
     page("6", "Capture"); key("s", 1); key(TAB); key(TAB); key("\x15"); typed("6"); key(ENTER, 1); wait("capturing")
     subprocess.run("sleep 3; curl -sk -o /dev/null https://www.example.net/; curl -s -o /dev/null http://www.example.net/news", shell=True)
-    wait(r"done \("); key(HOME); shot("13n-network-capture")
+    wait(r"done \("); key(HOME); dim(); shot("13n-network-capture")
 
 
 def storage():
@@ -641,6 +647,7 @@ def tuning():
     page("+", "Settings"); pump(2); shot("27-tuning")
     page("+", "Suggestions", "Redis"); shot("27b-tuning-suggestions")
     page("+", "Profiles"); shot("27c-tuning-profiles")
+    page("+", "System settings"); find("Log in with a password"); key("i", 2); shot("27d-tuning-system-settings")
 
 
 def containers():
@@ -687,7 +694,7 @@ def settings():
 
 
 def investigate():
-    # Investigate after incident-demo.sh, and Tuning › System settings
+    # Investigate after incident-demo.sh
     panel()
     # the evidence first, for a case
     page("@", "Evidence"); key("n", 1); typed("IR-2026-014"); key(TAB); key("\x15"); typed("alice"); key(TAB)
@@ -700,15 +707,14 @@ def investigate():
     key(ESC, 1)
     # the indicators of a report, as reports write them
     page("@", "Indicators"); key("n", 1); typed("hxxp://203.0.113[.]9:8080/stage2 /tmp/.kworker.sh 203.0.113.45 evil[.]example"); key(ENTER, 2)
-    wait(r"\d+ found", 180); shot("33e-investigate-indicators")
-    page("+", "System settings"); find("Log in with a password"); key("i", 2); shot("27d-tuning-system-settings")
+    wait(r"\d+ found", 180); dim(); shot("33e-investigate-indicators")
 
 
 def history():
     # Troubleshoot › History: yesterday, the day perfhist-demo.sh recorded
     panel()
     page("!", "History"); pump(3)
-    key("[", 8); shot("29c-troubleshoot-history")
+    key("[", 8); dim(); shot("29c-troubleshoot-history")
 
 
 TOUR = [dashboard, processes, services, startup, logs, network, storage, users, packages, kernel, security, cleanup,

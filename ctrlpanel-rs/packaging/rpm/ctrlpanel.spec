@@ -82,6 +82,8 @@ fi
 - Release 0.6.6: one line installs, updates, tries and removes a release (packaging/get.sh).
 - install.sh works where nothing runs from /tmp, and leaves no half file on a full disk; the
   Arch package builds with makepkg; the Ansible playbook needs two files of a release.
+- Loading a system profile that turns the firewall on waits to be kept: the firewall went off
+  again after three minutes, unasked. On Debian and Ubuntu a package on hold is installed.
 - Rootkit scan no longer takes a daemon in a chroot, such as HAProxy, for a disguised program.
 - The keys for help and quit can be read in the Terminal theme on a dark terminal.
 - An old "cancelled" no longer stands under a change just applied; audit names each area once;

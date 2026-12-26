@@ -1013,6 +1013,10 @@ pub fn plan_fix(ctx: &Ctx, selected: &[&Check]) -> Result<Plan, String> {
                     }
                 }
                 if p.keep.is_some() {
+                    // a plan has one guard: the timer of a second one would undo its part unasked
+                    if plan.keep.is_some() {
+                        return Err(format!("{} waits to be kept, and so does another of these: fix them one at a time", p.source));
+                    }
                     plan.keep = p.keep;
                 }
             }

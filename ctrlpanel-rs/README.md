@@ -147,7 +147,7 @@ snapshot, an NBD export, an iSCSI target and SELinux enforcing. A few highlights
 <td><img src="screenshots/13j-network-forwarding.png" alt="Network forwarding"><br><sub>Network › Forwarding: port forwards and masquerading through the firewall in charge</sub></td>
 </tr>
 <tr>
-<td><img src="screenshots/14h-storage-raid.png" alt="Storage, RAID"><br><sub>Storage › RAID: md arrays, members, rebuilds and checks (Fedora 44 VM)</sub></td>
+<td><img src="screenshots/14h-storage-raid.png" alt="Storage, RAID"><br><sub>Storage › RAID: md arrays and their members; check, repair, add a disk (Fedora 44 VM)</sub></td>
 <td><img src="screenshots/14k-storage-network-disks.png" alt="Storage, network disks"><br><sub>Storage › Network disks: NBD and iSCSI, their disks and whether they connect at boot (Fedora 44 VM)</sub></td>
 </tr>
 <tr>
@@ -180,7 +180,7 @@ snapshot, an NBD export, an iSCSI target and SELinux enforcing. A few highlights
 </tr>
 <tr>
 <td><img src="screenshots/13l-network-diagnose.png" alt="Network, Diagnose"><br><sub>Network › Diagnose: an interface checked layer by layer; the first failure is the verdict</sub></td>
-<td><img src="screenshots/14l-storage-disk-health.png" alt="Storage, Disk health"><br><sub>Storage › Disk health: each drive's SMART data, worst first, and what each finding means (Fedora 44 VM)</sub></td>
+<td><img src="screenshots/14l-storage-disk-health.png" alt="Storage, Disk health"><br><sub>Storage › Disk health: each drive's verdict, temperature, hours, bad sectors, wear and last self-test (Fedora 44 VM)</sub></td>
 </tr>
 <tr>
 <td><img src="screenshots/15j-users-key-pairs.png" alt="Users, Key pairs"><br><sub>Users › Key pairs: each account's private keys, with a passphrase or not, and where they log in here</sub></td>
@@ -854,9 +854,9 @@ way its documentation says to:
 | ifupdown | an `iface` stanza in `/etc/network/interfaces` or a file it sources | the stanza rewritten (other options kept), checked with `ifquery --list`, then `ifdown` and `ifup` |
 | ifupdown2 (Proxmox VE) | the same, with `ifreload` present | the stanza rewritten, checked with `ifup -a -s`, then `ifreload -a` |
 
-The form edits the IPv4 method, addresses, gateway, name servers and MTU, and IPv6 when its
-field says so (it starts at keep, which leaves IPv6 exactly as it is); other routes, bridge
-ports and the like stay as they are. IPv6 is automatic (router advertisements, and DHCPv6 where
+The form edits the IPv4 method, addresses, gateway, name servers, MTU and static routes, and IPv6
+when its field says so (it starts at keep, which leaves IPv6 exactly as it is). Routes with a table
+or other options of their own, bridge ports and the like stay as they are. IPv6 is automatic (router advertisements, and DHCPv6 where
 the router offers it), static (addresses with a prefix length and a gateway, which may be a
 link-local fe80:: address) or off:
 
