@@ -963,15 +963,19 @@ its own: disks, RAID, auditd and SELinux. They are all in
 
 <table>
 <tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/18-security.png" alt="Security"><br><b>Security.</b> The hardening audit: 191 checks, each with what was found and why it matters.</td>
 <td width="50%"><img src="ctrlpanel-rs/screenshots/19-security-check.png" alt="One check"><br><b>One check.</b> What was found, why it matters, what the fix can break, and the references.</td>
+</tr>
+<tr>
 <td width="50%"><img src="ctrlpanel-rs/screenshots/21-bulk-preview.png" alt="Several fixes, previewed"><br><b>Several fixes at once.</b> A reviewed selection of low-risk fixes merged into one plan.</td>
-</tr>
-<tr>
 <td width="50%"><img src="ctrlpanel-rs/screenshots/07-startup-stop-ssh-preview.png" alt="Stopping SSH, previewed"><br><b>Stopping SSH from Startup.</b> The preview warns, and a keep timer guards the session.</td>
-<td width="50%"><img src="ctrlpanel-rs/screenshots/apps/04-app-nginx-edit-preview.png" alt="nginx edit, previewed"><br><b>App config edit.</b> An nginx edit previewed with its diff, <code>nginx -t</code> and reload.</td>
 </tr>
 <tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/apps/04-app-nginx-edit-preview.png" alt="nginx edit, previewed"><br><b>App config edit.</b> An nginx edit previewed with its diff, <code>nginx -t</code> and reload.</td>
 <td width="50%"><img src="ctrlpanel-rs/screenshots/net/04-net-form-preview.png" alt="Netplan change, previewed"><br><b>Network change.</b> A netplan change previewed with its check, apply and keep timer.</td>
+</tr>
+<tr>
+<td width="50%"><img src="ctrlpanel-rs/screenshots/22-firewall-preview.png" alt="Firewall fix, previewed"><br><b>Turning the firewall on.</b> SSH is let in first, and a timer turns it off again unless you keep it.</td>
 <td width="50%"><img src="ctrlpanel-rs/screenshots/hardening/13-firewall-keep-or-roll-back.png" alt="Keep or roll back"><br><b>Keep or roll back.</b> A change that could lock you out undoes itself unless you keep it.</td>
 </tr>
 <tr>
@@ -1094,19 +1098,19 @@ terminal's own palette).
 | ![](ctrlpanel-rs/screenshots/15k-users-password-aging.png) Password aging | ![](ctrlpanel-rs/screenshots/16-packages.png) Updates | ![](ctrlpanel-rs/screenshots/16b-packages-installed.png) Installed packages |
 | ![](ctrlpanel-rs/screenshots/16c-packages-search.png) Package search | ![](ctrlpanel-rs/screenshots/16d-packages-sources.png) Package sources | ![](ctrlpanel-rs/screenshots/16e-packages-catalog.png) Repository catalog |
 | ![](ctrlpanel-rs/screenshots/16f-packages-recommended.png) Recommended tools | ![](ctrlpanel-rs/screenshots/16g-packages-flatpak.png) Flatpak | ![](ctrlpanel-rs/screenshots/17-kernel.png) Kernel |
-| ![](ctrlpanel-rs/screenshots/17c-kernel-could-load.png) Could load | ![](ctrlpanel-rs/screenshots/17d-kernel-rootkit-scan.png) Rootkit scan | ![](ctrlpanel-rs/screenshots/17e-kernel-sysctl.png) sysctl |
-| ![](ctrlpanel-rs/screenshots/17f-kernel-cgroups.png) cgroups | ![](ctrlpanel-rs/screenshots/17g-kernel-boot.png) Kernel, boot | ![](ctrlpanel-rs/screenshots/17h-kernel-hardware.png) Hardware |
-| ![](ctrlpanel-rs/screenshots/18-security.png) Security checks | ![](ctrlpanel-rs/screenshots/18b-security-certificates.png) Certificates | ![](ctrlpanel-rs/screenshots/19-security-check.png) One check |
-| ![](ctrlpanel-rs/screenshots/20-fix-preview.png) Fix, preview | ![](ctrlpanel-rs/screenshots/21-bulk-preview.png) Several fixes, preview | ![](ctrlpanel-rs/screenshots/22-firewall-preview.png) Firewall fix, preview |
-| ![](ctrlpanel-rs/screenshots/23-history.png) Change history | ![](ctrlpanel-rs/screenshots/24-cleanup.png) Clean-up | ![](ctrlpanel-rs/screenshots/25-help.png) The guide to a page (<code>?</code>) |
-| ![](ctrlpanel-rs/screenshots/26-theme-day.png) The Day theme | ![](ctrlpanel-rs/screenshots/27-tuning.png) Tuning | ![](ctrlpanel-rs/screenshots/27b-tuning-suggestions.png) Suggestions |
-| ![](ctrlpanel-rs/screenshots/27c-tuning-profiles.png) Profiles | ![](ctrlpanel-rs/screenshots/27d-tuning-system-settings.png) A system setting | ![](ctrlpanel-rs/screenshots/28-containers.png) Containers |
-| ![](ctrlpanel-rs/screenshots/29-troubleshoot.png) Troubleshoot | ![](ctrlpanel-rs/screenshots/29b-troubleshoot-use.png) Right now | ![](ctrlpanel-rs/screenshots/29c-troubleshoot-history.png) History of a day |
-| ![](ctrlpanel-rs/screenshots/30-app.png) An app: nginx | ![](ctrlpanel-rs/screenshots/30b-app-activity.png) An app's activity | ![](ctrlpanel-rs/screenshots/31-settings.png) Settings |
-| ![](ctrlpanel-rs/screenshots/31b-settings-report.png) Report | ![](ctrlpanel-rs/screenshots/31c-settings-about.png) About | ![](ctrlpanel-rs/screenshots/32-security-controls.png) Controls |
-| ![](ctrlpanel-rs/screenshots/32b-security-controls-auditd.png) auditd, by purpose | ![](ctrlpanel-rs/screenshots/32c-security-selinux.png) SELinux | ![](ctrlpanel-rs/screenshots/32d-security-auditd-samples.png) auditd, sample rules |
-| ![](ctrlpanel-rs/screenshots/33-investigate.png) Investigate, Start here | ![](ctrlpanel-rs/screenshots/33b-investigate-timeline.png) Time line | ![](ctrlpanel-rs/screenshots/33c-investigate-file.png) One file in depth |
-| ![](ctrlpanel-rs/screenshots/33d-investigate-commands.png) Commands | ![](ctrlpanel-rs/screenshots/33e-investigate-indicators.png) Indicators | ![](ctrlpanel-rs/screenshots/33f-investigate-evidence.png) Evidence |
+| ![](ctrlpanel-rs/screenshots/17c-kernel-could-load.png) Could load | ![](ctrlpanel-rs/screenshots/17e-kernel-sysctl.png) sysctl | ![](ctrlpanel-rs/screenshots/17f-kernel-cgroups.png) cgroups |
+| ![](ctrlpanel-rs/screenshots/17g-kernel-boot.png) Kernel, boot | ![](ctrlpanel-rs/screenshots/17h-kernel-hardware.png) Hardware | ![](ctrlpanel-rs/screenshots/18-security.png) Security checks |
+| ![](ctrlpanel-rs/screenshots/18b-security-certificates.png) Certificates | ![](ctrlpanel-rs/screenshots/19-security-check.png) One check | ![](ctrlpanel-rs/screenshots/20-fix-preview.png) Fix, preview |
+| ![](ctrlpanel-rs/screenshots/21-bulk-preview.png) Several fixes, preview | ![](ctrlpanel-rs/screenshots/22-firewall-preview.png) Firewall fix, preview | ![](ctrlpanel-rs/screenshots/23-history.png) Change history |
+| ![](ctrlpanel-rs/screenshots/24-cleanup.png) Clean-up | ![](ctrlpanel-rs/screenshots/25-help.png) The guide to a page (<code>?</code>) | ![](ctrlpanel-rs/screenshots/26-theme-day.png) The Day theme |
+| ![](ctrlpanel-rs/screenshots/27-tuning.png) Tuning | ![](ctrlpanel-rs/screenshots/27b-tuning-suggestions.png) Suggestions | ![](ctrlpanel-rs/screenshots/27c-tuning-profiles.png) Profiles |
+| ![](ctrlpanel-rs/screenshots/27d-tuning-system-settings.png) A system setting | ![](ctrlpanel-rs/screenshots/28-containers.png) Containers | ![](ctrlpanel-rs/screenshots/29-troubleshoot.png) Troubleshoot |
+| ![](ctrlpanel-rs/screenshots/29b-troubleshoot-use.png) Right now | ![](ctrlpanel-rs/screenshots/29c-troubleshoot-history.png) History of a day | ![](ctrlpanel-rs/screenshots/30-app.png) An app: nginx |
+| ![](ctrlpanel-rs/screenshots/30b-app-activity.png) An app's activity | ![](ctrlpanel-rs/screenshots/31-settings.png) Settings | ![](ctrlpanel-rs/screenshots/31b-settings-report.png) Report |
+| ![](ctrlpanel-rs/screenshots/31c-settings-about.png) About | ![](ctrlpanel-rs/screenshots/32-security-controls.png) Controls | ![](ctrlpanel-rs/screenshots/32b-security-controls-auditd.png) auditd, by purpose |
+| ![](ctrlpanel-rs/screenshots/32c-security-selinux.png) SELinux | ![](ctrlpanel-rs/screenshots/32d-security-auditd-samples.png) auditd, sample rules | ![](ctrlpanel-rs/screenshots/33-investigate.png) Investigate, Start here |
+| ![](ctrlpanel-rs/screenshots/33b-investigate-timeline.png) Time line | ![](ctrlpanel-rs/screenshots/33c-investigate-file.png) One file in depth | ![](ctrlpanel-rs/screenshots/33d-investigate-commands.png) Commands |
+| ![](ctrlpanel-rs/screenshots/33e-investigate-indicators.png) Indicators | ![](ctrlpanel-rs/screenshots/33f-investigate-evidence.png) Evidence |  |
 
 **Network, hardening and audit** ([`screenshots/hardening/`](ctrlpanel-rs/screenshots/hardening/), Ubuntu 24.04)
 

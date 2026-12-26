@@ -213,15 +213,21 @@ pub fn signs(root: &Root, pid: i32, raw: &BTreeMap<u64, &'static str>) -> Vec<Si
         } else if let Some(a0) = args.first().filter(|a| a.starts_with('/') && !a.starts_with("/proc/")) {
             use std::os::unix::fs::MetadataExt;
             let file = |p: String| std::fs::metadata(root.p(&p)).ok().map(|m| (m.dev(), m.ino()));
+            // a program that writes its title there puts more behind its path, in the same argument
+            // ("/usr/bin/redis-server 127.0.0.1:6379")
+            let a0 = match a0.split_once(' ') {
+                Some((path, _)) if file(format!("/proc/{pid}/root{a0}")).is_none() => path,
+                _ => a0.as_str(),
+            };
             let named = file(format!("/proc/{pid}/root{a0}"));
             let running = file(format!("/proc/{pid}/exe"));
             // a daemon that has shut itself into an empty directory (chroot(2): HAProxy, OpenNTPD, a
             // name server) was started before that: the name is right where its parent looks, or here
             let parent = rest.get(1).and_then(|p| p.parse::<i32>().ok()).unwrap_or(0);
-            let outside = || running.is_some() && (file(format!("/proc/{parent}/root{a0}")) == running || file(a0.clone()) == running);
+            let outside = || running.is_some() && (file(format!("/proc/{parent}/root{a0}")) == running || file(a0.to_string()) == running);
             let upgraded = exe.ends_with(" (deleted)") && a0.rsplit('/').next() == Some(base);
             if running.is_some() && named != running && !upgraded && !outside() {
-                let what = match named.or_else(|| file(a0.clone())) {
+                let what = match named.or_else(|| file(a0.to_string())) {
                     Some(_) => format!("its argv[0] names {a0}, a different file from the program it runs ({path})"),
                     None => format!("its argv[0] names {a0}, which doesn't exist; it runs {path}"),
                 };
@@ -764,7 +770,7 @@ mod tests {
         }
         symlink("python3.11", root.p("/usr/bin/python3")).unwrap();
         let inside = |p: &str| root.p(p).to_string_lossy().into_owned();
-        let procs: [(i32, &str, String); 11] = [
+        let procs: [(i32, &str, String); 13] = [
             (10, "/usr/sbin/sshd\0-D\0", inside("/usr/sbin/real")),
             (11, "/usr/sbin/sshd\0-D\0", inside("/usr/sbin/sshd")),
             (12, "/usr/bin/python3\0x.py\0", inside("/usr/bin/python3.11")),
@@ -776,6 +782,8 @@ mod tests {
             (18, "/proc/self/exe\0--type=zygote\0", inside("/usr/sbin/real")),
             (19, "/usr/sbin/real\0-sf\0", inside("/usr/sbin/real")),
             (20, "/usr/sbin/sshd\0-sf\0", inside("/usr/sbin/real")),
+            (8, "/usr/sbin/real 127.0.0.1:6379\0", inside("/usr/sbin/real")),
+            (9, "/usr/sbin/sshd 127.0.0.1:6379\0", inside("/usr/sbin/real")),
         ];
         root.write_atomic("/var/lib/empty/dev/log", b"", 0o644, None).unwrap();
         for (pid, cmd, exe) in &procs {
@@ -811,6 +819,9 @@ mod tests {
         assert!(s(19).is_empty(), "a daemon in a chroot, started by its right name");
         let (l, w) = one(20);
         assert!(l == review && w.contains("a different file"), "a chroot doesn't excuse a wrong name: {w}");
+        assert!(s(8).is_empty(), "a title behind the right path");
+        let (l, w) = one(9);
+        assert!(l == review && w.contains("names /usr/sbin/sshd, a different file"), "nor does a title: {w}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

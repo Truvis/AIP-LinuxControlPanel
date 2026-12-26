@@ -476,6 +476,12 @@ fn over_proc_pid(mp: &str) -> bool {
     mp.strip_prefix("/proc/").is_some_and(|r| r.split('/').next().is_some_and(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit())))
 }
 
+/// Which file a path is: its device and inode.
+fn file_id(ctx: &Ctx, path: &str) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(ctx.root.p(path)).ok().map(|m| (m.dev(), m.ino()))
+}
+
 /// Every mount namespace's mounts: a mount over /proc/PID hides that process from what runs in
 /// the namespace; a file mounted over a program replaces it there. The scan's own namespace's
 /// /proc mounts are sys::rootscan's check.
@@ -498,7 +504,12 @@ pub fn mount_namespaces(ctx: &Ctx) -> (Vec<Hit>, String) {
             if over_proc_pid(&mp) && own.as_deref() != Some(ns.as_str()) {
                 hits.push(Hit::new(Level::Alert, "mount", &mp, format!("mounted over a process's /proc directory in {who}: {fstype} {src}{fsroot}"), "Mounting over /proc/PID hides that process from ps and top in this namespace (ATT&CK T1564.013)."));
             }
-            if PROGRAM_DIRS.iter().any(|d| mp.starts_with(d)) && !expected_bind(&mp) && ctx.root.p(&format!("/proc/{pid}/root{mp}")).is_file() {
+            // The same file as here isn't replaced: systemd mounts a service's program onto itself to let
+            // only that one run (ExecPaths=, as redis-server has on Debian). A file mounted over a program
+            // in this namespace is found here, where the comparison would be with itself.
+            let there = format!("/proc/{pid}/root{mp}");
+            let same = || own.as_deref() != Some(ns.as_str()) && file_id(ctx, &there).is_some_and(|f| file_id(ctx, &mp) == Some(f));
+            if PROGRAM_DIRS.iter().any(|d| mp.starts_with(d)) && !expected_bind(&mp) && ctx.root.p(&there).is_file() && !same() {
                 let level = if in_host { Level::Alert } else { Level::Review };
                 hits.push(Hit::new(level, "mount", &mp, format!("a file mounted over this program in {who}: {fstype} {src}{fsroot}"), "Mounting a file over ps, ss, ls or a library replaces it without touching the package's file: package checks pass while the tool lies (ATT&CK T1036.005, T1014). Container tools mount a few files on purpose (tini, NVIDIA's tools); anything else deserves a look."));
             }
@@ -681,6 +692,31 @@ pub fn login_records(ctx: &Ctx, now: i64) -> (Vec<Hit>, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A service whose program systemd mounts onto itself (ExecPaths=, redis-server on Debian) isn't
+    /// one whose program was replaced; one where another file lies over the program is.
+    #[test]
+    fn a_program_mounted_onto_itself_is_not_replaced() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("cp-selfbind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = crate::fsys::Root(dir.clone());
+        root.write_atomic("/usr/bin/redis-check-rdb", b"a", 0o755, None).unwrap();
+        root.write_atomic("/other/usr/bin/redis-check-rdb", b"b", 0o755, None).unwrap();
+        let line = "36 35 254:0 /usr/bin/redis-check-rdb /usr/bin/redis-check-rdb ro,relatime - ext4 /dev/vda ro\n";
+        for (pid, ns, inside) in [("1", 1, ""), ("50", 2, ""), ("60", 3, "other")] {
+            root.write_atomic(&format!("/proc/{pid}/comm"), b"redis-server\n", 0o644, None).unwrap();
+            root.write_atomic(&format!("/proc/{pid}/mountinfo"), if pid == "1" { b"" } else { line.as_bytes() }, 0o644, None).unwrap();
+            std::fs::create_dir_all(root.p(&format!("/proc/{pid}/ns"))).unwrap();
+            symlink(format!("mnt:[{ns}]"), root.p(&format!("/proc/{pid}/ns/mnt"))).unwrap();
+            symlink(dir.join(inside), root.p(&format!("/proc/{pid}/root"))).unwrap();
+        }
+        symlink("1", root.p("/proc/self")).unwrap();
+        let (hits, _) = mount_namespaces(&Ctx::fake(root, crate::distro::Family::Debian, &[]));
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(format!("{:?}", hits[0]).contains("PID 60"), "{hits:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use crate::distro::Family;
     use crate::sys::startup::testutil::tree;
 

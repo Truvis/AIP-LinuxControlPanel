@@ -155,7 +155,7 @@ snapshot, an NBD export, an iSCSI target and SELinux enforcing. A few highlights
 <td><img src="screenshots/16e-packages-catalog.png" alt="Repository catalog"><br><sub>Packages › Catalog: the distribution's repositories and common third-party ones</sub></td>
 </tr>
 <tr>
-<td><img src="screenshots/17d-kernel-rootkit-scan.png" alt="Rootkit scan"><br><sub>Kernel › Rootkit scan: hidden processes, sockets, eBPF, ftrace hooks, trojaned binaries</sub></td>
+<td><img src="screenshots/apps/13-kernel-preload.png" alt="Rootkit scan"><br><sub>Kernel › Rootkit scan: loader hijacks, hidden processes and sockets, eBPF, ftrace hooks (two planted findings)</sub></td>
 <td><img src="screenshots/29-troubleshoot.png" alt="Troubleshoot"><br><sub>Troubleshoot: what is wrong right now, worst first</sub></td>
 </tr>
 <tr>

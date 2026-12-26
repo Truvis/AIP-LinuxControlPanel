@@ -158,6 +158,25 @@ on each tool's own systems when written (the five network tools' `e2e-net.sh`, `
 that need a second machine or real servers (`e2e-logfwd.sh` and its collector, `e2e-ldap.sh` and its
 directory, the apps labs, `e2e-repos.sh`'s third-party mirrors).
 
+### Results (2026-12-26, 0.6.6: installing, updating, guides and pictures)
+
+| What | Result |
+|---|---|
+| `e2e-get.sh live 0.6.4 0.6.5` on nine distributions, with the published files | 411 passed, none failed; without a network 42 |
+| `e2e-deploy.sh` on Ubuntu 24.04, AlmaLinux 9 and Arch | 189 passed, none failed |
+| `bootstrap.sh`, the line that builds from source, on a bare Ubuntu 24.04, and once more as an update | installed and updated, the panel opens |
+| The Arch package with `makepkg` as an ordinary user, installed with `pacman -U`, removed with `pacman -R` | 1,145 unit tests passed, the history stays |
+| Ansible (install, again, update, a changed binary, no binary, removal), the cloud-init script, the SSH loop with an update | as written in DEPLOY.md |
+| `e2e.sh`, `e2e-manage`, `-sshkeys`, `-settings`, `-investigate`, `-checks`, `-persist`, `-hooks`, `-keep`, `settings_ui`, `investigate_ui` on nine distributions | 5,292 passed, none failed |
+
+Installing was tried by hand and by two independent readers, who found 22 things in the first version of
+`get.sh`; each has a test. Not tried: Proxmox VE itself (`pct`), doas, cloud-init as a whole, and a machine
+where `/usr` can't be written (rpm-ostree).
+
+What only a real run showed: makepkg runs the unit tests as user 1000, whom one of them took for somebody else;
+sudo on RHEL and its rebuilds doesn't look in `/usr/local/bin`; and a profile that turned the firewall on lost
+it again after 195 seconds, because the question whether to keep it was never asked.
+
 ### Results (2026-12-25, after 0.6.4: what was left open)
 
 Eleven small findings were open when 0.6.4 went out. Each has a test now that fails on the code of 0.6.4. The fixes
