@@ -266,7 +266,7 @@ The network interfaces: state, addresses, who manages them, and how much went th
 
 ### Listening
 
-The ports programs wait on, and from where each can be reached: this machine only, or anywhere the firewall allows.
+The ports programs wait on, and from where each can be reached: this machine only, or anywhere the firewall allows. With UDP waiting and sending look the same, so a program that only sends stands here too.
 
 **Why.** This is the machine's surface to the network. Every line that says "anywhere" is a program strangers can talk to.
 
@@ -278,15 +278,17 @@ The ports programs wait on, and from where each can be reached: this machine onl
 
 ### Connections
 
-Who is connected right now, in and out, and which program holds each connection.
+Every connection of this machine and its containers, live: each as it opens, moves data and closes, and the program that holds it. Only the kernel is asked, once a second, and it tells by itself when one is closed (since Linux 4.2); no packet is read.
 
-**Why.** An intruder has to talk to somebody. Connections out from a server that should only answer are the ones to explain.
+**Why.** An intruder has to talk to somebody. Connections out from a server that should only answer are the ones to explain, and the short ones are here too: they stay in the list, dim, for five minutes after they closed (2,000 of them at most).
 
-**Look for.** Programs that shouldn't use the network, connections to unusual countries or ports, and many short ones to the same place.
+**Look for.** Programs that shouldn't use the network, connections to unusual countries or ports, many short ones to the same place, and `failed` ones in a row: something that keeps trying. RESENT above 0 is a line that loses packets; on a new or failed one it is how often it was asked for again, as nobody answered. DIR says which side started it, IN is the container.
 
-**Do.** Enter shows the connection, `w` asks the registry who owns the other end, `G` gets databases that put a country and a network name beside each address. The machine asks for those, not your own computer: think about whether the other side may notice.
+**Do.** Enter says everything about a connection in words, `p` opens its program. `c` hides the closed ones, `a` those between programs of this machine; the arrow keys bring the PID, the local end and the totals. `/` takes words that pick rows: `process:curl`, `port:443,8000-8100`, `host:10.0.0.0/8`, `state:failed`, `container:web`, `user:www-data`, `is:out`, and `not` before any of them; a word without a colon is looked for in the program, the container, the state, the place and both ends. "N unsure" in the title are those the filter couldn't tell, as something about them isn't known. `host:` looks at either end, `dst:` at the other one alone: what leaves a 10.x network on an odd port is `not is:in not dst:10.0.0.0/8 not dport:80,443`. `w` asks the registry who owns the other end, `G` gets databases that put a country and a network name beside each address. The machine asks for those, not your own computer: think about whether the other side may notice.
 
-**More.** ss(8), T1071.001, T1041, T1571
+**Careful.** "-" is something the kernel didn't say: the bytes of UDP, the program of a connection that was over before it could be looked up, often the port of a refused one, the age of one that was there before the list started. The box says which, and the title says what the whole list lacks. Without root, the programs of other users aren't named; in a container, neither are those it can't look into. UDP is here only where a program connected its socket: what is sent without that (many DNS and QUIC servers, a tunnel through DNS) has no other end the kernel could name. Listening shows such a socket with its program, Capture where it sends. The list stops two minutes after you leave the page, and begins anew when you come back later.
+
+**More.** sock_diag(7), ss(8), tcp(7), T1071.001, T1041, T1571
 
 ### Routes & DNS
 
@@ -328,15 +330,15 @@ Every rule of the firewall, by interface or as one list, with the hits each has 
 
 ### Traffic
 
-Which programs send and receive over TCP now, and how much. UDP has no counters: only its sockets are counted.
+Which programs send and receive now, and how much: the list of Connections added up by program, the busiest first. UDP sockets are counted; their bytes aren't known to the kernel. A program that has nothing but UDP sockets without another end isn't here: Listening has those.
 
 **Why.** It names what fills the line: a backup, an update, a stream, or data on its way out.
 
-**Look for.** Much more sent than received by a program that shouldn't send. That is what copying data off a machine looks like.
+**Look for.** Much more sent than received by a program that shouldn't send. That is what copying data off a machine looks like. RECEIVED and SENT are over the life of the connections open now, TALKS TO MOST is the other end that had most of it.
 
-**Do.** `o` lists the connections of a program, Esc goes back; Enter opens the process. Usage shows each interface over days, Egress the destinations of each program, Capture the packets.
+**Do.** Enter opens the process, `o` shows its connections: the page Connections with a filter for this program, which Esc clears. Usage shows each interface over days, Egress the destinations of each program, Capture the packets.
 
-**More.** ss(8), T1041, T1048, T1496.002
+**More.** sock_diag(7), ss(8), T1041, T1048, T1496.002
 
 ### Tools
 
