@@ -138,8 +138,23 @@ jobs:
         run: |
           version=${TAG#v}
           files=https://github.com/$GH_REPO/releases/download/$TAG
-          cat > "$RUNNER_TEMP/notes.md" <<EOF
-          Install or update, on x86-64 with glibc 2.17 or newer:
+          # what is new, written together with the version (packaging/notes/X.Y.Z.md), then how to install
+          : > "$RUNNER_TEMP/notes.md"
+          if [ -s "packaging/notes/$version.md" ]; then
+            cat "packaging/notes/$version.md" > "$RUNNER_TEMP/notes.md"
+            printf '\n---\n\n' >> "$RUNNER_TEMP/notes.md"
+          else
+            echo "::warning::packaging/notes/$version.md isn't there: the release's page won't say what is new"
+          fi
+          cat >> "$RUNNER_TEMP/notes.md" <<EOF
+          Install or update, on x86-64 with glibc 2.17 or newer. In one line, on any distribution (it takes the
+          newest release and checks it):
+
+          \`\`\`
+          curl -fsSL https://raw.githubusercontent.com/$GH_REPO/main/ctrlpanel-rs/packaging/get.sh | sh
+          \`\`\`
+
+          Or by hand:
 
           \`\`\`
           # Debian, Ubuntu, Proxmox VE

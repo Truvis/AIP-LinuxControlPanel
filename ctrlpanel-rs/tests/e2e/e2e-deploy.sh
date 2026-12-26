@@ -107,6 +107,37 @@ check "so --uninstall still removes all of it" sh -c 'test ! -e /usr/local/bin/c
 check "and no temporary directory is left" sh -c '! ls -d /tmp/ctrlpanel-install.* >/dev/null 2>&1'
 $inst >/dev/null 2>&1
 
+# a file copied to a /tmp mounted noexec, as many hardened servers have it: not executable there,
+# and no copy of it under /tmp runs either
+if mount -t tmpfs -o noexec,nosuid,nodev,mode=1777 tmpfs /tmp 2>/dev/null; then
+    $inst --uninstall >/dev/null 2>&1
+    cp "$rel/dist/ctrlpanel-x86_64-linux-gnu" "$rel/packaging/install.sh" /tmp/
+    for m in 644 755; do
+        chmod $m /tmp/ctrlpanel-x86_64-linux-gnu
+        out=$(sh /tmp/install.sh --bin /tmp/ctrlpanel-x86_64-linux-gnu 2>&1)
+        check "/tmp mounted noexec, the binary there with mode $m: it installs" sh -c "test \"\$(/usr/local/bin/ctrlpanel --version)\" = '$ver'"
+        sh /tmp/install.sh --uninstall >/dev/null 2>&1
+    done
+    umount /tmp
+    check "and leaves no temporary directory in the home folder or /var/tmp" sh -c '! ls -d "$HOME"/.ctrlpanel-install.* /var/tmp/.ctrlpanel-install.* 2>/dev/null | grep -q .'
+    $inst >/dev/null 2>&1
+else
+    echo "  -     /tmp mounted noexec: not tried, this container can't mount"
+fi
+
+# a full disk under the prefix
+mkdir -p /opt/small
+if mount -t tmpfs -o size=8m tmpfs /opt/small 2>/dev/null; then
+    out=$($inst --prefix /opt/small 2>&1); rc=$?
+    check "a disk that is full: it fails" test "$rc" != 0
+    check "and leaves no half file there" sh -c '! find /opt/small -type f -name "*ctrlpanel-install*" | grep -q .'
+    umount /opt/small
+fi
+rmdir /opt/small
+(umask 077; $inst --prefix /opt/tight >/dev/null 2>&1)
+check "with a umask of 077 the files are there for everybody" as_nobody test -r /opt/tight/share/man/man1/ctrlpanel.1
+$inst --prefix /opt/tight --uninstall >/dev/null 2>&1
+
 rm -rf /tmp/badrel; mkdir -p /tmp/badrel; cp "$rel/dist/ctrlpanel-x86_64-linux-gnu" "$rel/dist/SHA256SUMS" /tmp/badrel/
 # one byte added: the binary no longer matches its SHA256SUMS line
 printf 'x' >> /tmp/badrel/ctrlpanel-x86_64-linux-gnu

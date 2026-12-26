@@ -11,7 +11,7 @@ administration, startup changes, a hardening audit with fixes, and disk clean-up
 ![Security view](screenshots/18-security.png)
 
 Every change is previewed (exact commands, a diff for every file), backed up, validated,
-recorded and, where the system allows, reversible. Nothing runs through a shell; untrusted text
+recorded and, where the system allows, reversible. No shell line is built from what is read; untrusted text
 (unit descriptions, log lines, file names, old file content in previews) is stripped of
 terminal escape sequences before it is drawn.
 
@@ -26,32 +26,59 @@ terminal escape sequences before it is drawn.
 
 ## Quick start
 
-From a release: prebuilt, for x86-64 with glibc 2.17 or newer.
+One line installs the newest release on x86-64 with glibc 2.17 or newer: the .deb with apt, the .rpm
+with dnf, and on Arch and any other distribution the binary under `/usr/local`. Nothing is compiled,
+and each download is checked against the release's `SHA256SUMS` first. Run it as your normal user (it
+uses `sudo` only for the installing itself):
+
+```bash
+(curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh || wget -qO- https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh) | sh
+```
+
+Then `sudo ctrlpanel`. **Upgrade** with the same line. It says "installed already" when there is nothing newer, and an
+install under `/usr/local` is upgraded there.
+
+**Other ways to install.** Options go after `sh -s --`:
+
+```bash
+# try it: download, check, open the panel, and delete it again. Installs nothing
+curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh | sh -s -- --run
+```
+
+```bash
+# the same for one command: a read-only audit
+curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh | sh -s -- --run audit
+```
+
+```bash
+# for yourself alone, under ~/.local, without root
+curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh | sh -s -- --user
+```
+
+```bash
+# remove it. The change history in /var/lib/ctrlpanel stays
+curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh | sh -s -- --uninstall
+```
+
+`--version X.Y.Z` takes a certain release (also to go back to an older one), `--local` installs under
+`/usr/local` instead of the package, `--dry-run` says what it would run. The script is
+[packaging/get.sh](packaging/get.sh). The packages by hand:
 
 ```bash
 # Debian, Ubuntu, Proxmox VE
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.5/ctrlpanel_0.6.5-1_amd64.deb
-sudo apt install ./ctrlpanel_0.6.5-1_amd64.deb
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.6/ctrlpanel_0.6.6-1_amd64.deb
+sudo apt install ./ctrlpanel_0.6.6-1_amd64.deb
 ```
 
 ```bash
 # RHEL, AlmaLinux, Rocky, Fedora
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.5/ctrlpanel-0.6.5-1.x86_64.rpm
-sudo dnf install ./ctrlpanel-0.6.5-1.x86_64.rpm
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.6/ctrlpanel-0.6.6-1.x86_64.rpm
+sudo dnf install ./ctrlpanel-0.6.6-1.x86_64.rpm
 ```
 
-```bash
-# Arch, and any other distribution: the binary, installed with its man page and completions
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.5/ctrlpanel-x86_64-linux-gnu
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.5/ctrlpanel-rs-0.6.5.tar.gz
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.5/SHA256SUMS
-tar xzf ctrlpanel-rs-0.6.5.tar.gz
-sudo sh ctrlpanel-rs/packaging/install.sh --bin ./ctrlpanel-x86_64-linux-gnu
-```
-
-Then `sudo ctrlpanel`. A system without curl can download with `wget ADDRESS`. A newer version is installed the
-same way. Releases aren't signed; `SHA256SUMS`
-in each has the checksums. Verifying, fleets and removal: [docs/DEPLOY.md](docs/DEPLOY.md).
+The update for each way to install is in [docs/DEPLOY.md, Update](docs/DEPLOY.md#update). Releases aren't
+signed; `SHA256SUMS` in each has the checksums. Arch, fleets, machines without internet
+access, verifying and removal: [docs/DEPLOY.md](docs/DEPLOY.md).
 
 From source, in one line: it works out the distribution, installs whatever is missing (git, curl, a C compiler,
 CA certificates, Rust 1.88 or newer through rustup), clones the repository, builds ctrlpanel and
@@ -87,7 +114,7 @@ clone somewhere else. The install prints them at its end.
 | 3 | Services | services, timers, sockets; state, enablement, `systemd-analyze security` exposure score; Enter shows properties, the worst sandboxing gaps, the unit file and drop-ins | start, stop, restart, enable, disable, show the unit's newest journal entries, edit the unit or an override drop-in, set resource limits (memory, CPU quota, tasks, nice, open files) as a drop-in (`L`) |
 | 4 | Startup | units that start at boot with this boot's start time (hand-wired links, template instances and SysV scripts too), VMs and containers that start with the host (Proxmox, libvirt, LXC, Incus, Docker, Podman, quadlets), desktop autostart apps, rc.local, kernel modules loaded at boot, generators, login scripts, sshrc, motd scripts, udev rules, /etc/ld.so.preload, network and cloud-init hooks, lingering users, user units, systemd timers, cron (including `@reboot`), anacron, at jobs, cron.daily and friends, boot time, critical chain, boot loader, boot entries and kernel command line; items whose command runs from a temporary or unusual hidden directory, downloads and runs something (curl or wget piped to a shell), decodes base64 or looks like a reverse shell are marked ⚠, with the reasons in their details (systemd units' ExecStart lines aren't judged yet) | start at boot or not (optionally now too), mask, turn any listed item on or off, start a VM or container at boot and set its order, default target, default boot entry, GRUB menu timeout, kernel parameters |
 | 5 | Logs | where logs go and what is logged. Overview: the journal (where it really is, its size, every journald.conf setting with the file that sets it or its default), the syslog daemon and whether it receives the journal (imjournal, or ForwardToSyslog with imuxsock), what leaves the host, auditd and logrotate. Files: every log file under /var/log (and any other `.log` file a process has open) with its size, rotated copies, last write, what writes it (the rsyslog or syslog-ng rule, auditd, or the program that keeps it), which process has it open, and what goes in, in words. Rules: every routing rule (rsyslog selectors, property and `if` filters, syslog-ng log paths, journald's outputs, audit rules) in words. Sources: which programs wrote to the journal this boot, how much, how severe, and which files their entries reach. Journal: the journal itself, by boot, priority, unit, program, time and text. Crashes: core dumps recorded by systemd-coredump (program, signal, user, time, size) | Enter: a file's rules and rotation, a rule, a program's facilities and destinations, a crash's `coredumpctl info` |
-| 6 | Network | every firewall rule by interface, OPNsense-style: a chip per interface (all interfaces first), the rules to this server, passing through and from it in the order the kernel checks them, a jumped-to chain's rules under the jump, a verdict map as one rule for each element, IPv4 and IPv6 copies once, hits, and who made each (ctrlpanel, wg-quick's PostUp lines, the saved rules file, Docker, ufw, firewalld, fail2ban), the effective default per direction; a new rule on an interface's tab is for that interface; firewall rules added to ufw or firewalld; interfaces and the tool that configures each one (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) with its IPv4 and IPv6 settings, static routes and file, bridges and bonds with their members, listening sockets with owning process and whether they're reachable from the network, connections, routes, DNS, firewall status; Traffic: which processes use the network, live (in and out per second, totals, TCP connections, UDP sockets, the remote each talks to most) from the kernel's own per-connection TCP byte counters (`bytes_acked`, `bytes_received`, Linux 4.1+, read with `ss -tinpe`; no packet capture); Enter opens the process popup and `o` drills into one process's connections; Tools: ping, route lookup, DNS lookup and a TCP port test; Processes: the process tree (see Processes) limited to processes with sockets; Forwarding: port forwards, masquerading and IPv4 forwarding through the firewall in charge, other NAT rules left alone; Diagnose (see [Network diagnosis](#network-diagnosis)): an interface checked layer by layer with the first failure as the verdict, a speed test, the path hop by hop, every interface side by side, a LAN test, live rates with errors and drops, TCP health per connection, and the history of runs; Usage and Alerts (see [Network monitoring](#network-monitoring)): each interface's traffic minute by minute for days, and alert rules checked every minute whether the panel is open or not | edit /etc/hosts (`h`); create a bridge or a bond of interfaces, or remove one; add or take away a port forward (to a port here or another machine) or masquerading, turn IPv4 forwarding on or off; set an interface's method, addresses, gateway, DNS, MTU, IPv6 and static routes in a form, edit the file behind it, configure an unconfigured interface, remove a configuration, bring it up or down; add or delete a firewall rule (every interface and firewall change waits to be kept); turn monitoring on or off, add, change or remove an alert rule |
+| 6 | Network | every firewall rule by interface, OPNsense-style: a chip per interface (all interfaces first), the rules to this server, passing through and from it in the order the kernel checks them, a jumped-to chain's rules under the jump, a verdict map as one rule for each element, IPv4 and IPv6 copies once, hits, and who made each (ctrlpanel, wg-quick's PostUp lines, the saved rules file, Docker, ufw, firewalld, fail2ban), the effective default per direction; a new rule on an interface's tab is for that interface; the numbered list of the rules added to the firewall in charge; interfaces and the tool that configures each one (NetworkManager, netplan, systemd-networkd, ifupdown, ifupdown2) with its IPv4 and IPv6 settings, static routes and file, bridges and bonds with their members, listening sockets with owning process and whether they're reachable from the network, connections, routes, DNS, firewall status; Traffic: which processes use the network, live (in and out per second, totals, TCP connections, UDP sockets, the remote each talks to most) from the kernel's own per-connection TCP byte counters (`bytes_acked`, `bytes_received`, Linux 4.1+, read with `ss -tinpe`; no packet capture); Enter opens the process popup and `o` drills into one process's connections; Tools: ping, route lookup, DNS lookup and a TCP port test; Processes: the process tree (see Processes) limited to processes with sockets; Forwarding: port forwards, masquerading and IPv4 forwarding through the firewall in charge, other NAT rules left alone; Diagnose (see [Network diagnosis](#network-diagnosis)): an interface checked layer by layer with the first failure as the verdict, a speed test, the path hop by hop, every interface side by side, a LAN test, live rates with errors and drops, TCP health per connection, and the history of runs; Usage and Alerts (see [Network monitoring](#network-monitoring)): each interface's traffic minute by minute for days, and alert rules checked every minute whether the panel is open or not | edit /etc/hosts (`h`); create a bridge or a bond of interfaces, or remove one; add or take away a port forward (to a port here or another machine) or masquerading, turn IPv4 forwarding on or off; set an interface's method, addresses, gateway, DNS, MTU, IPv6 and static routes in a form, edit the file behind it, configure an unconfigured interface, remove a configuration, bring it up or down; add or delete a firewall rule (every interface and firewall change waits to be kept); turn monitoring on or off, add, change or remove an alert rule |
 | 7 | Storage | mounts with usage, inode use and options; block devices; a "what uses the space" browser that stays on one filesystem; /etc/fstab with what is mounted; LVM and swap; Disks: a map of each disk (partitions and free space drawn to scale) with its partition table, file systems, labels and what uses them; Disk health: each drive's SMART data, worst first (its own verdict, temperature, power-on time, bad sectors, wear, the last self-test; Enter shows every attribute, the NVMe health log and the self-test log, and what each finding means; a spun-down drive isn't woken); Automount: autofs's mount points and the shares in their maps; RAID: md arrays, their members, rebuilds and checks, and what watches them; Btrfs: space as btrfs allocates it, device error counters, scrubs, snapshots; Backups: the backup jobs found (systemd timers, cron), their last success or failure, where they write, and whether they are overdue; Network disks: NBD devices and iSCSI targets, their disks, mounts and whether they connect at boot; Shares: what this machine serves over NFS and SMB, and the NFS and SMB shares mounted from other machines | add an fstab entry (checked with `findmnt --verify`), remove one, edit the file, mount or unmount, swap on or off, extend a logical volume, add a swap file; create a partition table (GPT or MBR; refused on a disk used whole by a file system, LUKS, LVM or RAID), add, format, mount, unmount or delete a partition; start a short or long self-test, abort it, turn SMART on, wake and read a sleeping drive, load drivetemp now and at boot; start or stop an array's check, take a member out, add a disk, record the arrays in mdadm.conf, start mdadm's monitor; scrub or balance a btrfs file system, make or delete a read-only snapshot, reset its error counters; run a backup job now, turn its timer on or off, read its log; connect an NBD export (nbd-client, /etc/nbdtab, at boot through nbd@.service) or log in to an iSCSI target (discovery, then the login, node.startup automatic), connect or log in again now as configured, or disconnect or log out for now (both keep the configuration), disconnect or log out and forget it (not while mounted), turn either on or off at boot; export a directory over NFS or share it with Samba, mount another machine's share, set a Samba password, remove a share the panel made. Destructive steps need the device's name typed, refuse disks in use, and save the partition table first (`sfdisk --dump`), so a rollback restores it; formatting is one-way (old signatures are wiped first). The same disk, SMART and LVM changes run from the shell: `ctrlpanel disk`, `smart`, `pv`, `vg`, `lv` |
 | 8 | Users | accounts with password state, privileged groups and why they matter, sudo rules, SSH authorized keys; Key pairs: the private keys in each ~/.ssh (found by content) with type and size, fingerprint, whether a passphrase protects them, where they log in here and what is wrong (permissions ssh refuses, DSA, short RSA), and this server's host keys with their known_hosts lines and SSHFP records; recent logins, failed SSH logins by source and fail2ban's bans; Login environment: limits.conf and limits.d, /etc/environment and profile.d; Directory: where accounts come from (nsswitch.conf), SSSD's domains with their server, base, TLS and certificate checking, the PAM wiring (authselect, pam_sss, home directories at first login), nslcd | add an account (optionally an admin), delete one (its home stays), set its groups or shell, lock, unlock; add or delete a group; set a password, aging and expiry; add and remove SSH keys; make a key pair (ssh-keygen asks for the passphrase in the terminal, as the account, so the panel never sees it), import one by pasting the private key (never shown, only its hash in the history), copy the public key, let it log in here, export a copy of the private key, set its passphrase, delete it; unban an address; edit or add a login environment file; join an LDAP directory through SSSD (packages, sssd.conf, NSS and PAM, home directories; waits to be kept after a directory user logs in), leave it, look a user up, clear SSSD's cache |
 | 9 | Packages | pending updates (security ones flagged, how old the package lists are, and why any won't be in an upgrade: held, phasing, kept back), installed packages, a package search, the repositories configured, a catalog of the distribution's repositories (on by default or not, what each holds: Debian, Ubuntu, Fedora, RHEL, AlmaLinux, Rocky, CentOS Stream 8 to 10 and CentOS 7, Arch) and common third-party ones (EPEL, RPM Fusion, ELRepo, vendors' repositories), recommended tools that let the panel show more, Flatpak remotes, apps and runtimes | refresh metadata, upgrade all, security updates only, install or remove a package (previewed with the package manager's dry run), hold a package at its version, install a recommended tool; turn a repository on or off, add or remove a third-party one with its fingerprint-checked key; point an end-of-life CentOS (7, Stream 8) at vault.centos.org; add or delete a Flatpak remote, browse what it offers, install, remove and update apps |
@@ -98,28 +125,29 @@ clone somewhere else. The install prints them at its end.
 | * | Containers | Docker and Podman containers and libvirt VMs: state, image, ports, restart policy, logs, settings (environment values hidden) | start, stop, restart, set a Docker restart policy, delete a stopped container |
 | ! | Troubleshoot | what is wrong right now, worst first: errors (OOM kills, I/O errors, hung tasks, lockups, oopses, memory errors, failed units with why, full or read-only file systems), then saturation (memory, I/O and CPU pressure, swapping, disk queues, listen-queue drops, retransmits, CPU throttling, file and thread limits), each with why it matters and where to look next; Right now: the USE grid (utilization, saturation, errors per resource) from 3 s of sampling; History: what sysstat (sar) recorded, day by day, charted and listed, with restarts | Enter goes to the view that narrows it down; `i` why; `r` read again; History: `[` `]` another day, Enter a sample, `e` recording on or off, `n` how often, `d` days kept |
 | @ | Investigate | for the day something looks wrong: what to do in which order; a time line of logins, sudo, accounts, packages, services, jobs, files, kernel events and the panel's own changes, with what deserves a look and why (ATT&CK technique); the commands in the shell histories that intruders type; files that deserve a look, and one file in depth (content, checksums, all four times, package, who uses it, what starts it, telling text inside); a search for the indicators of a report; the evidence archives | go to each step; the ten minutes around an event; examine a file; look for pasted indicators; collect the evidence into one archive with checksums and a log of every step, and check one; export the time line for Timesketch or mactime |
+| , | Settings | the panel's own settings (colour theme, animations, wide columns, symbols, the section to open at, opening on SSH logins), the recommended tools that are missing, the saved system profiles; Report: every report and the ones written before; About: the version, and where the panel keeps what it writes | change a setting, install the recommended tools, export or load a system profile; write a report, open or read one again |
 | (below) | one section per app | installed server software found from what systemd runs (nginx, Apache, sshd, HAProxy, Docker, Postfix, a service you wrote...): units, ports, every configuration file and whether it differs from what the package shipped, the configuration as the program reads it (`nginx -T`, `sshd -T`, `apache2ctl -S`...), its log | edit a file in your editor (checked with the app's own test, reloaded, undone if either fails; sshd changes wait for confirmation), add or remove a file, turn a site or module on or off, check, reload |
 
 ### Screenshots
 
-Every section and every tab is in [screenshots/](screenshots/), captured by
+Every section and most tabs are in [screenshots/](screenshots/), captured by
 `tests/e2e/capture.py` in a booted Ubuntu 24.04 test container (hostname web01) with demo data:
 two accounts, an SSH key, cron and backup jobs, an autofs map, ufw rules, and failed SSH logins
-made for real against its own sshd. RAID, Btrfs and Network disks need a real kernel, so those
-three come from a Fedora 44 VM with a RAID 1 array, its btrfs root and a snapshot, an NBD
-export and an iSCSI target. A few highlights:
+made for real against its own sshd. Disks, RAID, Btrfs, Network disks, auditd and SELinux need a
+kernel of their own, so those come from a Fedora 44 VM with a RAID 1 array, its btrfs root and a
+snapshot, an NBD export, an iSCSI target and SELinux enforcing. A few highlights:
 
 <table>
 <tr>
-<td width="50%"><img src="screenshots/01-dashboard.png" alt="Dashboard"><br><sub>Dashboard: CPU per core, memory, pressure, network, disks, temperatures, updates, the hardening score</sub></td>
-<td width="50%"><img src="screenshots/03-process-internals.png" alt="A process's internals"><br><sub>Processes: one process down to namespaces, capabilities, seccomp, open files and sockets</sub></td>
+<td width="50%"><img src="screenshots/01-dashboard.png" alt="Dashboard"><br><sub>Dashboard: CPU per core, memory, pressure, network, disks, updates, the hardening score, recent changes and errors</sub></td>
+<td width="50%"><img src="screenshots/03-process-internals.png" alt="A process's internals"><br><sub>Processes: one process down to namespaces, capabilities, seccomp and sockets</sub></td>
 </tr>
 <tr>
 <td><img src="screenshots/06-startup-at-boot.png" alt="Startup, at boot"><br><sub>Startup: everything that starts at boot, with this boot's start times</sub></td>
 <td><img src="screenshots/13j-network-forwarding.png" alt="Network forwarding"><br><sub>Network › Forwarding: port forwards and masquerading through the firewall in charge</sub></td>
 </tr>
 <tr>
-<td><img src="screenshots/14h-storage-raid.png" alt="Storage, RAID"><br><sub>Storage › RAID: md arrays, members, rebuilds and checks (Fedora 44 VM)</sub></td>
+<td><img src="screenshots/14h-storage-raid.png" alt="Storage, RAID"><br><sub>Storage › RAID: md arrays and their members; check, repair, add a disk (Fedora 44 VM)</sub></td>
 <td><img src="screenshots/14k-storage-network-disks.png" alt="Storage, network disks"><br><sub>Storage › Network disks: NBD and iSCSI, their disks and whether they connect at boot (Fedora 44 VM)</sub></td>
 </tr>
 <tr>
@@ -127,7 +155,7 @@ export and an iSCSI target. A few highlights:
 <td><img src="screenshots/16e-packages-catalog.png" alt="Repository catalog"><br><sub>Packages › Catalog: the distribution's repositories and common third-party ones</sub></td>
 </tr>
 <tr>
-<td><img src="screenshots/17d-kernel-rootkit-scan.png" alt="Rootkit scan"><br><sub>Kernel › Rootkit scan: hidden processes, sockets, eBPF, ftrace hooks, trojaned binaries</sub></td>
+<td><img src="screenshots/apps/13-kernel-preload.png" alt="Rootkit scan"><br><sub>Kernel › Rootkit scan: loader hijacks, hidden processes and sockets, eBPF, ftrace hooks (two planted findings)</sub></td>
 <td><img src="screenshots/29-troubleshoot.png" alt="Troubleshoot"><br><sub>Troubleshoot: what is wrong right now, worst first</sub></td>
 </tr>
 <tr>
@@ -140,20 +168,28 @@ export and an iSCSI target. A few highlights:
 </tr>
 <tr>
 <td><img src="screenshots/33-investigate.png" alt="Investigate"><br><sub>Investigate: what to do when something looks wrong, in the order that loses the least</sub></td>
-<td><img src="screenshots/27d-tuning-system-settings.png" alt="Tuning, System settings"><br><sub>Tuning › System settings: what a setting does, what each value means, which file decides</sub></td>
+<td><img src="screenshots/27d-tuning-system-settings.png" alt="Tuning, System settings"><br><sub>Tuning › System settings: what a setting does, what each value means, whether a file sets it</sub></td>
 </tr>
 <tr>
-<td><img src="screenshots/29c-troubleshoot-history.png" alt="Troubleshoot History"><br><sub>Troubleshoot › History: what sysstat recorded, day by day, and when the machine started</sub></td>
+<td><img src="screenshots/29c-troubleshoot-history.png" alt="Troubleshoot History"><br><sub>Troubleshoot › History: what sysstat recorded, day by day, sample by sample</sub></td>
 <td><img src="screenshots/14f-storage-disks.png" alt="Storage, Disks"><br><sub>Storage › Disks: each disk drawn to scale, its table, file systems and what uses them (Fedora 44 VM)</sub></td>
 </tr>
 <tr>
-<td><img src="screenshots/32c-security-access-control.png" alt="Controls, SELinux"><br><sub>Security › Controls › SELinux: SELinux in words, today's denials and the narrowest fix first (Fedora 44 VM)</sub></td>
+<td><img src="screenshots/32c-security-selinux.png" alt="Controls, SELinux"><br><sub>Security › Controls › SELinux: SELinux in words, today's denials and the narrowest fix first (Fedora 44 VM)</sub></td>
 <td><img src="screenshots/32b-security-controls-auditd.png" alt="auditd"><br><sub>Security › Controls › auditd: what the loaded rules record, by purpose, and what stops them (Fedora 44 VM)</sub></td>
+</tr>
+<tr>
+<td><img src="screenshots/13l-network-diagnose.png" alt="Network, Diagnose"><br><sub>Network › Diagnose: an interface checked layer by layer; the first failure is the verdict</sub></td>
+<td><img src="screenshots/14l-storage-disk-health.png" alt="Storage, Disk health"><br><sub>Storage › Disk health: each drive's verdict, temperature, hours, bad sectors, wear and last self-test (Fedora 44 VM)</sub></td>
+</tr>
+<tr>
+<td><img src="screenshots/15j-users-key-pairs.png" alt="Users, Key pairs"><br><sub>Users › Key pairs: each account's private keys, with a passphrase or not, and where they log in here</sub></td>
+<td><img src="screenshots/33f-investigate-evidence.png" alt="Investigate, Evidence"><br><sub>Investigate › Evidence: the evidence in one archive, with its checksum, and what could not be collected</sub></td>
 </tr>
 </table>
 
-Earlier captures of particular flows (taken 2026-12-05 with the layout of the time) are in
-[screenshots/hardening/](screenshots/hardening/) (every Network tab, check details with their
+Captures of particular flows are in
+[screenshots/hardening/](screenshots/hardening/) (five Network tabs, check details with their
 CIS and STIG references, a firewall fix from preview to the keep-or-roll-back countdown, the
 output of `audit`, `history` and the journal), [screenshots/apps/](screenshots/apps/) (nginx's
 configuration edited, previewed with `nginx -t` and applied, an sshd edit waiting to be kept,
@@ -252,8 +288,10 @@ Interruptions:
   steps that finished and names the one that was running, which you check by hand (its
   original file, if it was writing one, is kept in the change's directory).
 
-Without root, ctrlpanel is read-only: views work (some details need root), and every change
-asks you to rerun with sudo. `--dry-run` shows previews and changes nothing.
+Without root, ctrlpanel is read-only: views work (some details need root). A change in the panel
+offers to restart it as root (`y`, through sudo or doas; a click on "read-only" at the top right
+does the same), and a command says that it needs root. `--dry-run` shows previews and changes
+nothing.
 
 ## Build and run
 
@@ -286,12 +324,17 @@ sudo sh packaging/install.sh --bin target/release/ctrlpanel
 
 The fish lines are identical. A binary built this way needs the build machine's glibc or newer
 (2.39 for one built on Ubuntu 24.04); `sh packaging/release.sh` builds the glibc 2.17 one with
-cargo-zigbuild and refuses a binary that needs anything newer. The binary is about 17 MB. It calls
+cargo-zigbuild and refuses a binary that needs anything newer. The binary is about 21 MB. It calls
 tools a normal install has: systemctl, journalctl, ip, lsblk, sshd, ufw or firewall-cmd, and apt,
-dnf or pacman. Sockets come from `/proc/net`, so ss isn't needed. With systemd older than about
-version 240, some views have less detail, for example no sandboxing exposure scores.
+dnf or pacman. The lists of sockets come from `/proc/net`, so they work without ss (iproute2);
+Network › Traffic, TCP health and Egress, the program names in Capture and parts of the rootkit
+scan need it. With systemd older than about version 240, some views have less detail, for example
+no sandboxing exposure scores.
 
 ## Command line
+
+The commands by area. Every form, with its options and whether it needs root, is in
+[docs/OPTIONS.md](docs/OPTIONS.md); `ctrlpanel --help` is the short version.
 
 ```text
 ctrlpanel [--dry-run]                       the full-screen panel
@@ -304,6 +347,7 @@ ctrlpanel history [--json]                  list recorded changes
 ctrlpanel cleanup [--json]                  what each clean-up task would free
 ctrlpanel cleanup run TASK [--yes]          preview and run one clean-up task
 ctrlpanel checks [--markdown]               the check catalog with references
+ctrlpanel profile list | profile show FILE  the saved profiles, and what one holds
 ctrlpanel profile export NAME [AREA...]     save areas of this machine's configuration as a profile
 ctrlpanel profile load FILE [firewall]      bring a machine to a profile as one reversible change
 ctrlpanel report [SECTION]                  a Markdown report: the full snapshot, or summary, security,
@@ -311,8 +355,22 @@ ctrlpanel report [SECTION]                  a Markdown report: the full snapshot
                                             hardware, certificates, modules or tuning (Mermaid diagrams,
                                             usage bars)
 ctrlpanel temps [--json]                    every temperature sensor, its level and each limit's source
-ctrlpanel smart [DRIVE] | smart test DRIVE short|long   SMART health of every drive; self-tests
+ctrlpanel smart [DRIVE] | smart test DRIVE short|long | smart abort DRIVE | smart on DRIVE
+                                            SMART health of every drive; self-tests; turn SMART on
+ctrlpanel troubleshoot [SECONDS] [--json]   what is wrong right now, worst first
+ctrlpanel troubleshoot history [DAY]        what sysstat recorded that day (history days: the days there are)
+ctrlpanel troubleshoot history on|off | every MIN | keep DAYS   record it, how often, for how long
+ctrlpanel investigate timeline|bodyfile|commands|files|file|sweep|collect|list|verify ...
+                                            for the day something looks wrong: what happened, files that
+                                            deserve a look, a report's indicators, an evidence archive
+ctrlpanel guide [SECTION [PAGE]]            what each page of the panel is for, with references
+ctrlpanel controls [--json]                 auditd, AppArmor, SELinux, fail2ban and AIDE: here or not, state
+ctrlpanel controls install TOOL | auditd ... | fail2ban ... | aide ...
+                                            install one; audit rules, jails and bans, AIDE's check
+ctrlpanel logs forward [add|remove|upload|test ...]   how logs leave this machine; send them to a collector
+ctrlpanel autostart [on all|USER|@GROUP... | off | me on|off]   open the panel on SSH logins
 ctrlpanel apps stats APP | apps act APP ACTION ROW   what an app is doing; act on a session, server or message
+ctrlpanel apps setup APP status-page|control   turn on what `apps stats` reads
 ctrlpanel report process PID                everything about one process for an incident (E in the panel)
 ctrlpanel system [hostname|timezone|ntp|locale|keymap|restart-services ...]   the Dashboard's settings
 ctrlpanel proc PID | proc signal PID SIGNAL | proc set PID KEY VALUE...  a process, as in Processes
@@ -327,6 +385,10 @@ ctrlpanel tune set SETTING VALUE [--yes]    one setting now and at boot (io_sche
 ctrlpanel tune profiles [--json]            built-in and saved profiles
 ctrlpanel tune profile NAME [--yes]         apply a profile as one change
 ctrlpanel tune buffers MBIT RTT_MS [--yes]  TCP buffer limits for a link (ESnet's cases)
+ctrlpanel tune check [--json]               values here that the panel doesn't offer or describe
+ctrlpanel settings [--all] [--json]         settings of the system's own services (SSH server, passwords,
+                                            journal, power, DNS, updates...; --all: also what isn't here)
+ctrlpanel settings show NAME | set NAME VALUE | default NAME   one of them: what decides it; change it; take it back
 ctrlpanel modules idle [--all] [--json]     what uses each loaded module; the idle ones by default
 ctrlpanel service limits UNIT [memory SIZE] [cpu PERCENT] [tasks N] [nice N] [nofile N]
                                             resource limits as a drop-in (none removes one)
@@ -339,6 +401,7 @@ ctrlpanel pkg repo on|off ID                turn one on or off; a third-party on
                                             signing key, refused unless it has the pinned fingerprint
 ctrlpanel pkg repo on ID SERIES             add one with a release series, or move it to that series
 ctrlpanel pkg repo refresh ID               fetch a third-party key again when its vendor extends it
+ctrlpanel pkg recommended [install]         tools that let the panel show more; install the missing ones
 ctrlpanel fw nat [--json]                   port forwards, masquerading, IPv4 forwarding
 ctrlpanel fw forward add|remove tcp|udp PORT TO [in IFACE] | masquerade add|remove [IFACE] | ipforward on|off
 ctrlpanel fw bans [--json]                  fail2ban's bans; fw unban JAIL ADDRESS lifts one
@@ -346,7 +409,7 @@ ctrlpanel sshkey USER | add | remove | fix  authorized SSH keys
 ctrlpanel sshkey pairs | new | import | export | passphrase | delete | hostkeys
                                             key pairs: list, make, import by paste, export, protect
 ctrlpanel ca trust|untrust FILE             the system CA trust store
-ctrlpanel mac [bool|mode|profile|new-profile|port|fcontext|permissive|module|lsm ...]
+ctrlpanel mac [summary|bool|mode|profile|new-profile|port|fcontext|permissive|module|lsm ...]
                                              SELinux, AppArmor and the LSM order
 ctrlpanel swap add PATH SIZE; lv grow VG/LV SIZE   a swap file; grow a logical volume
 ctrlpanel disk [--json]; disk table|part|format|delete|mount|umount|remount ...
@@ -375,6 +438,10 @@ ctrlpanel net bridge NAME [MEMBER...] dhcp|static ADDR/PREFIX [gw IP] [dns IP]|n
                                             make a bridge of the members (STP off)
 ctrlpanel net bond NAME MEMBER... [mode MODE] dhcp|static ...|none
                                             make a bond (active-backup by default, MII monitoring 100 ms)
+ctrlpanel net diagnose|speed|path|compare|lan|tcp|history ...   network tests, and the results of earlier ones
+ctrlpanel net monitor|usage|alerts|sample|egress|metrics ...   a sample of every interface each minute: traffic,
+                                            alert rules, which programs connect out, metrics for Prometheus
+ctrlpanel net capture|geoip|whois ...       packets; where an address is, and who holds it
 ctrlpanel netdisk [--json]                  NBD devices and iSCSI targets, their disks and mounts
 ctrlpanel netdisk nbd connect HOST EXPORT [port N] [device nbdN] [noboot]
 ctrlpanel netdisk nbd disconnect DEVICE     disconnect an NBD device
@@ -384,6 +451,8 @@ ctrlpanel netdisk iscsi logout TARGET       log out and forget the target
 ctrlpanel netdisk boot DEVICE|TARGET on|off connect (log in) at boot, or not
 ctrlpanel netdisk up DEVICE|TARGET          connect (log in) now, as configured
 ctrlpanel netdisk down DEVICE|TARGET        disconnect (log out) for now; the configuration stays
+ctrlpanel shares [--json]                   what this machine serves over NFS and SMB, and mounts from others
+ctrlpanel shares nfs|smb add|remove ... | shares mount|unmount|remount ...   export or share, mount another's
 ctrlpanel ldap [--json]                     where accounts come from, SSSD's domains, PAM wiring
 ctrlpanel ldap join SERVER BASE [tls starttls|ldaps|none] [ca FILE] [name NAME] [nohome] [nocache]
                                             join an LDAP directory through SSSD
@@ -414,9 +483,13 @@ ctrlpanel btrfs [--json]                    btrfs: space, device errors, scrubs,
 ctrlpanel btrfs scrub|scrub-cancel MOUNT | balance MOUNT [USAGE] | snapshot MOUNT NAME | delete SNAP | reset MOUNT
 ctrlpanel backups [--json]                  backup jobs: last success or failure, schedule, where to
 ctrlpanel backups run JOB | enable JOB | disable JOB
-ctrlpanel fw [--json]                       firewall rules added to ufw or firewalld, numbered
-ctrlpanel fw add ACTION PORT [tcp|udp|any] [from ADDRESS]   wait to be kept, like every firewall change
-ctrlpanel fw delete N
+ctrlpanel fw [--json]                       the rules added to the firewall in charge, numbered (ufw,
+                                            firewalld; for nftables and iptables, the ones ctrlpanel added)
+ctrlpanel fw rules [IFACE] [--json]         every packet filter rule, by interface, with who made it
+ctrlpanel fw add ACTION PORT [tcp|udp|any] [from ADDRESS] [on IFACE]
+                                            waits to be kept, like every firewall change
+ctrlpanel fw edit N ACTION PORT ... | fw edit N as RULE... | fw delete N   change or delete rule N
+ctrlpanel fw preset [NAME|listening [from ADDRESS] [only]]   rule sets: by task, or from what listens now
 ctrlpanel preload [--json]                  preload libraries and LD_PRELOAD/LD_AUDIT in settings and
                                             running programs; hidden processes (exit 2 on an alert)
 ctrlpanel preload off                       turn /etc/ld.so.preload off
@@ -454,22 +527,27 @@ ctrlpanel startup order ID SPEC             startup order: Proxmox order=N[,up=S
 
 Put arguments that start with `-` after `--` (`ctrlpanel startup disable -- -.mount`); arguments
 with control characters are refused. Exit status: 0 done; 1 refused, failed, cancelled, rolled
-back, or a question the system can't answer (`startup target` without systemctl); 2 the audit
-found failing checks, or `preload`, `modules` or `investigate` found an alert; 3 `investigate sweep` found none,
-but couldn't look at everything ([every command's own](docs/OPTIONS.md#exit-status-and-signals)). Output into a pipe that closes early (`ctrlpanel checks | head`) ends
-quietly, as with other tools.
+back, a usage error, or a question the system can't answer (`startup target` without systemctl);
+2 the command worked and found something: a failing check (`audit`), an alert (`preload`, `scan`,
+`modules`, `investigate`), a critical finding (`troubleshoot`, `apps stats`), a failing drive
+(`smart`), a layer that fails (`net diagnose`), a risk (`shares`) or a changed file (`controls
+aide check`); 3 `investigate sweep` or `investigate files` found no alert, but couldn't look at
+everything ([every command's own](docs/OPTIONS.md#exit-status-and-signals)). Output into a pipe
+that closes early (`ctrlpanel checks | head`) ends quietly, as with other tools.
 
 `audit --json` gives each check's id, status, evidence, references and whether it's fixable,
 so it can feed a SIEM or a CI gate. Firewall fixes, and stopping SSH or networking with
 `startup disable --now`, always wait for an interactive `keep`, even with `--yes`: a run that
-can't confirm is rolled back; so do interface changes from `net`. `ctrlpanel startup` prints an `id` under each item for `on`/`off`,
+can't confirm is rolled back; so do interface changes from `net`, SSH settings that can shut people
+out, and joining a directory. `ctrlpanel startup` prints an `id` under each item for `on`/`off`,
 and `ctrlpanel startup guests` one under each guest for `guest on`/`guest off`.
 
 ## Keys
 
 Everywhere: `1` to `9`, `0`, `-`, `=`, `+`, `*`, `!`, `@`, `,` jump to sections (or click them), `Tab` cycles. The
 sidebar is a tree: the current section lists its sub-sections under it (click one, or `v` steps).
-A sub-section can have its own under it (Security › Controls › auditd, fail2ban, AIDE).
+A sub-section can have its own under it (Security › Controls: auditd, AppArmor, SELinux, fail2ban
+and AIDE; Network › Diagnose: Speed test to History).
 The keyboard starts in the sidebar, where `↑`/`↓` walk the tree: from a section `↓` goes to its
 first sub-section, through the others (nested ones too), then to the next section, and `↑` goes back the same way;
 whatever the cursor lands on opens at once (`v` inside a section steps its sub-sections too). `→`
@@ -480,7 +558,7 @@ top: `←` `→` step through them first). In a section, `↑`/`↓`/`j` `k`/PgU
 lists every action for it) and a double click (or Enter) opens it: its details
 in a popup with a button for each of its actions, Edit among them (a row with nothing of its own
 to open shows its columns and its actions). Every popup has the same frame: a title band, text
-inset from the edges and a row of padded buttons. `R`
+inset from the edges and a row of padded buttons. `R` or F5
 refreshes, `?` shows help, `A` (or a click on the mark at the header's left) shows Settings ›
 About (with the mark drawn in half-block characters in the theme's colours, when the window is
 tall enough, and where the panel keeps its settings, changes, reports and profiles), `q`
@@ -668,8 +746,9 @@ Ctrl-A selects all, Ctrl-Z undoes; Shift with the arrow keys, or a mouse drag, s
 goes to the terminal's clipboard (OSC 52, which most terminals and tmux with `set-clipboard on`
 pass on, also over SSH).
 Ctrl or Alt with a letter does nothing (only Ctrl-C, which copies while you type in a field or
-the editor and otherwise quits, Ctrl-U in a form, and the editor's keys above), so a habitual
-Ctrl-D, Ctrl-Y or Ctrl-S can't act as `d`, `y` or `s`.
+the editor and otherwise quits, Ctrl-U, which clears a field in a form, Ctrl-W, which closes every
+open box at once, and the editor's keys above), so a habitual Ctrl-D, Ctrl-Y or Ctrl-S can't act as
+`d`, `y` or `s`.
 
 ## Apps
 
@@ -687,12 +766,13 @@ list. Added to that: everything in the app's own directory under `/etc` (generat
 `EnvironmentFile=` or names on its command line, and its drop-ins. Files that look like private
 keys are listed but never shown or edited.
 
-For 28 well-known programs ctrlpanel also knows the command that checks a configuration
-(`nginx -t`, `apache2ctl configtest`, `sshd -t`, `haproxy -c -f`, `postfix check`,
-`named-checkconf`, `unbound-checkconf`, `testparm -s`, `rsyslogd -N1`, `chronyd -p`,
-`dockerd --validate`, `caddy validate`, `fail2ban-client -t`, `vector validate`, ...), the
-commands that show the configuration as the program reads it, whether it can reload, and, for
-sshd, that a bad change can lock you out.
+ctrlpanel has 33 profiles of well-known programs (Apache has two, Debian's and RHEL's). 23 of them
+have the command that checks a configuration (`nginx -t`, `apache2ctl configtest`, `sshd -t`,
+`haproxy -c -f`, `postfix check`, `named-checkconf`, `unbound-checkconf`, `testparm -s`,
+`rsyslogd -N1`, `chronyd -p`, `dockerd --validate`, `caddy validate`, `fail2ban-client -t`,
+`vector validate`, ...). A profile also has the commands that show the configuration as the program
+reads it (where there are any), whether the program can reload, and, for sshd, that a bad change
+can lock you out.
 
 An edit opens the file in the panel's own editor, a popup with line numbers: arrows, Home/End,
 PgUp/PgDn, Ctrl-Home/End, typing (Enter keeps the line's indentation), Backspace, Delete, Tab, and a
@@ -774,9 +854,9 @@ way its documentation says to:
 | ifupdown | an `iface` stanza in `/etc/network/interfaces` or a file it sources | the stanza rewritten (other options kept), checked with `ifquery --list`, then `ifdown` and `ifup` |
 | ifupdown2 (Proxmox VE) | the same, with `ifreload` present | the stanza rewritten, checked with `ifup -a -s`, then `ifreload -a` |
 
-The form edits the IPv4 method, addresses, gateway, name servers and MTU, and IPv6 when its
-field says so (it starts at keep, which leaves IPv6 exactly as it is); other routes, bridge
-ports and the like stay as they are. IPv6 is automatic (router advertisements, and DHCPv6 where
+The form edits the IPv4 method, addresses, gateway, name servers, MTU and static routes, and IPv6
+when its field says so (it starts at keep, which leaves IPv6 exactly as it is). Routes with a table
+or other options of their own, bridge ports and the like stay as they are. IPv6 is automatic (router advertisements, and DHCPv6 where
 the router offers it), static (addresses with a prefix length and a gateway, which may be a
 link-local fe80:: address) or off:
 
@@ -1072,8 +1152,8 @@ over HTTPS only (no plain-HTTP server and no redirect to one is followed), withi
 2 MB, and never for an address or AS number that is private, reserved or for documentation: those
 are answered here. Everything a registry sends is escaped before it is shown.
 
-On the command line: `ctrlpanel net geoip [ADDRESS|NAME...]` (with none, the databases found),
-`net geoip update|remove` and `net whois QUERY`, each with `--json`.
+On the command line: `ctrlpanel net geoip [ADDRESS|NAME...]` (with none, the databases found) and
+`net whois QUERY`, both with `--json`, and `net geoip update|remove`.
 
 ## Accounts, fstab, packages and firewall rules
 
@@ -1110,7 +1190,7 @@ Packages › Catalog lists the repositories this distribution ships, which of th
 install turns on, what each holds and what to know before turning it on, with its state here,
 then common third-party repositories (`ctrlpanel pkg repos` prints the same). `t` turns one on
 or off by the smallest edit its format allows, `i` shows the details and the page the facts come
-from, `K` fetches a third-party repository's key again, and `v` chooses the release series of one
+from, `K` fetches a third-party repository's key again, and `V` chooses the release series of one
 that has several (MariaDB 11.8, 11.4, 10.11 or 12.3; MySQL 8.4 or 9.7; PostgreSQL 18 to 14 on
 dnf; Elastic 9.x or 8.x; Kubernetes 1.37, 1.36 or 1.35), before it is added or to move one
 already added. Every change is previewed and rolled back byte for byte.
@@ -1276,9 +1356,12 @@ included by the main configuration; with iptables, nat rules tagged `ctrlpanel:`
 FORWARD policy of DROP, an accept matched on the connection's conntrack tuple (both ways), saved
 with the rules.
 
-Network › Rules lists the rules added to ufw (`ufw show added`) or firewalld's default zone
-(ports, services, rich rules); `n` adds one (allow, deny, reject or limit; a port, a range or a
-service; from anywhere or from an address or network) and `x` deletes one. Like every firewall
+Network › Rules shows every packet filter rule by interface, in the order checked, with who made
+it. `m` switches to the numbered list of the rules added to the firewall in charge: ufw's (`ufw
+show added`), firewalld's default zone (ports, services, rich rules), or ctrlpanel's own in an
+nftables or iptables ruleset. `n` adds one (allow, deny, reject, or limit with ufw; a port, a range
+or a service; from anywhere or from an address or network; on every interface or one), `e` edits
+one and `x` deletes one. Like every firewall
 change they wait to be kept, with a systemd timer that undoes them after 180 seconds. With
 firewalld each rule goes into the runtime and the permanent configuration. A plain allow is a
 port or service in the zone; a deny or reject, or a rule from an address, is a rich rule, with
@@ -1926,8 +2009,9 @@ Details that matter:
 ## Clean-up tasks
 
 Each task measures first and lists its candidates. The plan runs the distribution's own
-tool; the only direct deletions are crash dumps and old rotated logs, and those are listed
-file by file in the preview. Clean-ups are one-way, except that `dpkg-configs` saves the settings
+tool. What it deletes itself is crash dumps and old rotated logs, listed file by file in the
+preview, and the thumbnails, developer caches and trash in each user's home, removed as that user.
+Clean-ups are one-way, except that `dpkg-configs` saves the settings
 it removes, so a rollback puts them back.
 
 | Task | Debian / Ubuntu | RHEL family | Arch family |
@@ -1941,7 +2025,12 @@ it removes, so a rollback puts them back.
 | `rotated-logs` | compressed, numbered or dated logrotate files under /var/log older than 30 days (named after a log that is there, or a `.log`) | same | same |
 | `containers` | `docker system prune -f` or `podman system prune -f` (volumes and tagged images kept) | same | same |
 | `snap-revisions` | `snap remove NAME --revision=N` for the disabled revisions of snaps in use (a snap that is turned off keeps its own) | if snap is installed | if snap is installed |
+| `journal-size` | `journalctl --vacuum-size=500M` (archived files beyond the newest 500 MB) | same | same |
 | `dpkg-configs` | `dpkg --purge` of packages removed without it, their configuration files saved first. A package whose own purge script does more than remove settings in /etc, or asks debconf (PostgreSQL's deletes its databases), is left alone and named | n/a | n/a |
+| `flatpak-unused` | `flatpak uninstall --unused` (runtimes no app uses) | same | same |
+| `thumbnails` | `~/.cache/thumbnails` in each user's home | same | same |
+| `dev-caches` | the caches of pip, npm, yarn, Go and Cargo in each user's home | same | same |
+| `trash` | `~/.local/share/Trash` in each user's home: the users' own files, deleted for good | same | same |
 
 ## Distribution support
 
@@ -1999,11 +2088,12 @@ interfaces come from sysfs and getifaddrs.
   as interrupted, rolled back with a warning that names the step and its saved original), one
   still being applied by another process (not rolled back), the lock between two changes, and
   ACLs and SELinux labels kept across a rewrite and its rollback. Container detection is tested
-  for each marker systemd-detect-virt reads (nspawn, Podman, Docker, LXC, WSL, OpenVZ). Four
+  for each marker systemd-detect-virt reads (nspawn, Podman, Docker, LXC, WSL, OpenVZ). The
   documentation tests (`src/doc_tests.rs`) read the commands and options out of `--help` and fail
   when the man page, a completion script or docs/OPTIONS.md misses one, and fail when the man
   page, the RPM spec, the PKGBUILD or a package name in the docs, the diagram or the cloud-init
-  example carries another version than Cargo.toml.
+  example carries another version than Cargo.toml. They also hold the lists of sections and tabs,
+  the number of checks, settings and tasks, and the options each command takes to what the program has.
 - Randomized tests (`src/fuzz_tests.rs`, seeded): about 70 parsers get text built from real
   config fragments plus the bytes that break naive code (split UTF-8, unterminated quotes, CRLF,
   NUL, escape sequences, every ASCII punctuation mark); every reader and plan runs over random
@@ -2395,24 +2485,23 @@ interfaces come from sysfs and getifaddrs.
   with a throwaway key installs with plain `rpm -i` on all three RPM systems once the key is
   imported. Also checked: the PKGBUILD's steps, run the way makepkg does (on Ubuntu), the Ansible
   playbook against localhost, the sudoers example with sudo, and the auditd rules with auditctl.
-- With the 0.6.0 binary in `dist/`: the unit tests, the CLI matrix, the deployment tests in all
-  seven systems, the TUI test, the interface tests (both containers), the accounts, fstab,
-  packages and firewall-rules test, the firewall test, and the loader, apps and RPM-apps tests.
-  The other suites ran with 0.4.1 to 0.5.0. How to run them:
-  [tests/e2e/README.md](tests/e2e/README.md).
+- For 0.6.4 the suites of `sweep.py` ran on nine distributions, and for 0.6.6 those that its changes
+  touch. The results, and how to run each suite: [tests/e2e/README.md](tests/e2e/README.md).
 
 ## Blind spots and limits
 
 - Every supported release has been exercised in containers booted with systemd (Debian 12 and 13,
   Ubuntu 22.04 to 26.04, AlmaLinux 8 to 10, Rocky 8, CentOS Stream 9 and 10, Fedora 41 and 44,
-  Amazon Linux 2023, Arch) and the kernel features in QEMU (Ubuntu 24.04, Debian 12, Fedora 44),
+  Amazon Linux 2023, Arch) and the kernel features in QEMU (Ubuntu 24.04, Debian 12, Fedora 44,
+  AlmaLinux 9),
   not on production servers or bare metal, and only on x86-64. Proxmox's own tools and CachyOS
   are untested.
 - Deployment: the PKGBUILD hasn't been built with makepkg on Arch, the Vector example hasn't run,
   nothing ran on a Proxmox host, and no system as old as glibc 2.17 ran the binary (its symbol
   versions were checked instead). Signing used a throwaway key; publishing needs your own keys.
-- SELinux labels are kept across rewrites (tested with the `security.selinux` attribute on ext4),
-  but no test ran under an enforcing SELinux policy.
+- SELinux labels are kept across rewrites (tested with the `security.selinux` attribute on ext4).
+  The kernel suites ran with SELinux enforcing on Fedora 44 and AlmaLinux 9 in QEMU; in the
+  containers the other suites ran without it.
 - crossterm 0.29.0 is vendored with two small fixes (`vendor/crossterm-0.29.0`, every change
   marked "ctrlpanel patch"; the diff is `vendor/crossterm-0.29.0.ctrlpanel.patch`): one to its
   parser, and one that ends the panel when its terminal is gone (it read the end of the file for
@@ -2438,34 +2527,34 @@ interfaces come from sysfs and getifaddrs.
   change between boots when disks are added or removed.
 - The SSH access list (`ssh-access-list`) and passwordless sudo (`sudo-auth-required`) are
   reported only: an automatic fix could lock people or automation out.
-- Apps: discovery, package data and edits ran for real with nginx, HAProxy, cron, auditd,
-  socket-activated sshd and a local unit on Ubuntu 24.04 (dpkg), and on AlmaLinux 9 and 10 with a
-  stand-in unit (`rpm -qf`, `rpm -qc`, `rpm -V`); their images have no server software and their
-  mirrors weren't reachable. pacman's backup list is parsed from its documented output and
-  unit-tested only. Of the 28 profiles' check commands, `nginx -t`, `haproxy -c` and `sshd -t`
-  ran; the others come from each program's manual (Docker's `--validate`, Caddy's `validate`,
+- Apps: discovery, package data (dpkg, rpm, pacman) and edits ran for real with nginx, HAProxy,
+  sshd and a local unit on every distribution (`e2e-apps.sh`), and Activity against real servers on
+  Ubuntu 24.04, Debian 12 and AlmaLinux 9. Of the 23 check commands in the profiles, `nginx -t`,
+  `haproxy -c`, `sshd -t`, `httpd -t` and PHP-FPM's `-t` ran through Apps; the others come from
+  each program's manual (Docker's `--validate`, Caddy's `validate`,
   Fail2Ban's `-t` and Vector's `validate --no-environment` were checked against their current
   documentation). Apache's `a2ensite`/`a2dissite` toggles are unit-tested, not run. The editor
   runs as the sudo user when there is one; under `su -` or a root login it runs as root.
-- Loader and module checks: kernel modules couldn't be loaded in the test containers (they share
-  the host's kernel), so the module inventory was run against a real Ubuntu 24.04 module tree
-  (linux-modules-6.8.0-151, depmod run on it) with planted problems, and the hidden-module and
-  taint logic is unit-tested. The cross-view of `/proc` was checked to agree on clean systems; it
+- Loader and module checks: the module inventory was run against a real Ubuntu 24.04 module tree
+  (linux-modules-6.8.0-151, depmod run on it) with planted problems, and loading, unloading and
+  blocking modules on real kernels in QEMU (`e2e-modules.sh`); the hidden-module and taint logic is
+  unit-tested. The cross-view of `/proc` was checked to agree on clean systems; it
   wasn't tested against a real process-hiding library (that would mean running one).
 - The GRUB password, the /tmp mount, mandatory access control and extra UID 0 accounts are
   audit-only, with guidance. They need judgment, or a reboot.
 - Package upgrades and clean-ups are one-way. ufw applies `/etc/ufw/sysctl.conf` when enabled
   and doesn't revert it when disabled (the preview says so).
-- The firewall fix covers ufw and firewalld; plain nftables is audit-only, and so are its rules.
-- Accounts, fstab, packages and firewall rules ran for real on Ubuntu 24.04 (useradd and
-  friends, findmnt, apt, ufw). dnf ran for real on AlmaLinux 9.9 (dnf 4) and Fedora 41 (dnf5,
-  `tests/e2e/e2e-rpm.sh`); pacman's searches, dry runs and installs come from its manual and are
-  unit-tested only. firewalld's rules ran for real (firewalld on Fedora 41, in
-  `tests/e2e/firewall_matrix.py`). Passwords aren't set from the panel
-  (type them into `passwd`, not into a form). A package rollback reinstalls the current version
+- The firewall fix covers ufw and firewalld. A ruleset of your own in nftables or iptables isn't
+  rewritten: rules can be added to it, and of its rules only those ctrlpanel added can be changed or
+  deleted.
+- Accounts, fstab, packages and firewall rules ran for real on every distribution
+  (`e2e-manage.sh`), dnf 4 and dnf5 in `e2e-rpm.sh` too, pacman in `e2e-arch.sh` and firewalld in
+  `firewall_matrix.py`. An account's password is never typed into a form: `p` in Users hands the
+  terminal to `passwd`. A package rollback reinstalls the current version
   from the repositories, not necessarily the one removed, and leaves what it pulled in until
-  autoremove. ufw rules with application profiles, interfaces or routing (`route`, `in on`)
-  are listed and can be deleted, but the form only adds port rules.
+  autoremove. The rule form takes a port, a source and an interface. ufw rules with application
+  profiles or routing (`route`) are listed and can be deleted, or changed on the command line as
+  ufw writes them (`fw edit N as RULE`).
 - Network interfaces: netplan in front of systemd-networkd, systemd-networkd on its own and
   NetworkManager (its netplan storage on Ubuntu) ran for real on Ubuntu 24.04, and classic
   ifupdown too, with veth pairs; `netplan apply` needs udev, which containers don't run, so the
@@ -2475,7 +2564,8 @@ interfaces come from sysfs and getifaddrs.
   rest. NetworkManager keyfiles ran on Fedora 41 (NetworkManager 1.50) for the IPv6 suite only;
   versions before 1.40 (no `nmcli --offline` check) weren't run. systemd 249 (Ubuntu 22.04) names
   networkctl's setup state `SetupState`, which is read too. The
-  form sets IPv4 and IPv6; VLANs, bridges, bonds and Wi-Fi are edited in the file (`e`). IPv6
+  form sets IPv4, IPv6 and static routes, and `b` makes a bridge or a bond; VLANs, Wi-Fi and a
+  bridge's or a bond's other options are edited in the file (`e`). IPv6
   was checked in containers whose kernel had IPv6 turned off (`ipv6.disable=1`): what each tool
   reads back (nmcli's properties on NetworkManager 1.36 and 1.50, netplan 0.107's rendered
   `.network` file, systemd-networkd 249, ifupdown 0.8.41 and ifupdown2 3.0.0, `ifquery`,
@@ -2483,15 +2573,15 @@ interfaces come from sysfs and getifaddrs.
   ifupdown fail a link they can't give an IPv6 address; `tests/e2e/e2e-net6.sh` also checks
   the addresses on the link where the kernel has IPv6. DHCPv6 on ifupdown needs an `inet6 dhcp`
   stanza (`e`); automatic there is router advertisements only. A
-  change undone by its keep timer after the session dropped still shows as applied in the history
-  (rolling it back then says the file changed since, and restores the backup). netplan rewrites a
+  change undone by its keep timer after the session dropped is listed as "not confirmed: its safety
+  timer undid it"; rolling it back finishes the job. netplan rewrites a
   file it changes in its own layout, so comments in it are lost (the preview says so).
 - Startup: users outside /etc/passwd (LDAP, SSSD) aren't listed. Per-user units, rootless
   Podman, user quadlets and libvirt session guests are shown or left out, not changed. Users'
-  own shell files (~/.bashrc, ~/.profile) and X session scripts aren't listed. grubby,
+  own shell files (~/.bashrc, ~/.profile) and X session scripts aren't listed.
   update-grub, `proxmox-boot-tool`, bootctl, qm, pct and Incus haven't run under ctrlpanel (the
   containers have no boot loader or Proxmox), so those changes are implemented from their
-  documentation and unit-tested only; GRUB's grub-editenv, Docker, Podman, quadlets, LXC,
+  documentation and unit-tested only; GRUB's grub-editenv, grubby, Docker, Podman, quadlets, LXC,
   libvirt's LXC driver, at and anacron ran for real. libvirt's QEMU driver is read the same way
   as its LXC driver but wasn't exercised. Limine and the kernel command line of systemd-boot
   outside Proxmox are shown only. Inside a container the "running" kernel command line is the
@@ -2506,18 +2596,29 @@ src/ui.rs              theme, filterable tables, text panes
 src/views/*.rs         one file per section
 src/engine.rs          plans, preview/diff, apply with backups, rollback, audit log, the lock and
                        the signal handling while a change runs
-src/security/          catalog.rs (the checks), mod.rs (kinds, context, fixes), checks.rs and pro.rs (custom checks), tests.rs
+src/security/          catalog.rs (the checks), mod.rs (kinds, context, fixes), checks.rs, pro.rs, baseline.rs,
+                       extra.rs and persist.rs (custom checks), sudoers.rs and admins.rs (who can become
+                       root), pamstack.rs, script.rs (what a shell script runs), learn.rs (what to read
+                       about a check), tests.rs
 src/cleanup.rs         clean-up estimates and plans
 src/sys/*.rs           collectors: proc, systemd, net, storage, users, kernel, packages;
                        apps.rs (discovered apps, their configuration and edit plans), preload.rs
                        (loader hijacks, direct system calls), modules.rs (what could load)
-src/editor.rs          the sudoedit-style editor hand-off
+src/editor.rs          the sudoedit-style editor hand-off; textedit.rs the panel's own editor, term.rs the
+                       F12 terminal
+src/investigate.rs     the `investigate` and `guide` commands; sys/forensics/ the time line, one file in
+                       depth, the shell histories, the indicators and the evidence archive
+src/settings_cmd.rs    the `settings` command; sys/sysset.rs the settings themselves
+src/report.rs, report/ the Markdown reports, one process among them; md.rs draws them in the panel
+src/guide.rs, refs.rs  the Help box's text (docs/GUIDE.md), and the references that open
+src/sysprofile.rs      system profiles
+src/glyphs.rs, logo.rs, meters.rs, progress.rs   symbols, the mark, the header's meters, long jobs
 src/sys/startup/       units.rs, items.rs, hooks.rs (generators, anacron, at, login and network
                        hooks), guests.rs (VMs and containers), boot.rs (loader, parameters, entries):
                        collectors and plan builders; nothing in sys/ changes the system by itself
 src/distro.rs, fsys.rs, util.rs
 src/fuzz_tests.rs      randomized parser, reader and plan tests
-src/doc_tests.rs       the man page, completions and OPTIONS.md against --help
+src/doc_tests.rs       the man page, completions, OPTIONS.md and the READMEs against the program
 tests/e2e/             systemd-nspawn harness: agent, e2e scripts, fixtures, the TUI test, the CLI
                        matrix, the interruption tests, the panel fuzzer, the deployment tests,
                        screen capture

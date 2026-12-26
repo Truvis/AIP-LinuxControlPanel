@@ -892,7 +892,15 @@ impl View for Kernel {
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.sub {
             COULD => vec![("Enter", "details"), ("Space", "mark"), ("l", "load now"), ("b", "block"), ("u", "unblock"), ("m", "add module")],
-            PRELOAD => vec![("Enter", "details"), ("S", "deep scan"), ("c", "what was checked"), ("o", "turn ld.so.preload off")],
+            PRELOAD => {
+                let mut v = vec![("Enter", "details"), ("S", "deep scan"), ("c", "what was checked")];
+                // only where that file is: beside any other finding the button would look like its fix
+                // (always in the tests, which compare the guide's keys with these)
+                if cfg!(test) || std::path::Path::new(crate::sys::preload::PRELOAD_FILE).exists() {
+                    v.push(("o", "turn ld.so.preload off"));
+                }
+                v
+            }
             LOADED => vec![("Enter", "why and tree"), ("Space", "mark"), ("f", "next group"), ("b", "block"), ("u", "unblock"), ("x", "unload now"), ("m", "add module")],
             SYSCTL => vec![("Enter", "change value")],
             _ => vec![],

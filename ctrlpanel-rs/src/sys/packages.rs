@@ -175,8 +175,8 @@ pub fn installed_argv(f: Family) -> Option<Vec<&'static str>> {
     }
 }
 
-/// (name, version) pairs, sorted. A dpkg line counts only with status ii: rc (removed,
-/// configuration kept) and the others don't. Names keep the :arch suffix dpkg adds to
+/// (name, version) pairs, sorted. A dpkg line counts when its state, the second letter, is i
+/// (dpkg-query(1)): ii, and hi for a package on hold, but not rc (removed, configuration kept). Names keep the :arch suffix dpkg adds to
 /// multi-arch packages (libc6:amd64).
 pub fn parse_installed(f: Family, out: &str) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = if f == Family::Arch {
@@ -185,7 +185,7 @@ pub fn parse_installed(f: Family, out: &str) -> Vec<(String, String)> {
         out.lines()
             .filter_map(|l| {
                 let mut p = l.split('\t');
-                if !p.next()?.starts_with("ii") {
+                if p.next()?.chars().nth(1) != Some('i') {
                     return None;
                 }
                 Some((sanitize(p.next()?), sanitize(p.next()?)))
@@ -1379,8 +1379,9 @@ mod tests {
     /// Only installed (ii) packages count; the :arch suffix stays.
     #[test]
     fn dpkg_status_filter() {
-        let v = parse_installed(Family::Debian, "ii \tbash\t5.2\nrc \told\t1.0\nii \tlibc6:amd64\t2.39\n");
-        assert_eq!(v, vec![("bash".to_string(), "5.2".to_string()), ("libc6:amd64".to_string(), "2.39".to_string())]);
+        let v = parse_installed(Family::Debian, "ii \tbash\t5.2\nrc \told\t1.0\nii \tlibc6:amd64\t2.39\nhi \ttelnetd\t0.17\niU \thalf\t1\nhc \tgone\t1\n");
+        let want = [("bash", "5.2"), ("libc6:amd64", "2.39"), ("telnetd", "0.17")];
+        assert_eq!(v, want.map(|(n, w)| (n.to_string(), w.to_string())), "one on hold is installed; one removed or half unpacked isn't");
     }
     /// The three package logs: installs, upgrades and removals, with times cut to the minute.
     #[test]

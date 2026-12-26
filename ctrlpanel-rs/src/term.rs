@@ -436,7 +436,9 @@ mod tests {
         let screen = r.expect("an answer");
         // (the prompt may stand before it on its line)
         let ignored = screen.lines().find_map(|l| l.split_once("SigIgn:\t").or_else(|| l.split_once("SigIgn: "))).map(|(_, v)| v).map(|v| u64::from_str_radix(v.trim(), 16).unwrap());
-        assert_eq!(ignored, Some(0), "{screen}");
+        // 32 and 33 are glibc's own (cancelling a thread): nobody can set them through signal(2), and a
+        // program that has cancelled a thread, as cargo may have, starts others with them ignored
+        assert_eq!(ignored.map(|m| m & !(0b11 << 31)), Some(0), "{screen}");
     }
 
     /// The shell doesn't inherit the panel's side of the terminal, so it is hung up on when the

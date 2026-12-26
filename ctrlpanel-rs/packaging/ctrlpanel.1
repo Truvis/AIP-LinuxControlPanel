@@ -1,5 +1,5 @@
 .\" ctrlpanel(1): keep in step with `ctrlpanel --help` (a unit test checks the commands and options)
-.TH CTRLPANEL 1 2026-12-24 "ctrlpanel 0.6.5" "User Commands"
+.TH CTRLPANEL 1 2026-12-24 "ctrlpanel 0.6.6" "User Commands"
 .SH NAME
 ctrlpanel \- a Linux control panel for the terminal
 .SH SYNOPSIS
@@ -28,8 +28,12 @@ and in the journal, so it can be rolled back later.
 .PP
 Without root,
 .B ctrlpanel
-is read\-only: the views work (some details need root) and every change asks to be run with
-.BR sudo (8).
+is read\-only: the views work (some details need root).
+A change in the panel offers to restart it as root
+.RB ( y ,
+through
+.BR sudo (8)
+or doas; so does a click on "read\-only" at the top right), and a command says that it needs root.
 .SH COMMANDS
 Without a command,
 .B ctrlpanel
@@ -1045,8 +1049,8 @@ doesn't stop the boot), mounted now to prove it works.
 .TP
 \fBshares mount smb\fP //\fIHOST\fP/\fISHARE DIR\fP [\fIUSER\fP|\fBguest\fP] [\fIOWNER\fP]
 Mount an SMB share at \fIDIR\fP the same way, as \fIUSER\fP or as guest. The password is asked
-for in the terminal and kept in
-.IR /etc/ctrlpanel/cifs/HOST\-SHARE
+for in the terminal and kept in a file of its own in
+.I /etc/ctrlpanel/cifs
 (mode 0600) through credentials=, never in /etc/fstab. \fIOWNER\fP makes the files belong to
 that local user (uid= and gid=), so they can write.
 .TP
@@ -1915,8 +1919,10 @@ With the panel, every change stops at its preview.
 .TP
 .BR \-y ", " \-\-yes
 Don't ask before applying.
-Firewall changes, SSH and encryption settings that can shut people out, and stopping the SSH server
-or networking, still need a confirmation within 180 seconds, or a timer rolls them back.
+Changes to the firewall, to NAT or to a network interface, edits of the SSH server's configuration,
+SSH and encryption settings that can shut people out, joining or leaving a directory, and stopping
+the SSH server or networking still need a confirmation within 180 seconds, or a timer rolls them
+back.
 .TP
 .B \-\-now
 With
@@ -1944,8 +1950,19 @@ With
 .BR startup :
 list every unit file.
 With
-.BR modules :
+.BR modules " or " "modules idle" :
 list every module.
+With
+.BR settings :
+list also the settings this system doesn't have.
+With
+.BR "investigate commands" :
+list every command in the shell histories.
+.TP
+.B \-\-http
+With
+.BR "net metrics" :
+answer one HTTP request on standard input and output (what the metrics socket runs).
 .TP
 .B \-\-wake
 With
@@ -2015,6 +2032,7 @@ Tuning,
 Containers,
 .B !
 Troubleshoot,
+.B @
 Investigate,
 .B ,
 Settings, then a section for each app found on the machine.
@@ -2027,7 +2045,7 @@ PgUp, PgDn, Home, End and the mouse wheel move,
 .B /
 filters the list,
 .B R
-refreshes,
+or F5 reads the page again,
 .B ?
 shows the keys of the section,
 .B A
@@ -2078,8 +2096,9 @@ a click on one opens Processes, Troubleshoot, Processes \(fc Disk I/O, Network \
 the Dashboard.
 .B ,
 (or a click on Settings in the sidebar) opens the Settings section: its Settings tab lists each
-setting (Enter opens the form at it: the colour theme, animations, the section to open at,
-opening on SSH logins, system profiles, recommended tools), its Report tab writes any report
+setting (Enter changes it: animations and wide columns flip at once; the colour theme, the symbols,
+the section to open at, opening on SSH logins, and exporting or loading a system profile open a
+form; the recommended tools open their install preview), its Report tab writes any report
 and opens the ones written before, and its About tab shows About. The settings are kept in
 .I $XDG_CONFIG_HOME/ctrlpanel/config
 (else
@@ -2177,7 +2196,7 @@ In Kernel,
 .B Modules
 gives every loaded module a verdict (ships with Linux, third\-party, no known file, odd taint,
 hidden, or a known rootkit's name, which alone is weak evidence) and its kind, in groups
-(All, Check, Third\-party, With Linux).
+(All, Check, Third\-party, With Linux, Idle).
 A module ships with Linux when the kernel did not taint it out\-of\-tree
 .RB ( O )
 and no non\-kernel package owns its file.
@@ -2209,7 +2228,11 @@ what
 and
 .B "ctrlpanel preload"
 find.
-Ctrl or Alt with a letter does nothing, so a habitual Ctrl\-D or Ctrl\-Y can't act as
+Ctrl\-W closes every open box at once, Ctrl\-U clears a field in a form, and Ctrl\-C copies the text
+while you type and quits otherwise.
+In the editor Ctrl\-S (or F3) saves, Ctrl\-A selects all, Ctrl\-X cuts, Ctrl\-V pastes and Ctrl\-Z
+undoes.
+Any other Ctrl or Alt with a letter does nothing, so a habitual Ctrl\-D or Ctrl\-Y can't act as
 .B d
 or
 .BR y .
@@ -2221,7 +2244,8 @@ applies it, Esc,
 or
 .B q
 cancels.
-A firewall change, or stopping the SSH server or networking, then asks to be kept:
+A change to the firewall, to NAT, to a network interface or to how people log in, or stopping the
+SSH server or networking, then asks to be kept:
 .B k
 or
 .B y
@@ -2595,7 +2619,8 @@ everywhere: \fBc\fP check, \fBr\fP reload.
 .SH FILES
 .TP
 .I ~/.config/ctrlpanel/config
-The panel's own settings (theme, animations, the section to open at), written by Settings.
+The panel's own settings (theme, animations, wide columns, symbols, the section to open at), written
+by Settings.
 .TP
 .I ~/.config/ctrlpanel/netdiag\-history.jsonl
 The results of the network tests
@@ -2606,8 +2631,23 @@ the newest 500, mode 0600.
 A saved tuning profile: lines of
 .IR "setting = value" .
 .TP
-.I /etc/sysctl.d/99\-zzz\-ctrlpanel\-custom.conf, /etc/tmpfiles.d/ctrlpanel\-tuning.conf
-Kernel settings kept after reboot by Kernel > sysctl and Tuning.
+.I /etc/sysctl.d/99\-zzz\-ctrlpanel\-custom.conf, /etc/tmpfiles.d/ctrlpanel\-tuning.conf, /etc/udev/rules.d/60\-ctrlpanel\-block.rules
+Kernel and disk settings kept after reboot by Kernel > sysctl and Tuning.
+.TP
+.I /etc/ctrlpanel/system\-profiles/
+Saved system profiles.
+.TP
+.I /etc/ctrlpanel/cifs/
+The credentials of the SMB shares mounted here, a file per mount, mode 0600.
+.TP
+.I /var/lib/ctrlpanel/reports/
+The reports the panel saved (without root in
+.IR ~/ctrlpanel\-reports ),
+mode 0600.
+.TP
+.I /var/lib/ctrlpanel/evidence/
+The archives of
+.BR "investigate collect" .
 .TP
 .I /var/lib/ctrlpanel/changes/ID/
 One directory per change (mode 0700, root only): the undo manifest
@@ -2689,6 +2729,10 @@ stays, as do the login hooks, which do nothing while ctrlpanel isn't installed
 .RB ( "autostart off"
 removes them).
 .SH ENVIRONMENT
+.TP
+.B CTRLPANEL_LINKS
+.B off
+stops the panel from marking the addresses of documentation as terminal hyperlinks.
 .TP
 .B CTRLPANEL_MOTION
 .B off

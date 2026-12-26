@@ -221,9 +221,12 @@ pub fn recolor(buf: &mut ratatui::buffer::Buffer) {
     // background is the terminal's own, "default" as a text colour would be its light
     // foreground, so it is black instead
     let terminal_bg = !matches!(to[9], Color::Rgb(..));
+    // the quiet pills (read-only, the caps of help and quit): there too, black on "default" would be
+    // black on black in a dark terminal, so they are the terminal's light grey
+    let quiet = if terminal_bg && !matches!(to[2], Color::Rgb(..)) { Color::Gray } else { to[2] };
     for cell in &mut buf.content {
         cell.fg = if terminal_bg && cell.fg == BG && cell.bg != BG { Color::Black } else { map(cell.fg) };
-        cell.bg = map(cell.bg);
+        cell.bg = if cell.bg == MUTED { quiet } else { map(cell.bg) };
     }
 }
 
@@ -1581,6 +1584,23 @@ mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    /// In the Terminal theme no pill is written in black on the terminal's own background, which is
+    /// black in most: neither the coloured ones nor the quiet ones (read-only, q quit).
+    #[test]
+    fn pills_can_be_read_in_the_terminals_own_colours() {
+        let old = theme();
+        set_theme(theme_named("Terminal").unwrap());
+        let mut b = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 4, 1));
+        for (x, bg) in [(0, MUTED), (1, ACCENT), (2, RED), (3, YELLOW)] {
+            b[(x, 0)].set_fg(BG).set_bg(bg);
+        }
+        recolor(&mut b);
+        set_theme(old);
+        for c in &b.content {
+            assert!(c.fg == Color::Black && c.bg != Color::Reset, "{c:?}");
+        }
+    }
 
     /// Lines broken where a box ends: at a space (which goes), in a word longer than the row, with
     /// the styles kept and the wide characters counted.

@@ -504,7 +504,7 @@ pub fn conf_without(text: &str, name: &str) -> (String, bool) {
 /// Whether a package is installed.
 fn pkg_installed(ctx: &Ctx, family: Family, pkg: &str) -> bool {
     match family {
-        Family::Debian => ctx.cmd(&["dpkg-query", "-W", "-f", "${db:Status-Abbrev}", pkg]).out.starts_with("ii"),
+        Family::Debian => ctx.cmd(&["dpkg-query", "-W", "-f", "${db:Status-Abbrev}", pkg]).out.chars().nth(1) == Some('i'),
         Family::Rhel => ctx.cmd(&["rpm", "-q", pkg]).ok(),
         _ => false,
     }

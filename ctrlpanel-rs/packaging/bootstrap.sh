@@ -160,7 +160,7 @@ rust_ok() {
 
 # rustup's installer downloads rustup-init into `mktemp -d` (under $TMPDIR, else /tmp) and runs
 # it there, which fails where /tmp is mounted noexec ("Cannot execute .../rustup-init"). It gets
-# the first of $TMPDIR (or /tmp), the current directory, $HOME and /var/tmp in which a program
+# the first of $TMPDIR (or /tmp), $HOME and /var/tmp in which a program
 # can run, in a directory of its own that goes at the end.
 scratch=""
 trap '[ -z "$scratch" ] || rm -rf "$scratch"' EXIT
@@ -168,7 +168,7 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 pick_scratch() {
-    for base in "${TMPDIR:-/tmp}" "$PWD" "$HOME" /var/tmp; do
+    for base in "${TMPDIR:-/tmp}" "$HOME" /var/tmp; do
         if [ ! -d "$base" ] || [ ! -w "$base" ]; then continue; fi
         d=$(mktemp -d "$base/.ctrlpanel-bootstrap.XXXXXX" 2>/dev/null) || continue
         if printf '#!/bin/sh\nexit 0\n' > "$d/probe" && chmod 700 "$d/probe" && "$d/probe" 2>/dev/null; then
@@ -195,7 +195,7 @@ else
     if [ $dry = 1 ]; then
         printf '    would run: curl https://sh.rustup.rs | sh -s -- -y --profile minimal\n'
     else
-        pick_scratch || die "no directory lets a program run (${TMPDIR:-/tmp}, $PWD, $HOME, /var/tmp all noexec or read-only): run this from one that does, or set TMPDIR to one"
+        pick_scratch || die "no directory lets a program run (${TMPDIR:-/tmp}, $HOME, /var/tmp all noexec or read-only): set TMPDIR to one that does"
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | TMPDIR=$scratch sh -s -- -y --profile minimal
         # shellcheck disable=SC1091
         . "$HOME/.cargo/env"
@@ -254,7 +254,8 @@ if [ $user = 1 ]; then
     say "$up"
     say "remove with: sh $src/packaging/install.sh --user --uninstall"
 else
-    say "run it with: ${s}ctrlpanel   (or ctrlpanel audit for a read-only audit)"
+    # with its path: sudo doesn't look in /usr/local/bin on RHEL and its rebuilds
+    say "run it with: ${s}$bin   (or $bin audit for a read-only audit)"
     say "$up"
     say "remove with: ${s}sh $src/packaging/install.sh --uninstall"
 fi

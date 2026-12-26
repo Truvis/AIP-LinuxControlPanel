@@ -2659,7 +2659,7 @@ deb-src http://deb.debian.org/debian/ bookworm-updates main non-free-firmware
     /// over HTTPS into a file of its own that the repository names and nothing else does, every
     /// dnf section checks package signatures, every apt entry has a Signed-By, and RHEL 8's
     /// releases get the module step only where the vendor says so. The releases each vendor
-    /// builds for are checked against its servers by tests/e2e/repo-urls.sh.
+    /// builds for are checked against its servers by tests/e2e/repo_urls.py.
     #[test]
     fn every_vendor_definition_is_consistent() {
         let mut checked = 0;
@@ -2711,7 +2711,7 @@ deb-src http://deb.debian.org/debian/ bookworm-updates main non-free-firmware
 
     /// Not a test of its own: prints, for every keyed third-party entry on every release and
     /// CPU the catalog offers it for, each key's URL with its pins and each repository's
-    /// metadata URL with what it must list, for tests/e2e/repo-urls.sh to fetch and check
+    /// metadata URL with what it must list, for tests/e2e/repo_urls.py to fetch and check
     /// against the vendors' servers (`cargo test vendor_urls -- --ignored --nocapture`).
     #[test]
     #[ignore]

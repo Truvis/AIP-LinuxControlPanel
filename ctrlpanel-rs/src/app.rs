@@ -1091,7 +1091,7 @@ impl App {
     /// Draw and handle events until the person quits. A terminal that went away returns an
     /// error; ratatui still restores what it can, and `main_loop` lets a running change finish.
     fn event_loop(&mut self, t: &mut DefaultTerminal) -> io::Result<()> {
-        // The saved settings; CTRLPANEL_THEME and CTRLPANEL_MOTION win over them.
+        // The saved settings; CTRLPANEL_THEME, CTRLPANEL_MOTION and CTRLPANEL_SYMBOLS win over them.
         let cfg = Config::load();
         let env_theme = std::env::var("CTRLPANEL_THEME").ok().and_then(|n| theme_named(&n));
         // Auto follows the clock (unless CTRLPANEL_THEME names one)
@@ -1571,6 +1571,9 @@ impl App {
                 engine.snapshot(&mut plan);
                 let lines = engine.preview(&plan);
                 self.origin = self.cur;
+                // what the line at the bottom says of an earlier one ("cancelled: nothing was changed")
+                // isn't about this one, nor about the change waiting to be kept after it
+                self.status = None;
                 self.dialog = Some(Dialog::Confirm { plan, lines, scroll: 0 });
             }
             Act::Rollback(rec) => {
@@ -5111,7 +5114,7 @@ impl Config {
     /// The settings as the text of the `config` file.
     fn render(&self) -> String {
         format!(
-            "# ctrlpanel settings (Settings: , key). Environment variables win: CTRLPANEL_THEME, CTRLPANEL_MOTION.\ntheme={}\nmotion={}\nstart={}\nday_theme={}\nnight_theme={}\nday_start={:02}:{:02}\nnight_start={:02}:{:02}\nwide_columns={}\nsymbols={}\n",
+            "# ctrlpanel settings (Settings: , key). Environment variables win: CTRLPANEL_THEME, CTRLPANEL_MOTION, CTRLPANEL_SYMBOLS.\ntheme={}\nmotion={}\nstart={}\nday_theme={}\nnight_theme={}\nday_start={:02}:{:02}\nnight_start={:02}:{:02}\nwide_columns={}\nsymbols={}\n",
             if self.auto { "auto" } else { &self.theme },
             if self.motion { "on" } else { "off" },
             self.start,

@@ -1,6 +1,6 @@
 # ctrlpanel options reference
 
-Everything ctrlpanel 0.6.5 accepts: commands, options, the keys of the full-screen panel, the
+Everything ctrlpanel 0.6.6 accepts: commands, options, the keys of the full-screen panel, the
 environment it reads, the files it writes and its exit status. `ctrlpanel --help` is the short
 version and `man ctrlpanel` (or `ctrlpanel manpage | man -l -`) the long one. A unit test fails
 if this page, the man page or a completion script misses a command or option from `--help`, or this
@@ -19,7 +19,7 @@ page or the man page a section of the panel or one of its tabs.
 | | Panel | Commands |
 |---|---|---|
 | Start | `sudo ctrlpanel` | `sudo ctrlpanel COMMAND ...` |
-| Without root | read-only: views work, some details are hidden, every change asks for sudo | listings and the audit work; changes, history and rollback need root |
+| Without root | read-only: views work, some details are hidden; a change offers to restart the panel as root (`y`, with sudo or doas; so does a click on "read-only" at the top right) | listings and the audit work; changes, history and rollback need root |
 | Preview only | `ctrlpanel --dry-run`: every change stops at its preview | `--dry-run` on any change |
 | Needs | a terminal on stdin and stdout, `TERM` other than `dumb` | nothing beyond the tools of the feature |
 
@@ -436,13 +436,13 @@ root or systemd).
 | Option | Short | With | Effect |
 |---|---|---|---|
 | `--dry-run` | `-n` | the panel, every change | show previews, change nothing |
-| `--yes` | `-y` | every change | don't ask before applying. Firewall changes, SSH and encryption settings that can shut people out, and stopping the SSH server or networking, still ask to be kept within 180 seconds or a timer rolls them back |
+| `--yes` | `-y` | every change | don't ask before applying. Changes to the firewall, to NAT or to a network interface, edits of the SSH server's configuration, SSH and encryption settings that can shut people out, joining or leaving a directory, and stopping the SSH server or networking still ask to be kept within 180 seconds, or a timer rolls them back |
 | `--now` | | `startup enable`, `startup disable`, `modules add`, `fstab add` | also start or stop the unit now; load the module now; mount it now |
 | `--boot` | | `modules add`, `disk mount` | load the module at every boot; add an `/etc/fstab` line |
 | `--wake` | | `smart` | read a spun-down drive too (it spins up) |
-| `--all` | | `startup`, `modules`, `modules idle` | list every unit file, not only those that start at boot; every module |
+| `--all` | | `startup`, `modules`, `modules idle`, `settings`, `investigate commands` | list every unit file, not only those that start at boot; every module; also the settings this system doesn't have; every command in the shell histories |
 | `--json` | | `audit`, `history` and the commands that list or show something (above, by command) | machine-readable output |
-| `--fail-only` | | `audit` | only failing checks |
+| `--fail-only` | | `audit` | only the checks that fail or warn |
 | `--failed` | | `fix` | every failing check that is safe to fix in bulk |
 | `--markdown` | | `checks` | a Markdown table |
 | `--http` | | `net metrics` | answer one HTTP request on standard input and output (what the metrics socket runs) |
@@ -549,9 +549,9 @@ Storage:
 | `/`, or a click on the filter box | type in the filter box; Enter keeps the filter, Esc clears it. Each word must start a word in some column (`active` shows active units, not inactive ones), every word must match, and a word that starts no word anywhere matches inside words |
 | `<`, `>`, or a click on a column header | sort by the previous, next column (again on the same header: the other way round) |
 | Enter, or a double click on a row | open it: its details in a popup with a button for each of its actions (Edit among them); a single click selects it, and the key bar along the bottom names it (▸ NAME) and lists its name and a button per action |
-| in the file editor | arrows, Home/End, PgUp/PgDn, Ctrl-Home/End, typing, Enter (keeps the indentation), Backspace, Delete, Tab, a click to place the cursor; Ctrl-S or F3 saves to a checked, reversible preview; F2 opens `$EDITOR`; Esc closes (twice with unsaved changes) |
+| in the file editor | arrows, Home/End, PgUp/PgDn, Ctrl-Home/End, typing, Enter (keeps the indentation), Backspace, Delete, Tab, a click to place the cursor; Shift with the arrows, or a drag, selects; Ctrl-A selects all, Ctrl-C copies, Ctrl-X cuts, Ctrl-V pastes, Ctrl-Z undoes; Ctrl-S or F3 saves to a checked, reversible preview; F2 opens `$EDITOR`; Esc closes (twice with unsaved changes) |
 | a click on a toolbar toggle or a hint-bar key | as its key |
-| `R` | refresh |
+| `R`, F5 | read the page again |
 | `y` | copy the selected row, the table, the page or the screen to the clipboard or a file, or hand the mouse to the terminal |
 | `?` | the keys of this section |
 | `A`, or a click on the mark at the top left | Settings › About: version, copyright, website, contact, GitHub, and where the panel keeps its settings, changes, reports and profiles |
@@ -559,11 +559,12 @@ Storage:
 | `T` | next colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon, Starship, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor, Graphite, Solar, Paper, Sakura, Colour-safe, Colour-safe light, Midnight, High contrast light, Desert, Arctic, Copper, Royal, Aurora, Terminal (and turns Auto off); in Settings a drop-down list; kept in `$XDG_CONFIG_HOME/ctrlpanel/config` (`CTRLPANEL_THEME` overrides it) |
 | a click in the status line | on a file the message names (a report just saved, a settings file): opens it in a popup, a Markdown file formatted (headings, tables, lists, code; `e` opens the text in the editor); anywhere else: copies the message (to the terminal's clipboard with OSC 52) |
 | `W`, or a click on Columns in the toolbar | table columns at full width: each as wide as its longest value, fixed and last columns too, nothing cut short; `→` brings in the columns past the right edge (it jumps straight to a column wider than the rest of the screen). `W` again fits them to the screen. Saved as `wide_columns=on` in the settings file |
-| `,` (or click Settings in the sidebar) | the Settings section. Settings tab: each setting and its value, Enter opens the form at it (colour theme, animations, the section to open at, opening on SSH logins, system profiles, recommended tools). Report tab: write the full report or one section, or open one written before (newest first). About tab. Saved in `$XDG_CONFIG_HOME/ctrlpanel/config` (else `~/.config/ctrlpanel/config`; as root, root's own home's, never a home kept from the user by sudo or su), as `theme=` (a theme, or `auto`), `motion=on\|off`, `start=`, `day_theme=`, `night_theme=`, `day_start=HH:MM` and `night_start=HH:MM` lines |
+| `,` (or click Settings in the sidebar) | the Settings section. Settings tab: each setting and its value; Enter changes it: animations and wide columns flip at once; the colour theme, the symbols, the section to open at, opening on SSH logins, and exporting or loading a system profile open a form; the recommended tools open their install preview; the settings file opens. Report tab: write the full report or one section, or open one written before (newest first). About tab. Saved in `$XDG_CONFIG_HOME/ctrlpanel/config` (else `~/.config/ctrlpanel/config`; as root, root's own home's, never a home kept from the user by sudo or su), as `theme=` (a theme, or `auto`), `motion=on\|off`, `start=`, `day_theme=`, `night_theme=`, `day_start=HH:MM`, `night_start=HH:MM`, `wide_columns=on\|off` and `symbols=auto\|unicode\|console\|ascii` lines |
 | a click on a key in the key bar | as the key (every action of the section is there; the toolbar above a table holds only the filter, the toggles and the sort). The bar takes two rows, three where the terminal has 30 rows or more; where the keys still don't fit (an 80x24 terminal), it ends with ? more keys, and ? lists every key of the section |
 | F12, or a click on F12 terminal in the key bar | the terminal panel: a shell (`$SHELL`, else `/bin/sh`) in the lower part of the window, as the user the panel runs as; F12 again hides it and the shell keeps running; while it has focus every key goes to the shell; Ctrl-] gives the keys back to the panel and a click on the terminal takes them again; Shift-PgUp and Shift-PgDn (or the mouse wheel) scroll its history; Enter starts a new shell after `exit`. Commands typed there run outside the change engine (no preview, no roll back); opening it is logged to the journal (`ctrlpanel` tag); off in `--dry-run` |
-| `q`, Ctrl-C | quit (not while a change is being applied or waits to be kept) |
-| Ctrl or Alt with a letter | nothing, so a habitual Ctrl-D, Ctrl-Y or Ctrl-S can't act as `d`, `y`, `s` |
+| `q`, Ctrl-C | quit (not while a change is being applied or waits to be kept); while you type in a form, a question, the filter box or the editor, Ctrl-C copies the text instead |
+| Ctrl-W | close every open box at once (not while a change is being applied or waits to be kept, nor with unsaved text in the editor) |
+| any other Ctrl or Alt with a letter | nothing, but for Ctrl-U in a form and the editor's keys, so a habitual Ctrl-D, Ctrl-Y or Ctrl-S can't act as `d`, `y`, `s` |
 
 ### Dialogs
 
@@ -573,7 +574,9 @@ Storage:
 | Roll back | Enter or `y` (or the Roll back button) roll back, Esc, `n` or `q` cancel, scrolled as a preview |
 | Form (interface settings, new user, fstab entry, firewall rule) | Tab, Shift-Tab, ↑ ↓ (or a click) move between fields; options (◉ ○) and checkboxes change with ← →, space or a click; fields that don't apply are hidden and sent empty; one longer than the screen follows the field being edited, and PgUp, PgDn, the wheel and the scrollbar scroll it; Ctrl-U clears a text field; Enter (or Preview) previews the change; F2 (or Edit file, where a file is behind the form) opens the file instead; Esc cancels; a value that doesn't check out keeps the form open with the reason |
 | Keep this change? (firewall, SSH server, networking) | `k` or `y` keep, `r`, `n` or Esc roll back now; after 180 seconds a timer rolls it back |
-| Details, help | Esc, Enter or `q` close; so does a click beside them |
+| Details, help | Esc, Enter or `q` close; so does a click beside them. Tab and Shift-Tab pick a file or a reference the text names, and Enter opens it on top; Esc or Backspace then goes back one box, `q` closes them all; `e` edits the file shown |
+| A reference | `r` or Enter reads the page here, as text (with curl or wget), `o` opens it in the browser (in a desktop session on this machine), `y` copies the address, Esc closes |
+| Root needed | Enter or `y` restarts the panel as root with sudo or doas, Esc or `n` stays read-only |
 | About | Enter, Esc, space, `q` or `A` close |
 
 ## Environment
@@ -584,6 +587,7 @@ Storage:
 | `CTRLPANEL_THEME` | the panel's colour theme: Night, Day, High contrast, Amber, Forest, Ocean, Rose, Slate, Neon, Starship, Dusk, Fjord, Ember, Mocha, Lagoon, Phosphor, Graphite, Solar, Paper, Sakura, Colour-safe, Colour-safe light, Midnight, High contrast light, Desert, Arctic, Copper, Royal, Aurora or Terminal (any case); otherwise the one saved in Settings (or with `T`) |
 | `CTRLPANEL_MOTION` | `off` (or 0, no, false) stops the small animations: the tab underline's slide, the easing gauges, the flash of a new status message, the backdrop fading in behind a dialog (it is dimmed at once instead) |
 | `CTRLPANEL_SYMBOLS` | the symbols the panel draws: `unicode`, `console` (what the Linux text console's fonts hold: square corners, whole-cell bars, `>` `v` for the triangles) or `ascii`; otherwise the Symbols setting, else `auto`: `console` for `TERM=linux`, `ascii` for a locale that isn't UTF-8 (`LC_ALL`, else `LC_CTYPE`, else `LANG`) or a VT100-class `TERM`, Unicode otherwise |
+| `CTRLPANEL_LINKS` | `off` (or 0, no, false) stops the panel from marking the addresses of documentation as terminal hyperlinks; the Linux console and a VT100 or VT220 never get them |
 | `NO_COLOR` | no color in command output. `sudo` drops it unless `env_keep` lists it |
 | `SUDO_USER` | recorded as the actor of a change (`name (via sudo)`); without it the actor is the uid |
 | `SUDO_EDITOR`, `VISUAL`, `EDITOR` | the external editor (F2 in the panel's editor, and the command line's `edit` commands), the first one set (split on spaces, no quoting); else `editor`, `nano`, `vim` or `vi` |
@@ -613,7 +617,11 @@ The commands ctrlpanel runs get `LC_ALL=C.UTF-8`, `SYSTEMD_COLORS=0`, `PAGER=cat
 | `/etc/ctrlpanel/net-alerts.conf` | the network monitor's alert rules and settings (days kept, the textfile directory) |
 | `/etc/systemd/system/ctrlpanel-netmon.timer`, `.service` | `net monitor on`: one sample a minute (`/etc/cron.d/ctrlpanel-netmon` where there is no systemd) |
 | `/etc/systemd/system/ctrlpanel-metrics.socket`, `ctrlpanel-metrics@.service` | `net monitor prometheus on`: a socket that answers each scrape |
-| `~/.config/ctrlpanel/config` | the panel's own settings (theme, animations, the section to open at), written by Settings |
+| `/var/lib/ctrlpanel/reports/` | the reports the panel saved (without root in `~/ctrlpanel-reports`), mode 0600 |
+| `/var/lib/ctrlpanel/evidence/` | the archives of `investigate collect` |
+| `/etc/ctrlpanel/cifs/` | the credentials of the SMB shares mounted here, a file per mount, mode 0600 |
+| `/etc/sysctl.d/99-zzz-ctrlpanel-custom.conf`, `/etc/tmpfiles.d/ctrlpanel-tuning.conf`, `/etc/udev/rules.d/60-ctrlpanel-block.rules` | the kernel and disk settings that Tuning and Kernel › sysctl keep after a reboot |
+| `~/.config/ctrlpanel/config` | the panel's own settings (theme, animations, wide columns, symbols, the section to open at), written by Settings |
 | `~/.config/ctrlpanel/netdiag-history.jsonl` | the results of the network tests (`net history`), the newest 500, mode 0600 |
 | `/etc/ctrlpanel/autostart.conf` | `autostart on`: who gets the panel on an SSH login. The hooks that read it: `/etc/profile.d/zz-ctrlpanel-autostart.sh`, `/etc/fish/conf.d/zz-ctrlpanel-autostart.fish` and a marked block in `/etc/zsh/zprofile` on Debian and Ubuntu |
 | `~/.config/ctrlpanel/no-autostart` | `autostart me off`: the panel doesn't open for this person |

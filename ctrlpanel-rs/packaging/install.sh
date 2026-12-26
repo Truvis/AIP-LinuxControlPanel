@@ -19,7 +19,7 @@
 #   --no-man          leave out the man page
 #   --no-completions  leave out the shell completions
 #   --uninstall       remove what was installed (the change history stays)
-#   --purge           remove it and delete /var/lib/ctrlpanel (asks first)
+#   --purge           remove it, the change history and the network monitor's samples (asks first)
 #   --yes             don't ask before --purge deletes the history
 #   --dry-run         show what would happen, change nothing
 #   -h, --help        this text
@@ -105,7 +105,9 @@ manifest=$data/ctrlpanel/installed-files
 state=/var/lib/ctrlpanel
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/ctrlpanel-install.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+copy="" # a second one, when nothing runs from the first (see "runs" below)
+part="" # the file put() is writing
+trap 'rm -rf "$tmp" ${copy:+"$copy"} ${part:+"$part"}' EXIT
 # A signal ends the script through exit (128 + the signal number), so the EXIT trap above
 # still removes the temporary directory.
 trap 'exit 129' HUP
@@ -213,6 +215,8 @@ esac
 
 # Install
 need_root
+# readable for everybody, whatever umask root or sudo has here
+[ "$user" = 1 ] || umask 022
 if [ -z "$bin" ]; then
     # A release unpacked next to this script, a dist/ from release.sh, or a local build.
     for c in "$here/../dist/ctrlpanel-x86_64-linux-gnu" "$here/ctrlpanel-x86_64-linux-gnu" "$here/../target/release/ctrlpanel" "$here/ctrlpanel"; do
@@ -240,17 +244,26 @@ else
     say "note: no SHA256SUMS next to $name, so it wasn't checked"
 fi
 
-# A file downloaded with a browser or curl isn't executable: use a copy that is.
-if [ ! -x "$bin" ]; then
-    cp "$bin" "$tmp/ctrlpanel"
-    chmod 0755 "$tmp/ctrlpanel"
-    bin=$tmp/ctrlpanel
-fi
-
-runs=0
 # The binary must run on this machine (architecture, glibc); its --version also names what is
 # being installed.
-if new=$("$bin" --version 2>"$tmp/err"); then runs=1; fi
+runs=0
+try() { new=$("$1" --version 2>"$tmp/err"); }
+if [ -x "$bin" ] && try "$bin"; then runs=1
+else
+    # A file downloaded with a browser or curl isn't executable, and nothing runs from a
+    # directory mounted noexec, as /tmp often is on a hardened server: try a copy that is
+    # executable, in the first of these directories where it runs.
+    for d in "" "${HOME:-/var/tmp}" /var/tmp; do
+        at=$tmp
+        if [ -n "$d" ]; then
+            [ -z "$copy" ] || rm -rf "$copy"
+            copy=$(mktemp -d "$d/.ctrlpanel-install.XXXXXX" 2>/dev/null) || { copy=""; continue; }
+            at=$copy
+        fi
+        if ! cp "$bin" "$at/ctrlpanel" || ! chmod 0755 "$at/ctrlpanel"; then continue; fi
+        if try "$at/ctrlpanel"; then runs=1 bin=$at/ctrlpanel; break; fi
+    done
+fi
 if [ "$runs" = 0 ]; then
     why=$(head -n 1 "$tmp/err")
     if [ -n "$destdir" ]; then
@@ -286,6 +299,7 @@ put() { # put MODE SOURCE DEST: install SOURCE as DEST atomically (a rename in D
     cp "$2" "$part"
     chmod "$1" "$part"
     mv -f "$part" "$destdir$3"
+    part=""
 }
 
 newer() { # newer A B: is version A newer than B? (no, without a sort that has -V)
@@ -398,6 +412,12 @@ if [ "$user" = 1 ]; then
     esac
     say "Without root the panel is read-only; changes need: sudo $bindir/ctrlpanel"
 elif [ -z "$destdir" ] && [ "$dry" = 0 ]; then
-    # root already: no sudo needed (and some systems have none)
-    if [ "$(id -u)" = 0 ]; then say "Next: ctrlpanel   (or ctrlpanel --help)"; else say "Next: sudo ctrlpanel   (or ctrlpanel --help)"; fi
+    # root already: no sudo needed (and some systems have none). With its path, unless plain
+    # ctrlpanel is this one: sudo doesn't look in /usr/local/bin on RHEL and its rebuilds.
+    if [ "$(id -u)" != 0 ]; then next="sudo $bindir/ctrlpanel"
+    elif [ "${first-}" = "$bindir/ctrlpanel" ] && [ -z "${SUDO_USER-}" ]; then next=ctrlpanel
+    elif [ -n "${SUDO_USER-}" ]; then next="sudo $bindir/ctrlpanel"
+    else next=$bindir/ctrlpanel
+    fi
+    say "Next: $next   (or $bindir/ctrlpanel --help)"
 fi
