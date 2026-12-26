@@ -93,6 +93,7 @@ naming the selected row, a double click on a row in every section, a popup's act
 | Ubuntu 24.04, Debian 12, AlmaLinux 9 and 10 (plain containers); the Debian 12 VM | `settings_ui.py`: the meters on the header's bottom row (no Report, Settings or About label left there), live values after a second, a click on each meter opening where it is broken down; `,` opening Settings, Enter on a row opening the form at that setting (Animations flipped, saved and put back), the profile forms and the settings file; the Report tab writing the Kernel tuning report (0600), listing it newest first and opening it formatted; `A` and a click on the mark opening About. `meters_load.py` (the VM: a container shares the host's counters): every CPU spun, `dd` writing directly, UDP at 2 MiB/s to the QEMU gateway; the header shows CPU 100%, writes of 127 to 158 MiB/s and 2.0 to 2.1 MiB/s out. `nonroot_ui.py` now sweeps Settings too and clicks the read-only label | 28 each; 3; 8 |
 | Ubuntu 24.04 booted (nginx with Debian's `sites-enabled/default` link), 180x46 | `settings_ui.py` now: the meters found on whichever header row holds them, in order; Settings' groups; Enter on Colour theme opening a form with it alone (no other setting's field), Animations flipped at once and saved, Symbols set to ascii and every glyph on the screen then ASCII, back to auto; y copying the selected row. `apps_edit_ui.py`: e on nginx's Overview editing nginx.conf (not /etc/default/nginx), the Keys bar offering it; e on `sites-enabled/default` editing `sites-available/default`; a link out of /etc/nginx and one to nothing refused, saying so; y copying the Config table. `popup_test.py`, `ui_click_test.py`, `tui_fuzz.py` (3 sessions of 400 keys at each of UTF-8, `LANG=C` and `TERM=linux`) | 35; 10; 54, 17 actions, 9 sessions |
 | Debian 12 and 13; Ubuntu 24.04 and 26.04; Fedora 44; AlmaLinux 8, 9 and 10; Arch (booted Docker containers with iproute2, python3 and util-linux; pyte for the second); Fedora 44 in QEMU (TCG, kernel 6.19, SELinux enforcing, with IPv6) | `e2e-conns.sh` (`net connections` and `watch` against connections whose bytes are known, `conns-lab.py` being both ends: a unit's download against ss and the client; 200 short ones here and 50 back, refused, reset, closed here first with a look for ghosts a minute later, UDP; four other network namespaces, one without a number and two that no process is in; who began a connection, whatever its ports look like; 48 filters and 32 wrong ones, and what a filter can't tell; as nobody; root without CAP_SYS_PTRACE, with its own PIDs alone, and on a kernel that says it is older than 4.2; 2,000 held at once and what watching them costs; asked for and answered late or never; Ctrl-C, `head`, a reader that stands still and a full disk; every JSON line and Community ID), `conns_ui.py` (Network › Connections and Traffic beside the same traffic, in 80x24 and 150x45, as root and as nobody) | 133 (132 without strace) on each distribution, 143 in the Fedora guest with IPv6; 165 everywhere |
+| Debian 12 and 13; Ubuntu 24.04 and 26.04; Fedora 44; AlmaLinux 8, 9 and 10; Arch (booted Docker containers, the suites with the machine's own process numbers; iproute2, python3 and util-linux; pyte for the second) | `e2e-closer.sh` (`net connections watch packets hook`: 200 clients each of connected UDP, sendto, TCP and refused TCP, each a process of its own that is gone at once, with its process, user, name, bytes and datagrams; names from TLS, QUIC versions 1 and 2, HTTP and DNS; 14 protocols by their bytes and two by their port alone; an address that nft translates; 300 closed ports tried from outside; filters; wrong orders and missing rights; what the process that reads packets still has and may; the rootkit scan beside it; the system log; and nothing left behind after its time, Ctrl-C, SIGTERM, SIGKILL, and SIGKILL to the process that reads packets), `closer_ui.py` (Network › Connections with `s`, its form, the NAME column, boxes, `t`, Traffic with the bytes of UDP, the end by `s` and after two minutes without anybody, and Capture's box with the bytes it holds back) | 132 checks and 47 |
 
 ## Every distribution at once
 
@@ -130,7 +131,9 @@ PROXY=http://10.0.2.2:PORT EXTRA_CA=/path/to/proxy-ca.crt CTRLPANEL_VM_SEED=seed
   cgroup2 sees the same root, and two systemds sharing it stop each other's units. Each suite
   then runs as a transient service of that systemd (`systemd-run --wait --pipe`), as an
   administrator's shell would: a process `docker exec` starts sits outside the container's
-  cgroups, where systemd 257's logind refuses it ("Protocol driver not attached"). The suites run
+  cgroups, where systemd 257's logind refuses it ("Protocol driver not attached"). The two suites in
+  `OUTSIDE` run in the container's files and network, but with the process numbers of the machine
+  (nsenter, unshare and /proc mounted anew), one at a time. The suites run
   in `COMMON`'s order, then the family's own (`EXTRA`), then `e2e-upgrades.sh` last (`LAST`: it
   installs every pending update, which `upgrades_ui.py` and `e2e-rpm.sh` read). A suite whose tool
   the distribution doesn't package is skipped with the reason (`NEEDS`: restic, flatpak), so is a
@@ -1834,6 +1837,74 @@ none of the lab's 4 connections, and without the profile all 4.
 
 A container hears of connections that closed in its host's namespace too (the veth pair gives that one a
 number there): lines about `nsid 0` in a sweep are the machine's own.
+
+### The closer look at the list
+
+`e2e-closer.sh` holds `net connections watch packets hook` against programs that know what they did.
+`closer-lab.py` is both ends, one here and one in a network namespace joined by a veth pair (cz-other); it
+needs nothing but python3 (3.6 or later). The judges are the clients' own counts, the numbers of their own
+processes, and bpf(2) and /proc, read by the suite itself.
+
+- Clients that are gone at once: 200 each of UDP with connect(2), UDP with sendto(2), TCP, and TCP to a closed
+  port, eight at a time. Each is a process of its own that takes a name (PR_SET_NAME), every second one as uid
+  65534, sends a number of bytes that no other one sends, reads its answer and is gone. Every one must be one
+  connection, opened once and closed once, with its process, its user, its name (its file, where somebody could
+  still look it up), its bytes both ways and its datagrams, as JSON and as a line of text; and the servers' ends in
+  the other namespace the same, one row for each client of one unconnected socket, over after a minute of silence.
+  Then a program that has a port and closes it, and another one that sends from the same port right after; and
+  2,200 connections of one program, more than the list keeps, before everything that follows.
+- Names: a whole TLS 1.2 handshake (without a certificate: AECDH), a ClientHello of 1,800 bytes in three packets, QUIC version 1
+  and 2 and one whose ClientHello is in two datagrams with its end first, HTTP on port 8081, DNS over UDP and TCP,
+  an address that a DNS answer had just named, and two connections with the same two ends right after each other,
+  which must not take each other's name. Nobody answers the QUIC packets: the lab makes them itself, with
+  AES, GCM and HKDF of its own, which it first proves with the examples in RFC 9001 (Appendix A) and RFC 9369.
+- Protocols: conversations of SSH, MySQL, PostgreSQL, Redis, MQTT, FTP, BitTorrent, SNMP, STUN, WireGuard, OpenVPN,
+  NTP, SSDP and NetBIOS, recorded from real programs, on ports of other numbers where the protocol can be told there.
+  40 bytes of nothing to TCP and UDP port 443 are TLS and QUIC by their port only: `by_port`, and a question mark.
+- Secrets: every path, query, password, token, cookie, community, topic and key that the lab sends holds one word. It is in
+  none of the files that the watches wrote, nor in the system log.
+- Filters: six watches with one each (`app:`, `name:`, `proto:`, `iface:`, `container:`, `not app:`) told of exactly what the watch
+  without one says they should, each once; and one that reads a single interface has no names from the others.
+- From outside: SYNs from an address that nobody has, to 300 closed ports and 40 times to an open one, are no
+  connections, and the sum says who tried how many.
+- Rights: the refusals as nobody; root without CAP_NET_RAW, without CAP_SYS_ADMIN and in a PID namespace goes on, and
+  says what is missing and why. The process that reads packets is uid 65534 in no group, with no capability, with
+  seccomp, no_new_privs and nice 10, and has one packet socket, pipes and no file. The rootkit scan finds nothing in it, and does find
+  a program that took its name.
+- Nothing is left: before each end the suite writes down the eBPF programs, their links and table, the process and its
+  packet socket, and looks for each of them afterwards. Without `packets` and `hook` there is none of it from the start.
+- The system log has a start and an end for each closer look, with the program's number.
+
+The kernel notes the process numbers of the machine, so `hook` is refused in a PID namespace of its own: there the
+suite checks the words of the refusal, leaves out who made each socket, and says so in its last line. `sweep.py` runs both
+suites in the container's files and network, but outside its PID namespace (`OUTSIDE`). By hand:
+
+```bash
+SUITES="e2e-closer.sh closer_ui.py" python3 tests/e2e/sweep.py BINARY OUTDIR deb12 alma8
+# or in a container that needs no systemd
+docker run --rm --privileged --pid=host --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup \
+  -v "$PWD/work:/work" IMAGE sh /work/e2e-closer.sh /work/ctrlpanel
+```
+
+Where there is no /dev/log the suite is the system log itself, for as long as it runs. It takes three to four minutes
+(a minute of it waiting for UDP to be over), and no check depends on the machine's speed.
+
+`closer_ui.py` drives the pages, not as a dry run: the form and what it says each part does and leaves behind, and what
+it says when nothing is ticked; the title, the process and the eBPF programs once it has begun; rows with their
+protocol and name (TLS, QUIC, HTTP, DNS, `QUIC?`), a login in the clear in yellow, programs that were gone at once;
+three boxes; `t` before and after 300 closed ports were tried; Traffic, where a program that sends UDP moves, and
+`o`; the box of that connection once it is over, with the client's own count to the byte; `s`, after which nothing
+is left; a closer look that ends by itself because nobody looks at the list for two minutes, and doesn't begin
+again; the same column and box in 80x24; and in Capture a request whose secrets are held back until `a`. It takes
+five to eight minutes, and python3.12 on AlmaLinux 8 (pyte needs 3.8).
+
+Run them one at a time on one machine: they use the same addresses, and each sees the other's namespaces.
+
+Results (0.6.6 and the closer look, the release build for glibc 2.17): `e2e-closer.sh` 132 passed, none failed, on
+AlmaLinux 8. In virtual machines, where the kernel is the distribution's own, 200 clients of each of ten kinds (UDP connected
+and not, TCP, refused TCP, over IPv4, IPv6 and IPv4 inside IPv6), all gone at once: none of 2,000 with a wrong program or a wrong
+count on AlmaLinux 8.10 (4.18), Debian 12 (6.1), Ubuntu 24.04 (6.8) and Fedora 44 (6.19), and no process, eBPF program or packet
+socket left after `kill -9`.
 
 ### GeoIP and WHOIS
 

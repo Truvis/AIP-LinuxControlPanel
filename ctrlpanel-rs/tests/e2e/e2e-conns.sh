@@ -408,7 +408,7 @@ def wrong_words():
         (["filter", "port:x"], "port:x: a port"), (["filter", "port:0"], "port:0: a port"), (["filter", "port:70000"], "port:70000: a port"),
         (["filter", "port:9-1"], "from the lower number to the higher"), (["filter", "port:"], "port:: needs a value: port:443"),
         (["filter", "pid:curl"], "pid:curl: a process ID"), (["filter", "user:no-such-user"], "no account of that name"),
-        (["filter", "state:gone"], "state:gone: new, open, ending, closed, failed"), (["filter", "proto:icmp"], "proto:icmp: tcp or udp"),
+        (["filter", "state:gone"], "state:gone: new, open, ending, closed, failed, idle"), (["filter", "proto:icmp"], "proto:icmp: tcp or udp, or a protocol"),
         (["filter", "is:big"], "is:big: is: takes out, in"), (["filter", "host:example.com"], "names aren't looked up"),
         (["filter", "host:10.0.0.0/33"], "a number from 0 to 32"), (["filter", "host:10.0.0.5:443"], "host:10.0.0.5 port:443"),
         (["filter", "host:fe80::1%eth0"], "without its zone"), (["filter", "prot:tcp"], "prot:tcp: not a word known here"),
@@ -419,6 +419,8 @@ def wrong_words():
         (["filter", "port:443", "not"], "not: needs a word after it"), (["filter", '"abc'], "isn't closed"), (["filter"], "filter needs words after it"),
         (["port:443"], "go after `filter`"), (["seconds", "5"], "seconds goes with watch"), (["watch", "seconds", "soon"], "seconds soon: a number"),
         (["watch", "filter", "port:x"], "port:x: a port"), (["everything"], "everything: not a word this takes"),
+        (["packets"], "packets goes with watch"), (["watch", "eth0", "packets"], "an interface goes after packets"), (["watch", "filter", "port:443", "hook"], "hook goes before filter"),
+        (["watch", "packets", "nosuch0"], "no interface here has that name"), (["filter", "app:gopher"], "a protocol, or several with commas"), (["filter", "vlan:x"], "the number of a VLAN"),
     ]
     wrong = 0
     for w, want in cases:

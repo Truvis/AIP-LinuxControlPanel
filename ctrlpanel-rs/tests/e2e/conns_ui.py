@@ -5,7 +5,7 @@
 # SPDX-License-Identifier: MIT
 """Network › Connections and Network › Traffic, driven through a terminal (pyte) beside connections that
 conns-lab.py opens, moves and closes, one end here and one in a network namespace of its own (cl-other):
-rows that appear, move, close and dim, and fail; c, a, / with a right and a wrong word, and while it is
+rows that appear, move, close and dim, and fail; c, a, s (in a dry run and without root), / with a right and a wrong word, and while it is
 typed; Enter's box, p, w; box, Copy and double click while the list moves; the sort by key and by a click;
 the columns further right; Traffic, o and Esc. In 80x24 and in 150x45, as root and as nobody. Then once, as
 root, more connections than the page has rows for.
@@ -281,17 +281,17 @@ def walk(user, cols, rows):
     check(p.until(lambda: p.rows() == [OTHER + "2:7002"]) and p.until(r"1 of \d+"), "a right one after it: one row, 1 of many")
 
     # its box, its program, its owner
-    check(p.until("WHOIS") and p.until("its program"), "p and w are offered")
+    check(p.until("its program") and p.until("look closer") and (not wide or p.until("WHOIS")), "p, s and, where there is room, w are offered")
     p.key("\r")
     check(p.until(r"python3 to 10\.91\.0\.2:7002"), "Enter: its box")
     seen = p.text()
     for _ in range(40):
-        if "sock_diag(7)" in seen and "User " in seen and "Known because" in seen:
+        if "sock_diag(7)" in seen and "User " in seen and "Program by" in seen:
             break
         p.step("\x1b[B", lambda: p.screen.display[4:-4])
         seen += "\n" + p.text()
     flat = re.sub(r"[ │█║▲▼]+", " ", seen)
-    want = ["Program " + os.path.realpath(shutil.which("python3")), "Process %d (python3)" % DOWNLOAD.pid, "State open (ESTAB)", "Started by this machine", "nobody (65534)", "Known because it holds the socket", "Sent 22 bytes"]
+    want = ["Program " + os.path.realpath(shutil.which("python3")), "Process %d (python3)" % DOWNLOAD.pid, "State open (ESTAB)", "Started by this machine", "nobody (65534)", "Program by the process that holds the socket", "Sent 22 bytes"]
     check(not [w for w in want if w not in flat] and re.search(r"Received [\d.]+ [KMG]iB \(\d+ bytes\), [\d.]+ [KM]iB a second now", flat.replace("\n", " ")), "it says whose, how much and how that is known" + "".join("; not there: " + w for w in want if w not in flat))
     p.key("\x1b")
     p.key("p")
@@ -300,6 +300,16 @@ def walk(user, cols, rows):
     p.key("w")
     check(p.until("WHOIS 10.91.0.2") and p.until("not sent"), "w: the owner of the other end; a private address isn't asked for")
     p.key("\x1b")
+
+    # s: a closer look begins only as root, and not in a dry run
+    p.key("s")
+    if root:
+        check(p.until("◆  Look closer") and p.until("Read packets"), "s: the form of a closer look")
+        p.key("\r")
+        check(p.until("dry run: the list would look closer") and not p.row("looking closer"), "in a dry run nothing begins, and it says so")
+    else:
+        check(p.until("looking closer needs root") and p.until("read-only for this account"), "s: refused without root, with the reason")
+        p.key("\x1b")
 
     # the program of another user
     p.only("dst:10.91.0.12")
@@ -379,7 +389,7 @@ def typing(p):
     p.only("dst:10.91.0.2 por")
     check(p.until(lambda: not p.rows() and "No connection passes the filter" in p.flat()), "half a word that is kept is a text to look for")
     # (to its last bracket; which of the kernel's words there are isn't the page's affair)
-    why = r"state:opne: new, open, ending, closed, failed, or the kernel's word \([A-Z0-9, -]+\)"
+    why = r"state:opne: new, open, ending, closed, failed, idle, or the kernel's word \([A-Z0-9, -]+\)"
     p.only("dst:10.91.0.2 state:opne")
     check(p.until(lambda: re.search(why, p.flat())) and p.rows() == row, "a wrong word: the whole reason is on the page, and the rows stay")
     p.only("dst:10.9.9.9 port:x")

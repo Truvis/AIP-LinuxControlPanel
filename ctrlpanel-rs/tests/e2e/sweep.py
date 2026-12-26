@@ -16,7 +16,7 @@ time (default 3); the container is removed once its suites end (KEEP=1 keeps it)
 with the same OUTDIR to resume: distributions that finished are kept (FORCE=1 reruns them);
 SUITES="e2e-apps.sh cli_matrix" reruns only those on the distributions named, keeping the rest.
 """
-import json, os, re, shutil, subprocess, sys, threading, time
+import json, os, re, shutil, signal, subprocess, sys, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DISTROS = {
@@ -41,7 +41,7 @@ COMMON = ["e2e.sh", "e2e-hooks.sh", "e2e-preload.sh", "e2e-checks.sh", "e2e-pers
           "e2e-report.sh", "e2e-apps.sh", "e2e-manage.sh", "e2e-perfhist.sh", "e2e-autofs.sh",
           "e2e-interrupt.py", "term_gone.py", "e2e-startup.sh", "e2e-sshkeys.sh", "sshkeys_ui.py", "password_ui.py", "settings_ui.py",
           "e2e-settings.sh", "e2e-investigate.sh", "investigate_ui.py", "e2e-backups.sh", "e2e-dryrun.sh", "e2e-flatpak.sh", "e2e-autostart.py", "e2e-netmon-systemd.sh",
-          "e2e-conns.sh", "conns_ui.py", "e2e-keep.sh", "e2e-fw.sh", "e2e-fwrules.sh", "e2e-fw-edit.sh", "popup_audit.py",
+          "e2e-conns.sh", "conns_ui.py", "e2e-closer.sh", "closer_ui.py", "e2e-keep.sh", "e2e-fw.sh", "e2e-fwrules.sh", "e2e-fw-edit.sh", "popup_audit.py",
           "tab_latency.py", "tab_latency_user.py"]
 EXTRA = {"rpm": ["e2e-rpm.sh", "e2e-rhel-checks.sh", "e2e-apps-rpm.sh"], "arch": ["e2e-arch.sh"],
          "deb": ["upgrades_ui.py"]}
@@ -64,6 +64,10 @@ PRE = {"e2e-autostart.py": "install -m 755 /work/ctrlpanel /usr/local/bin/ctrlpa
                          "else systemctl start firewalld; fi"}
 POST = {"e2e-autostart.py": "rm -f /usr/local/bin/ctrlpanel",
         "e2e-fw-edit.sh": "if command -v ufw >/dev/null; then ufw --force disable >/dev/null; else systemctl stop firewalld; fi"}
+# suites that need the machine's own process numbers, or the kernel loads no program for them that says who makes a
+# socket (outside()). One at a time on a machine: they would see each other's network namespaces
+OUTSIDE = {"e2e-closer.sh", "closer_ui.py"}
+ALONE = threading.Lock()
 TIMEOUT = 1800
 # suites that need longer: popup_audit.py walks every section, sub-tab and popup
 # a row of each kind (popup_audit.py) makes a walk about 1.2 to 1.5 times as long; as nobody, with
@@ -97,6 +101,31 @@ def inside(c):
            if os.environ.get(k)]
     return ["docker", "exec", c, "systemd-run", "--wait", "--pipe", "--quiet", "--collect",
             "-p", "WorkingDirectory=/work", "--setenv=HOME=/root", "--setenv=LANG=C.UTF-8", *own, "--"]
+
+
+def outside(c, cmd, env, timeout):
+    """A command in the container's files, network and host name, but with the process numbers of this machine, and in
+    its topmost control group, where every process of the machine can be told of: (output, exit status)."""
+    pid = sh(["docker", "inspect", "-f", "{{.State.Pid}}", c]).stdout.strip()
+    # (writing 0 moves the writer: cgroups(7). /proc has to be mounted anew, as the container's has other numbers)
+    go = """for d in /sys/fs/cgroup/unified /sys/fs/cgroup; do
+    [ -w $d/cgroup.procs ] && echo 0 > $d/cgroup.procs && break
+done
+exec nsenter -t "$0" -m -u -i -n -- unshare -m sh -c 'mount -t proc proc /proc && cd /work && exec "$@"' sh "$@"
+"""
+    path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    p = subprocess.Popen(["sh", "-c", go, pid, "env", "-i", "PATH=" + path, "HOME=/root", "LANG=C.UTF-8", *env, *cmd],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+    try:
+        return p.communicate(timeout=timeout)[0], p.returncode
+    except subprocess.TimeoutExpired:
+        # its own end first, as it takes away what it has made
+        for sig, wait in ((signal.SIGTERM, 60), (signal.SIGKILL, None)):
+            os.killpg(p.pid, sig)
+            try:
+                return p.communicate(timeout=wait)[0] + "\nTIMEOUT", -1
+            except subprocess.TimeoutExpired:
+                pass
 
 
 def setup_services(c, fam):
@@ -208,8 +237,13 @@ def run_distro(name, binary, out, results, lock):
         cmd = inside(c)
         cmd = cmd[:-1] + env + ["--"]
         try:
-            r = sh([*cmd, runner, f"/work/{suite}", "/work/ctrlpanel", *ARGS.get((fam, suite), [])], timeout=TIMEOUTS.get(suite, TIMEOUT))
-            text, rc = r.stdout + r.stderr, r.returncode
+            if suite in OUTSIDE:
+                with ALONE:
+                    t1 = time.time()
+                    text, rc = outside(c, [runner, f"/work/{suite}", "/work/ctrlpanel"], [e.replace("--setenv=", "") for e in env], TIMEOUTS.get(suite, TIMEOUT))
+            else:
+                r = sh([*cmd, runner, f"/work/{suite}", "/work/ctrlpanel", *ARGS.get((fam, suite), [])], timeout=TIMEOUTS.get(suite, TIMEOUT))
+                text, rc = r.stdout + r.stderr, r.returncode
         except subprocess.TimeoutExpired as e:
             text, rc = (e.stdout or b"").decode(errors="replace") + "\nTIMEOUT", -1
             # the time limit stops docker exec, not the transient unit in the container: the suite
