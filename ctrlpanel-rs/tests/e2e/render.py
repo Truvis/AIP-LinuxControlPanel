@@ -9,6 +9,9 @@ SVG, a PNG (with rsvg-convert, if installed) and a plain-text copy of each scree
 A capture with a NAME.size file next to it ("COLS ROWS", written for command-line output) is
 replayed at that size, and its blank rows at the bottom are left out.
 
+With Pillow installed the PNG is stored with a palette of 256 colours, a third of the size: no
+pixel of a terminal's screen changes by more than a few of its 255 steps, which can't be seen.
+
 usage: render.py SHOTS_DIR OUT_DIR"""
 import html
 import shutil
@@ -19,6 +22,11 @@ from pathlib import Path
 # pyte (pip install pyte): a VT100/xterm emulator in pure Python. It keeps the screen as a grid
 # of cells, each with its character, colours and attributes; the SVG is drawn from that grid.
 import pyte
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
 
 # The size the TUI is captured at (capture.py gives its pseudo-terminal the same size).
 # Replaying at another size would wrap and place things differently from what the program drew.
@@ -97,10 +105,10 @@ def render_svg(screen, title, rows=None):
                 x += 1
             px, py, span = start * CW, y * RH, x - start
             # Only a background other than the default needs a rectangle (the image is already filled with
-            # the default). The extra 0.6 px makes neighbouring rectangles overlap, so no hairline seam
-            # shows between them when the image is scaled.
+            # the default). The extra 0.6 px each way makes neighbouring rectangles overlap, so no hairline
+            # seam shows between them, or between the rows of a light theme, when the image is scaled.
             if bg != DEFAULT_BG:
-                out.append(f'<rect x="{px:.2f}" y="{py}" width="{span * CW + 0.6:.2f}" height="{RH}" fill="{bg}"/>')
+                out.append(f'<rect x="{px:.2f}" y="{py}" width="{span * CW + 0.6:.2f}" height="{RH + 0.6:.2f}" fill="{bg}"/>')
             text = "".join(chars)
             # A run of spaces needs no <text>: its background, if any, is drawn already.
             if text.strip():
@@ -140,7 +148,12 @@ for raw in sorted(src.glob("*.raw")):
     # rsvg-convert (librsvg) turns the SVG into a PNG at 1.25x zoom (-z); check=True stops the run
     # if it fails.
     if shutil.which("rsvg-convert"):
-        subprocess.run(["rsvg-convert", "-z", "1.25", "-o", str(svg.with_suffix(".png")), str(svg)], check=True)
+        png = svg.with_suffix(".png")
+        subprocess.run(["rsvg-convert", "-z", "1.25", "-o", str(png), str(svg)], check=True)
+        if Image:
+            with Image.open(png) as im:
+                small = im.convert("RGB").quantize(256, method=Image.Quantize.MAXCOVERAGE, kmeans=4, dither=Image.Dither.NONE)
+            small.save(png, optimize=True)
     # The text copy: the rows the SVG shows, each without its trailing spaces, for grepping and
     # diffing screens.
     (dst / f"{raw.stem}.txt").write_text("\n".join(line.rstrip() for line in screen.display[:used]) + "\n", encoding="utf-8")

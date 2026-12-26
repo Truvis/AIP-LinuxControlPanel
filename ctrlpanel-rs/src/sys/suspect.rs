@@ -212,11 +212,16 @@ pub fn signs(root: &Root, pid: i32, raw: &BTreeMap<u64, &'static str>) -> Vec<Si
             v.push(Sign { level: Level::Review, attack: "T1036.005", what: format!("started through the dynamic loader directly ({path} {prog}): that runs a program from a noexec mount and leaves the loader, not the program, in /proc/PID/exe") });
         } else if let Some(a0) = args.first().filter(|a| a.starts_with('/') && !a.starts_with("/proc/")) {
             use std::os::unix::fs::MetadataExt;
-            let named = std::fs::metadata(root.p(&format!("/proc/{pid}/root{a0}"))).ok().map(|m| (m.dev(), m.ino()));
-            let running = std::fs::metadata(root.p(&format!("/proc/{pid}/exe"))).ok().map(|m| (m.dev(), m.ino()));
+            let file = |p: String| std::fs::metadata(root.p(&p)).ok().map(|m| (m.dev(), m.ino()));
+            let named = file(format!("/proc/{pid}/root{a0}"));
+            let running = file(format!("/proc/{pid}/exe"));
+            // a daemon that has shut itself into an empty directory (chroot(2): HAProxy, OpenNTPD, a
+            // name server) was started before that: the name is right where its parent looks, or here
+            let parent = rest.get(1).and_then(|p| p.parse::<i32>().ok()).unwrap_or(0);
+            let outside = || running.is_some() && (file(format!("/proc/{parent}/root{a0}")) == running || file(a0.clone()) == running);
             let upgraded = exe.ends_with(" (deleted)") && a0.rsplit('/').next() == Some(base);
-            if running.is_some() && named != running && !upgraded {
-                let what = match named {
+            if running.is_some() && named != running && !upgraded && !outside() {
+                let what = match named.or_else(|| file(a0.clone())) {
                     Some(_) => format!("its argv[0] names {a0}, a different file from the program it runs ({path})"),
                     None => format!("its argv[0] names {a0}, which doesn't exist; it runs {path}"),
                 };
@@ -743,7 +748,8 @@ mod tests {
     }
 
     /// What a process says it is against what it runs: argv[0] naming another file, or one that
-    /// doesn't exist; a symlink to the program and an upgraded binary are fine; BPFDoor's
+    /// doesn't exist; a symlink to the program, an upgraded binary and a daemon in a chroot are fine;
+    /// BPFDoor's
     /// disguises; the loader started directly; a directory named "...". The tree is under
     /// target/, so the programs aren't in a temporary directory, unless the sources are (makepkg with
     /// BUILDDIR=/tmp/makepkg): the sign for that is left out then, and what makes the
@@ -758,7 +764,7 @@ mod tests {
         }
         symlink("python3.11", root.p("/usr/bin/python3")).unwrap();
         let inside = |p: &str| root.p(p).to_string_lossy().into_owned();
-        let procs: [(i32, &str, String); 9] = [
+        let procs: [(i32, &str, String); 11] = [
             (10, "/usr/sbin/sshd\0-D\0", inside("/usr/sbin/real")),
             (11, "/usr/sbin/sshd\0-D\0", inside("/usr/sbin/sshd")),
             (12, "/usr/bin/python3\0x.py\0", inside("/usr/bin/python3.11")),
@@ -768,12 +774,15 @@ mod tests {
             (16, "dbus-daemon\0--system\0", "/usr/bin/dbus-daemon".into()),
             (17, "x\0", "/var/lib/.../x".into()),
             (18, "/proc/self/exe\0--type=zygote\0", inside("/usr/sbin/real")),
+            (19, "/usr/sbin/real\0-sf\0", inside("/usr/sbin/real")),
+            (20, "/usr/sbin/sshd\0-sf\0", inside("/usr/sbin/real")),
         ];
+        root.write_atomic("/var/lib/empty/dev/log", b"", 0o644, None).unwrap();
         for (pid, cmd, exe) in &procs {
             root.write_atomic(&format!("/proc/{pid}/stat"), stat(*pid, "p", "S", 0x400000).as_bytes(), 0o644, None).unwrap();
             root.write_atomic(&format!("/proc/{pid}/cmdline"), cmd.as_bytes(), 0o644, None).unwrap();
             symlink(exe, root.p(&format!("/proc/{pid}/exe"))).unwrap();
-            symlink(&dir, root.p(&format!("/proc/{pid}/root"))).unwrap();
+            symlink(if *pid >= 19 { dir.join("var/lib/empty") } else { dir.clone() }, root.p(&format!("/proc/{pid}/root"))).unwrap();
         }
         let raw = BTreeMap::new();
         let here = TEMP.iter().any(|t| dir.to_string_lossy().starts_with(t)).then(|| format!("temporary directory ({}", dir.display()));
@@ -799,6 +808,9 @@ mod tests {
         let (l, w) = one(17);
         assert!(l == Level::Alert && w.contains("dots and spaces"), "{w}");
         assert!(s(18).is_empty(), "/proc/self/exe is how Chromium's zygote starts");
+        assert!(s(19).is_empty(), "a daemon in a chroot, started by its right name");
+        let (l, w) = one(20);
+        assert!(l == review && w.contains("a different file"), "a chroot doesn't excuse a wrong name: {w}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

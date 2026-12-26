@@ -1,6 +1,6 @@
 # Deploying ctrlpanel
 
-How to get ctrlpanel 0.6.5 onto one machine or a fleet, keep it current, feed its audit trail to
+How to get ctrlpanel 0.6.6 onto one machine or a fleet, keep it current, feed its audit trail to
 a SIEM, and take it off again. Every command, option and key is in [OPTIONS.md](OPTIONS.md).
 
 ![How ctrlpanel gets from a release to a host](deployment.svg)
@@ -13,7 +13,7 @@ a SIEM, and take it off again. Every command, option and key is in [OPTIONS.md](
 - [What ends up on a host](#what-ends-up-on-a-host)
 - [Running it safely](#running-it-safely)
 - [Audit trail and SIEM](#audit-trail-and-siem)
-- [Upgrade, roll back, remove](#upgrade-roll-back-remove)
+- [Update, roll back, remove](#update-roll-back-remove)
 - [Publishing a release](#publishing-a-release)
 - [Publishing the package repositories](#publishing-the-package-repositories)
 - [Troubleshooting](#troubleshooting)
@@ -31,22 +31,22 @@ Or the package by hand:
 
 ```bash
 # Debian, Ubuntu, Proxmox VE
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.5/ctrlpanel_0.6.5-1_amd64.deb
-sudo apt install ./ctrlpanel_0.6.5-1_amd64.deb
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.6/ctrlpanel_0.6.6-1_amd64.deb
+sudo apt install ./ctrlpanel_0.6.6-1_amd64.deb
 ```
 
 ```bash
 # RHEL, AlmaLinux, Rocky, Fedora
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.5/ctrlpanel-0.6.5-1.x86_64.rpm
-sudo dnf install ./ctrlpanel-0.6.5-1.x86_64.rpm
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.6/ctrlpanel-0.6.6-1.x86_64.rpm
+sudo dnf install ./ctrlpanel-0.6.6-1.x86_64.rpm
 ```
 
 ```bash
 # Arch, and any other distribution: the binary, installed with its man page and completions
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.5/ctrlpanel-x86_64-linux-gnu
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.5/ctrlpanel-rs-0.6.5.tar.gz
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.5/SHA256SUMS
-tar xzf ctrlpanel-rs-0.6.5.tar.gz
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.6/ctrlpanel-x86_64-linux-gnu
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.6/ctrlpanel-rs-0.6.6.tar.gz
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.6/SHA256SUMS
+tar xzf ctrlpanel-rs-0.6.6.tar.gz
 sudo sh ctrlpanel-rs/packaging/install.sh --bin ./ctrlpanel-x86_64-linux-gnu
 ```
 
@@ -90,15 +90,21 @@ Each feature calls the tools its system already has, and says so when one is mis
 |---|---|
 | Services, startup, logs | systemctl, journalctl, systemd-analyze, loginctl, udevadm; systemd-run for the 180-second revert timers |
 | Dashboard | hostnamectl, timedatectl, systemd-detect-virt (optional) |
-| Network, firewall | ip, resolvectl; ufw, firewall-cmd or nft |
-| Storage | lsblk, findmnt, mount |
-| Users | usermod (lock, unlock) |
+| Network, firewall | ip, ss, resolvectl; nmcli, netplan, networkctl or ifup for an interface; ufw, firewall-cmd, nft or iptables |
+| Network tests | curl, ping, mtr or tracepath, iperf3, iw |
+| Storage | lsblk, findmnt, mount; sfdisk and mkfs, the LVM tools, mdadm, btrfs, smartctl, automount, nbd-client, iscsiadm, exportfs, and Samba's testparm and smbpasswd |
+| Users | useradd, userdel, usermod, gpasswd, groupadd, groupdel, chage, passwd, faillock, ssh-keygen; sssctl and sss_cache for a directory |
 | Packages | apt-get and dpkg-query, dnf and rpm, or pacman and checkupdates; unattended-upgrade |
 | Hardening fixes | sshd, visudo, sysctl, modprobe, augenrules, auditctl, ssh-keygen |
+| Security controls | auditctl and augenrules, fail2ban-client, aide; semanage, setsebool and audit2why (SELinux), apparmor_parser (AppArmor) |
+| Performance history | sadf (sysstat) |
 | Boot entries, kernel command line | grub-editenv or grub2-editenv, update-grub or grub-mkconfig, grubby, bootctl, proxmox-boot-tool |
 | VMs and containers | qm, pct, ha-manager, virsh, lxc or incus, docker, podman |
-| Clean-up | the package manager, paccache, journalctl, systemd-tmpfiles, docker or podman, snap |
+| Clean-up | the package manager, paccache, journalctl, systemd-tmpfiles, docker or podman, snap, flatpak |
 | Audit trail | logger (util-linux) |
+
+`ctrlpanel pkg recommended` says which of the tools the panel gains most from are missing here and what each
+adds, and `ctrlpanel pkg recommended install` installs them.
 
 ## Get and verify a release
 
@@ -108,11 +114,11 @@ them in `dist/`:
 | File | What |
 |---|---|
 | `ctrlpanel-x86_64-linux-gnu` | the binary: every crate compiled in, needs only glibc 2.17 or newer, stripped, with a build id |
-| `ctrlpanel-0.6.5-x86_64-linux-gnu.tar.gz` | the binary with its man page, completions and licenses in one folder: what the Arch packages hold |
-| `ctrlpanel_0.6.5-1_amd64.deb` | Debian package (`/usr/bin`, man page, completions, docs) |
-| `ctrlpanel-0.6.5-1.x86_64.rpm` | RPM package, the same files |
-| `ctrlpanel-rs-0.6.5.tar.gz` | the source, for the Arch PKGBUILD or your own build |
-| `ctrlpanel.cdx.json` | the SBOM (CycloneDX 1.6): the 82 crates the build compiles, procedural macros included |
+| `ctrlpanel-0.6.6-x86_64-linux-gnu.tar.gz` | the binary with its man page, completions and licenses in one folder: what the Arch packages hold |
+| `ctrlpanel_0.6.6-1_amd64.deb` | Debian package (`/usr/bin`, man page, completions, docs) |
+| `ctrlpanel-0.6.6-1.x86_64.rpm` | RPM package, the same files |
+| `ctrlpanel-rs-0.6.6.tar.gz` | the source, for the Arch PKGBUILD or your own build |
+| `ctrlpanel.cdx.json` | the SBOM (CycloneDX 1.6): the 86 crates the build compiles, procedural macros included |
 | `THIRD-PARTY-LICENSES.txt` | the licenses of those crates |
 | `SHA256SUMS` | checksums of all of the above |
 | `SHA256SUMS.asc`, `RPM-GPG-KEY-ctrlpanel` | the checksums signed with the packaging key, and that key: only in a release built with a signing key set up, which none of the published ones is so far |
@@ -141,7 +147,7 @@ refuse a binary that doesn't match.
 
 ## Install: pick one way
 
-| Way | For | Files go to | Upgrade | Remove |
+| Way | For | Files go to | [Update](#update) | Remove |
 |---|---|---|---|---|
 | [get.sh](#getsh), one line | any distribution on x86-64 with glibc | `/usr` as a package, `/usr/local` where there is no apt or dnf, `--user` for `~/.local` | the same line | `--uninstall` (keeps the history) |
 | [get.sh --run](#getsh) | a look, or one audit, without installing | nowhere: a temporary folder, deleted at the end | | |
@@ -207,6 +213,11 @@ sudo sh packaging/install.sh --dry-run            # what it would do
 sudo sh packaging/install.sh --uninstall          # remove; keep /var/lib/ctrlpanel
 sudo sh packaging/install.sh --purge              # remove and delete the history (asks first)
 ```
+
+On RHEL, AlmaLinux and Rocky, run an install under `/usr/local` with its path, `sudo
+/usr/local/bin/ctrlpanel`: `secure_path` in their `/etc/sudoers` leaves `/usr/local/bin` out, and plain `sudo
+ctrlpanel` says "command not found". The .rpm goes to `/usr/bin` and has no such trouble. install.sh and
+the two one-line installs name the command that works.
 
 What it does, in order: refuses anything but Linux; finds the binary (`dist/`, or
 `target/release/` after a build, or `--bin FILE`); checks it against SHA256SUMS and stops if it
@@ -317,11 +328,11 @@ manager; and `--remove`. Built with a throwaway RSA 4096 key that has a passphra
 ### .deb and .rpm
 
 ```bash
-sudo apt install ./ctrlpanel_0.6.5-1_amd64.deb
+sudo apt install ./ctrlpanel_0.6.6-1_amd64.deb
 sudo apt remove ctrlpanel        # keeps /var/lib/ctrlpanel (the change history and its backups)
 sudo apt purge ctrlpanel         # deletes it too
 
-sudo dnf install ./ctrlpanel-0.6.5-1.x86_64.rpm
+sudo dnf install ./ctrlpanel-0.6.6-1.x86_64.rpm
 sudo dnf remove ctrlpanel        # keeps /var/lib/ctrlpanel if it holds changes; delete it by hand
 ```
 
@@ -370,9 +381,8 @@ The PKGBUILD builds from source with your toolchain (`cargo fetch --locked`, the
 `/usr`, plus the licenses of the compiled crates in `/usr/share/licenses/ctrlpanel`. fish users
 on CachyOS get completions from `/usr/share/fish/vendor_completions.d`. The tarball is
 reproducible, so its checksum only changes with the source; the copy of the PKGBUILD inside it
-says `SKIP`, because no file can hold its own checksum. Checked by running the PKGBUILD's
-prepare, build, check and package steps the way makepkg does, on Ubuntu; not yet built with
-makepkg on Arch itself.
+says `SKIP`, because no file can hold its own checksum. Built, tested and
+installed with makepkg and pacman on Arch as an ordinary user; the unit tests are part of it.
 
 ### Just the binary
 
@@ -380,7 +390,7 @@ For a container, a rescue system, or a machine you won't keep it on:
 
 ```bash
 scp dist/ctrlpanel-x86_64-linux-gnu host:/tmp/ctrlpanel
-ssh -t host 'sudo install -m 0755 /tmp/ctrlpanel /usr/local/bin/ctrlpanel && sudo ctrlpanel'
+ssh -t host 'sudo install -m 0755 /tmp/ctrlpanel /usr/local/bin/ctrlpanel && sudo /usr/local/bin/ctrlpanel'
 ```
 
 The binary carries its man page and completions:
@@ -406,6 +416,18 @@ network beyond the other crates (or none, once they are fetched: `cargo fetch --
 `--frozen`). `sh packaging/release.sh` builds everything in the release list above.
 
 ## Many machines
+
+Ansible, the Proxmox loop and the SSH loop below run in a folder with the release: the source archive,
+which has `packaging/`, and the binary with its checksums in `dist/`. The same three files again, of the
+newer version, are the [update](#update):
+
+```bash
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.6/ctrlpanel-rs-0.6.6.tar.gz
+tar xzf ctrlpanel-rs-0.6.6.tar.gz && cd ctrlpanel-rs && mkdir -p dist && cd dist
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.6/ctrlpanel-x86_64-linux-gnu
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.6/SHA256SUMS
+cd ..
+```
 
 ### Ansible
 
@@ -483,13 +505,13 @@ someone else on the host, who could then change the installer before `sudo` runs
 | `/var/lib/ctrlpanel/changes/ID/` | each change | manifest, and changed files as they were before and after (can hold secrets) |
 | `/var/lib/ctrlpanel/changes.log`, `lock` | changes | JSON lines; one change at a time |
 | journal entries, `SYSLOG_IDENTIFIER=ctrlpanel` | each change | see below |
-| `ctrlpanel-*-revert-*.timer` | firewall or SSH-server changes, for 180 seconds | gone once kept or rolled back |
+| `ctrlpanel-fw-revert-*.timer`, `ctrlpanel-startup-revert-*.timer`, `ctrlpanel-keep-*.timer` | for about 180 seconds, a change to the firewall, to NAT, to a network interface or to how people log in (SSH, a directory), or a stopped SSH server or network service | gone once kept or rolled back |
 | `ctrlpanel-netmon.timer` and `.service` in `/etc/systemd/system/`, or `/etc/cron.d/ctrlpanel-netmon` | only `net monitor on` | one sample a minute, into `/var/lib/ctrlpanel-net/` (0755) |
 | `ctrlpanel-metrics.socket` and `ctrlpanel-metrics@.service` in `/etc/systemd/system/` | only `net monitor prometheus on` | listens on 127.0.0.1:19100 unless told otherwise |
 | `/etc/ctrlpanel/` | saved profiles, `net monitor on`, `autostart on`, SMB mounts | settings; `net-alerts.conf` and `autostart.conf` among them |
 
 When ctrlpanel isn't running, nothing of it runs: no service, no network listener, and no timer
-other than a revert timer in the 180 seconds after a firewall or SSH-server change. The exceptions
+other than a revert timer in the 180 seconds after a change that has to be kept. The exceptions
 are the two you turn on yourself, the network monitor and its metrics endpoint (above).
 
 ## Running it safely
@@ -498,9 +520,10 @@ are the two you turn on yourself, the network monitor and its metrics endpoint (
   panel [8].
 - **Use tmux or screen** for long changes (package upgrades) on links that drop. If the
   connection drops anyway, a change in progress finishes and is recorded before ctrlpanel exits.
-- **Firewall and SSH-server changes** ask to be kept within 180 seconds, also with `--yes`; a
-  transient systemd timer rolls them back if the confirmation never comes (for example because
-  the change cut you off).
+- **Changes that could cut you off** (the firewall, NAT, a network interface, how people log in over
+  SSH or from a directory, stopping the SSH server or networking) ask to be kept within 180 seconds,
+  also with `--yes`, so a script that can't answer gets them rolled back. A transient systemd timer
+  undoes them if the session is lost and the confirmation never comes.
 - **Preview first**: `--dry-run` shows every command and diff; run it in CI or before a change
   window. `ctrlpanel audit --json` exits 2 on failures, so it can gate a pipeline.
 - **Delegate the read-only part**: [packaging/examples/sudoers-ctrlpanel-audit](../packaging/examples/sudoers-ctrlpanel-audit)
@@ -520,10 +543,11 @@ Every applied, kept, failed or rolled back change is a journal entry with
 `uid N`) and `CTRLPANEL_JSON` (the whole event). The same events are lines in
 `/var/lib/ctrlpanel/changes.log`.
 
-A firewall change, or stopping the SSH server or networking, must be confirmed within 180
-seconds. Confirming logs `kept`. If the session is lost instead, a systemd timer undoes the
+A change that could cut you off (see [Running it safely](#running-it-safely)) must be confirmed
+within 180 seconds. Confirming logs `kept`. If the session is lost instead, a systemd timer undoes the
 change without ctrlpanel, so no ctrlpanel event follows `applied`. systemd logs the timer's
-service (`UNIT=ctrlpanel-fw-revert-*` or `ctrlpanel-startup-revert-*`), and `ctrlpanel history`
+service (`UNIT=ctrlpanel-fw-revert-*` when the firewall was turned on, `ctrlpanel-startup-revert-*`
+for a stopped service, `ctrlpanel-keep-*` for the others), and `ctrlpanel history`
 lists the change as "not confirmed: its safety timer undid it" rather than applied.
 
 ```bash
@@ -548,7 +572,7 @@ rule is refused while it doesn't, which is why the installer and the packages cr
 
 Detections worth having: a `failed` or `rolled_back` event, an `applied` event for a guarded
 change with no `kept` for the same `CTRLPANEL_CHANGE_ID` within a few minutes (the session was
-lost and the timer undid it; sshd configuration edits use `UNIT=ctrlpanel-keep-*`), a change outside a maintenance window, an actor that isn't an
+lost and the timer undid it), a change outside a maintenance window, an actor that isn't an
 administrator, and writes under `/var/lib/ctrlpanel` by any process other than ctrlpanel.
 
 Three read-only commands double as host inventory for the same pipeline. `ctrlpanel preload
@@ -561,14 +585,75 @@ processes are unreadable otherwise) and ship the JSON like the audit's. Each fin
 `level` (`alert`, `review`, `info`), a `kind`, where it was found and why it matters, mapped to
 ATT&CK T1574.006 and T1547.006/T1014 in the matching audit checks.
 
-## Upgrade, roll back, remove
+## Update, roll back, remove
 
-**Upgrade** the same way you installed: `apt install` or `dnf install` the newer package, run install.sh again
-with the newer binary (it says "upgraded A -> B"), or build the new PKGBUILD. Only an install from a
+### Update
+
+The same way it was installed. Only an install from a
 [package repository](#package-repository-apt-dnf-pacman) is updated with the system. The change history
-stays, and newer versions read records written by older ones (new fields have defaults).
-install.sh, dpkg and rpm put the new binary in place with a rename, so a ctrlpanel that is
-running keeps working while it is replaced.
+stays, and newer versions read records written by older ones (new fields have defaults). Every way puts the
+new binary in place with a rename, so a ctrlpanel that is running keeps working while it is replaced.
+`ctrlpanel --version` says what is installed.
+
+**The one line, and most other installs.** [get.sh](#getsh) finds the package, or the copy under
+`/usr/local`, and updates it where it is. That also goes for a .deb or .rpm installed by hand, for
+install.sh, for a binary copied to `/usr/local/bin`, and for a build from source in `/usr/local`, which
+the release then replaces:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh | sh
+```
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/get.sh | sh -s -- --user    # installed with --user
+```
+
+**The .deb or .rpm by hand.** Download the newer file, then:
+
+```bash
+sudo apt install ./ctrlpanel_X.Y.Z-1_amd64.deb      # Debian, Ubuntu, Proxmox VE
+sudo dnf install ./ctrlpanel-X.Y.Z-1.x86_64.rpm     # RHEL, AlmaLinux, Rocky, Fedora
+```
+
+**install.sh.** Unpack the newer release and run it again, with the options it had (`--user`,
+`--prefix DIR`). It says "upgraded A -> B":
+
+```bash
+sudo sh ctrlpanel-rs/packaging/install.sh --bin ./ctrlpanel-x86_64-linux-gnu
+```
+
+**Just the binary.** Copy the newer one over it, as in [Just the binary](#just-the-binary). `install`
+replaces the file; `cp` refuses while a ctrlpanel is running ("Text file busy").
+
+**The line that builds from source.** The same line, with the options the install had:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/ctrlpanel-rs/packaging/bootstrap.sh | sh
+```
+
+**A clone you built yourself**, in `ctrlpanel-rs/`:
+
+```bash
+git pull && cargo build --release --locked && sudo sh packaging/install.sh --bin target/release/ctrlpanel
+```
+
+**The PKGBUILD**, in `ctrlpanel-rs/`. The first command takes back the checksum that
+make-source-tarball.sh wrote into the file last time, which would stop `git pull`:
+
+```bash
+git checkout -- packaging/arch/PKGBUILD
+git pull && sh packaging/make-source-tarball.sh && cd packaging/arch && makepkg -si
+```
+
+**Many machines.**
+
+- Ansible: get the newer [release folder](#many-machines) and run its playbook again. Hosts that have that binary
+  already are skipped.
+- cloud-init: it runs once, at the first boot. Update a machine that is there with the one line, and set
+  the newer version in the example for the next ones.
+- Proxmox containers and SSH: run the loop again in the newer release folder, or the one line on each.
+
+### Roll back, go back, remove
 
 **Roll back changes** with ctrlpanel itself (`ctrlpanel rollback ID|latest`, or Security ›
 history in the panel), before removing it if you want them undone. Removing ctrlpanel doesn't
@@ -612,7 +697,7 @@ package repositories. By hand, sign the same way or with your own tools. Signing
 changes its bytes, so do it first and write SHA256SUMS again:
 
 ```bash
-rpmsign --addsign --define "_gpg_name KEY-FINGERPRINT" dist/ctrlpanel-0.6.5-1.x86_64.rpm
+rpmsign --addsign --define "_gpg_name KEY-FINGERPRINT" dist/ctrlpanel-0.6.6-1.x86_64.rpm
 gpg --armor --export KEY-FINGERPRINT > dist/RPM-GPG-KEY-ctrlpanel            # hosts import this
 (cd dist && rm -f SHA256SUMS SHA256SUMS.sigstore.json SHA256SUMS.minisig && sha256sum -- * > SHA256SUMS)
 cosign sign-blob --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS     # keyless (Sigstore)
@@ -628,8 +713,8 @@ Run them on the Linux machine that built the release.
 That covers SSDF practice PS.2 (integrity information for acquirers) and part of PS.3, which asks
 producers to keep and share provenance data for every component of a release, for example in an
 SBOM [1]. The SBOM lists only the crates the release build compiles: cargo-cyclonedx reports
-the 156 that Cargo.lock allows, including optional backends that never get built, and
-`packaging/sbom.py` keeps the 82 that `cargo tree` says the build uses (the procedural macros
+every one that Cargo.lock allows, including optional backends that never get built, and
+`packaging/sbom.py` keeps the 86 that `cargo tree` says the build uses (the procedural macros
 among them run during the build and leave no code of their own behind). Tools that read SBOMs or scan the
 binary: cargo audit, Syft, Trivy and Grype [12].
 
@@ -704,7 +789,7 @@ command-line form, and that every script parses (`sh packaging/check-scripts.sh`
 too). Or tag a commit yourself and push the tag:
 
 ```bash
-git tag v0.6.5 && git push origin v0.6.5
+git tag v0.6.6 && git push origin v0.6.6
 ```
 
 **The AUR** needs an account of your own with an SSH key. Each run puts `PKGBUILD`, `.SRCINFO`
@@ -741,7 +826,7 @@ on every distribution (see [tests/e2e/README.md](../tests/e2e/README.md)).
 |---|---|
 | `doesn't run here: it needs glibc, and this system uses musl` | Alpine or another musl system: build from source |
 | `doesn't run here (... version 'GLIBC_2.39' not found ...)` | the binary was built against a newer glibc than this system has (a local build, or `CTRLPANEL_HOST_GLIBC=1`): use the release binary, or build here |
-| `package ctrlpanel-0.6.5-1.x86_64 does not verify: no signature` | RPM 6 with signatures enforced (Fedora 45): `sudo dnf install ./ctrlpanel-0.6.5-1.x86_64.rpm`, or import the publisher's key; `rpm -i --nosignature` only after checking SHA256SUMS |
+| `package ctrlpanel-0.6.6-1.x86_64 does not verify: no signature` | RPM 6 with signatures enforced (Fedora 45): `sudo dnf install ./ctrlpanel-0.6.6-1.x86_64.rpm`, or import the publisher's key; `rpm -i --nosignature` only after checking SHA256SUMS |
 | no man page after installing a package | the image skips documentation (Fedora's container images set `tsflags=nodocs` in `/etc/dnf/dnf.conf`); `ctrlpanel manpage \| man -l -` works anyway |
 | `ctrlpanel: ... isn't the key this script was published with` | the key on the site isn't the one the installer carries: a deployment half-way (try again in a minute), or someone changed it; don't work around it |
 | the release workflow's deploy says `Tag "vX.Y.Z" is not allowed to deploy to github-pages due to environment protection rules` | a run started by pushing a tag: the `github-pages` environment lets only `main` deploy. Add the tag pattern `v*` under Settings, Environments, github-pages, Deployment branches and tags, or release by merging the version bump to `main` instead |

@@ -655,11 +655,14 @@ USAGE
 
 OPTIONS
   -n, --dry-run   show previews but change nothing
-  -y, --yes       don't ask before applying (firewall changes, and stopping the SSH server or
-                  networking, still need a confirmation within 180 seconds, or they are rolled back)
+  -y, --yes       don't ask before applying (what could lock you out still needs a confirmation within
+                  180 seconds, or it is rolled back: the firewall, port forwards, network interfaces,
+                  SSH and encryption settings, joining a directory, stopping the SSH server or networking)
       --now       with startup enable/disable: also start or stop the unit now; with fstab add:
                   also mount it
-      --all       with startup: list every unit file, not only those that start at boot
+      --all       leave nothing out: with startup every unit file, not only those that start at boot;
+                  with modules every module; with settings also those this system doesn't have; with
+                  investigate commands every command
   -h, --help      this help
   -V, --version   version
   --              end of options: what follows is an argument even if it starts with -
@@ -1041,7 +1044,8 @@ fn color_on() -> bool {
     io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
 
-/// Wrap text in an ANSI SGR code ("32" green, "31;1" bold red...) when colour is on.
+/// Wrap text in an ANSI SGR code ("32" green, "31;1" bold red...) when colour is on. Text for a
+/// column is filled with spaces first, here: a width around paint() counts the escape codes too.
 fn paint(s: &str, code: &str) -> String {
     if color_on() { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
 }
@@ -1223,10 +1227,19 @@ fn audit(d: &Distro, o: &Opts) -> ExitCode {
             println!("{}", paint("not root: some checks can't read what they need and report ERROR", "33"));
         }
         if ctx.in_container {
-            println!("{}", paint("container: kernel, module, audit and clock checks belong to the host and report N/A", "33"));
+            println!("{}", paint("container: checks that only the host can answer (kernel, modules, audit, clock) report N/A", "33"));
         }
+        // each area once, in the order the catalog first names it
+        let mut areas = Vec::new();
+        for c in &cat {
+            if !areas.contains(&c.category) {
+                areas.push(c.category);
+            }
+        }
+        let mut rows: Vec<_> = cat.iter().zip(&findings).collect();
+        rows.sort_by_key(|(c, _)| areas.iter().position(|a| *a == c.category));
         let mut last = None;
-        for (c, f) in cat.iter().zip(&findings) {
+        for (c, f) in rows {
             if o.fail_only && !matches!(f.status, Status::Fail | Status::Warn) {
                 continue;
             }
@@ -1360,7 +1373,7 @@ fn clean(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             } else {
                 for (t, e) in &est {
                     let size = e.size_label();
-                    println!("  {:<16} {:>10}  {}", t.id, if e.ready { paint(&size, "32") } else { paint(&size, "2") }, e.detail);
+                    println!("  {:<16} {}  {}", t.id, paint(&format!("{size:>10}"), if e.ready { "32" } else { "2" }), e.detail);
                 }
                 println!("run one with: ctrlpanel cleanup run TASK");
             }
@@ -1736,7 +1749,7 @@ fn apps_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 };
                 let changed = a.confs.iter().filter(|c| c.changed == Some(true)).count();
                 let check = Some(a.checks().iter().map(|v| v.join(" ")).collect::<Vec<_>>().join(", ")).filter(|c| !c.is_empty()).unwrap_or_else(|| "-".into());
-                println!("{:<20} {:<26} {}  {} {}  {} files ({changed} changed)  check: {check}", paint(&a.id, "36"), a.title, state, a.package, a.version, a.confs.len());
+                println!("{} {:<26} {}  {} {}  {} files ({changed} changed)  check: {check}", paint(&format!("{:<20}", a.id), "36"), a.title, state, a.package, a.version, a.confs.len());
             }
             ExitCode::SUCCESS
         }
@@ -1757,12 +1770,12 @@ fn apps_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             println!("  listening: {}", if ports.is_empty() { "nothing".to_string() } else { ports.join(", ") });
             for c in &a.confs {
                 let state = match (c.missing, c.changed) {
-                    (true, _) => paint("missing", "31"),
-                    (_, Some(true)) => paint("changed", "33"),
-                    _ => c.origin.label().to_string(),
+                    (true, _) => paint(&format!("{:<14}", "missing"), "31"),
+                    (_, Some(true)) => paint(&format!("{:<14}", "changed"), "33"),
+                    _ => format!("{:<14}", c.origin.label()),
                 };
                 let link = c.link.as_ref().map(|t| format!(" -> {t}")).unwrap_or_default();
-                println!("  {:<14} {}{link}", state, c.path);
+                println!("  {state} {}{link}", c.path);
             }
             ExitCode::SUCCESS
         }
@@ -2515,7 +2528,7 @@ fn net_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
             for (l, i) in links.iter().zip(&net.ifaces) {
                 let owner = if i.via.is_empty() { i.owner.label().to_string() } else { format!("{} → {}", i.owner.label(), i.via) };
                 let cfg = ifaces::bridge::config_text(i);
-                println!("{:<14} {:<8} {:<26} {:<13} {:<36} {}", paint(&i.name, "36"), l.state, owner, cfg, l.addrs.join(" "), i.file);
+                println!("{} {:<8} {:<26} {:<13} {:<36} {}", paint(&format!("{:<14}", i.name), "36"), l.state, owner, cfg, l.addrs.join(" "), i.file);
             }
             ExitCode::SUCCESS
         }
@@ -3339,7 +3352,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                 }
                 Ok(v) => {
                     for (n, s) in v {
-                        println!("{:<32} {}", paint(&n, "36"), util::sanitize(&s));
+                        println!("{} {}", paint(&format!("{n:<32}"), "36"), util::sanitize(&s));
                     }
                     ExitCode::SUCCESS
                 }
@@ -3360,7 +3373,7 @@ fn manage_cmd(d: &Distro, cmd: &str, rest: &[String], o: &Opts) -> ExitCode {
                     println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
                 } else {
                     for (t, p, here) in &st {
-                        println!("{:<10} {:<14} {:<32} {}", if *here { paint("installed", "32") } else { paint("missing", "33") }, t.probe.rsplit('/').next().unwrap_or(t.probe), p, t.adds);
+                        println!("{} {:<14} {:<32} {}", if *here { paint(&format!("{:<10}", "installed"), "32") } else { paint(&format!("{:<10}", "missing"), "33") }, t.probe.rsplit('/').next().unwrap_or(t.probe), p, t.adds);
                     }
                     let n = st.iter().filter(|x| !x.2).count();
                     if n > 0 {
@@ -4084,8 +4097,9 @@ fn netmon_cmd(d: &Distro, verb: &str, rest: &[String], o: &Opts) -> ExitCode {
                     let mut ports: Vec<(&String, &sys::netegress::Seen)> = p.ports.iter().collect();
                     ports.sort_by(|a, b| b.1.n.cmp(&a.1.n).then(a.0.cmp(b.0)));
                     let ports: Vec<&str> = ports.iter().take(4).map(|(k, _)| k.as_str()).collect();
-                    let name = if k.contains(" (deleted)") { paint(k, "31") } else { (*k).clone() };
-                    println!("  {:<44} {:<28} {:>4} {:>6}  {:<24} {:<17} {}", name, if p.unit.is_empty() { "-" } else { &p.unit }, p.now, p.dests.len(), ports.join(" "), util::fmt_local(p.seen.first), util::fmt_local(p.seen.last));
+                    let name = format!("{k:<44}");
+                    let name = if k.contains(" (deleted)") { paint(&name, "31") } else { name };
+                    println!("  {} {:<28} {:>4} {:>6}  {:<24} {:<17} {}", name, if p.unit.is_empty() { "-" } else { &p.unit }, p.now, p.dests.len(), ports.join(" "), util::fmt_local(p.seen.first), util::fmt_local(p.seen.last));
                 }
                 return ExitCode::SUCCESS;
             }
@@ -5023,7 +5037,7 @@ fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                     sys::preload::Level::Info => "36",
                 };
                 let pkg = if p.package.is_empty() { String::new() } else { format!("  [{}]", p.package) };
-                println!("{:<24} {:<16} {:<14} {}{pkg}", p.name, paint(p.trust.label(), colour), p.kind, p.why);
+                println!("{:<24} {} {:<14} {}{pkg}", p.name, paint(&format!("{:<16}", p.trust.label()), colour), p.kind, p.why);
             }
             code(alert_code(&inv.findings.iter().chain(&inv.settings).collect::<Vec<_>>()))
         }
@@ -5054,8 +5068,9 @@ fn modules_cmd(d: &Distro, rest: &[String], o: &Opts) -> ExitCode {
                 if !u.at_boot.is_empty() {
                     ev.push(format!("loaded at boot by {}", u.at_boot));
                 }
-                let st = if u.state == sys::modules::UseState::Idle { paint(u.state.label(), "33") } else { u.state.label().to_string() };
-                println!("{:<24} {:<16} {:<14} {}", p.name, st, p.kind, ev.join("; "));
+                let st = format!("{:<16}", u.state.label());
+                let st = if u.state == sys::modules::UseState::Idle { paint(&st, "33") } else { st };
+                println!("{:<24} {} {:<14} {}", p.name, st, p.kind, ev.join("; "));
             }
             if !o.all {
                 println!(

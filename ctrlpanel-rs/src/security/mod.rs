@@ -946,19 +946,21 @@ pub fn plan_fix(ctx: &Ctx, selected: &[&Check]) -> Result<Plan, String> {
     // In a batch, a fix that can't be made here (/home isn't a separate file system, a PAM
     // stack to edit by hand) is left out and named, rather than stopping every other fix.
     let mut left_out: Vec<String> = Vec::new();
+    let mut covered: Vec<&str> = Vec::new();
     for c in selected {
         // Evaluated now, after the fixes before it were absorbed: a check that an earlier fix in the
         // batch already satisfies is skipped.
         let f = evaluate(ctx, c);
         if !fixable(c, &f) {
-            // One check chosen on its own gets a reason; in a batch, checks with nothing to fix are
-            // skipped quietly.
+            // One check chosen on its own gets a reason; in a batch, those with nothing to fix are
+            // named in a note, so that the number in the title and the number selected add up.
             if selected.len() == 1 {
                 return Err(match f.status {
                     Status::Fail | Status::Warn => "no automatic fix for this check: follow the guidance in its details".into(),
                     s => format!("nothing to fix: the check reports {}", s.label()),
                 });
             }
+            covered.push(c.id);
             continue;
         }
         let mut p = match fix_one(ctx, c, &f) {
@@ -981,6 +983,9 @@ pub fn plan_fix(ctx: &Ctx, selected: &[&Check]) -> Result<Plan, String> {
     let left_out_note = |plan: &mut Plan| {
         for (i, l) in left_out.iter().enumerate() {
             plan.notes.insert(i, format!("left out, can't be fixed here: {l}"));
+        }
+        if !covered.is_empty() {
+            plan.notes.insert(left_out.len(), format!("nothing left to do for {}: covered by the others, or passing already", covered.join(", ")));
         }
     };
     match parts.len() {

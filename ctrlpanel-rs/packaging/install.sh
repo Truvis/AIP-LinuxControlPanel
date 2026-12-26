@@ -19,7 +19,7 @@
 #   --no-man          leave out the man page
 #   --no-completions  leave out the shell completions
 #   --uninstall       remove what was installed (the change history stays)
-#   --purge           remove it and delete /var/lib/ctrlpanel (asks first)
+#   --purge           remove it, the change history and the network monitor's samples (asks first)
 #   --yes             don't ask before --purge deletes the history
 #   --dry-run         show what would happen, change nothing
 #   -h, --help        this text

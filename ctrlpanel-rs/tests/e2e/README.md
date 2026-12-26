@@ -1214,9 +1214,8 @@ back (it takes about four minutes).
 installed dnf, so the app is the dnf package, its /etc/dnf files come from `rpm -qc`, and the one
 changed on purpose shows as changed through `rpm -V`.
 
-The screens in `screenshots/apps/` come from `capture_apps.py` in the Ubuntu 24.04 container
-(nginx and haproxy installed): `echo 'python3 /work/capture_apps.py' > work-noble/queue/cap.sh`,
-then `python3 tests/e2e/render.py work-noble/shots-apps screenshots/apps`.
+The screens in `screenshots/apps/` come from `capture_apps.py` in a container of their own: see
+[Screenshots](#screenshots).
 
 ### Accounts, fstab, packages and firewall rules
 
@@ -1228,10 +1227,8 @@ copy the .deb into the container's `/var/cache/apt/archives`. apt refuses to ins
 while the package database has broken dependencies (a package forced in with `dpkg -i` earlier,
 say); `apt-get check` in the container shows that.
 
-The screens in `screenshots/manage/` come from `capture_manage.py` in the same container (it
-adds two ufw rules and two demo fstab lines for the screens and removes them again):
-`echo 'python3 /work/capture_manage.py' > work/queue/cap.sh`, then
-`python3 tests/e2e/render.py work/shots-manage screenshots/manage`.
+The screens in `screenshots/manage/` come from `capture_manage.py` (it turns ufw on with five rules
+and adds two demo fstab lines for the screens, and puts both back): see [Screenshots](#screenshots).
 
 ### Firewall rules by interface
 
@@ -1333,9 +1330,8 @@ checks are skipped, and the changes that add an IPv6 address run as dry runs on 
 netplan, ifupdown and ifupdown2, which fail a link they can't give one; NetworkManager applies
 them (its IPv6 may fail without failing the profile).
 
-The screens in `screenshots/net/` come from `capture_net.py` in `netnoble` after `e2e-net.sh`:
-`echo 'python3 /work/capture_net.py' > work-netnoble/queue/cap.sh`, then
-`python3 tests/e2e/render.py work-netnoble/shots-net screenshots/net`.
+The screens in `screenshots/net/` come from `capture_net.py`, which runs after `e2e-net.sh`: see
+[Screenshots](#screenshots).
 
 ### Deployment
 
@@ -1915,63 +1911,144 @@ python3 tests/e2e/idle_cpu.py ./ctrlpanel 25 15
 
 ## Screenshots
 
-The screens in `screenshots/` come from `capture.py`, a tour of every section and tab with the
-dialogs and previews worth showing (each declined), in a booted Ubuntu 24.04 container
-(privileged, cgroup2 mounted, systemd as PID 1, hostname web01) with nginx, sshd, cron, ufw,
-chrony, autofs, restic, mdadm, btrfs-progs, lvm2, flatpak, sudo and fdisk installed (without sudo
-the sudo rules screen is empty; without fdisk, Disks reads no partition tables):
+The screens in `screenshots/` come from `capture.py`, a tour of every section and its tabs with the
+dialogs and previews worth showing (each declined), in web01, a booted Ubuntu 24.04 container.
+`capture-web01.sh` makes it, on a Docker host as root: the packages, a second container
+(`cap2404-net`) that is its whole network, and the demo data (`capture.py --setup`):
 
 ```bash
-mkdir -p work-cap/shots && cp target/release/ctrlpanel tests/e2e/capture.py work-cap/
-docker run -d --name cap2404 --hostname web01 --privileged -v "$PWD/work-cap:/work" ubuntu:24.04 \
-  sh -c 'apt-get update && apt-get install -y systemd systemd-sysv python3 openssh-server nginx cron ufw chrony autofs restic mdadm btrfs-progs lvm2 flatpak sudo fdisk; umount -R /sys/fs/cgroup; mount -t cgroup2 cgroup2 /sys/fs/cgroup && exec /sbin/init'
-docker exec cap2404 python3 /work/capture.py --setup      # demo accounts, keys, jobs, maps, rules, logins
-docker exec cap2404 python3 /work/capture.py              # about 5 minutes
-python3 tests/e2e/render.py work-cap/shots screenshots     # needs pyte and rsvg-convert
+sh tests/e2e/capture-web01.sh target/release/ctrlpanel cap2404    # about 5 minutes
+docker exec cap2404 python3 /work/capture.py                      # the tour, about 12 minutes
+docker exec cap2404 sh /work/incident-demo.sh                     # a made-up incident, then Investigate
+docker exec cap2404 python3 /work/capture.py --only investigate
+docker exec cap2404 sh /work/perfhist-demo.sh                     # a day of sysstat samples, about 8 minutes
+docker exec cap2404 python3 /work/capture.py --only history
+docker cp cap2404:/work/shots work-cap
+python3 tests/e2e/render.py work-cap work-cap/out                 # needs pyte, rsvg-convert and Pillow
+docker rm -f cap2404 cap2404-net
 ```
 
-A container without IPv6 needs nginx's `listen [::]:80` taken out, and auditd can't run in one
-(disable it); the automount daemon needs the host kernel's autofs (the maps show either way).
-Disks, RAID, Btrfs and Network disks come from a Fedora 44 VM (`qemu_vm.py`, four blank 1 GiB
-disks: `CTRLPANEL_VM_DISKS=4x1G`) set up by `capture-vm-setup.sh` (mdadm, nbd,
-scsi-target-utils, iscsi-initiator-utils, lvm2, xfsprogs and dosfstools installed): a gpt disk
-with ext4 mounted, xfs, swap on and an EFI partition, a dos disk with btrfs and an LVM physical
-volume, a RAID 1 array of the other two mounted, a read-only snapshot of the btrfs root, and
-`netdisk-servers.sh`'s NBD export and iSCSI target connected: `python3 /work/capture.py
-/work/ctrlpanel /work/shots-vm --only storage-vm`, rendered the same way. Security's Access
-control and Controls come from the same VM with SELinux enforcing, a denial made by sshd on a
-port the policy doesn't give it (`Port 2223` in an sshd_config.d file) and the STIG audit rules
-(`ctrlpanel controls auditd stig`): `--only security-vm`.
+`capture.py --only logs,users` takes the tour in parts; its first lines name them. It reads the
+screen through pyte and waits for what must be on it; what didn't come is listed at the end, and
+the exit status is 1. Look at every picture all the same, then copy the `.png` files that are
+right into `screenshots/`.
 
-Without systemd-nspawn, the booted Docker container above stands in for the nspawn machines of
-the sections below: `capture_apps.py`, `capture_manage.py` and `capture_hardening.py` run in it
-(add haproxy for the apps); for the hardening screens a veth pair gives it the `host0` link
-(`ip link add ve-cap type veth peer name host0 netns $(docker inspect -f '{{.State.Pid}}' NAME)`,
-then 10.42.0.1/24 on `ve-cap`); `capture_net.py` runs in a second one with netplan.io and
-network-manager, after `e2e-net.sh` (whose change history is best moved aside first: it ends with
-a change it cut off on purpose, which the panel then reports at start). The theme pictures come
-from `capture_themes.py`: its capture step in the container, its tile step on the host.
+All addresses are documentation ones, and names resolve to them, so nothing of the host's network
+is in a picture. What a container can't show is left out or as it is: the kernel's modules (where
+the host has none), LVM volumes, the NFS server and the automount daemon (its maps show either
+way). The kernel's command line is the host's, so a plain one lies over it while the pages that
+name it are taken. Tables that would leave columns out at 150 columns are taken in a wider
+terminal.
 
-The network, firewall, hardening and audit screens (`screenshots/hardening/`) come from
-`capture_hardening.py` in Ubuntu 24.04, booted with a network link instead of
-`--private-network`. Give the host's end an address, set up the container's end and the demo
-listeners, hold a connection open from the host (so Connections shows a remote peer), then
-capture:
+Storage's Disks, Disk health, RAID, Btrfs and Network disks, and Security's Controls, auditd and
+SELinux need a kernel of their own. They come from a Fedora 44 VM (the image and `seed.iso` as in
+[SELinux, AppArmor and LSMs in QEMU](#selinux-apparmor-and-lsms-in-qemu)) with five blank 1 GiB
+disks, two of them SATA and one NVMe, because QEMU's virtio disks have no SMART.
+`capture-vm-setup.sh` makes what the pictures show; its first lines say what that is:
 
 ```bash
-sudo systemd-nspawn -D /var/lib/machines/noble -b --network-veth --bind="$PWD/work-noble:/work"
-sudo ip addr add 10.42.0.1/24 dev ve-noble && sudo ip link set ve-noble up
-cp tests/e2e/capture_hardening.py work-noble/
-echo 'python3 /work/capture_hardening.py --setup-only' > work-noble/queue/setup.sh
+mkdir -p work-vm && cp target/release/ctrlpanel tests/e2e/capture.py tests/e2e/capture-vm-setup.sh tests/e2e/netdisk-servers.sh work-vm/
+export CTRLPANEL_WORK=work-vm CTRLPANEL_VM_SEED=$PWD/seed.iso CTRLPANEL_VM_PASSWORD=ctrlpanel
+export CTRLPANEL_VM_DISKS=5x1G CTRLPANEL_VM_DISK_BUS=sata,sata,virtio,virtio,nvme
+python3 tests/e2e/qemu_vm.py boot fed44 Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2 2048
+python3 tests/e2e/qemu_vm.py run fed44 'dnf -y install --setopt=install_weak_deps=False mdadm nbd scsi-target-utils iscsi-initiator-utils lvm2 xfsprogs dosfstools btrfs-progs smartmontools policycoreutils-python-utils rpcbind python3-pyte' 1800
+python3 tests/e2e/qemu_vm.py run fed44 'sh /work/capture-vm-setup.sh' 1800
+python3 tests/e2e/qemu_vm.py run fed44 'python3 /work/capture.py --only storage-vm' 2400
+python3 tests/e2e/qemu_vm.py run fed44 'python3 /work/capture.py --only security-vm' 2400
+python3 tests/e2e/qemu_vm.py stop fed44
+python3 tests/e2e/render.py work-vm/shots work-vm/out
+```
+
+Without KVM that takes about half an hour. The terminal is 184 by 54 here, the same shape as the
+others: the columns of these tables need the width.
+
+The interface screens (`screenshots/net/`) come from a second container, whose only interfaces are
+the test's own. `/etc/resolv.conf` gets the test's DNS server, because the form for a new
+configuration starts from it:
+
+```bash
+mkdir -p work-net && cp target/release/ctrlpanel tests/e2e/e2e-net.sh tests/e2e/capture_net.py work-net/
+docker run -d --name net2404 --hostname web01 --privileged -v "$PWD/work-net:/work" ubuntu:24.04 \
+  sh -c 'until [ -e /go ]; do sleep 1; done; umount -R /sys/fs/cgroup; mount -t cgroup2 cgroup2 /sys/fs/cgroup && exec /sbin/init'
+docker exec net2404 sh -c 'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y systemd systemd-sysv dbus python3 python3-pyte iproute2 netplan.io network-manager openssh-server sudo'
+docker network disconnect bridge net2404
+docker exec net2404 sh -c 'echo nameserver 10.10.1.1 > /etc/resolv.conf; touch /go'
+until docker exec net2404 systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded'; do sleep 1; done
+docker exec net2404 sh /work/e2e-net.sh /work/ctrlpanel
+docker exec net2404 python3 /work/capture_net.py
+python3 tests/e2e/render.py work-net/shots-net work-net/out
+```
+
+`capture_net.py` moves the change history of `e2e-net.sh` aside while it runs: it ends with a
+change the test cut off on purpose, which the panel would report at start.
+
+The flows (`screenshots/apps/`, `screenshots/manage/`, `screenshots/hardening/`) and the two theme
+pictures come from another Ubuntu 24.04 container. It waits for `/go`, so that everything is in
+place before systemd starts:
+
+```bash
+mkdir -p work-flow && cp target/release/ctrlpanel tests/e2e/capture_*.py work-flow/
+docker run -d --name flow2404 --hostname web01 --privileged -v "$PWD/work-flow:/work" ubuntu:24.04 \
+  sh -c 'until [ -e /go ]; do sleep 1; done; rm /go; umount -R /sys/fs/cgroup; mount -t cgroup2 cgroup2 /sys/fs/cgroup && exec /sbin/init'
+docker exec -i flow2404 bash -e <<'EOF'
+umask 022
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+modules=$(apt-cache depends linux-image-generic | grep -om1 '6\..*-generic')
+apt-get install -y systemd systemd-sysv dbus python3 python3-pyte openssh-server nginx haproxy cron \
+  ufw chrony sudo fdisk iproute2 less kmod "linux-modules-$modules"
+ln -s "$modules" "/lib/modules/$(uname -r)"
+sed -i '/listen \[::\]/d' /etc/nginx/sites-available/default
+rm -f /usr/sbin/policy-rc.d /usr/sbin/initctl /usr/bin/man
+mkdir -p /etc/systemd/journald.conf.d
+printf '[Journal]\nReadKMsg=no\n' > /etc/systemd/journald.conf.d/no-host-kernel.conf
+for f in hostname hosts resolv.conf; do
+  cp /etc/$f /tmp/$f; umount /etc/$f; cat /tmp/$f > /etc/$f; chmod 644 /etc/$f; rm /tmp/$f
+done
+touch /go
+EOF
+until docker exec flow2404 systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded'; do sleep 1; done
+docker exec flow2404 python3 /work/capture_apps.py
+docker exec flow2404 python3 /work/capture_manage.py
+```
+
+What the lines after the installation are for: a container has no modules of the kernel it runs
+on, so Could load gets those of Ubuntu's own kernel; nginx doesn't start on `[::]:80` without IPv6;
+Rootkit scan reports the three files the image has beside its packages as unpackaged; a privileged container's journal
+would take in the host's kernel messages; and Docker mounts the three files in `/etc` from the
+host.
+
+The hardening screens come after the apps, so that the change history has those edits in it too.
+They need a network link of the container's own, `host0`. Give the host's end an address, set up
+the container's end and the demo listeners, hold a connection open from the host (so Connections
+shows a remote peer), then capture:
+
+```bash
+docker network disconnect bridge flow2404
+sudo ip link add ve-flow type veth peer name host0 netns "$(docker inspect -f '{{.State.Pid}}' flow2404)"
+sudo ip addr add 10.42.0.1/24 dev ve-flow && sudo ip link set ve-flow up
+docker exec flow2404 python3 /work/capture_hardening.py --setup-only
 python3 -c 'import socket, time; s = socket.create_connection(("10.42.0.2", 8443)); time.sleep(900)' &
-echo 'python3 /work/capture_hardening.py' > work-noble/queue/cap.sh
-python3 tests/e2e/render.py work-noble/shots-hardening screenshots/hardening
+docker exec flow2404 python3 /work/capture_hardening.py
+docker exec flow2404 python3 /work/capture_themes.py /work/ctrlpanel /work/shots-themes /work/out capture
+for d in apps manage hardening; do python3 tests/e2e/render.py work-flow/shots-$d work-flow/$d; done
+python3 tests/e2e/capture_themes.py - work-flow/shots-themes screenshots tile
+docker rm -f flow2404      # the link goes with it
 ```
 
-It turns ufw off first, applies the firewall fix for real, keeps it, rolls it back from the
-history, and runs the audit commands in a pseudo-terminal so their colors show; the renderer
-trims the empty rows under command-line output. In fish, the `&&` lines work as they are; the
-background `python3 ... &` line is the same.
+`capture_hardening.py` turns ufw off first, applies the firewall fix for real, keeps it, rolls it
+back from the history, and runs the audit commands in a pseudo-terminal so their colors show; the
+renderer trims the empty rows under command-line output. `capture_themes.py` captures each theme
+in the container and draws and tiles them on the host. Look at every picture, then copy the
+`.png` files alone into `screenshots/`. With systemd-nspawn (`-b --network-veth`, the scripts
+dropped into its `/work/queue`), the host's end of the link is `ve-` and the machine's name.
+
+Each script waits for the text its next picture needs and stops with an error, the screen printed,
+when that doesn't come; what it set up is put back either way. The meters in the header show the
+host, so take the pictures while it has nothing else to do. Where Docker's host still has cgroup
+v1, every container that mounts cgroup2 sees the same root: run no second one with systemd at the
+same time, or give each a cgroup of its own the way `sweep-boot.sh` does (then the scripts have to
+be started with `nsenter -t 1 -C`, or the panel finds no unit's processes).
 
 ### Arch with systemd 262 on a cgroup v1 host
 

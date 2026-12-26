@@ -274,7 +274,7 @@ main() {
         case $1 in
             --local) how=local ;;
             --user) how=user ;;
-            --version) [ $# -ge 2 ] || die "--version needs a version, such as 0.6.5"; version=$2 pinned=1; shift ;;
+            --version) [ $# -ge 2 ] || die "--version needs a version, such as 0.6.6"; version=$2 pinned=1; shift ;;
             --version=*) version=${1#--version=} pinned=1 ;;
             --uninstall) action=uninstall ;;
             --dry-run | -n) dry=1 ;;
@@ -285,8 +285,8 @@ main() {
         shift
     done
     version=${version#v}
-    [ "$pinned" = 0 ] || [ -n "$version" ] || die "--version needs a version, such as 0.6.5"
-    case $version in *[!0-9.]* | .* | *. | *..*) die "$version isn't a version, such as 0.6.5" ;; esac
+    [ "$pinned" = 0 ] || [ -n "$version" ] || die "--version needs a version, such as 0.6.6"
+    case $version in *[!0-9.]* | .* | *. | *..*) die "$version isn't a version, such as 0.6.6" ;; esac
     [ "$how" != user ] || [ -n "${HOME-}" ] || die "--user needs HOME"
 
     [ "$(uname -s)" = Linux ] || die "ctrlpanel runs on Linux only"

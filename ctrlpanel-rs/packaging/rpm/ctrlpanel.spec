@@ -3,7 +3,7 @@
 # of one version (build-rpm.sh passes PKG_RELEASE as pkg_release; 1 without it), followed by the
 # distribution's tag (the dist macro; build-rpm.sh empties it, as the package is for them all).
 Name:           ctrlpanel
-Version:        0.6.5
+Version:        0.6.6
 Release:        %{!?pkg_release:1}%{?pkg_release}%{?dist}
 Summary:        Linux control panel for the terminal
 License:        MIT
@@ -78,6 +78,16 @@ fi
 %dir %attr(0700,root,root) /var/lib/ctrlpanel
 
 %changelog
+* Sat Dec 26 2026 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.6.6-1
+- Release 0.6.6: one line installs, updates, tries and removes a release (packaging/get.sh).
+- install.sh works where nothing runs from /tmp, and leaves no half file on a full disk; the
+  Arch package builds with makepkg; the Ansible playbook needs two files of a release.
+- Rootkit scan no longer takes a daemon in a chroot, such as HAProxy, for a disguised program.
+- The keys for help and quit can be read in the Terminal theme on a dark terminal.
+- An old "cancelled" no longer stands under a change just applied; audit names each area once;
+  columns of colored text line up in the output of apps, net, modules and other commands.
+- READMEs, guides and manual page checked against the program, every picture taken again.
+
 * Fri Dec 25 2026 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.6.5-1
 - Release 0.6.5, with fixes only: update from 0.6.4, above all where sudo-rs is in use.
 - Accounts: the check that keeps the last administrator reads sudo's rules as the sudo here
