@@ -254,12 +254,14 @@ cols, rows = COLS, ROWS
 missed = []
 
 
-def panel(c=COLS, r=ROWS, cmdline=False):
+def panel(c=COLS, r=ROWS, cmdline=False, alone=False):
     """Start ctrlpanel in a terminal of C columns and R rows (ending the one that runs), and wait
     for its first screen, the start-up security scan and the discovery of the apps.
     A container sees the kernel command line of its host, which is nobody's business in a picture:
     for the pages that show it, CMDLINE lays an ordinary one over /proc/cmdline, for the panel alone
-    (a mount namespace of its own)."""
+    (a mount namespace of its own). It also hears of every connection that closes at the other end of
+    its network, in the container that plays it: ALONE leaves out the right to that
+    (CAP_NET_BROADCAST), and a list shows this machine's own."""
     global pid, fd, screen, stream, cols, rows
     stop()
     cols, rows = c, r
@@ -274,6 +276,8 @@ def panel(c=COLS, r=ROWS, cmdline=False):
         os.environ.update(TERM="xterm-256color", COLORTERM="truecolor", LANG="C.UTF-8", CTRLPANEL_THEME="Night", CTRLPANEL_MOTION="off")
         if cmdline:
             os.execvp("unshare", ["unshare", "-m", "sh", "-c", 'echo "BOOT_IMAGE=/boot/vmlinuz root=/dev/vda1 ro quiet" > /run/cmdline && mount --bind /run/cmdline /proc/cmdline && exec "$0"', BIN])
+        if alone:
+            os.execvp("setpriv", ["setpriv", "--bounding-set", "-net_broadcast", "--inh-caps", "-net_broadcast", BIN])
         os.execv(BIN, [BIN])
     # struct winsize: rows, columns and two pixel sizes left at 0 (tty_ioctl(4)).
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
@@ -534,7 +538,7 @@ def network():
     page("6", "Firewall", "ufw"); shot("13e-network-firewall")
     # a download that takes a while, for the rates
     subprocess.Popen("timeout 12 curl -s --limit-rate 9M -o /dev/null 'http://www.example.net/__down?bytes=200000000'", shell=True)
-    page("6", "Traffic", r"curl.*MiB/s", 30); pump(1); shot("13g-network-traffic")
+    page("6", "Traffic", r"curl +\d+ +[\d.]+M ", 30); pump(1); shot("13g-network-traffic")
     page("6", "Tools"); key("f", 1); key(TAB); typed("www.example.net"); key(ENTER); wait("packet loss"); shot("13h-network-tools")
     page("6", "Processes"); shot("13i-network-processes")
     page("6", "Forwarding"); shot("13j-network-forwarding")
@@ -545,7 +549,13 @@ def network():
     page("6", "Usage", "eth0"); shot("13o-network-usage")
     panel(WIDE)
     page("6", "Interfaces", "192.0.2.10"); shot("13-network-interfaces")
-    page("6", "Connections", "192.0.2.50"); shot("13c-network-connections")
+    # beside what is there: a download, pages asked for and done with, and a port where nobody listens
+    panel(WIDE, alone=True)
+    page("6", "Connections", "192.0.2.50")
+    subprocess.Popen("U='http://www.example.net/__down?bytes=200000000'; timeout 25 curl -s --limit-rate 9M -o /dev/null $U & "
+                     "for i in 3 5; do timeout $i curl -s --limit-rate 300K -o /dev/null $U; done; curl -s http://198.51.100.80:4444/", shell=True)
+    wait(r"curl +198\.51\.100\.80:80 +open +[\d.]+M ", 30); wait(r":4444 +failed", 40); pump(1.5)
+    shot("13c-network-connections")
     panel(WIDER)
     page("6", "Rules", "443"); shot("13f-network-rules")
     page("6", "Alerts", "eth0"); shot("13p-network-alerts")

@@ -189,6 +189,8 @@ net alerts add rate $iface rx above 100 for 5
 net alerts remove 1
 net sample
 net capture any seconds 1 write /srv/cpdry/x.pcap
+net connections
+net connections watch seconds 1
 net geoip update
 net geoip remove
 net whois 192.0.2.1
