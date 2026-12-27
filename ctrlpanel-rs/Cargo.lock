@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "ctrlpanel"
-version = "0.6.6"
+version = "0.7.0"
 dependencies = [
  "libc",
  "ratatui",

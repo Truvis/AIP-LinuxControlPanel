@@ -676,7 +676,8 @@ def one_link(name, whole):
     """A watch of one interface, beside one of all."""
     lo, cz = lab("lo.out")["port"], lab("cz.out")["port"]
     for w, want in ((Watch(whole), "lo.closer.test"), (Watch(name), None)):
-        its = [c[-1] for c in w.conns.values() if at(c[-1], "source.port") == lo and at(c[-1], "destination.ip") == "127.0.0.1"]
+        # (its server is there for less than a second: where no look saw it listen, nobody can say which end began)
+        its = [c[-1] for c in w.conns.values() if lo in (at(c[-1], "source.port"), at(c[-1], "destination.port")) and at(c[-1], "destination.ip") == "127.0.0.1"]
         check(len(its) == 2 and set(at(e, "tls.client.server_name") for e in its) == {want}, "over loopback: %s" % ("lo.closer.test, for the watch of all interfaces" if want else "no name for the one of cz0, but both ends"), (len(its), its[:2]))
     its = [c[-1] for c in Watch(name).to(45) if at(c[-1], "source.port") == cz]
     check(len(its) == 1 and at(its[0], "tls.client.server_name") == "cz.closer.test" and at(its[0], "observer.ingress.interface.name") == "cz0", "and over cz0 its name", its)
