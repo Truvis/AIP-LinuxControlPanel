@@ -66,14 +66,14 @@ curl -fsSL https://raw.githubusercontent.com/Truvis/AIP-LinuxControlPanel/main/c
 
 ```bash
 # Debian, Ubuntu, Proxmox VE
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.6/ctrlpanel_0.6.6-1_amd64.deb
-sudo apt install ./ctrlpanel_0.6.6-1_amd64.deb
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.7.0/ctrlpanel_0.7.0-1_amd64.deb
+sudo apt install ./ctrlpanel_0.7.0-1_amd64.deb
 ```
 
 ```bash
 # RHEL, AlmaLinux, Rocky, Fedora
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.6.6/ctrlpanel-0.6.6-1.x86_64.rpm
-sudo dnf install ./ctrlpanel-0.6.6-1.x86_64.rpm
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.7.0/ctrlpanel-0.7.0-1.x86_64.rpm
+sudo dnf install ./ctrlpanel-0.7.0-1.x86_64.rpm
 ```
 
 The update for each way to install is in [docs/DEPLOY.md, Update](docs/DEPLOY.md#update). Releases aren't
@@ -2590,8 +2590,8 @@ interfaces come from sysfs and getifaddrs.
   with a throwaway key installs with plain `rpm -i` on all three RPM systems once the key is
   imported. Also checked: the PKGBUILD's steps, run the way makepkg does (on Ubuntu), the Ansible
   playbook against localhost, the sudoers example with sudo, and the auditd rules with auditctl.
-- For 0.6.4 the suites of `sweep.py` ran on nine distributions, and for 0.6.6 those that its changes
-  touch. The results, and how to run each suite: [tests/e2e/README.md](tests/e2e/README.md).
+- For 0.6.4 the suites of `sweep.py` ran on nine distributions, for 0.6.6 those that its changes
+  touch, and for 0.7.0 those of the live list; those of its closer look on three so far. The results, and how to run each suite: [tests/e2e/README.md](tests/e2e/README.md).
 
 ## Blind spots and limits
 

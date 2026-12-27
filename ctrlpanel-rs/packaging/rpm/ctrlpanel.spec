@@ -3,7 +3,7 @@
 # of one version (build-rpm.sh passes PKG_RELEASE as pkg_release; 1 without it), followed by the
 # distribution's tag (the dist macro; build-rpm.sh empties it, as the package is for them all).
 Name:           ctrlpanel
-Version:        0.6.6
+Version:        0.7.0
 Release:        %{!?pkg_release:1}%{?pkg_release}%{?dist}
 Summary:        Linux control panel for the terminal
 License:        MIT
@@ -78,6 +78,16 @@ fi
 %dir %attr(0700,root,root) /var/lib/ctrlpanel
 
 %changelog
+* Sun Dec 27 2026 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.7.0-1
+- Release 0.7.0: a live list of every connection, on Network > Connections and Traffic and as
+  "net connections", with watch as text or JSON.
+- On request it looks closer: protocols and site names from packets, the bytes of UDP, and the
+  programs of connections that are over at once (eBPF, Linux 5.8 or RHEL 8.10).
+- Packets are decoded by a process without any rights, never as root. Capture holds back what
+  can be a secret until all of it is asked for.
+- Programs of interpreters have better names in the egress profile.
+- The firewall preview says whom a limited rule lets in.
+
 * Sat Dec 26 2026 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.6.6-1
 - Release 0.6.6: one line installs, updates, tries and removes a release (packaging/get.sh).
 - install.sh works where nothing runs from /tmp, and leaves no half file on a full disk; the
