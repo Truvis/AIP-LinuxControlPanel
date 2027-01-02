@@ -765,7 +765,7 @@ impl Row {
             (_, Some(m)) => adopt(m.clone(), None, &place),
             _ if self.named => return,
             // the next look finds the socket, if there still is one
-            (None, _) if r.is_some_and(|r| r.last > since && r.doors.at(UDP, c.local).next().is_none()) => Who { place, how: How::Gone, ..Default::default() },
+            (None, _) if r.is_some_and(|r| r.place.is_one_of_several() || r.last > since && r.doors.at(UDP, c.local).next().is_none()) => Who { place, how: How::Gone, ..Default::default() },
             _ => Who { place, ..Default::default() },
         };
         self.named = known(&who);
@@ -1517,7 +1517,7 @@ impl Table {
     pub fn only(&mut self, alive: &[u64], now: Now) {
         self.last = now;
         let alive: HashSet<u64> = alive.iter().copied().collect();
-        let stays = |r: &Room| r.sid == OWN || alive.contains(&r.place.ns);
+        let stays = |r: &Room| r.sid == OWN || alive.contains(&r.place.ns) || r.place.is_one_of_several();
         let gone: Vec<usize> = (0..self.rooms.len()).filter(|i| !stays(&self.rooms[*i])).collect();
         if gone.is_empty() {
             return;
@@ -1938,6 +1938,7 @@ impl Table {
         let (place, sure) = match whose {
             Whose::Own => (Some(0), Sure::Told),
             Whose::In(p) => (Some(self.room_of(p).unwrap_or_else(|| self.room(p))), Sure::Told),
+            Whose::OneOf => (Some(self.room(&Place::one_of_several())), Sure::Told),
             Whose::Nobody => (None, Sure::Told),
             Whose::Soon | Whose::Open => {
                 let (places, whole) = (homes.of(local.ip()), self.talks.as_ref().is_some_and(|t| t.whole));
@@ -2046,9 +2047,10 @@ impl Table {
         let (mut sides, mut open) = (closer::Sides::default(), true);
         let track = if let Known::Track(t) = &known { Some(t) } else { None };
         let seen = [(f.key.a, f.key.b), (f.key.b, f.key.a)];
-        let real = seen.map(|(local, remote)| track.and_then(|t| closer::beyond(t, local)).unwrap_or((local, remote)));
-        let beyond = [0, 1].map(|n| real[n] != seen[n]);
         let (ways, mut guessed, mut wait) = (closer::ways(&f), [false; 2], false);
+        // (what somebody else sent in this machine's name isn't what the kernel translated)
+        let real = [0, 1].map(|n| track.filter(|_| !ways[n].other).and_then(|t| closer::beyond(t, seen[n].0)).unwrap_or(seen[n]));
+        let beyond = [0, 1].map(|n| real[n] != seen[n]);
         for n in 0..2 {
             let by = match track {
                 Some(t) if real[n].0 != seen[n].0 => if real[n] == t.client() { By::Caller } else { By::Callee },
@@ -5661,6 +5663,7 @@ mod tests {
             ours: Some(true),
             ifindex: [2, 2],
             out: [false; 2],
+            other: [false; 2],
             down: [0; 2],
             vlan: None,
             app: "".into(),
@@ -6767,6 +6770,41 @@ mod tests {
             t.tidy(at(1000 + s * 1000));
         }
         assert_eq!(told(&t), [row("c11", "10.0.0.5:123 > 203.0.113.66:4444", 0, 700), row("c11", "172.17.9.9:4000 > 203.0.113.66:4444", 0, 700)]);
+    }
+
+    /// A container with a part of the network card does the same there, on a port that a program here has: its own line where only one has a
+    /// part of it, else one without a program, and with the namespace's name that says so. This machine's own connection stays.
+    #[test]
+    fn what_a_container_on_the_card_sends_in_another_name() {
+        for two in [false, true] {
+            let mut t = machine((14, &[]));
+            if two {
+                t.homes = Arc::new(closer::tests::with_two_on_the_card());
+                t.listen(true, at(0));
+            }
+            let who = found(&[(1001, 41, "ntpd"), (1002, 42, "named")]);
+            t.dump(&own(), &[udp(1, CLOSE, "0.0.0.0:123", "0.0.0.0:0")], at(500));
+            t.dump(&c(12), &[udp(2, CLOSE, "0.0.0.0:53", "0.0.0.0:0")], at(500));
+            let out = |id, from: &str, to: &str, other: bool| Flow { ours: (!other).then_some(true), other: [other, false], ..by(flow(id, UDP, from, to, [700, 0], 1000, 1000), [(-2, 2), (0, 0)]) };
+            let all = [out(1, "10.0.0.5:123", "203.0.113.66:4444", true), out(2, "172.17.0.3:53", "203.0.113.66:4445", true)];
+            hear(&mut t, &[out(3, "10.0.0.5:123", "203.0.113.9:123", false)], Known::Plain, at(1010));
+            // (the kernel can have a translation that looks the same)
+            hear(&mut t, &all, track(UDP, "172.17.0.2:9", "203.0.113.66:4444", "203.0.113.66:4444", "10.0.0.5:123"), at(1010));
+            t.name_by(&who, true);
+            for s in 1..4 {
+                beat(&mut t, at(1000 + s * 1000));
+                t.only(&[11, 12, 14], at(1000 + s * 1000));
+                t.dump(&own(), &[udp(1, CLOSE, "0.0.0.0:123", "0.0.0.0:0")], at(1000 + s * 1000));
+                t.name_by(&who, true);
+                t.tidy(at(1000 + s * 1000));
+            }
+            let place = if two { Place::one_of_several().name } else { "c14".into() };
+            let want = [row("", "10.0.0.5:123 > 203.0.113.9:123", 0, 700), row(&place, "10.0.0.5:123 > 203.0.113.66:4444", 0, 700), row(&place, "172.17.0.3:53 > 203.0.113.66:4445", 0, 700)];
+            assert_eq!(told(&t), want, "two: {two}");
+            let mut programs: Vec<(String, State)> = rows(&t).iter().map(|c| (c.who.name.clone(), c.state)).collect();
+            programs.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(programs, [(String::new(), State::Open), (String::new(), State::Open), ("ntpd".into(), State::Open)]);
+        }
     }
 
     /// What came by a container's own cable stays that one's, also when its address is another one's now. What was only taken for its by the

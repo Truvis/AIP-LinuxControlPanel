@@ -512,6 +512,8 @@ impl<'a> Work<'a> {
                     self.place.there.extend(p.there);
                     self.place.inner.extend(p.inner);
                     self.place.ports.extend(p.ports);
+                    self.place.cards.extend(p.cards);
+                    self.place.macs.extend(p.macs);
                     if !more {
                         let p = std::mem::take(&mut self.place);
                         guarded(|| self.look.place(p));
@@ -1026,13 +1028,16 @@ impl Worker {
     pub fn place(&mut self, p: &Place) -> Result<(), String> {
         let (here, there): (Vec<_>, Vec<_>) = (p.here.iter().copied().collect(), p.there.iter().copied().collect());
         let (inner, ports): (Vec<_>, Vec<_>) = (p.inner.iter().copied().collect(), p.ports.iter().copied().collect());
+        let (cards, macs): (Vec<_>, Vec<_>) = (p.cards.iter().copied().collect(), p.macs.iter().copied().collect());
         // in pieces that fit a frame: a node of a cluster can have thousands of addresses
-        let n = here.len().max(there.len()).max(inner.len()).max(ports.len()).div_ceil(PLACE_MAX).max(1);
+        let most = [here.len(), there.len(), inner.len(), ports.len(), cards.len(), macs.len()].into_iter().max().unwrap_or(0);
+        let n = most.div_ceil(PLACE_MAX).max(1);
         for i in 0..n {
             fn piece<T: Copy + Eq + std::hash::Hash>(v: &[T], i: usize) -> std::collections::HashSet<T> {
                 v.iter().skip(i * PLACE_MAX).take(PLACE_MAX).copied().collect()
             }
-            self.say(&mut ToWorker::Place(Box::new(Place { here: piece(&here, i), there: piece(&there, i), inner: piece(&inner, i), ports: piece(&ports, i) }), i + 1 < n))?;
+            let p = Place { here: piece(&here, i), there: piece(&there, i), inner: piece(&inner, i), ports: piece(&ports, i), cards: piece(&cards, i), macs: piece(&macs, i) };
+            self.say(&mut ToWorker::Place(Box::new(p), i + 1 < n))?;
         }
         Ok(())
     }
@@ -1188,7 +1193,7 @@ pub(crate) mod tests {
         }
         fn changed(&mut self) -> Vec<FromWorker> {
             let any = "10.0.0.1:1".parse().unwrap();
-            vec![FromWorker::Flow(Box::new(Flow { id: 1, key: Key { l4: 17, a: any, b: any }, ours: None, ifindex: [0; 2], out: [false; 2], down: [0; 2], vlan: None, app: "".into(), sure: false, note: String::new(), name: String::new(), name_by: None, packets: [self.n, 0], payload: [0; 2], bytes: [0; 2], first: 0, last: 0, answered: false, ended: Some(Over::Fin), tried: 0 }))]
+            vec![FromWorker::Flow(Box::new(Flow { id: 1, key: Key { l4: 17, a: any, b: any }, ours: None, ifindex: [0; 2], out: [false; 2], other: [false; 2], down: [0; 2], vlan: None, app: "".into(), sure: false, note: String::new(), name: String::new(), name_by: None, packets: [self.n, 0], payload: [0; 2], bytes: [0; 2], first: 0, last: 0, answered: false, ended: Some(Over::Fin), tried: 0 }))]
         }
         fn line(&mut self, p: &Packet, m: &Mark) -> Line {
             Line { info: format!("late {}", p.len), l4: u8::from(m.app.is_some()), ..Default::default() }
@@ -1377,7 +1382,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_process_that_lies_or_hangs_or_dies_is_ended_and_the_reason_said() {
-        let flow = r#"{"Flow":{"id":1,"key":{"l4":6,"a":"1.2.3.4:1","b":"1.2.3.4:2"},"ours":null,"ifindex":[1,1],"out":[false,false],"down":[0,0],"vlan":null,"app":"tls","sure":true,"note":"","name":"","name_by":null,"packets":[1,1],"payload":[1,1],"bytes":[1,1],"first":1,"last":1,"answered":true,"ended":null,"tried":0}}"#;
+        let flow = r#"{"Flow":{"id":1,"key":{"l4":6,"a":"1.2.3.4:1","b":"1.2.3.4:2"},"ours":null,"ifindex":[1,1],"out":[false,false],"other":[false,false],"down":[0,0],"vlan":null,"app":"tls","sure":true,"note":"","name":"","name_by":null,"packets":[1,1],"payload":[1,1],"bytes":[1,1],"first":1,"last":1,"answered":true,"ended":null,"tried":0}}"#;
         let end = r#"{"End":{"why":"Count","note":"","counts":{"read":0,"passed":0,"bytes":0,"dropped":0,"rows_lost":0,"undecodable":0,"left_out":0,"file":null},"millis":0,"first":0,"last":0}}"#;
         let hello = r#"{"Hello":{"uid":65534,"gid":65534,"groups":0,"caps":0,"bounding":0,"no_new_privs":true,"seccomp":true,"stayed":false,"notes":[]}}"#;
         for (script, good, why) in [

@@ -78,7 +78,18 @@ pub struct Place {
     pub name: String,
 }
 
+/// See [`Place::one_of_several`].
+const ONE_OF_SEVERAL: &str = "a container on the card";
+
 impl Place {
+    /// Of several containers with a part of a network card the one that sent something in another's name: nothing tells which.
+    pub fn one_of_several() -> Place {
+        Place { ns: 0, engine: "namespace", id: String::new(), name: ONE_OF_SEVERAL.into() }
+    }
+    pub fn is_one_of_several(&self) -> bool {
+        self.ns == 0 && self.name == ONE_OF_SEVERAL
+    }
+
     /// The start of an ID that stands in the name until an engine has told that container's: its own, or
     /// the one around it. What a user made has none: no engine is asked about it; and what is no container
     /// can only look like it, as a program can have any name.

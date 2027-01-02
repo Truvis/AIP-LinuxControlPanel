@@ -107,6 +107,11 @@ pub struct Place {
     pub inner: HashSet<i32>,
     /// Ports of a bond or a team: their packets are seen once more on the bond, which has all of them.
     pub ports: HashSet<i32>,
+    /// Interfaces by which not only this machine sends: containers have a part of them, or are plugged into the same bridge. Each with
+    /// the number of its group, and the link addresses that this machine itself has in that: what goes out there with another one
+    /// wasn't sent here, whatever address it bears.
+    pub cards: HashSet<(i32, i32)>,
+    pub macs: HashSet<(i32, [u8; 6])>,
 }
 
 impl Place {
@@ -143,6 +148,8 @@ pub struct Flow {
     /// The interface each direction is counted on; 0: nothing seen yet. And whether it left there, or came in.
     pub ifindex: [i32; 2],
     pub out: [bool; 2],
+    /// Whether it was somebody else who sent it out there: its link address is none of this machine's ([`Place::cards`]).
+    pub other: [bool; 2],
     /// The last interface by which each direction left; 0: none. What goes to a container leaves by the bridge and then by that
     /// container's cable, what goes to another machine by a network card.
     pub down: [i32; 2],
@@ -231,6 +238,8 @@ struct Path {
     here: bool,
     /// That is a container with a part of the interface ([`Place::there`]).
     part: bool,
+    /// It went out with a link address that isn't this machine's ([`Place::cards`]).
+    other: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -307,8 +316,9 @@ struct Tries {
 
 pub struct Tracker {
     place: Place,
-    /// The addresses in `place` that are behind some interface.
+    /// The addresses in `place` that are behind some interface, and the group of each of its cards.
     there: HashSet<IpAddr>,
+    cards: HashMap<i32, i32>,
     /// Tell a TCP flow also when only its counters moved. The list of connections takes those from the kernel.
     pub tcp_sums: bool,
     /// Add up what comes in and isn't taken up, by source ("4,211 ports tried"). Without it each is a flow like any other: a
@@ -361,6 +371,7 @@ impl Tracker {
     pub fn new(place: Place) -> Tracker {
         Tracker {
             there: place.there.iter().map(|x| x.1).collect(),
+            cards: place.cards.iter().copied().collect(),
             place,
             tcp_sums: true,
             sum_tries: true,
@@ -401,6 +412,7 @@ impl Tracker {
     /// The addresses or interfaces have changed.
     pub fn place(&mut self, place: Place) {
         self.there = place.there.iter().map(|x| x.1).collect();
+        self.cards = place.cards.iter().copied().collect();
         self.place = place;
     }
 
@@ -436,7 +448,7 @@ impl Tracker {
                 let s = self.slot(i)?;
                 (s.flow.id, s.told) = (before.flow.id, before.told);
                 // it came the same way before: no stranger, a container whose address or interface wasn't known here yet
-                let same = before.path[0].is_some_and(|w| (w.ifindex, w.out) == (path.ifindex, path.out));
+                let same = before.path[0].is_some_and(|w| (w.ifindex, w.out, w.other) == (path.ifindex, path.out, path.other));
                 if same && s.flow.key == before.flow.key {
                     s.path = [Some(path), before.path[1]];
                     (s.counted, s.looked, s.hearsay, s.trust) = (before.counted, before.looked, before.hearsay, before.trust);
@@ -579,18 +591,21 @@ impl Tracker {
 
     /// Where a packet was seen, and who sent it: this machine, when it goes out or runs over loopback and bears an address of its own; a
     /// container, when it comes in on its cable, and that is who it says it is when that address is at home there. Nobody outside can
-    /// make a packet that looks like that, and a container none that looks like this machine's or another one's.
+    /// make a packet that looks like that, and a container none that looks like this machine's or another one's: where it sends by a card
+    /// of this machine's, the link address tells them apart. (Only one that writes whole frames can take this machine's for that.)
     fn path(&self, p: &Packet, src: IpAddr) -> Path {
         let (out, lo, inner) = (p.pkttype == PACKET_OUTGOING, p.hatype == ARPHRD_LOOPBACK, self.place.inner.contains(&p.ifindex));
         let (own, there) = (src.is_loopback() || self.place.here.contains(&src), || self.place.there.contains(&(p.ifindex, src)));
         // (what goes down a container's cable isn't that container's)
         let part = out && !lo && !own && !inner && there();
+        let mac = |card: &i32| <[u8; 6]>::try_from(&p.addr[..]).is_ok_and(|mac| !self.place.macs.contains(&(*card, mac)));
+        let other = out && !lo && self.cards.get(&p.ifindex).is_some_and(mac);
         let here = match () {
             _ if self.place.here.is_empty() => out || lo || inner,
-            _ if out || lo => own || part,
+            _ if out || lo => own && !other || part,
             _ => inner && there(),
         };
-        Path { ifindex: p.ifindex, out, here, part }
+        Path { ifindex: p.ifindex, out, here, part, other }
     }
 
     fn is_here(&self, ip: IpAddr) -> bool {
@@ -713,6 +728,7 @@ impl Tracker {
             ours,
             ifindex: [0; 2],
             out: [false; 2],
+            other: [false; 2],
             down: [0; 2],
             vlan: h.vlan,
             app: "".into(),
@@ -954,7 +970,7 @@ impl Tracker {
         *way = Some(path);
         *at = now;
         let f = &mut s.flow;
-        (f.ifindex[dir], f.out[dir]) = (path.ifindex, path.out);
+        (f.ifindex[dir], f.out[dir], f.other[dir]) = (path.ifindex, path.out, path.other);
         f.vlan = f.vlan.or(h.vlan);
         f.packets[dir] += 1;
         f.payload[dir] += u64::from(h.payload_len);
@@ -1130,11 +1146,11 @@ impl Tracker {
         let (from, to) = if dir == 0 { (key.a, key.b) } else { (key.b, key.a) };
         if !seen.reply {
             s.open = s.open.saturating_add(u16::from(path.here));
-            let (name, own) = (cut(name, NAME), self.is_own(from.ip()));
+            let (name, own) = (cut(name, NAME), self.is_own(from.ip()) && !path.other);
             // (a container that has just started: nobody has told of its address yet)
             let new = !path.out && !self.is_here(from.ip()) && (!self.tcp_sums || self.place.inner.contains(&path.ifindex));
             // (a capture isn't told of containers, and has one name for all)
-            let list = !self.tcp_sums || !self.place.inner.is_empty();
+            let list = !self.tcp_sums || !self.place.inner.is_empty() || !self.cards.is_empty();
             if !own && list {
                 self.passed.put((id, name.clone()), now);
             }
@@ -1564,6 +1580,11 @@ pub mod tests {
         }
         pub fn on(mut self, ifindex: i32, pkttype: u8) -> Sent {
             (self.p.ifindex, self.p.pkttype) = (ifindex, pkttype);
+            self
+        }
+        /// With this link address as its sender's.
+        pub fn by(mut self, mac: [u8; 6]) -> Sent {
+            self.p.addr = mac.to_vec();
             self
         }
         pub fn at(mut self, ms: i64) -> Sent {
@@ -2444,6 +2465,47 @@ pub mod tests {
         t.changed();
         Sent::out(UDP, "10.0.0.5:5011", "203.0.113.10:4444").with(b"x").add(&mut t);
         assert_eq!(only(&mut t).name, "shop.example");
+    }
+
+    /// A container with a part of the network card sends by it in this machine's name: the packet has the container's link address, so it
+    /// isn't this machine's, and what was asked for with it names nothing here. This machine has more than one of its own there.
+    #[test]
+    fn a_container_on_the_card_is_not_this_machine() {
+        const SERVER: &str = "203.0.113.66:53";
+        let (mine, vmac, theirs) = ([2, 0, 0, 0, 0, 1], [0, 0, 0x5e, 0, 1, 51], [2, 0, 0, 0, 0, 9]);
+        let there = [(2, "10.0.0.50".parse().unwrap())];
+        let machine = || Tracker::new(Place { here: [ME.parse().unwrap()].into(), there: there.into(), cards: [(2, 2)].into(), macs: [(2, mine), (2, vmac), (3, theirs)].into(), ..Default::default() });
+        for (from, mac, ours, other) in [(MINE, mine, Some(true), false), (MINE, vmac, Some(true), false), (MINE, theirs, None, true), ("10.0.0.50:5000", theirs, Some(true), true)] {
+            let mut t = machine();
+            Sent::out(UDP, from, "203.0.113.66:4444").by(mac).with(b"abc").add(&mut t);
+            let f = only(&mut t);
+            assert_eq!((f.ours, f.other, f.payload), (ours, [other, false], [3, 0]), "{from} {mac:?}");
+        }
+        // a question in this machine's name: the answer comes here, and the name isn't its own
+        for (mac, name) in [(mine, "bank.example"), (theirs, "")] {
+            let mut t = machine();
+            Sent::out(UDP, "10.0.0.5:5777", SERVER).by(mac).with(&dns(7, "bank.example", None)).add(&mut t);
+            Sent::into(UDP, SERVER, "10.0.0.5:5777").with(&dns(7, "bank.example", Some([203, 0, 113, 9]))).add(&mut t);
+            t.changed();
+            Sent::out(UDP, MINE, "203.0.113.9:4444").by(mine).with(b"x").add(&mut t);
+            assert_eq!(only(&mut t).name, name, "{mac:?}");
+        }
+        // what it adds to a connection of this machine's doesn't count; and where it was first, that begins when this machine does
+        let mut t = machine();
+        let sent = |mac, ms, n: usize| Sent::out(UDP, MINE, "203.0.113.66:4444").by(mac).at(ms).with(&vec![1; n]);
+        sent(theirs, 0, 1000).add(&mut t);
+        assert_eq!(only(&mut t).payload, [1000, 0]);
+        for (ms, mac, n) in [(10, mine, 5), (20, theirs, 1000), (5000, theirs, 1000), (5010, mine, 6)] {
+            sent(mac, ms, n).add(&mut t);
+        }
+        let f = only(&mut t);
+        assert_eq!((f.ours, f.other, f.payload, f.packets), (Some(true), [false; 2], [11, 0], [2, 0]));
+        // an interface whose packets have no link address, and one that others have no part of
+        for s in [Sent::out(UDP, MINE, WEB), Sent::out(UDP, MINE, WEB).on(4, 4).by(theirs)] {
+            let mut t = machine();
+            s.add(&mut t);
+            assert_eq!(only(&mut t).ours, Some(true));
+        }
     }
 
     /// A container with a part of the network card says it has the address of a server beside this machine, and sends in its name: that

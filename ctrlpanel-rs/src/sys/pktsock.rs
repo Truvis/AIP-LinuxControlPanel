@@ -499,6 +499,8 @@ pub struct Link {
     pub elsewhere: Option<(i32, i32)>,
     /// A VLAN's own number.
     pub vlan: Option<u16>,
+    /// Its link address, where that is one of Ethernet's.
+    pub address: Option<[u8; 6]>,
 }
 
 impl Link {
@@ -561,6 +563,7 @@ fn link(body: &[u8]) -> Option<Link> {
     for (kind, v) in attributes(body.get(16..)?) {
         match kind {
             libc::IFLA_IFNAME => l.name = text(v),
+            libc::IFLA_ADDRESS => l.address = v.try_into().ok(),
             libc::IFLA_LINK => lower = number(v),
             libc::IFLA_MASTER => l.master = number(v),
             // the number in IFLA_LINK is one of another namespace
@@ -960,9 +963,9 @@ mod tests {
         head[8..12].copy_from_slice(&1u32.to_ne_bytes());
         let info = [attr(libc::IFLA_INFO_KIND, b"veth\0"), attr(libc::IFLA_INFO_SLAVE_KIND, b"bond\0")].concat();
         let (name, lower, master) = (attr(libc::IFLA_IFNAME, b"eth0\0"), attr(libc::IFLA_LINK, &9u32.to_ne_bytes()), attr(libc::IFLA_MASTER, &5u32.to_ne_bytes()));
-        let b = [head.clone(), name, lower, master, attr(libc::IFLA_LINKINFO | 0x8000, &info)].concat();
+        let b = [head.clone(), name, attr(libc::IFLA_ADDRESS, &[2, 0, 0, 0, 0, 9]), lower, master, attr(libc::IFLA_LINKINFO | 0x8000, &info)].concat();
         let l = link(&b).unwrap();
-        assert_eq!(l, Link { index: 3, name: "eth0".into(), hatype: 1, up: true, kind: "veth".into(), port_of: "bond".into(), master: Some(5), lower: Some(9), elsewhere: None, vlan: None });
+        assert_eq!(l, Link { index: 3, name: "eth0".into(), hatype: 1, up: true, kind: "veth".into(), port_of: "bond".into(), master: Some(5), lower: Some(9), elsewhere: None, vlan: None, address: Some([2, 0, 0, 0, 0, 9]) });
         assert!(l.repeated() && !l.loopback());
         // its other end is in a container: number 9 is another interface here
         let l = link(&[b.clone(), attr(libc::IFLA_LINK_NETNSID, &[0; 4])].concat()).unwrap();

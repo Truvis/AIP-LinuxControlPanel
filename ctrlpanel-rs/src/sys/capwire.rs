@@ -39,7 +39,7 @@ const NOTE: usize = 400;
 const LINE: usize = 1_000;
 pub const FILTER: usize = 8_192;
 /// Addresses and interfaces in one `Place`: more of them take several frames.
-pub const PLACE_MAX: usize = 500;
+pub const PLACE_MAX: usize = 300;
 /// The last second of the year 9999: past it a date has no form.
 const TIME_MAX: i64 = 253_402_300_799;
 /// Two of them, or the packets of every flow, still add up in 64 bits.
@@ -560,7 +560,7 @@ mod tests {
 
     fn flow() -> Flow {
         let key = Key { l4: 6, a: "10.0.0.1:5".parse().unwrap(), b: "10.0.0.2:443".parse().unwrap() };
-        Flow { id: 3, key, ours: Some(true), ifindex: [2, 3], out: [true, false], down: [2, 4], vlan: Some(5), app: "tls".into(), sure: true, note: "1.3".into(), name: "example.com".into(), name_by: Some(NameBy::Tls), packets: [1, 2], payload: [3, 4], bytes: [5, 6], first: 1, last: 2, answered: true, ended: Some(Over::Reset), tried: 0 }
+        Flow { id: 3, key, ours: Some(true), ifindex: [2, 3], out: [true, false], other: [false, true], down: [2, 4], vlan: Some(5), app: "tls".into(), sure: true, note: "1.3".into(), name: "example.com".into(), name_by: Some(NameBy::Tls), packets: [1, 2], payload: [3, 4], bytes: [5, 6], first: 1, last: 2, answered: true, ended: Some(Over::Reset), tried: 0 }
     }
 
     /// One of each, with everything in it that can be there.
@@ -604,7 +604,7 @@ mod tests {
             }
         }
         let mut all = Vec::new();
-        let place = Place { here: ["10.0.0.1".parse().unwrap()].into(), there: [(4, "172.17.0.2".parse().unwrap())].into(), inner: [4].into(), ..Default::default() };
+        let place = Place { here: ["10.0.0.1".parse().unwrap()].into(), there: [(4, "172.17.0.2".parse().unwrap())].into(), inner: [4].into(), cards: [(2, 2)].into(), macs: [(2, [2, 0, 0, 0, 0, 1])].into(), ..Default::default() };
         for m in [ToWorker::Place(Box::new(place.clone()), true), ToWorker::Setup(Setup { filter: "port 53".into(), rows: Rows::First(7), count: 1, seconds: 2, snap: 3, stay: true, capture: true, whole: true }), ToWorker::Show(9, true), ToWorker::Stop] {
             assert!(encode(&mut m.clone(), &mut all));
         }
@@ -622,7 +622,7 @@ mod tests {
     fn the_largest_place_fits_a_frame() {
         let ip = |n: usize| IpAddr::from((u128::MAX - n as u128).to_be_bytes());
         let many = |n: usize| i32::MAX - n as i32;
-        let place = Place { here: (0..PLACE_MAX).map(ip).collect(), there: (0..PLACE_MAX).map(|n| (many(n), ip(n))).collect(), inner: (0..PLACE_MAX).map(many).collect(), ports: (0..PLACE_MAX).map(many).collect() };
+        let place = Place { here: (0..PLACE_MAX).map(ip).collect(), there: (0..PLACE_MAX).map(|n| (many(n), ip(n))).collect(), inner: (0..PLACE_MAX).map(many).collect(), ports: (0..PLACE_MAX).map(many).collect(), cards: (0..PLACE_MAX).map(|n| (many(n), many(n))).collect(), macs: (0..PLACE_MAX).map(|n| (many(n), [255 - (n >> 8) as u8, 255, 255, 255, 255, 255 - n as u8])).collect() };
         let mut b = Vec::new();
         assert!(encode(&mut ToWorker::Place(Box::new(place), true), &mut b) && b.len() > FRAME_MAX / 2, "{}", b.len());
     }

@@ -1080,7 +1080,7 @@ pub(crate) mod tests {
 
     fn flow(id: u64, a: &str, b: &str, n: u64) -> Sum {
         let key = Key { l4: 6, a: a.parse().unwrap(), b: b.parse().unwrap() };
-        Sum(FromWorker::Flow(Box::new(flow::Flow { id, key, ours: Some(true), ifindex: [2, 2], out: [true, false], down: [2, 0], vlan: None, app: Cow::Borrowed(""), sure: false, note: String::new(), name: String::new(), name_by: None, packets: [n, 1], payload: [0; 2], bytes: [n * 100, 60], first: 1_000, last: 2_500, answered: true, ended: None, tried: 0 })))
+        Sum(FromWorker::Flow(Box::new(flow::Flow { id, key, ours: Some(true), ifindex: [2, 2], out: [true, false], other: [false; 2], down: [2, 0], vlan: None, app: Cow::Borrowed(""), sure: false, note: String::new(), name: String::new(), name_by: None, packets: [n, 1], payload: [0; 2], bytes: [n * 100, 60], first: 1_000, last: 2_500, answered: true, ended: None, tried: 0 })))
     }
 
     #[test]
