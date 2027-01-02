@@ -715,6 +715,24 @@ impl Talk {
     }
 }
 
+/// The same talk as the socket at its other end has it.
+fn mirror(e: &Ends, t: &Talk) -> Talk {
+    let across = t.across.map(|_| (e.local(), e.remote));
+    let mut m = Talk { row: 0, out: t.out.map(|o| !o), rate: None, base: [0; 2], spent: Default::default(), closed: None, across, ..t.clone() };
+    for (payload, packets) in m.parts.iter_mut().map(|p| (&mut p.payload, &mut p.seen.packets)).chain(m.past.iter_mut().map(|s| (&mut s.0, &mut s.1))) {
+        payload.reverse();
+        packets.reverse();
+    }
+    m.ways.iter_mut().for_each(|w| w.reverse());
+    if across.is_some() {
+        // what has the same ends as the one socket is on the other side of the translation for the other
+        m.parts.iter_mut().for_each(|p| p.own = !p.own);
+        m.ways.reverse();
+        m.past.reverse();
+    }
+    m
+}
+
 /// Of these connections between the same ends the one that a flow shows, made when nothing has been told of it: they stand in
 /// the order they began, as flows are numbered. None when there are too many.
 fn before(past: &mut Vec<Talk>, id: u64, own: bool) -> Option<&mut Talk> {
@@ -778,6 +796,9 @@ pub struct Talks {
     flows: HashMap<u64, Followed>,
     /// Flows whose ends are nobody's here: since when, when they were told last, and as they were then.
     strange: HashMap<u64, (Duration, Duration, Flow)>,
+    /// Ends that nobody here is known to have, as their socket would have them, where they may be a container's: by which flow, at which
+    /// of its ends, and whether it has the same ends as that ([`Talks::found`]).
+    lone: HashMap<(u8, SocketAddr, SocketAddr), (u64, usize, bool)>,
     /// Flows of which nobody could say whether their addresses are translated, since when, and whether that was asked twice.
     pub doubts: HashMap<u64, (Duration, Flow, bool)>,
     /// Flows with an end of which their packets don't say yet whose it is, and since when.
@@ -857,6 +878,8 @@ impl Talks {
     /// One end of a flow is somebody else's than was thought, or nobody's. Gives the one it was taken for, when nothing is left there.
     pub fn move_to(&mut self, f: &Flow, side: usize, to: Option<Ends>, now: Duration) -> Option<Ends> {
         let old = std::mem::replace(self.flows.get_mut(&f.id)?.sides.get_mut(side)?, to.map(|e| (e, true)));
+        // (the kernel tells of TCP: it is the same connection, whose end it was taken for doesn't matter to its row)
+        let row = old.filter(|(e, _)| e.l4 == TCP).and_then(|(e, _)| self.all.get(&e)).filter(|t| t.is_only(f.id)).map_or(0, |t| t.row);
         let left = old.and_then(|(e, _)| {
             let t = self.all.get_mut(&e)?;
             t.parts.retain(|p| p.id != f.id);
@@ -868,6 +891,9 @@ impl Talks {
         let mut one = [None; 2];
         *one.get_mut(side)? = to.map(|e| (e, true));
         self.tell(f, one, now);
+        if let Some(t) = to.and_then(|e| self.all.get_mut(&e)).filter(|t| t.row == 0) {
+            t.row = row;
+        }
         left
     }
 
@@ -904,6 +930,34 @@ impl Talks {
             v[..STRANGE_MAX / 4].iter().for_each(|x| _ = self.strange.remove(&x.1));
         }
         self.strange.insert(f.id, (now, now, f.clone()));
+        self.alone(f, 0, (f.key.a, f.key.b));
+        self.alone(f, 1, (f.key.b, f.key.a));
+    }
+
+    /// Nobody here is known to have this end of a flow; `ends`: as its socket would have them.
+    pub fn alone(&mut self, f: &Flow, side: usize, ends: (SocketAddr, SocketAddr)) {
+        let own = ends == if side == 0 { (f.key.a, f.key.b) } else { (f.key.b, f.key.a) };
+        if self.lone.len() < TALKS_MAX {
+            self.lone.insert((f.key.l4, ends.0, ends.1), (f.id, side, own));
+        }
+    }
+
+    /// There was a socket with exactly these ends, which nobody here was known to have: what its packets said, or those that the other
+    /// side has. False: nothing was heard of it so far.
+    pub fn found(&mut self, e: Ends, now: Duration) -> bool {
+        let Some((id, side, own)) = self.lone.remove(&(e.l4, e.local(), e.remote)) else { return false };
+        if let Some((_, _, f)) = self.strange.remove(&id) {
+            let mut sides = Sides::default();
+            if let Some(s) = sides.get_mut(side) {
+                *s = Some((e, own));
+            }
+            return self.begin(&f, sides, [!own && side == 0, !own && side == 1], now);
+        }
+        let Some(x) = self.flows.get(&id).filter(|x| x.sides.get(side) == Some(&None)) else { return false };
+        let other = x.sides.iter().flatten().find_map(|(o, _)| Some((o, self.all.get(o)?)));
+        let Some(t) = other.filter(|(o, t)| t.across.unwrap_or((o.remote, o.local())) == (e.local(), e.remote)).map(|(o, t)| mirror(o, t)) else { return false };
+        self.add(e, t);
+        true
     }
 
     /// Those that have waited for so long that nothing more will come.
@@ -921,22 +975,6 @@ impl Talks {
     /// has it, with its own end and the other one. `new`: whether an address is one of those. Not one that had its other end
     /// here already, or that is long over: another container can have got the address since.
     pub fn mirrored(&self, now: Duration, new: impl Fn(IpAddr) -> bool) -> Vec<(u8, SocketAddr, SocketAddr, Talk)> {
-        let mirror = |e: &Ends, t: &Talk| {
-            let across = t.across.map(|_| (e.local(), e.remote));
-            let mut m = Talk { row: 0, out: t.out.map(|o| !o), rate: None, base: [0; 2], spent: Default::default(), closed: None, across, ..t.clone() };
-            for (payload, packets) in m.parts.iter_mut().map(|p| (&mut p.payload, &mut p.seen.packets)).chain(m.past.iter_mut().map(|s| (&mut s.0, &mut s.1))) {
-                payload.reverse();
-                packets.reverse();
-            }
-            m.ways.iter_mut().for_each(|w| w.reverse());
-            if across.is_some() {
-                // what has the same ends as the one socket is on the other side of the translation for the other
-                m.parts.iter_mut().for_each(|p| p.own = !p.own);
-                m.ways.reverse();
-                m.past.reverse();
-            }
-            m
-        };
         let alone = |t: &Talk| t.parts.iter().any(|p| self.flows.get(&p.id).is_some_and(|x| x.sides.contains(&None)));
         let there = |e: &Ends, t: &Talk| now.saturating_sub(t.moved.max(t.since)) < STRANGE_FOR || e.l4 == TCP && !t.ended;
         let ends = self.all.iter().filter(|(e, t)| there(e, t) && alone(t)).map(|(e, t)| (t.across.unwrap_or((e.remote, e.local())), e, t));
@@ -1096,6 +1134,7 @@ impl Talks {
         self.kept = now;
         let (all, past) = (&self.all, &self.past);
         self.flows.retain(|id, x| x.sides.iter().flatten().any(|(e, _)| all.get(e).into_iter().chain(past.get(e).into_iter().flatten()).any(|t| t.has(*id))));
+        self.lone.retain(|_, (id, ..)| self.flows.contains_key(id) || self.strange.contains_key(id));
     }
 
     /// One of a flow's ends is nobody's: its address is only what a translation put there, and the socket behind it has others.

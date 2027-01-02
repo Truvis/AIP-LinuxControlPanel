@@ -1056,6 +1056,9 @@ pub struct Table {
     lately: HashMap<u16, VecDeque<Shut>>,
     shut: VecDeque<u16>,
     portless: HashMap<(u16, IpAddr), VecDeque<(i64, Key)>>,
+    /// The ends of sockets that closed in another namespace where nobody was known to have that address, and of which no packet was told
+    /// yet: in which one, and when.
+    brief: HashMap<(u8, SocketAddr, SocketAddr), (u32, Duration)>,
     /// The IDs of containers whose names an engine is asked for, now or in a moment.
     asked: HashSet<String>,
     /// How often the rows of `spoken` were counted.
@@ -1066,7 +1069,7 @@ pub struct Table {
 impl Table {
     /// `keep_changes`: remember each [`Change`] until [`Table::changes`] takes it.
     pub fn new(now: Now, keep_changes: bool) -> Table {
-        let mut t = Table { status: Status { since: now.wall, ..Default::default() }, ports: OWN_PORTS, me: crate::util::euid(), last: now, rounds: 0, next_id: 1, next_sid: OWN, rooms: Vec::new(), at: HashMap::new(), left: Vec::new(), numbers: HashMap::new(), numbered: HashSet::new(), begun: HashMap::new(), closed: HashMap::new(), full: 2 * CLOSED_MAX, told: Memory::default(), missed: Memory::default(), events: keep_changes.then(VecDeque::new), homes: Arc::default(), indexed: false, homeless: false, births: None, boot: 0, born: HashMap::new(), newborn: Vec::new(), talks: None, spoken: BTreeMap::new(), kinds: [0; 2], late: HashMap::new(), lately: HashMap::new(), shut: VecDeque::new(), portless: HashMap::new(), asked: HashSet::new(), #[cfg(test)] counted: 0 };
+        let mut t = Table { status: Status { since: now.wall, ..Default::default() }, ports: OWN_PORTS, me: crate::util::euid(), last: now, rounds: 0, next_id: 1, next_sid: OWN, rooms: Vec::new(), at: HashMap::new(), left: Vec::new(), numbers: HashMap::new(), numbered: HashSet::new(), begun: HashMap::new(), closed: HashMap::new(), full: 2 * CLOSED_MAX, told: Memory::default(), missed: Memory::default(), events: keep_changes.then(VecDeque::new), homes: Arc::default(), indexed: false, homeless: false, births: None, boot: 0, born: HashMap::new(), newborn: Vec::new(), talks: None, spoken: BTreeMap::new(), kinds: [0; 2], late: HashMap::new(), lately: HashMap::new(), shut: VecDeque::new(), portless: HashMap::new(), brief: HashMap::new(), asked: HashSet::new(), #[cfg(test)] counted: 0 };
         t.room(&Place::default());
         t
     }
@@ -1503,10 +1506,15 @@ impl Table {
                 } else {
                     (c.who, o.row.named) = (Who { uid: c.who.uid, place, ..Default::default() }, false);
                 }
-                // what packets say of it can be known already, or come later
-                if self.talks.is_some() && c.seen.is_none() {
-                    let e = Ends::new(sid, c.l4, c.local, c.remote);
+                // what packets say of it can be known already, also as this one's, or come later
+                if let Some(talks) = &mut self.talks {
+                    let (e, id, new) = (Ends::new(sid, c.l4, c.local, c.remote), c.id, c.seen.is_none());
                     keep_late(&mut self.late, e, k);
+                    if new {
+                        self.bring(&e, self.last);
+                    } else if let Some(t) = talks.all.get_mut(&e).filter(|t| t.row == 0) {
+                        t.row = id;
+                    }
                     self.join(&e, self.last);
                 }
             }
@@ -1849,6 +1857,7 @@ impl Table {
         self.lately.clear();
         self.shut.clear();
         self.portless.clear();
+        self.brief.clear();
         let mut events = Vec::new();
         for r in &mut self.rooms {
             for (cookie, row) in r.rows.iter_mut().filter(|(_, row)| row.conn.l4 == UDP) {
@@ -1949,6 +1958,9 @@ impl Table {
                 let left = |r: &Room| l4 == UDP && self.lately.get(&local.port()).is_some_and(|v| v.iter().any(|s| s.sid == r.sid && s.fits(&Ends::new(r.sid, l4, local, remote))));
                 let door = || Some(has(&|r| r.doors.at(l4, local).any(|d| !d.shut) || left(r))).filter(|v| v.len() == 1).map(|v| v[0]);
                 let found = told.first().copied().or_else(exact);
+                if let (None, Some((sid, _))) = (found, self.brief.get(&(l4, local, remote))) {
+                    return (Some((Ends::new(*sid, l4, local, remote), false)), Sure::Guess);
+                }
                 match places {
                     _ if found.is_some() => (found, Sure::Guess),
                     [] => (None, Sure::Guess),
@@ -2030,7 +2042,7 @@ impl Table {
                 sides.iter().flatten().for_each(|(e, _)| self.join(e, now));
             } else if !matches!(f.key.l4, TCP | UDP) || f.key.a.port() == 0 && f.key.b.port() == 0 {
                 // ICMP and the like have no connections, and of a packet in pieces only the first has ports
-            } else if !self.homes.near(&f) {
+            } else if !self.homes.near(&f) && ![(f.key.a, f.key.b), (f.key.b, f.key.a)].iter().any(|(l, r)| self.brief.contains_key(&(f.key.l4, *l, *r))) {
                 talks.stranger(&f, now.mono);
             } else {
                 ask.push(f);
@@ -2062,7 +2074,12 @@ impl Table {
                 self.unseat_but(seat.map(|s| s.0), f.key.l4, real[n].0, real[n].1, now);
             }
             guessed[n] = sure == Sure::Guess;
-            let Some((e, exact)) = seat else { continue };
+            let Some((e, exact)) = seat else {
+                if let Some(talks) = self.talks.as_mut().filter(|_| sure != Sure::Told) {
+                    talks.alone(&f, n, real[n]);
+                }
+                continue;
+            };
             open &= !exact;
             sides[n] = Some((e, real[n] == seen[n]));
         }
@@ -2183,9 +2200,11 @@ impl Table {
             t.row = row.conn.id;
             return row.heard(t, Some(now.mono));
         }
-        let Ok(i) = self.rooms.binary_search_by_key(&e.sid, |r| r.sid) else { return };
-        let r = &mut self.rooms[i];
-        if let Some(row) = r.ends.get(&(e.l4, e.local(), e.remote)).and_then(|c| r.rows.get_mut(c)).filter(|row| (row.conn.local, row.conn.remote) == (e.local(), e.remote)) {
+        // (of a container that has gone what is closed stays, and the last packets can be told of after it)
+        let mut room = self.rooms.binary_search_by_key(&e.sid, |r| r.sid).ok().and_then(|i| self.rooms.get_mut(i));
+        if let Some(r) = room.as_deref_mut()
+            && let Some(row) = r.ends.get(&(e.l4, e.local(), e.remote)).and_then(|c| r.rows.get_mut(c)).filter(|row| (row.conn.local, row.conn.remote) == (e.local(), e.remote))
+        {
             // (the one before it, whose end nobody has told of yet: the next look or message knows more)
             if past.iter().any(|t| t.row == row.conn.id) {
                 return;
@@ -2221,7 +2240,7 @@ impl Table {
                 return;
             }
             // something came later: another connection, unless nothing here has part in it any more
-            let open = r.doors.at(UDP, e.local()).any(|d| !d.shut);
+            let open = room.is_some_and(|r| r.doors.at(UDP, e.local()).any(|d| !d.shut));
             if !open && t.sums().0[1] == sums.0[1] {
                 return;
             }
@@ -2400,6 +2419,11 @@ impl Table {
         }
         self.shut.push_back(s.local.port());
         self.lately.entry(s.local.port()).or_default().push_back(one);
+        if s.remote.port() != 0 && sid != OWN && sid != SOMEWHERE {
+            let e = Ends::new(sid, UDP, s.local, s.remote);
+            self.bring(&e, now);
+            self.join(&e, now);
+        }
     }
 
     /// Forget the one that closed the longest ago.
@@ -2437,8 +2461,10 @@ impl Table {
         let c = &o.row.conn;
         // (which namespace it was in can still turn out: see [`Table::numbers`])
         let mut ends = sids.iter().map(|sid| Ends::new(*sid, c.l4, c.local, c.remote));
-        let e = if o.sid == SOMEWHERE { ends.find(|e| talks.all.contains_key(e)) } else { ends.next() };
-        let Some(e) = e else { return };
+        let known = if o.sid == SOMEWHERE { ends.find(|e| talks.all.contains_key(e)) } else { ends.next() };
+        let e = known.unwrap_or(Ends::new(SOMEWHERE, c.l4, c.local, c.remote));
+        self.bring(&e, Now { wall: closed, mono: o.at });
+        let Some(talks) = &mut self.talks else { return };
         keep_late(&mut self.late, e, key);
         // of several between these ends its own, or the first that is nobody's yet
         let mut all: Vec<&mut Talk> = talks.past.get_mut(&e).into_iter().flatten().chain(talks.all.get_mut(&e)).collect();
@@ -2451,6 +2477,24 @@ impl Table {
                 // (the message comes at once, and the last packets can be read a moment later)
                 t.closed = Some((closed + if o.row.conn.end == End::Told { APART } else { 0 }, t.sums(), o.at));
             }
+        }
+    }
+
+    /// A socket closed in another namespace, with exactly these ends. Of a container that is gone within a second nobody ever learns that
+    /// its address is there, or even which one it was. But what was heard between these ends was its: said by its own packets, told by the
+    /// other side, or taken for that of the one which had the address before. What is told later finds it by [`Table::seat`].
+    fn bring(&mut self, e: &Ends, now: Now) {
+        let Some(talks) = self.talks.as_mut().filter(|t| e.sid != OWN && !t.all.contains_key(e)) else { return };
+        let homes = self.homes.of(e.ip);
+        if talks.found(*e, now.mono) || Self::by_sid(&self.rooms, e.sid).is_some_and(|r| homes.iter().any(|p| p.ns == r.place.ns)) {
+            return;
+        }
+        let before = homes.iter().filter_map(|p| self.at.get(&p.ns).and_then(|i| self.rooms.get(*i)));
+        let taken = before.map(|r| (Ends { sid: r.sid, ..*e }, r.last)).find(|(o, last)| talks.all.get(o).is_some_and(|t| t.guessed && t.row == 0 && t.since > *last));
+        if let Some((o, _)) = taken {
+            talks.moved(&o, *e, true, now);
+        } else if self.brief.len() < CLOSED_MAX {
+            self.brief.insert((e.l4, e.local(), e.remote), (e.sid, now.mono));
         }
     }
 
@@ -2547,6 +2591,7 @@ impl Table {
             v.retain(|(_, k)| self.closed.get(k).is_some_and(|o| now.mono.saturating_sub(o.at) < PORT_WAIT));
             !v.is_empty()
         });
+        self.brief.retain(|_, (_, at)| now.mono.saturating_sub(*at) < LATELY_FOR);
         self.late.retain(|_, v| {
             v.retain(|k| self.closed.contains_key(k));
             !v.is_empty()
@@ -6391,7 +6436,7 @@ mod tests {
     }
 
     /// `ip netns exec NAME dig`: the program is gone before a look finds it, and no other process is in there. The kernel's message
-    /// that its socket closed says whose the address is.
+    /// that its socket closed says whose the address is, and that what was told between those ends was its.
     #[test]
     fn a_short_program_in_a_namespace_without_others() {
         let (c, blue) = ("10.77.40.12:5000", Place { engine: "namespace", name: "blue".into(), ..web(8) });
@@ -6403,11 +6448,13 @@ mod tests {
         hear(&mut t, &[flow(1, UDP, c, K, [30, 60], 2000, 2010)], Known::Nothing, at(2050));
         t.close(&udp(7, CLOSE, c, K), Some(5), at(2100));
         look_up(&mut t);
-        assert_eq!((only(&t).local, t.addresses().0), (a(K), vec![(blue.clone(), a(c).ip())]));
+        assert_eq!((rows(&t).len(), t.addresses().0), (2, vec![(blue.clone(), a(c).ip())]));
         let mut h = (*t.homes).clone();
         h.add(&blue, [a(c).ip()]);
         t.house(Arc::new(h), at(3000));
+        t.name_by(&|_| None, true);
         let v = rows(&t);
+        assert_eq!(v.len(), 2);
         let r = v.iter().find(|r| r.local == a(c)).unwrap();
         assert_eq!((r.remote, r.state, r.tx, r.rx, r.who.name.as_str(), r.who.place.name.as_str()), (a(K), State::Closed, Some(30), Some(60), "dig", "blue"));
         // that is forgotten with the socket
@@ -6453,7 +6500,7 @@ mod tests {
     }
 
     /// A container that has just started, behind a published port: its address is learned when the packets of a client here have
-    /// been told of, on both sides of the translation. Its end has what they said all the same, and the line about it waits.
+    /// been told of, on both sides of the translation. Its end has what they said all the same, at the latest when its socket closes.
     #[test]
     fn a_container_that_has_just_started_behind_a_port() {
         let new = Place { name: "new".into(), ..web(8) };
@@ -6477,13 +6524,13 @@ mod tests {
                         t.close(&closing(&sock(cookie, ESTAB, local, remote), 5, 5), nsid, at(1100));
                     }
                 }
-                // packets have been told of, and the line about it waits for what nobody can know yet
                 beat(&mut t, at(2000));
                 beat(&mut t, at(3000));
                 t.tidy(at(3050));
-                let about = |v: &[Change]| v.iter().filter(|c| matches!(c, Change::Closed(c) if c.local == a(inside) && app(c).1 == "shop.example")).count();
-                assert_eq!(about(&t.changes()), 0);
-                assert!(l4 == UDP || t.strangers(t.last) && t.addresses().0.contains(&(new.clone(), a(inside).ip())), "its address is to be looked for");
+                let about = |v: &[Change]| v.iter().filter(|c| matches!(c, Change::Closed(c) if c.local == a(inside))).count();
+                assert!(l4 == UDP || t.addresses().0.contains(&(new.clone(), a(inside).ip())), "its address is to be looked for");
+                let there = rows(&t).iter().find(|c| c.local == a(inside)).map(|c| (app(c).1.to_string(), c.who.place.name.clone()));
+                assert_eq!(there, (l4 == TCP).then(|| ("shop.example".to_string(), "new".to_string())), "its socket closed: that says whose they are");
                 let mut h = (*t.homes).clone();
                 h.add(&new, [a(inside).ip()]);
                 assert!(t.house(Arc::new(h), at(3100)).is_empty());
@@ -6587,13 +6634,13 @@ mod tests {
         let f = named(flow(1, TCP, outside, FAR, [9, 9], 1000, 1050), "tls", "new.example");
         hear(&mut t, std::slice::from_ref(&f), both, at(1060));
         t.close(&closing(&sock(1, ESTAB, inside, FAR), 5, 5), Some(7), at(1100));
-        assert_eq!((only(&t).who.place.name.as_str(), app(&only(&t))), ("nsid 7", ("", "")));
+        assert_eq!((only(&t).who.place.name.as_str(), app(&only(&t))), ("nsid 7", ("tls", "new.example")), "its ends say it already");
         t.tidy(at(1200));
         assert!(t.changes().is_empty());
         t.numbers(HashMap::from([(7, new.clone())]));
+        assert_eq!((only(&t).who.place.name.as_str(), app(&only(&t))), ("new", ("tls", "new.example")));
         t.dump(&new, &[], at(1300));
         t.tidy(at(1310));
-        assert!(t.changes().is_empty() && t.strangers(t.last));
         let mut h = (*t.homes).clone();
         t.addresses().0.into_iter().for_each(|(p, ip)| h.add(&p, [ip]));
         for f in t.house(Arc::new(h), at(1400)) {
@@ -6603,6 +6650,73 @@ mod tests {
         assert_eq!((c.who.place.name.as_str(), c.out, app(&c)), ("new", Some(true), ("tls", "new.example")));
         t.tidy(at(4100));
         assert!(matches!(&t.changes()[..], [Change::Closed(c)] if app(c).1 == "new.example"));
+    }
+
+    /// A container that is gone within a second: nobody ever looks where its address is at home, or even which one it is. Its socket closed
+    /// with exactly the ends that its packets had, or that the other side of a translation has for it, so its line has the protocol and the
+    /// name all the same: in whichever order the two are told, also where another container had that address or its number before.
+    #[test]
+    fn a_container_that_is_gone_within_a_second() {
+        let (new, old) = (Place { name: "new".into(), id: "8".into(), ..web(8) }, Place { name: "old".into(), id: "6".into(), ..web(6) });
+        let (inside, client, port, far) = ("172.18.0.7:80", "10.0.0.5:45000", "10.0.0.5:8080", "198.51.100.9:443");
+        let (published, out) = (track(TCP, client, port, inside, client), track(TCP, "172.18.0.7:5000", far, far, "10.0.0.5:61000"));
+        // a server behind a published port, asked from here; and a client of a server far away, by way of this machine
+        let cases: [(&str, &str, Known, [(&str, &str); 2]); 2] = [(inside, client, published, [(client, port), (client, inside)]), ("172.18.0.7:5000", far, out, [("172.18.0.7:5000", far), ("10.0.0.5:61000", far)])];
+        for bits in 0..32 {
+            let on = |b: u32| bits >> b & 1 == 1;
+            let (before, late, gone) = (on(0), on(1), on(2));
+            let (local, remote, known, flows) = cases[usize::from(on(3))];
+            let order = if on(4) { [1, 0] } else { [0, 1] };
+            for number in ["known", "late", "never", "the other one's"] {
+                let what = format!("another one before: {before}, packets after the close: {late}, gone before its name: {gone}, {local}, {order:?}, number {number}");
+                let mut t = closer_table();
+                if before {
+                    let mut h = (*t.homes).clone();
+                    h.add(&old, [a(inside).ip()]);
+                    t.house(Arc::new(h), at(100));
+                    t.dump(&old, &[], at(200));
+                    t.only(&[9], at(900));
+                }
+                let of = |p: &Place| HashMap::from([(7, p.clone())]);
+                match number {
+                    "known" => t.numbers(of(&new)),
+                    "the other one's" => t.numbers(of(&old)),
+                    _ => {}
+                }
+                // (the first packets say nothing yet)
+                let told = |t: &mut Table, name: &str, now| order.iter().for_each(|i| hear(t, &[Flow { app: if name.is_empty() { "" } else { "http" }.into(), ..named(flow(1 + *i as u64, TCP, flows[*i].0, flows[*i].1, [10, 20], 1000, 1050), "", name) }], known, at(now)));
+                if !late {
+                    told(&mut t, "", 1060);
+                }
+                t.close(&closing(&sock(3, ESTAB, local, remote), 20, 10), Some(7), at(1100));
+                if late {
+                    told(&mut t, "", 1110);
+                }
+                if matches!(number, "late" | "the other one's") {
+                    t.begun = HashMap::from([(8, at(950).mono)]);
+                    t.numbers(of(&new));
+                }
+                if gone {
+                    t.only(&[9], at(1115));
+                }
+                told(&mut t, "shop.example", 1120);
+                t.tidy(at(1130));
+                let v = rows(&t);
+                let c: Vec<_> = v.iter().filter(|c| c.local == a(local)).map(|c| (c.remote, app(c), c.who.place.name.as_str(), c.out)).collect();
+                assert_eq!(c, [(a(remote), ("http", "shop.example"), if number == "never" { "nsid 7" } else { "new" }, Some(on(3)))], "{what}");
+                t.tidy(at(13_000));
+                assert!(t.brief.is_empty() && rows(&t).len() <= v.len(), "{what}");
+            }
+        }
+        // one that is at home where it closed is told by its packets alone; and who only says it has an address takes nothing of the one
+        // whose connection that is
+        let mut t = machine((11, &[]));
+        t.dump(&c(12), &[sock(5, ESTAB, "172.17.0.3:5000", FAR)], at(1000));
+        hear(&mut t, &[by(named(flow(1, TCP, "172.17.0.3:5000", FAR, [1, 2], 900, 950), "tls", "bank.example"), [(6, 0), (0, 0)])], Known::Plain, at(1010));
+        t.numbers(HashMap::from([(7, c(11))]));
+        t.close(&closing(&sock(6, ESTAB, "172.17.0.3:5000", FAR), 5, 5), Some(7), at(1100));
+        let v: Vec<_> = rows(&t).iter().map(|c| (c.who.place.name.clone(), app(c).1.to_string())).collect();
+        assert_eq!(v, [("c11".to_string(), String::new()), ("c12".into(), "bank.example".into())]);
     }
 
     /// The same addresses in two namespaces: the one that has the socket.
