@@ -182,7 +182,7 @@ fn known_by(c: &Conn, unseen: Option<&str>) -> String {
         How::Listener if c.state.over() => format!("port {}, where this came in: this program listens there; the connection was over before a look could see which process had it", c.local.port()),
         How::Listener if c.state == State::Ending && c.kernel_state != "CLOSE-WAIT" => format!("port {}, where this came in: this program listens there; it had closed the connection before a look could see which process had it, and the kernel does the rest", c.local.port()),
         How::Listener => format!("port {}, where this came in: this program listens there; no process has taken the connection from the queue yet", c.local.port()),
-        How::Gone if c.who.place.is_one_of_several() => "not known: a container sent it in another one's name".into(),
+        How::Gone if c.who.place.is_one_of_several() => "not known: a container or a virtual machine sent it in another one's name".into(),
         How::Gone => "not known: the connection was closed before its program could be looked up".into(),
         How::NeedsRoot if c.who.uid == Some(crate::util::euid()) => "not known: no process of this user that can be looked into has it; root may see which one does".into(),
         How::NeedsRoot => "not known: it belongs to another user, whose processes only root can look into".into(),
@@ -482,7 +482,7 @@ fn about(c: &Conn, s: &Snapshot, place: &str, user: &str, lacks: Vec<Lack>) -> (
         "" if w.how == How::Nobody => "this machine's own network".into(),
         "" if w.pid.is_none() => "this machine's own network; whether in a container isn't known, as its program isn't".into(),
         "" => "this machine itself, not in a container on it".into(),
-        "namespace" if p.is_one_of_several() => "a container with a part of this network card: it was sent in the name of this machine or of another container, with a link address that is none of this machine's. Which of those containers it was, nothing tells".into(),
+        "namespace" if p.is_one_of_several() => "a container or a virtual machine with a part of this network card, or on the same bridge: it was sent in the name of this machine or of another container, with a link address that is none of this machine's. Which of them it was, nothing tells".into(),
         // its number is all that is known: it can be the host's, seen from a container
         "namespace" if p.ns == 0 => format!("another network namespace{}: the kernel told of the close, and of nothing more", if p.name.is_empty() { String::new() } else { format!(" ({})", sanitize(&p.name)) }),
         "namespace" => format!("a network namespace of its own{}, made by no container engine known here", if p.name.is_empty() { String::new() } else { format!(" ({})", sanitize(&p.name)) }),

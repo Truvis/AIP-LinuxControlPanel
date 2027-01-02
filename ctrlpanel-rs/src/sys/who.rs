@@ -83,7 +83,8 @@ pub struct Place {
 const ONE_OF_SEVERAL: &str = "a container on the card";
 
 impl Place {
-    /// Of several containers with a part of a network card the one that sent something in another's name: nothing tells which.
+    /// Of several containers (or virtual machines) with a part of a network card, or on one bridge, the one that sent something in another's
+    /// name: nothing tells which.
     pub fn one_of_several() -> Place {
         Place { ns: 0, engine: "namespace", id: String::new(), name: ONE_OF_SEVERAL.into() }
     }

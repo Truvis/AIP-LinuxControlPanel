@@ -333,8 +333,8 @@ impl Homes {
         self.wires.extend(all.iter().filter(|l| all_plain(l)).map(|l| l.index));
     }
 
-    /// By which interfaces others send as well, whose frames bear a link address of their own: a card that containers have a part of, the
-    /// ports of a bridge that containers or virtual machines are plugged into, and what these stand on. And which link addresses this
+    /// By which interfaces others send as well, whose frames bear a link address of their own: a card that containers or virtual machines
+    /// (by a macvtap) have a part of, the ports of a bridge that they are plugged into, and what these stand on. And which link addresses this
     /// machine has there: those of all its interfaces that are joined to that one (a VLAN and its card, a bond and its ports, a macvlan
     /// of its own or keepalived's, a bridge), whatever each of them has for one.
     fn cards(&mut self, all: &[pktsock::Link]) {
@@ -342,7 +342,9 @@ impl Homes {
         let plugged = |l: &pktsock::Link| (l.cable() && l.elsewhere.is_some() || l.kind == "tun") && l.master.and_then(|m| by.get(&m)).is_some_and(|m| m.kind == "bridge");
         let bridges: HashSet<i32> = all.iter().filter(|l| plugged(l)).filter_map(|l| l.master).collect();
         let on = |l: &pktsock::Link, v: &HashSet<i32>| l.master.is_some_and(|m| v.contains(&m));
-        let mut open: HashSet<i32> = self.shared.keys().copied().chain(all.iter().filter(|l| on(l, &bridges)).map(|l| l.index)).collect();
+        // (what goes out by a macvtap a virtual machine sends, whose link address it has: drivers/net/macvtap.c)
+        let machines = |l: &&pktsock::Link| l.kind == "macvtap";
+        let mut open: HashSet<i32> = self.shared.keys().copied().chain(all.iter().filter(|l| machines(l) || on(l, &bridges)).map(|l| l.index)).collect();
         if open.is_empty() {
             return;
         }
@@ -367,7 +369,7 @@ impl Homes {
         let switched: HashSet<i32> = all.iter().filter(|l| l.kind == "openvswitch").map(of).collect();
         self.place.cards = all.iter().filter(|l| open.contains(&l.index) && l.address.is_some()).map(|l| (l.index, of(l))).filter(|x| !switched.contains(&x.1)).collect();
         // (this machine sends nothing from its end of a cable that is plugged into a bridge)
-        self.place.macs = all.iter().filter(|l| !plugged(l) && !l.loopback()).filter_map(|l| Some((of(l), l.address?))).collect();
+        self.place.macs = all.iter().filter(|l| !plugged(l) && !machines(l) && !l.loopback()).filter_map(|l| Some((of(l), l.address?))).collect();
         // (an ipvlan has this machine's, and so can others: a VLAN of the card's, a macvlan that has the card for itself)
         let same = |(i, mac): &(i32, Option<[u8; 6]>)| mac.is_none_or(|mac| self.place.macs.contains(&(first(&lower, *i), mac)));
         let twins: HashSet<i32> = self.parts.iter().filter(|p| same(p)).map(|p| p.0).collect();
@@ -1753,6 +1755,10 @@ pub mod tests {
         h.links(&all[..9], &HashMap::new());
         h.cards(&all[..9]);
         assert!(h.place.cards.is_empty() && h.place.macs.is_empty());
+        // but for a virtual machine, by a part of its own of that card
+        let all: Vec<Link> = all[..9].iter().cloned().chain([on(40, "macvtap", Some(2), None)]).collect();
+        h.cards(&all);
+        assert_eq!((cards(&h, 2), macs(&h, 2), h.place.cards.len()), ([2, 40].into(), [2, 3, 4, 51].into(), 2));
     }
 
     /// The way of the packets says whose an end is, whatever address it has.
