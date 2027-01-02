@@ -112,6 +112,8 @@ pub struct Place {
     /// wasn't sent here, whatever address it bears.
     pub cards: HashSet<(i32, i32)>,
     pub macs: HashSet<(i32, [u8; 6])>,
+    /// Those of them where every container with a part has a link address of its own: what goes out there with this machine's isn't theirs.
+    pub apart: HashSet<i32>,
 }
 
 impl Place {
@@ -604,10 +606,10 @@ impl Tracker {
     fn path(&self, p: &Packet, src: IpAddr) -> Path {
         let (out, lo, inner) = (p.pkttype == PACKET_OUTGOING, p.hatype == ARPHRD_LOOPBACK, self.place.inner.contains(&p.ifindex));
         let (own, there) = (src.is_loopback() || self.place.here.contains(&src), || self.place.there.contains(&(p.ifindex, src)));
-        // (what goes down a container's cable isn't that container's)
-        let part = out && !lo && !own && !inner && there();
         let mac = |card: &i32| <[u8; 6]>::try_from(&p.addr[..]).is_ok_and(|mac| !self.place.macs.contains(&(*card, mac)));
         let other = out && !lo && self.cards.get(&p.ifindex).is_some_and(mac);
+        // (what goes down a container's cable isn't that container's, nor is what this machine only hands on)
+        let part = out && !lo && !own && !inner && (other || !self.place.apart.contains(&p.ifindex)) && there();
         let here = match () {
             _ if self.place.here.is_empty() => out || lo || inner,
             _ if out || lo => own && !other || part,
@@ -2508,6 +2510,15 @@ pub mod tests {
         }
         let f = only(&mut t);
         assert_eq!((f.ours, f.other, f.payload, f.packets), (Some(true), [false; 2], [11, 0], [2, 0]));
+        // somebody on a bridge used the container's address, and this machine handed it on with its own link address
+        for (apart, ours) in [(false, Some(true)), (true, None)] {
+            let mut t = machine();
+            t.place(Place { inner: [7].into(), apart: if apart { [2].into() } else { HashSet::new() }, ..t.at().clone() });
+            Sent::into(UDP, "10.0.0.50:5000", "203.0.113.66:514").on(7, 0).with(b"abc").add(&mut t);
+            Sent::out(UDP, "10.0.0.50:5000", "203.0.113.66:514").by(mine).with(b"abc").add(&mut t);
+            let f = only(&mut t);
+            assert_eq!((f.ours, f.ifindex[0]), (ours, if apart { 7 } else { 2 }));
+        }
         // who asked this machine has the answer of a container behind a published port, in that one's frame
         let mut t = machine();
         Sent::into(UDP, "172.17.0.2:5000", "10.0.0.5:8003").on(7, 0).add(&mut t);

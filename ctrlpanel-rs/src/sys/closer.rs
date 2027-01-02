@@ -55,6 +55,8 @@ pub struct Homes {
     cables: HashMap<i32, Vec<Place>>,
     /// The interfaces that namespaces have a part of (macvlan, ipvlan): what these send leaves there.
     shared: HashMap<i32, Vec<Place>>,
+    /// With the link address that each has there.
+    parts: Vec<(i32, Option<[u8; 6]>)>,
     /// The same the other way round: the cables and shared interfaces that lead to a namespace.
     lead: HashMap<u64, Vec<i32>>,
     /// The namespaces whose packets pass an interface of this machine: those, and the ones behind them.
@@ -129,8 +131,8 @@ pub enum Whose<'a> {
 struct Tied {
     at: Instant,
     ips: BTreeSet<IpAddr>,
-    /// Interfaces of this machine, each with whether it is a cable that leads there, and other namespaces.
-    here: Vec<(i32, bool)>,
+    /// Interfaces of this machine, and other namespaces.
+    here: Vec<pktsock::Tie>,
     to: Vec<u64>,
 }
 
@@ -241,8 +243,11 @@ impl Survey {
                 self.tied.insert(ns, Tied { at: Instant::now(), ips: s.ips.clone(), here: t.here, to });
             }
             let Some(t) = self.tied.get(&ns).filter(|t| !t.here.is_empty()) else { continue };
-            for (i, cable) in &t.here {
-                h.lead(*i, s.place, *cable);
+            for i in &t.here {
+                h.lead(i.ifindex, s.place, i.cable);
+                if !i.cable {
+                    h.parts.push((i.ifindex, i.address));
+                }
             }
             for ip in &s.ips {
                 h.claim(s, *ip, *known.entry(*ip).or_insert_with(|| roads.to(*ip)), &links);
@@ -364,6 +369,10 @@ impl Homes {
         let used: HashSet<i32> = self.place.cards.iter().map(|x| x.1).collect();
         // (this machine sends nothing from its end of a cable that is plugged into a bridge)
         self.place.macs = all.iter().filter(|l| !plugged(l)).filter_map(|l| Some((of(l), l.address?))).filter(|x| used.contains(&x.0)).collect();
+        // (an ipvlan has this machine's, and so can others: a VLAN of the card's, a macvlan that has the card for itself)
+        let same = |(i, mac): &(i32, Option<[u8; 6]>)| mac.is_none_or(|mac| self.place.macs.contains(&(first(&lower, *i), mac)));
+        let twins: HashSet<i32> = self.parts.iter().filter(|p| same(p)).map(|p| p.0).collect();
+        self.place.apart = self.place.cards.iter().map(|c| c.0).filter(|i| self.parts.iter().any(|p| p.0 == *i) && !twins.contains(i)).collect();
     }
 
     /// Who is at the end of a flow that has this address, by the way of what was sent from there, and of what was sent there.
@@ -401,6 +410,7 @@ impl Homes {
             return Whose::Own;
         }
         if from.out
+            && (from.other || !self.place.apart.contains(&from.ifindex))
             && let Some(p) = self.shared.get(&from.ifindex).and_then(|v| only(v))
         {
             return Whose::In(p);
@@ -1669,6 +1679,11 @@ pub mod tests {
                 let to = if who == Whose::Nobody { Way { ifindex: 2, out: true, down: 2, other: false } } else { Way::default() };
                 assert_eq!(h.whose(ip.parse().unwrap(), out(2), to), who, "{ip}, two: {two}");
             }
+            // somebody on a bridge used the address of one with a part of the card, and this machine handed it on
+            let (mut apart, on) = (h.clone(), Way { other: false, ..out(2) });
+            assert_eq!(apart.whose("10.0.0.50".parse().unwrap(), on, Way::default()), Whose::In(&one));
+            apart.place.apart = [2].into();
+            assert_eq!(apart.whose("10.0.0.50".parse().unwrap(), on, Way::default()), Whose::Soon);
             // read on a card below a bridge alone, where nothing tells more
             assert_eq!(h.whose("10.0.0.5".parse().unwrap(), out(9), Way::default()), Whose::OneOf);
             assert_eq!(h.whose("172.17.0.3".parse().unwrap(), out(9), Way::default()), Whose::Open);
@@ -1724,6 +1739,12 @@ pub mod tests {
         assert_eq!((cards(&h, 2), macs(&h, 2)), ([2].into(), [2, 3, 4, 51].into()));
         assert_eq!((cards(&h, 6), macs(&h, 6)), ([6, 7, 8, 9].into(), [6, 7, 8, 9].into()));
         assert!(cards(&h, 30).is_empty() && cards(&h, 1).is_empty());
+        // each container there has a link address of its own; or one has this machine's, as an ipvlan does
+        for (second, apart) in [(Some(mac(99)), vec![2]), (Some(mac(3)), vec![]), (None, vec![])] {
+            h.parts = vec![(2, Some(mac(98))), (2, second)];
+            h.cards(&all);
+            assert_eq!(h.place.apart, apart.into_iter().collect(), "{second:?}");
+        }
         // and a container with a part of the bridge
         h.lead(10, &place(15), false);
         h.cards(&all);
@@ -2018,14 +2039,14 @@ pub mod tests {
     fn a_part_of_the_card_stays_known() {
         let (p, links) = (place(14), [Link { address: Some([2, 0, 0, 0, 0, 2]), ..link(2, "") }]);
         let mut s = Survey::default();
-        s.tied.insert(14, Tied { at: Instant::now(), ips: ["10.0.0.50".parse().unwrap()].into(), here: vec![(2, false)], to: vec![] });
+        s.tied.insert(14, Tied { at: Instant::now(), ips: ["10.0.0.50".parse().unwrap()].into(), here: vec![pktsock::Tie { ifindex: 2, cable: false, address: Some([2, 0, 0, 0, 0, 9]) }], to: vec![] });
         for ips in [vec!["10.0.0.50".parse().unwrap()], vec![]] {
             let mut h = Homes::default();
             h.add(&Place::default(), ["10.0.0.5".parse().unwrap()]);
             h.links(&links, &HashMap::new());
             s.settle(&mut h, &links, &[Said { place: &p, pid: Some(1), ips: ips.into_iter().collect() }], false);
             h.cards(&links);
-            assert_eq!(h.place.cards, [(2, 2)].into());
+            assert_eq!((h.place.cards.clone(), h.place.apart.clone()), ([(2, 2)].into(), [2].into()));
             assert_eq!(h.whose("10.0.0.5".parse().unwrap(), Way { ifindex: 2, out: true, down: 2, other: true }, Way::default()), Whose::In(&p));
         }
     }

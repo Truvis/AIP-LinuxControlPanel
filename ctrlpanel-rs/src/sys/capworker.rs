@@ -514,6 +514,7 @@ impl<'a> Work<'a> {
                     self.place.ports.extend(p.ports);
                     self.place.cards.extend(p.cards);
                     self.place.macs.extend(p.macs);
+                    self.place.apart.extend(p.apart);
                     if !more {
                         let p = std::mem::take(&mut self.place);
                         guarded(|| self.look.place(p));
@@ -1029,14 +1030,15 @@ impl Worker {
         let (here, there): (Vec<_>, Vec<_>) = (p.here.iter().copied().collect(), p.there.iter().copied().collect());
         let (inner, ports): (Vec<_>, Vec<_>) = (p.inner.iter().copied().collect(), p.ports.iter().copied().collect());
         let (cards, macs): (Vec<_>, Vec<_>) = (p.cards.iter().copied().collect(), p.macs.iter().copied().collect());
+        let apart: Vec<_> = p.apart.iter().copied().collect();
         // in pieces that fit a frame: a node of a cluster can have thousands of addresses
-        let most = [here.len(), there.len(), inner.len(), ports.len(), cards.len(), macs.len()].into_iter().max().unwrap_or(0);
+        let most = [here.len(), there.len(), inner.len(), ports.len(), cards.len(), macs.len(), apart.len()].into_iter().max().unwrap_or(0);
         let n = most.div_ceil(PLACE_MAX).max(1);
         for i in 0..n {
             fn piece<T: Copy + Eq + std::hash::Hash>(v: &[T], i: usize) -> std::collections::HashSet<T> {
                 v.iter().skip(i * PLACE_MAX).take(PLACE_MAX).copied().collect()
             }
-            let p = Place { here: piece(&here, i), there: piece(&there, i), inner: piece(&inner, i), ports: piece(&ports, i), cards: piece(&cards, i), macs: piece(&macs, i) };
+            let p = Place { here: piece(&here, i), there: piece(&there, i), inner: piece(&inner, i), ports: piece(&ports, i), cards: piece(&cards, i), macs: piece(&macs, i), apart: piece(&apart, i) };
             self.say(&mut ToWorker::Place(Box::new(p), i + 1 < n))?;
         }
         Ok(())

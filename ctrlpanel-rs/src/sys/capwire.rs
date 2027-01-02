@@ -604,7 +604,7 @@ mod tests {
             }
         }
         let mut all = Vec::new();
-        let place = Place { here: ["10.0.0.1".parse().unwrap()].into(), there: [(4, "172.17.0.2".parse().unwrap())].into(), inner: [4].into(), cards: [(2, 2)].into(), macs: [(2, [2, 0, 0, 0, 0, 1])].into(), ..Default::default() };
+        let place = Place { here: ["10.0.0.1".parse().unwrap()].into(), there: [(4, "172.17.0.2".parse().unwrap())].into(), inner: [4].into(), cards: [(2, 2)].into(), macs: [(2, [2, 0, 0, 0, 0, 1])].into(), apart: [2].into(), ..Default::default() };
         for m in [ToWorker::Place(Box::new(place.clone()), true), ToWorker::Setup(Setup { filter: "port 53".into(), rows: Rows::First(7), count: 1, seconds: 2, snap: 3, stay: true, capture: true, whole: true }), ToWorker::Show(9, true), ToWorker::Stop] {
             assert!(encode(&mut m.clone(), &mut all));
         }
@@ -622,7 +622,7 @@ mod tests {
     fn the_largest_place_fits_a_frame() {
         let ip = |n: usize| IpAddr::from((u128::MAX - n as u128).to_be_bytes());
         let many = |n: usize| i32::MAX - n as i32;
-        let place = Place { here: (0..PLACE_MAX).map(ip).collect(), there: (0..PLACE_MAX).map(|n| (many(n), ip(n))).collect(), inner: (0..PLACE_MAX).map(many).collect(), ports: (0..PLACE_MAX).map(many).collect(), cards: (0..PLACE_MAX).map(|n| (many(n), many(n))).collect(), macs: (0..PLACE_MAX).map(|n| (many(n), [255 - (n >> 8) as u8, 255, 255, 255, 255, 255 - n as u8])).collect() };
+        let place = Place { here: (0..PLACE_MAX).map(ip).collect(), there: (0..PLACE_MAX).map(|n| (many(n), ip(n))).collect(), inner: (0..PLACE_MAX).map(many).collect(), ports: (0..PLACE_MAX).map(many).collect(), cards: (0..PLACE_MAX).map(|n| (many(n), many(n))).collect(), macs: (0..PLACE_MAX).map(|n| (many(n), [255 - (n >> 8) as u8, 255, 255, 255, 255, 255 - n as u8])).collect(), apart: (0..PLACE_MAX).map(many).collect() };
         let mut b = Vec::new();
         assert!(encode(&mut ToWorker::Place(Box::new(place), true), &mut b) && b.len() > FRAME_MAX / 2, "{}", b.len());
     }
