@@ -2149,8 +2149,10 @@ impl Table {
         if due.is_empty() {
             return due.into_iter().map(|d| d.1).collect();
         }
-        // a container has the same other end: that is the same connection, seen on the other side of the translation
-        let theirs: HashSet<(u8, SocketAddr, u16)> = talks.all.keys().filter(|e| e.sid != OWN).flat_map(|e| [(e.l4, e.remote, e.port), (e.l4, e.remote, 0)]).collect();
+        // a container has the same other end: that is the same connection, seen on the other side of the translation. (Not what it sends in
+        // this machine's name: nobody translated that)
+        let own = |ip| self.homes.of(ip).first().is_some_and(|p| p.engine.is_empty());
+        let theirs: HashSet<(u8, SocketAddr, u16)> = talks.all.keys().filter(|e| e.sid != OWN && !own(e.ip)).flat_map(|e| [(e.l4, e.remote, e.port), (e.l4, e.remote, 0)]).collect();
         let mut again = Vec::new();
         for (id, f, blind) in due {
             let Some(talks) = &mut self.talks else { break };
@@ -6930,6 +6932,28 @@ mod tests {
             assert_eq!(programs, [(String::new(), State::Open), (String::new(), State::Open), ("ntpd".into(), State::Open)]);
             let how: HashSet<&str> = rows(&t).iter().filter(|c| c.who.name.is_empty()).map(|c| if c.who.how == How::Gone { "gone" } else { "looked for" }).collect();
             assert!(!two || how == ["gone"].into(), "nothing more will be known: {how:?}");
+        }
+        // between the same ends as what this machine sends itself: each has its own line, with its own bytes. And where the link address turns
+        // out to be a new one of this machine's (`later`), all of it is in the program's, and the other line is over
+        for later in [false, true] {
+            let mut t = machine((14, &[]));
+            let (who, known) = (found(&[(1001, 41, "ntpd")]), if later { Known::Plain } else { Known::Nothing });
+            t.dump(&own(), &[udp(1, CLOSE, "0.0.0.0:123", "0.0.0.0:0")], at(500));
+            let f = |id, other: bool, sent| Flow { ours: (!other).then_some(true), other: [other, false], ..by(flow(id, UDP, "10.0.0.5:123", "203.0.113.66:4444", [sent, 0], 1000, 1000), [(-2, 2), (0, 0)]) };
+            hear(&mut t, &[f(1, true, 9000), f(2, false, 5)], known, at(1010));
+            if later {
+                hear(&mut t, &[f(1, false, 9000)], known, at(1500));
+            }
+            for s in 2..5 {
+                beat(&mut t, at(s * 1000)).into_iter().for_each(|f| t.settle(f, known, true, at(s * 1000)));
+                t.dump(&own(), &[udp(1, CLOSE, "0.0.0.0:123", "0.0.0.0:0")], at(s * 1000));
+                t.name_by(&who, true);
+                t.tidy(at(s * 1000));
+            }
+            let line = |place: &str, sent| row(place, "10.0.0.5:123 > 203.0.113.66:4444", 0, sent);
+            assert_eq!(told(&t), [line("", if later { 9005 } else { 5 }), line("c14", 9000)], "later: {later}");
+            assert!(rows(&t).iter().all(|c| (c.state == State::Closed) == (later && c.who.name.is_empty())), "later: {later}");
+            assert!(rows(&t).iter().all(|c| c.who.name.is_empty() != c.who.place.engine.is_empty()), "the program is this machine's own line's");
         }
         // what the kernel translated on a bridge has the link address of the container, too: that one is known. And TCP that somebody makes up
         // is no connection

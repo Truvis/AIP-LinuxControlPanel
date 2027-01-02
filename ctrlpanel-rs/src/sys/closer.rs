@@ -373,6 +373,7 @@ impl Homes {
         // (an ipvlan has this machine's, and so can others: a VLAN of the card's, a macvlan that has the card for itself)
         let same = |(i, mac): &(i32, Option<[u8; 6]>)| mac.is_none_or(|mac| self.place.macs.contains(&(first(&lower, *i), mac)));
         let twins: HashSet<i32> = self.parts.iter().filter(|p| same(p)).map(|p| p.0).collect();
+        self.place.shared = self.shared.keys().copied().collect();
         self.place.apart = self.place.cards.iter().map(|c| c.0).filter(|i| self.parts.iter().any(|p| p.0 == *i) && !twins.contains(i)).collect();
     }
 
