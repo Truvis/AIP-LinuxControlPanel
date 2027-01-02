@@ -725,7 +725,7 @@ pub fn packet_filters(ctx: &Ctx) -> (Vec<Hit>, String) {
     let mut filters = parse_ss_filters(&o.out);
     // ss looks into /proc/PID/fd alone
     if ctx.root.is_real() && filters.iter().any(|f| f.pid == 0 && f.inode != 0) {
-        let owners = crate::sys::proc::socket_owners();
+        let owners = crate::sys::proc::socket_owners(filters.iter().filter(|f| f.pid == 0).map(|f| f.inode));
         for f in filters.iter_mut().filter(|f| f.pid == 0) {
             if let Some((pid, name)) = owners.get(&f.inode).and_then(|o| o.split_once('/')) {
                 (f.holder, f.pid) = (name.to_string(), pid.parse().unwrap_or(0));

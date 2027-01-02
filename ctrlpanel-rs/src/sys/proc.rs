@@ -576,20 +576,31 @@ pub fn sockets() -> Vec<Sock> {
     out
 }
 
-/// socket inode -> "pid/name"; complete only when run as root. Also those that only a thread of a process has, or an io_uring.
-pub fn socket_owners() -> HashMap<u64, String> {
-    let mut map = HashMap::new();
+/// socket inode -> "pid/name"; complete only when run as root. Also those that only a thread of a process has, and of `want` those that
+/// only an io_uring has. The rings are asked when one of these has nobody else: there can be hundreds in each process of a server
+/// (PostgreSQL 18 makes one for each connection it allows, and every process of it has them all), and the kernel writes out each.
+pub fn socket_owners(want: impl IntoIterator<Item = u64>) -> HashMap<u64, String> {
+    let (mut map, mut rings, proc) = (HashMap::new(), Vec::new(), Path::new("/proc"));
+    let who = |pid: i32| format!("{pid}/{}", sanitize(text(format!("/proc/{pid}/comm")).unwrap_or_default().trim()));
     for pid in pids() {
-        let has = fds::sockets(Path::new("/proc"), pid as u32);
+        let (has, more) = fds::sockets_and_rings(proc, pid as u32);
+        rings.extend(more.into_iter().map(|(task, fd)| (pid, task, fd)));
         if has.is_empty() {
             continue;
         }
-        let who = format!("{pid}/{}", sanitize(text(format!("/proc/{pid}/comm")).unwrap_or_default().trim()));
+        let who = who(pid);
         for s in has {
             // The first process seen keeps the socket: one shared across a fork lists under one of
             // them. systemd (PID 1) gives way, though: with socket activation it holds the listening
             // socket for the service it starts (ssh.socket for sshd), and the service says more.
             map.entry(s.inode).and_modify(|e: &mut String| if e.starts_with("1/") && pid != 1 { e.clone_from(&who) }).or_insert_with(|| who.clone());
+        }
+    }
+    if !rings.is_empty() && want.into_iter().any(|i| i != 0 && !map.contains_key(&i)) {
+        for (pid, task, fd) in rings {
+            for i in fds::in_ring(&fds::at(proc, pid as u32, task, &format!("fdinfo/{fd}"))) {
+                map.entry(i).or_insert_with(|| who(pid));
+            }
         }
     }
     map

@@ -335,5 +335,7 @@ pub mod tests {
         assert!(!found.is_empty() && found.iter().all(|s| s.ring && s.fd == ring.as_raw_fd() as u32), "{found:?}");
         let who = crate::sys::net::sockets(true).into_iter().find(|l| l.port == port && l.proto == "tcp").map(|l| l.process).unwrap();
         assert!(who.starts_with(&format!("{}/", std::process::id())), "{who}");
+        // the rings are only asked for what nobody else has: a server can have a hundred thousand
+        assert!(!proc::socket_owners([]).contains_key(&inode) && proc::socket_owners([inode]).contains_key(&inode));
     }
 }
