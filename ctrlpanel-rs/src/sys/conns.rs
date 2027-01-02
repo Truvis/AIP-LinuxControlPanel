@@ -5729,14 +5729,22 @@ mod tests {
     }
 
     /// Hand flows over; the connection tracking says `known` of those that fit no socket.
+    /// (Looked at after everything that packets tell in these tests, but where there are thousands: that would be most of what is measured.)
+    fn in_step(t: &Table) {
+        t.talks.iter().filter(|t| t.all.len() < 1000).for_each(|t| _ = t.without_row());
+    }
+
     fn hear(t: &mut Table, v: &[Flow], known: Known, now: Now) {
         for f in t.flows(v.to_vec(), now) {
             t.settle(f, known, false, now);
         }
+        in_step(t);
     }
 
     fn beat(t: &mut Table, now: Now) -> Vec<Flow> {
-        t.beat(&crate::sys::capwire::Beat::default(), now)
+        let again = t.beat(&crate::sys::capwire::Beat::default(), now);
+        in_step(t);
+        again
     }
 
     fn app(c: &Conn) -> (&str, &str) {
@@ -7602,6 +7610,26 @@ mod tests {
             eprintln!("{what}");
             assert!(few.into_iter().zip(lots).all(|(few, lots)| lots < few * 10), "{what}");
         }
+    }
+
+    /// The list of the connections without a row is no longer than there are any, however many come and go: from as many addresses as
+    /// somebody makes up, and between the same ends again and again.
+    #[test]
+    fn the_list_of_those_without_a_row_goes_with_them() {
+        let mut t = closer_table();
+        t.dump(&own(), &[listener(900_000, "0.0.0.0:443")], at(1000));
+        for round in 0..6u64 {
+            let now = 2000 + round * 1000;
+            let of = |n: u64| Flow { ours: Some(false), ..flow(round * 10_000 + n, TCP, &if n < 50 { format!("198.18.0.1:{}", 5000 + n) } else { format!("100.{}.{}.1:5000", round, n % 200) }, "10.0.0.5:443", [1, 2], now, now) };
+            hear(&mut t, &(0..250).map(of).collect::<Vec<_>>(), Known::Plain, at(now + 10));
+            // (half of them get one)
+            t.dump(&own(), &(0..125).map(|n| sock(round * 1000 + n, ESTAB, "10.0.0.5:443", &of(n).key.a.to_string())).chain([listener(900_000, "0.0.0.0:443")]).collect::<Vec<_>>(), at(now + 20));
+            t.tidy(at(now + 30));
+            let (there, listed) = t.talks.as_ref().unwrap().without_row();
+            assert!(there >= 125 && listed == there, "round {round}: {there} without a row, {listed} listed");
+        }
+        t.tidy(at(400_000));
+        assert_eq!(t.talks.as_ref().unwrap().without_row(), (0, 0));
     }
 
     /// Thousands of resets from one address wait for their packets, which were never read: a connection that begins after them doesn't go

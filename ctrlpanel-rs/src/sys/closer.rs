@@ -1167,6 +1167,14 @@ impl Talks {
         self.flows.get(&id).map(|x| x.sides).unwrap_or_default()
     }
 
+    /// How many TCP connections without a row there are, and entries in the list of them: each has its own, and some have got one since.
+    #[cfg(test)]
+    pub fn without_row(&self) -> (usize, usize) {
+        let all: BTreeSet<Rowless> = self.past.iter().flat_map(|(e, v)| v.iter().map(move |t| (e, t))).chain(&self.all).filter_map(|(e, t)| rowless(e, t)).collect();
+        assert!(all.is_subset(&self.rowless), "a connection without a row isn't in the list of those");
+        (all.len(), self.rowless.len())
+    }
+
     /// How many flows are followed.
     #[cfg(test)]
     pub fn followed(&self) -> usize {
