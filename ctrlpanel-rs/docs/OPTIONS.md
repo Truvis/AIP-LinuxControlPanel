@@ -1,6 +1,6 @@
 # ctrlpanel options reference
 
-Everything ctrlpanel 0.7.0 accepts: commands, options, the keys of the full-screen panel, the
+Everything ctrlpanel 0.7.1 accepts: commands, options, the keys of the full-screen panel, the
 environment it reads, the files it writes and its exit status. `ctrlpanel --help` is the short
 version and `man ctrlpanel` (or `ctrlpanel manpage | man -l -`) the long one. A unit test fails
 if this page, the man page or a completion script misses a command or option from `--help`, or this
@@ -668,14 +668,16 @@ packets were read stays without one. Packets are read where the panel runs: what
 loopback, or to another one without passing this machine's interfaces, is in the list without protocol and name.
 What a site is called is what the client asked for, which it can choose; with an
 Encrypted ClientHello it may be a front. Where the name comes from DNS, any program here can have asked for it, and
-asked a server of its own; what a container was told names that container's connections alone.
+asked a server of its own; what a container was told names that container's connections alone (but see below for one with
+its own part of a network card).
 
 Root in a container can give itself any address, and write any sender into its packets. So which container a
 connection belongs to is told by the interface its packets come and go by (the container's veth pair, or its part of a
 network card), and where there are none of its own (a published port) by this machine's routes, never by what is
 said inside. What it sends over its veth pair in this machine's name, or with an address that nobody in its network has,
 is a line of its own; what it sends in another container's name is nobody's. A container with its own part of a network
-card (macvlan, ipvlan) can still send in this machine's name: such a line names the program here that has that port, or none.
+card (macvlan, ipvlan) can still send and ask in this machine's name: such a line names the program here that has that
+port, or none.
 
 ### Protocols
 

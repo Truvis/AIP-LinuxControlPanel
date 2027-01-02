@@ -10,7 +10,7 @@ and can roll it back.
 
 | At a glance | |
 |---|---|
-| **Version** | 0.7.0 |
+| **Version** | 0.7.1 |
 | **Language** | Rust 2024 edition, Rust 1.88 or newer, [ratatui](https://ratatui.rs) on a patched crossterm |
 | **Runs on** | Linux with systemd, tested on every release it supports: Debian 12 and 13; Ubuntu 22.04, 24.04 and 26.04; AlmaLinux 8, 9 and 10; Rocky 8; CentOS Stream 9 and 10; Fedora 41 and 44; Amazon Linux 2023; Arch. The command line also runs in containers without systemd (19 images, CentOS 7 and Debian 11 among them); on the end-of-life CentOS 7 and Stream 8 the repository catalog points the dead mirrors at vault.centos.org |
 | **Footprint** | one binary of about 21 MB (7 MB to download as a .deb or .rpm); no daemon, no agent, no listening port (unless you turn on the network monitor, a systemd timer that takes one sample a minute, or its Prometheus endpoint, a systemd socket on 127.0.0.1 unless told otherwise) |
@@ -133,22 +133,22 @@ is open keeps working until you close it. `ctrlpanel --version` says what is ins
 
 ```bash
 # Debian, Ubuntu, Proxmox VE
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.7.0/ctrlpanel_0.7.0-1_amd64.deb
-sudo apt install ./ctrlpanel_0.7.0-1_amd64.deb
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.7.1/ctrlpanel_0.7.1-1_amd64.deb
+sudo apt install ./ctrlpanel_0.7.1-1_amd64.deb
 ```
 
 ```bash
 # RHEL, AlmaLinux, Rocky, Fedora
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.7.0/ctrlpanel-0.7.0-1.x86_64.rpm
-sudo dnf install ./ctrlpanel-0.7.0-1.x86_64.rpm
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.7.1/ctrlpanel-0.7.1-1.x86_64.rpm
+sudo dnf install ./ctrlpanel-0.7.1-1.x86_64.rpm
 ```
 
 ```bash
 # Arch, and any other distribution: the binary, installed with its man page and completions
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.7.0/ctrlpanel-x86_64-linux-gnu
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.7.0/ctrlpanel-rs-0.7.0.tar.gz
-curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.7.0/SHA256SUMS
-tar xzf ctrlpanel-rs-0.7.0.tar.gz
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.7.1/ctrlpanel-x86_64-linux-gnu
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.7.1/ctrlpanel-rs-0.7.1.tar.gz
+curl -fLO https://github.com/Truvis/AIP-LinuxControlPanel/releases/download/v0.7.1/SHA256SUMS
+tar xzf ctrlpanel-rs-0.7.1.tar.gz
 sudo sh ctrlpanel-rs/packaging/install.sh --bin ./ctrlpanel-x86_64-linux-gnu
 ```
 
