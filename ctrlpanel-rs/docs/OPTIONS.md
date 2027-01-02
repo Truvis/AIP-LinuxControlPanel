@@ -691,6 +691,8 @@ program here that has that port:
   CAP_NET_RAW, which Docker gives unless told otherwise (`--cap-drop NET_RAW`), the second CAP_NET_ADMIN
 - one whose part of the card never had an address since the reading began: it isn't known to have one
 - what passes an Open vSwitch, which can write other link addresses into it
+- what has the same addresses and ports as a connection that this machine has by another interface: it can be that, passed on by
+  a router, so it has no line and counts nowhere
 
 And the other way round where a single interface is read (`packets eth0`): what this machine sends by way of a container or a
 virtual machine that is its router, and translates nothing, comes by the card in that one's frames and is taken for that one's.

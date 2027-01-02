@@ -267,6 +267,8 @@ struct Slot {
     beside: bool,
     /// The link address that it was sent with.
     by: Option<[u8; 6]>,
+    /// The interfaces by which each direction left with a link address of this machine's, the last ones: a bridge, its port, a card.
+    ways: [[i32; 3]; 2],
     /// UDP from a port here that others come to as well.
     shared: bool,
     net: u128,
@@ -479,10 +481,14 @@ impl Tracker {
             (path.other, path.here, path.lent) = (false, true, true);
         }
         // in this machine's name, but by somebody else: that stands beside what this machine sends itself, and so does what is answered to
-        // it. (Where it was seen on its way before, on the cable it came in by, it belongs there)
+        // it. Not where it was seen on its way before: on the cable it came in by; or as this machine's own, which went another way and was
+        // passed on, by a container or a virtual machine that is its router or by one out there
         let beside = if path.other && self.is_own(src) {
             let s = known.and_then(|i| self.slots.get(i as usize)).and_then(Option::as_ref);
-            s.is_none_or(|s| s.path[usize::from(s.flow.key.a != from)].is_none_or(|w| w.here))
+            s.is_none_or(|s| {
+                let dir = usize::from(s.flow.key.a != from);
+                s.path[dir].is_none_or(|w| w.here && s.ways[dir].contains(&path.ifindex))
+            })
         } else {
             known.is_none() && !path.here && !self.cards.is_empty() && self.index.contains_key(&(ends, true))
         };
@@ -517,6 +523,10 @@ impl Tracker {
         };
         let s = self.slot(i)?;
         let dir = usize::from(s.flow.key.a != from);
+        if path.out && path.here && !path.other && !s.ways[dir].contains(&path.ifindex) {
+            s.ways[dir].rotate_right(1);
+            s.ways[dir][0] = path.ifindex;
+        }
         self.last.to_server = s.proven.then_some(dir == 0);
         self.last.repeated = !self.count(i, dir, p, h, path);
         if !self.last.repeated {
@@ -799,6 +809,7 @@ impl Tracker {
             side,
             beside,
             by: None,
+            ways: [[0; 3]; 2],
             shared: own && h.l4 == UDP && self.serves(UDP, h.sport),
             net,
             rank: Rank::Open,
@@ -2597,7 +2608,7 @@ pub mod tests {
         };
         for (asker, cable, over) in [("203.0.113.66:4999", 2, None), ("172.17.0.2:4999", 7, Some(8))] {
             let mut t = machine();
-            t.place(Place { shared: [2].into(), inner: [7, 8].into(), cards: [(2, 2), (7, 9), (8, 9)].into(), ..t.at().clone() });
+            t.place(Place { shared: [2].into(), inner: [7, 8].into(), cards: [(2, 2), (7, 9), (8, 9)].into(), macs: [(2, mine), (9, mine)].into(), ..t.at().clone() });
             let forged = |t: &mut Tracker, ms| {
                 let p = || Sent::out(UDP, "10.0.0.5:123", asker).by(theirs).at(ms).with(&[1; 1000]);
                 over.into_iter().for_each(|i| _ = p().on(i, 0).add(t));
@@ -2609,10 +2620,28 @@ pub mod tests {
             assert_eq!(sums(&mut t), [(4999, over.unwrap_or(cable), false, over.is_none(), 5000)].map(|x| (x.0, x.1, over.is_none(), x.3, x.4)), "{asker}");
             // and this machine's own answer, which goes by the bridge (6), or by the card with its link address
             let own = over.map_or(2, |_| 6);
-            Sent::out(UDP, "10.0.0.5:123", asker).on(own, 4).by(mine).at(100).with(b"abc").add(&mut t);
+            for i in BTreeSet::from([own, cable]) {
+                Sent::out(UDP, "10.0.0.5:123", asker).on(i, 4).by(mine).at(100).with(b"abc").add(&mut t);
+            }
             (0..5).for_each(|n| forged(&mut t, 200 + 3000 * n));
             let theirs = if over.is_some() { 5000 } else { 10_000 };
             assert_eq!(sums(&mut t), [(4999, own, true, false, 3), (4999, cable, true, true, theirs)], "{asker}");
+        }
+        // what this machine sends by its bridge (6) and a cable (7) to a container that is its router comes by the card in that one's frames: it
+        // is the same. So is what goes to another network card and comes back from a router out there, to a container on a bridge (8)
+        for (way, back) in [([6, 7], 2), ([2, 2], 8)] {
+            let mut t = machine();
+            t.place(Place { inner: [7, 8].into(), cards: [(2, 2), (7, 9), (8, 9)].into(), macs: [(2, mine), (9, mine)].into(), ..t.at().clone() });
+            for ms in [0, 10, 5000] {
+                let p = |i, mac| Sent::out(UDP, MINE, "203.0.113.66:4444").on(i, 4).by(mac).at(ms).with(b"abc");
+                p(way[0], mine).add(&mut t);
+                if way[1] != way[0] {
+                    p(way[1], mine).add(&mut t);
+                }
+                p(back, theirs).add(&mut t);
+            }
+            let f = only(&mut t);
+            assert_eq!((f.ours, f.other, f.ifindex[0], f.payload), (Some(true), [false; 2], way[0], [9, 0]));
         }
         // the same where one interface is read, the card in that bridge (7): this machine answered by that itself
         let mut t = machine();
