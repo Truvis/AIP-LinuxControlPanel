@@ -226,7 +226,9 @@ impl Survey {
                 // (every interface has a link-local address of its own, and the same ones can be anywhere)
                 odd |= !h.claim(s, *ip, road, &links) && (h.of(*ip).is_empty() || !h.lead.contains_key(&ns)) && !matches!(ip, IpAddr::V6(a) if a.is_unicast_link_local());
             }
-            let (Some(pid), true) = (s.pid, odd) else {
+            // (root in there can take its address away: it has its part of the card all the same)
+            let has_part = self.tied.get(&ns).is_some_and(|t| !t.here.is_empty());
+            let Some(pid) = s.pid.filter(|_| odd || has_part) else {
                 self.odd.remove(&ns);
                 continue;
             };
@@ -1974,6 +1976,23 @@ pub mod tests {
             let out = Way { ifindex: 2, out: true, down: 2, other: false };
             assert_eq!(h.whose("10.0.0.51".parse().unwrap(), out, Way::default()), Whose::In(&place(15)));
             assert_eq!(h.whose("10.0.0.50".parse().unwrap(), out, Way::default()), Whose::Soon, "{order:?}");
+        }
+    }
+
+    /// Root in a container with a part of the card takes its address away. It has that part all the same.
+    #[test]
+    fn a_part_of_the_card_stays_known() {
+        let (p, links) = (place(14), [Link { address: Some([2, 0, 0, 0, 0, 2]), ..link(2, "") }]);
+        let mut s = Survey::default();
+        s.tied.insert(14, Tied { at: Instant::now(), ips: ["10.0.0.50".parse().unwrap()].into(), here: vec![2], to: vec![] });
+        for ips in [vec!["10.0.0.50".parse().unwrap()], vec![]] {
+            let mut h = Homes::default();
+            h.add(&Place::default(), ["10.0.0.5".parse().unwrap()]);
+            h.links(&links, &HashMap::new());
+            s.settle(&mut h, &links, &[Said { place: &p, pid: Some(1), ips: ips.into_iter().collect() }], false);
+            h.cards(&links);
+            assert_eq!(h.place.cards, [(2, 2)].into());
+            assert_eq!(h.whose("10.0.0.5".parse().unwrap(), Way { ifindex: 2, out: true, down: 2, other: true }, Way::default()), Whose::In(&p));
         }
     }
 
