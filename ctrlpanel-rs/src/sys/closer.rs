@@ -491,9 +491,9 @@ impl Ends {
     }
 }
 
-/// Those of one port in a namespace whose other end is at `to`, whatever this end's own address is. A port that everybody comes to
-/// has thousands: the others are stepped over.
-pub fn of_port_to<V>(all: &BTreeMap<Ends, V>, sid: u32, l4: u8, port: u16, to: IpAddr) -> impl Iterator<Item = (&Ends, &V)> {
+/// Those of one port in a namespace whose other end is at `to`, on `there` (None: on any port), whatever this end's own address is. A
+/// port that everybody comes to has thousands: the others are stepped over.
+pub fn of_port_to<V>(all: &BTreeMap<Ends, V>, sid: u32, l4: u8, port: u16, to: IpAddr, there: Option<u16>) -> impl Iterator<Item = (&Ends, &V)> {
     let (first, last) = Ends::of_port(sid, l4, port).into_inner();
     let mut from = Included(first);
     let own = std::iter::from_fn(move || {
@@ -502,7 +502,7 @@ pub fn of_port_to<V>(all: &BTreeMap<Ends, V>, sid: u32, l4: u8, port: u16, to: I
         Some(ip)
     });
     let end = move |ip, p| Ends { sid, l4, port, ip, remote: SocketAddr::new(to, p) };
-    own.flat_map(move |ip| all.range(end(ip, 0)..=end(ip, u16::MAX)))
+    own.flat_map(move |ip| all.range(end(ip, there.unwrap_or(0))..=end(ip, there.unwrap_or(u16::MAX))))
 }
 
 /// One flow's part in it, seen from the socket: received, then sent.
@@ -685,6 +685,14 @@ fn before(past: &mut Vec<Talk>, id: u64, own: bool) -> Option<&mut Talk> {
 /// A flow, and the sockets at its two ends: a socket's connection, and whether the flow has the same ends as that.
 pub type Sides = [Option<(Ends, bool)>; 2];
 
+/// The namespace's number, this end's port, the other end's address, when it began; and the rest of its ends: this end's address, and
+/// the other end's port.
+type Rowless = (u32, u16, IpAddr, i64, IpAddr, u16);
+
+fn rowless(e: &Ends, t: &Talk) -> Option<Rowless> {
+    (e.l4 == TCP && t.row == 0).then_some((e.sid, e.port, e.remote.ip(), t.first, e.ip, e.remote.port()))
+}
+
 /// A flow that is followed.
 #[derive(Clone, Copy, Debug, Default)]
 struct Followed {
@@ -717,6 +725,8 @@ pub struct Talks {
     pub all: BTreeMap<Ends, Talk>,
     /// TCP's earlier connections between the same ends, the oldest first: packets can be told of when the next one has begun.
     pub past: BTreeMap<Ends, Vec<Talk>>,
+    /// TCP connections that had no row when they were told of: by namespace, port and the other end's address, in the order they began.
+    rowless: BTreeSet<Rowless>,
     flows: HashMap<u64, Followed>,
     /// Flows whose ends are nobody's here: since when, when they were told last, and as they were then.
     strange: HashMap<u64, (Duration, Duration, Flow)>,
@@ -766,6 +776,7 @@ impl Talks {
                     && let Some(t) = before(self.past.entry(ends).or_default(), f.id, own)
                 {
                     t.hear(f, side, own, &self.homes, now);
+                    self.rowless.extend(rowless(&ends, t));
                 }
                 continue;
             }
@@ -778,6 +789,7 @@ impl Talks {
                 }
             }
             t.hear(f, side, own, &self.homes, now);
+            self.rowless.extend(rowless(&ends, t));
             // (a beat comes every second, unless that process isn't ours any more)
             if self.moving.len() < 4 * TALKS_MAX {
                 self.moving.push(ends);
@@ -894,7 +906,33 @@ impl Talks {
         if t.row != 0 {
             (t.row, t.closed) = (0, Some((now.wall, t.sums(), now.mono)));
         }
-        self.all.entry(to).or_insert(t);
+        self.put(to, t);
+    }
+
+    fn put(&mut self, ends: Ends, t: Talk) {
+        self.rowless.extend(rowless(&ends, &t));
+        self.all.entry(ends).or_insert(t);
+    }
+
+    /// Of the TCP connections on a port in a namespace with somebody at this address that have no row the last one that began, not after
+    /// `until`, and that is `it`. All of a load balancer's come from one address: those that have a row aren't looked at.
+    pub fn last_without_row(&mut self, sid: u32, port: u16, to: IpAddr, until: i64, it: impl Fn(&Ends, &Talk) -> bool) -> Option<(i64, Ends)> {
+        let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let (mut stale, mut found) = (Vec::new(), None);
+        for x in self.rowless.range((sid, port, to, i64::MIN, any, 0)..(sid, port, to, until.saturating_add(1), any, 0)).rev() {
+            let e = Ends { sid, l4: TCP, port, ip: x.4, remote: SocketAddr::new(to, x.5) };
+            let Some(t) = self.past.get(&e).into_iter().flatten().chain(self.all.get(&e)).find(|t| rowless(&e, t) == Some(*x)) else {
+                // it has one by now, or has gone: it is looked at this once
+                stale.push(*x);
+                continue;
+            };
+            if it(&e, t) {
+                found = Some((x.3, e));
+                break;
+            }
+        }
+        stale.iter().for_each(|x| _ = self.rowless.remove(x));
+        found
     }
 
     /// Take over such an end, for the flows it is made of.
@@ -904,7 +942,7 @@ impl Talks {
                 *s = Some((ends, p.own));
             }
         }
-        self.all.entry(ends).or_insert(t);
+        self.put(ends, t);
     }
 
     /// Other addresses are at home now: the flows that may have to do with them, to be looked at once more.
@@ -1001,6 +1039,9 @@ impl Talks {
             v.retain(|t| now.saturating_sub(t.moved) <= SPOKEN_FOR);
             !v.is_empty()
         });
+        // (most of those that began since have got one)
+        let left = self.past.iter().flat_map(|(e, v)| v.iter().map(move |t| (e, t))).chain(&self.all).filter_map(|(e, t)| rowless(e, t));
+        self.rowless = left.collect();
         if now.saturating_sub(self.kept) < Duration::from_secs(10) && self.flows.len() < TALKS_MAX / 2 {
             return;
         }
@@ -1581,10 +1622,12 @@ pub mod tests {
             all.insert(Ends { sid, l4, port, ..e("10.0.0.5:443", "192.0.2.7:7") }, 99);
         }
         all.insert(e("10.0.0.6:443", "192.0.2.7:65535"), 1);
-        let found = |to: &str| of_port_to(&all, 1, TCP, 443, to.parse().unwrap()).map(|(e, n)| (e.ip.to_string(), e.remote.port(), *n)).collect::<Vec<_>>();
+        let found = |to: &str| of_port_to(&all, 1, TCP, 443, to.parse().unwrap(), None).map(|(e, n)| (e.ip.to_string(), e.remote.port(), *n)).collect::<Vec<_>>();
         assert_eq!(found("192.0.2.7"), [("10.0.0.5", 7, 0), ("10.0.0.6", 1007, 1), ("10.0.0.6", 65535, 1), ("::1", 2007, 2), ("2001:db8::1", 3007, 3)].map(|(a, p, n)| (a.to_string(), p, n)));
         assert_eq!(found("2001:db8::27").len(), 4);
-        assert!(found("192.0.2.99").is_empty() && of_port_to(&all, 1, TCP, 80, "192.0.2.7".parse().unwrap()).next().is_none());
+        assert!(found("192.0.2.99").is_empty() && of_port_to(&all, 1, TCP, 80, "192.0.2.7".parse().unwrap(), None).next().is_none());
+        let exact: Vec<IpAddr> = of_port_to(&all, 1, TCP, 443, "192.0.2.7".parse().unwrap(), Some(1007)).map(|x| x.0.ip).collect();
+        assert_eq!(exact, ["10.0.0.6".parse::<IpAddr>().unwrap()]);
     }
 
     /// The same bytes on both sides of a translation count once; a flow that had to go and goes on counts on.

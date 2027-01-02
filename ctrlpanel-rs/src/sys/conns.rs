@@ -1052,10 +1052,10 @@ pub struct Table {
     /// The closed connections that these ends had, the last one at the end.
     late: HashMap<Ends, Vec<Key>>,
     /// UDP sockets that have closed, by port, and the port of each in the order they did; and closed connections whose port the
-    /// kernel forgot, by this end's port and the other end's address.
+    /// kernel forgot, by this end's port and the other end's address, with when they did.
     lately: HashMap<u16, VecDeque<Shut>>,
     shut: VecDeque<u16>,
-    portless: HashMap<(u16, IpAddr), Vec<Key>>,
+    portless: HashMap<(u16, IpAddr), VecDeque<(i64, Key)>>,
     /// The IDs of containers whose names an engine is asked for, now or in a moment.
     asked: HashSet<String>,
     /// How often the rows of `spoken` were counted.
@@ -1118,7 +1118,7 @@ impl Table {
         if let Some(o) = self.closed.remove(&key) {
             let new = (BEFORE, o.row.conn.id);
             let late = self.late.get_mut(&Ends::new(o.sid, o.row.conn.l4, o.row.conn.local, o.row.conn.remote));
-            late.into_iter().flatten().chain(self.portless.values_mut().flatten()).filter(|k| **k == key).for_each(|k| *k = new);
+            late.into_iter().flatten().chain(self.portless.values_mut().flatten().map(|x| &mut x.1)).filter(|k| **k == key).for_each(|k| *k = new);
             self.closed.insert(new, o);
         }
     }
@@ -2381,7 +2381,7 @@ impl Table {
             if s.remote.port() == 0 {
                 ends.extend(self.spoken.range(Ends::of_port(r.sid, UDP, port)).map(|x| *x.0).filter(|e| one.fits(e) && !left(e)));
             } else {
-                ends.extend(closer::of_port_to(&self.spoken, r.sid, UDP, port, s.remote.ip()).map(|x| *x.0).filter(|e| one.fits(e)));
+                ends.extend(closer::of_port_to(&self.spoken, r.sid, UDP, port, s.remote.ip(), Some(s.remote.port())).map(|x| *x.0).filter(|e| one.fits(e)));
             }
         }
         for e in ends {
@@ -2420,14 +2420,12 @@ impl Table {
         let sids: Vec<u32> = if o.sid == SOMEWHERE { self.rooms.iter().map(|r| r.sid).filter(|s| *s != OWN).collect() } else { vec![o.sid] };
         if c.l4 == TCP && !c.port_known() {
             let port = c.local.port();
-            let now = sids.iter().flat_map(|sid| closer::of_port_to(&talks.all, *sid, TCP, port, c.remote.ip()));
-            let past = sids.iter().flat_map(|sid| closer::of_port_to(&talks.past, *sid, TCP, port, c.remote.ip())).flat_map(|(e, v)| v.iter().map(move |t| (e, t)));
-            let found = now.chain(past).filter(|(e, t)| forgotten(o, e, t)).max_by_key(|(_, t)| t.first).map(|(e, _)| *e);
-            let Some(e) = found else {
+            let found = sids.iter().filter_map(|sid| talks.last_without_row(*sid, port, c.remote.ip(), closed + APART, |e, t| forgotten(o, e, t))).max_by_key(|x| x.0);
+            let Some((_, e)) = found else {
                 if self.portless.len() < CLOSED_MAX {
                     let same = self.portless.entry((port, c.remote.ip())).or_default();
                     if same.len() < CLOSED_MAX {
-                        same.push(key);
+                        same.push_back((closed, key));
                     }
                 }
                 return;
@@ -2462,9 +2460,12 @@ impl Table {
         let Some(same) = self.portless.get_mut(&at) else { return };
         for t in before.into_iter().flatten().chain(last) {
             // (rather one that was still there when this one began: the time of a close is that of its message)
-            let fits = |k: &Key, late: i64| self.closed.get(k).is_some_and(|o| forgotten(o, e, t) && t.first <= o.row.conn.closed.unwrap_or(0) + late);
-            let Some(n) = [0, APART].into_iter().find_map(|late| same.iter().position(|k| fits(k, late))) else { continue };
-            let key = same.remove(n);
+            // (they stand in the order they closed: those that had by then aren't looked at, there can be thousands)
+            let first = |late: i64| {
+                let from = same.partition_point(|x| x.0 + late < t.first);
+                (from..same.len()).find(|n| same.get(*n).and_then(|x| self.closed.get(&x.1)).is_some_and(|o| forgotten(o, e, t)))
+            };
+            let Some((_, key)) = first(0).or_else(|| first(APART)).and_then(|n| same.remove(n)) else { continue };
             if let Some(o) = self.closed.get_mut(&key) {
                 remember(&mut o.row, e);
                 t.row = o.row.conn.id;
@@ -2541,7 +2542,7 @@ impl Table {
             self.forget_shut();
         }
         self.portless.retain(|_, v| {
-            v.retain(|k| self.closed.get(k).is_some_and(|o| now.mono.saturating_sub(o.at) < PORT_WAIT));
+            v.retain(|(_, k)| self.closed.get(k).is_some_and(|o| now.mono.saturating_sub(o.at) < PORT_WAIT));
             !v.is_empty()
         });
         self.late.retain(|_, v| {
@@ -7363,16 +7364,21 @@ mod tests {
     }
 
     /// A close costs the same on a port that 200 others are on and on one with 20,000: a program that resets what comes to it, whose
-    /// port the kernel forgets, and a UDP server with a socket for each client. Nobody has the table for seconds then.
+    /// port the kernel forgets, and a UDP server with a socket for each client. Nobody has the table for seconds then. The same when all
+    /// of them come from one address, as a load balancer's do, with a row each or without (there is no room for more).
     #[test]
     fn a_close_on_a_crowded_port_costs_no_more() {
-        let far = |n: u64| format!("100.{}.{}.{}:{}", n >> 16, n >> 8 & 255, n & 255, 1024 + n % 50_000);
         let server = "10.0.0.5:443";
-        let cost = |many: u64| {
+        let cost = |many: u64, balanced: bool, in_rows: bool| {
+            let far = |n: u64| if balanced { format!("100.64.0.1:{}", 1024 + n) } else { format!("100.{}.{}.{}:{}", n >> 16, n >> 8 & 255, n & 255, 1024 + n % 50_000) };
             let mut t = closer_table();
             t.dump(&own(), &[listener(900_000, "0.0.0.0:443"), udp(900_001, CLOSE, "0.0.0.0:443", "0.0.0.0:0")], at(1000));
             let of = |l4, n: u64| Flow { ours: Some(false), ..flow(n + if l4 == UDP { 1 << 32 } else { 0 }, l4, &far(n), server, [100, 200], 1000, 1000) };
             hear(&mut t, &(1..=many).flat_map(|n| [of(TCP, n), of(UDP, n.min(SPOKEN_MAX as u64 - 1))]).collect::<Vec<_>>(), Known::Plain, at(1100));
+            if in_rows {
+                let doors = [listener(900_000, "0.0.0.0:443"), udp(900_001, CLOSE, "0.0.0.0:443", "0.0.0.0:0")];
+                t.dump(&own(), &(151..=many).map(|n| sock(n, ESTAB, server, &far(n))).chain(doors).collect::<Vec<_>>(), at(1400));
+            }
             let before = worked();
             for n in 1..=150 {
                 // one whose packets were read, one of which none is known, and then those come
@@ -7382,14 +7388,18 @@ mod tests {
                 t.close(&udp(70_000 + n, CLOSE, server, &far(n)), None, at(1500));
             }
             let cost = worked() - before;
-            let port = |ip: &str| rows(&t).iter().find(|c| c.remote.ip() == a(ip).ip() && c.l4 == TCP).map(|c| (c.remote.port(), c.state));
-            assert_eq!((port(&far(7)), port("198.18.0.7:0")), (Some((a(&far(7)).port(), State::Closed)), Some((900, State::Closed))));
-            assert!(t.portless.values().all(Vec::is_empty));
+            // each has its port again, and none has another one's
+            let over: Vec<SocketAddr> = rows(&t).iter().filter(|c| c.l4 == TCP && c.state == State::Closed).map(|c| c.remote).collect();
+            assert!(over.iter().all(|r| r.port() > 0) && (over.len(), over.iter().collect::<HashSet<_>>().len()) == (300, 300), "{over:?}");
+            assert!(balanced && !in_rows || (1..=150).all(|n| over.contains(&a(&far(n)))), "{over:?}");
+            assert!(t.portless.values().all(VecDeque::is_empty));
             cost
         };
-        let (few, lots) = (cost(200), cost(20_000));
-        eprintln!("450 closes: {few:?} beside 200, {lots:?} beside 20,000");
-        assert!(lots < few * 10, "{few:?} beside 200, {lots:?} beside 20,000");
+        for (balanced, in_rows) in [(false, false), (true, true), (true, false)] {
+            let (few, lots) = (cost(200, balanced, in_rows), cost(19_000, balanced, in_rows));
+            eprintln!("450 closes: {few:?} beside 200, {lots:?} beside 19,000; from one address: {balanced}, in rows: {in_rows}");
+            assert!(lots < few * 10, "{few:?} beside 200, {lots:?} beside 19,000; from one address: {balanced}, in rows: {in_rows}");
+        }
     }
 
     /// A tunnel that has something to say every half a minute, for days: each time its flow has a new number and begins at 0. It is one
