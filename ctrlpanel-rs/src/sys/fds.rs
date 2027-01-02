@@ -125,6 +125,7 @@ pub fn stand_in(proc: &Path, pid: u32) -> Option<u32> {
 /// tells in a microsecond whether two share them (kcmp(2)); where it can't be asked, the number of them tells (since Linux 6.2).
 pub fn apart(proc: &Path, pid: u32, first: u32) -> Vec<u32> {
     let many = |t: u32| std::fs::metadata(at(proc, pid, t, "fd")).map_or(0, |m| m.len());
+    let alike = |t: u32| (0..5).any(|_| as_many(many(first), many(t), many(first)));
     let same = |t: u32| {
         if proc != Path::new("/proc") {
             return false;
@@ -133,10 +134,16 @@ pub fn apart(proc: &Path, pid: u32, first: u32) -> Vec<u32> {
         match unsafe { libc::syscall(libc::SYS_kcmp, first as libc::c_long, t as libc::c_long, 2 as libc::c_long, 0 as libc::c_long, 0 as libc::c_long) } {
             0 => true,
             n if n > 0 => false,
-            _ => many(t) == many(first),
+            _ => alike(t),
         }
     };
     tasks(proc, pid).filter(|t| *t != first && !same(*t)).collect()
+}
+
+/// Whether a thread has as many files as the first one had just before and just after. In a busy program they come and go all the time: one
+/// look at each would say of most of its threads that they have files of their own, and then each of these is read whole.
+fn as_many(before: u64, n: u64, after: u64) -> bool {
+    (before.min(after)..=before.max(after)).contains(&n)
 }
 
 /// The sockets among the files registered with an io_uring, by its /proc/PID/fdinfo/FD. A program can hand a socket to one, close its
@@ -246,6 +253,15 @@ pub mod tests {
         assert_eq!(says(400, 1), "");
         assert_eq!([says(400, 2), says(400, 3), says(400, 4)], ["only an io_uring of it has it (descriptor 4), not its own list of open files", "only its thread 401 has it (descriptor 6), not its own list of open files", "only an io_uring of its thread 401 has it (descriptor 7), not its own list of open files"]);
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// Where the kernel can't be asked whether two threads share their files (in a container without CAP_SYS_PTRACE), the number of them
+    /// tells, also while it goes up and down.
+    #[test]
+    fn as_many_files_as_the_first() {
+        for (before, n, after, same) in [(7, 7, 7, true), (7, 9, 9, true), (12, 9, 7, true), (7, 8, 7, false), (7, 3, 9, false), (0, 5, 0, false)] {
+            assert_eq!(as_many(before, n, after), same, "{before} {n} {after}");
+        }
     }
 
     /// A process with very many files, and threads with a list each: what the scan asks of them takes as long as there are files.
