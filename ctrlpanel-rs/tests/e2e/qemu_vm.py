@@ -15,6 +15,8 @@ and block devices of their own). $CTRLPANEL_VM_DISK_BUS ("sata,nvme,scsi") puts 
 other buses in order (virtio for the rest): QEMU's SATA and NVMe drives answer SMART (e2e-smart.sh).
 $CTRLPANEL_VM_ACPI (comma-separated .aml files) adds ACPI tables,
 such as thermal-zones.aml for e2e-temps.sh (compile thermal-zones.asl with iasl, acpica-tools).
+$CTRLPANEL_VM_NIC is another network than QEMU's own, which reaches what the host reaches: what its -nic
+takes, a tap device of a network namespace for instance (capture-closer.sh).
 
   vm.py boot NAME IMAGE [MEM]   start NAME from a fresh overlay of IMAGE, wait for the login prompt, log in as root
   vm.py run NAME 'CMD' [TIMEOUT] run CMD as root in the guest, print its output, exit with its status
@@ -149,7 +151,7 @@ def boot(name, image, mem="2048"):
          *extra,
          # extra ACPI tables, such as thermal zones for the temperature test (comma-separated)
          *[a for f in os.environ.get("CTRLPANEL_VM_ACPI", "").split(",") if f for a in ("-acpitable", f"file={os.path.abspath(f)}")],
-         "-nic", "user,model=virtio-net-pci",
+         "-nic", os.environ.get("CTRLPANEL_VM_NIC") or "user,model=virtio-net-pci",
          "-virtfs", f"local,path={WORK},mount_tag=work,security_model=none",
          *(["-drive", f"file={iso},media=cdrom,readonly=on"] if iso else []),
          "-display", "none", "-monitor", "none",

@@ -1906,6 +1906,15 @@ and not, TCP, refused TCP, over IPv4, IPv6 and IPv4 inside IPv6), all gone at on
 count on AlmaLinux 8.10 (4.18), Debian 12 (6.1), Ubuntu 24.04 (6.8) and Fedora 44 (6.19), and no process, eBPF program or packet
 socket left after `kill -9`.
 
+After 0.7.0, with Capture's narrow title and the line above a list whose packets are no longer read: `closer_ui.py` 49
+passed, none failed, on Ubuntu 24.04 and on AlmaLinux 8 (there for the first time); `conns_ui.py` 171 on both;
+`capture_ui.py` 34 on Ubuntu 24.04.
+
+With all the repairs after 0.7.0 together, in containers on Linux 6.18: `e2e-closer.sh` 135 passed, none failed, on
+Ubuntu 24.04, AlmaLinux 8 and Debian 13, and `e2e-conns.sh` 133, 132 and 133 there; `closer_ui.py` 49, `conns_ui.py`
+171, `e2e-netcap.sh` 73 and `capture_ui.py` 34 on Ubuntu 24.04. A program beside them that opens tens of thousands of
+sockets makes the kernel drop messages, or forget who made some: then these suites fail, and say so.
+
 ### GeoIP and WHOIS
 
 `mmdb-diff.py` holds the panel's MaxMind DB reader against MaxMind's own (python3-maxminddb):
@@ -2125,6 +2134,19 @@ python3 tests/e2e/render.py work-vm/shots work-vm/out
 
 Without KVM that takes about half an hour. The terminal is 184 by 54 here, the same shape as the
 others: the columns of these tables need the width.
+
+Connections as it looks closer (`s`) needs one as well: who makes a socket the kernel says only to a
+program outside every container. So web01 is a virtual machine for those two pictures, and for the watch
+shown in the README. `capture-closer.sh` makes it from Ubuntu's cloud image (`seed.iso` as above), alone
+with a network namespace that plays its network on documentation addresses, takes them with
+`capture.py --only closer-vm`, and removes both again:
+
+```bash
+curl -LO https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
+sudo CTRLPANEL_VM_SEED=$PWD/seed.iso CTRLPANEL_VM_PASSWORD=ctrlpanel \
+  sh tests/e2e/capture-closer.sh target/release/ctrlpanel noble-server-cloudimg-amd64.img work-closer
+python3 tests/e2e/render.py work-closer/shots work-closer/out      # and work-closer/watch.txt
+```
 
 The interface screens (`screenshots/net/`) come from a second container, whose only interfaces are
 the test's own. `/etc/resolv.conf` gets the test's DNS server, because the form for a new
