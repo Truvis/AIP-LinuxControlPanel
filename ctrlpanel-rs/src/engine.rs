@@ -3505,9 +3505,10 @@ mod tests {
         root.write_atomic("/core.1", b"dump", 0o600, None).unwrap();
         fs::File::create(&big).unwrap().set_len(3 << 30).unwrap();
         let mut plan = Plan::new("t", "t").step(Step::Delete { path: "/core.1".into() }).step(Step::Delete { path: "/core.big".into() });
-        let t = Instant::now();
+        let from = crate::sys::conns::worked();
         e.snapshot(&mut plan);
-        assert!(t.elapsed() < Duration::from_secs(1), "read {:?}", t.elapsed());
+        let took = crate::sys::conns::worked() - from;
+        assert!(took < Duration::from_secs(1), "read {took:?}");
         root.write_atomic("/core.1", b"dump", 0o600, None).unwrap();
         assert!(e.apply(&plan).unwrap_err().contains("/core.1 changed after the preview"));
         e.snapshot(&mut plan);

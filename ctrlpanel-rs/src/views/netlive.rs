@@ -396,7 +396,7 @@ fn short_words(s: &str, w: usize) -> String {
 }
 
 /// The same for a sentence, which shows that it goes on.
-fn short_text(s: &str, w: usize) -> String {
+pub fn short_text(s: &str, w: usize) -> String {
     if s.chars().count() <= w { s.to_string() } else { format!("{}…", short_words(s, w.saturating_sub(1))) }
 }
 
@@ -1094,6 +1094,13 @@ impl Live {
         program.into_iter().chain([on, short, "looking closer".into()]).collect()
     }
 
+    /// Packets were asked for and none are read, as when the process that reads them was killed, and the title has
+    /// no room for that: a list that looks like before says it above itself.
+    fn unread(&self, title: &str) -> Option<String> {
+        let e = self.looking().filter(|l| l.look.packets)?.no_packets.as_ref()?;
+        (!title.contains("no packets")).then(|| format!("no packets are read: {}", sanitize(e)))
+    }
+
     /// Who tried ports here without being taken up: as a note, when one tried many.
     fn tried(&self) -> Option<(String, String)> {
         let t = self.tries().iter().max_by_key(|t| t.ports).filter(|t| t.ports >= MANY_PORTS)?;
@@ -1226,7 +1233,7 @@ impl Live {
         let widths: Vec<Constraint> = cols.iter().enumerate().map(|(i, c)| if self.page == Page::Traffic && i == last { Constraint::Min(c.1 as u16) } else { Constraint::Length(c.1 as u16) }).collect();
         let heads: Vec<&str> = cols.iter().map(|c| c.0).collect();
         // a filter that was kept though it can't be read: the whole reason, where the title has no room for it
-        if let Some(e) = self.wrong.as_deref().map(sanitize).filter(|e| self.kept && *e != title) {
+        if let Some(e) = self.wrong.as_deref().map(sanitize).filter(|e| self.kept && *e != title).or_else(|| self.unread(&title)) {
             let why: Vec<Line> = crate::app::wrap_words(&e, area.width.saturating_sub(2) as usize).into_iter().map(|l| Line::from(Span::styled(format!(" {l}"), fg(YELLOW)))).collect();
             let [note, rest] = Layout::vertical([Constraint::Length(why.len() as u16), Constraint::Min(5)]).areas(area);
             f.render_widget(Paragraph::new(why), note);
@@ -1435,10 +1442,10 @@ impl Live {
         match (self.page, &self.wrong) {
             (Page::Connections, Some(e)) => sanitize(e),
             (Page::Connections, None) if self.looks() => String::new(),
-            (Page::Connections, None) if root => "s looks closer: protocols, names, the bytes of UDP, short-lived programs".into(),
-            (Page::Connections, None) => "looking closer (s) needs root".into(),
-            (Page::Traffic, _) if self.looking().is_some_and(reads) => "The bytes of UDP are counted from its packets".into(),
-            (Page::Traffic, _) => "The kernel doesn't count the bytes of UDP; s on Connections does".into(),
+            (Page::Connections, None) if root => "s: protocols, sites, the bytes of UDP, short-lived programs".into(),
+            (Page::Connections, None) => "s needs root: it reads packets".into(),
+            (Page::Traffic, _) if self.looking().is_some_and(reads) => "UDP's bytes are counted from its packets".into(),
+            (Page::Traffic, _) => "UDP's bytes: s on Connections counts them".into(),
         }
     }
 
@@ -2099,7 +2106,7 @@ mod tests {
         // the title has it instead of the numbers, as much of it as there is room for
         assert_eq!((l.title(300, false), l.title(57, true).as_str()), (wrong, "port:: needs a value: port:443,…"));
         assert_eq!(say(&mut l, "pid:4121 port:443"), "2");
-        assert_eq!((l.wrong.is_none(), l.note(true).starts_with("s looks closer")), (true, true));
+        assert_eq!((l.wrong.is_none(), l.note(true).starts_with("s: protocols")), (true, true));
         // nothing passes: the page says so
         assert_eq!(say(&mut l, "process:nosuch"), "");
         assert!(screen(&mut l, PANES[0]).join("").contains("No connection passes the filter"));
@@ -2482,6 +2489,25 @@ mod tests {
         assert_eq!([(0, 0), (0, 3 * 86_400_000)].map(|(a, b)| clock(a, b).len()), [5, 16], "another day has its date");
     }
 
+    /// The process that reads packets is killed: on the narrowest terminal, whose title only says "incomplete", the
+    /// page says it above the list, on both pages; where the title does, that is enough.
+    #[test]
+    fn packets_no_longer_read_are_said() {
+        let mut s = sample_closer();
+        let text = |l: &mut Live, size| screen(l, size).iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+        for page in [Page::Connections, Page::Traffic] {
+            assert!(!text(&mut on(page, s.clone()), (57, 16)).contains("no packets"), "{page:?}");
+        }
+        s.status.closer.as_mut().unwrap().no_packets = Some("the process that reads packets was killed (short of memory, or by hand)".into());
+        s.status.left_out = 12;
+        for page in [Page::Connections, Page::Traffic] {
+            let narrow = text(&mut on(page, s.clone()), (57, 16));
+            assert!(narrow.starts_with("no packets are read: the process that reads packets was killed (short of memory, or by hand) ╭"), "{page:?}: {narrow}");
+            let wide = text(&mut on(page, s.clone()), (177, 16));
+            assert!(wide.starts_with('╭') && wide.contains(", no packets") && !wide.contains("was killed"), "{page:?}: {wide}");
+        }
+    }
+
     /// `s` opens the form, starts what is ticked, and stops it: the same key all the time. Without root, and in
     /// a dry run, nothing begins.
     #[test]
@@ -2490,7 +2516,7 @@ mod tests {
         let key = |l: &mut Live, sh: &Shared| l.key(KeyEvent::from(KeyCode::Char('s')), sh);
         let hint = |l: &Live| (l.hints().iter().find(|h| h.0 == "s").unwrap().1, l.chips().iter().find(|c| c.key == KeyCode::Char('s')).unwrap().on);
         let mut l = on(Page::Connections, sample());
-        assert_eq!((hint(&l), l.note(true).starts_with("s looks closer: "), l.note(false).as_str()), (("look closer", false), true, "looking closer (s) needs root"));
+        assert_eq!((hint(&l), l.note(true).starts_with("s: protocols, sites"), l.note(false).as_str()), (("look closer", false), true, "s needs root: it reads packets"));
         assert!(matches!(key(&mut l, &sh(false)), Act::Status(t, crate::app::Level::Warn) if t.contains("needs root") && t.contains("eBPF")));
         let Act::Form { fields, tag, .. } = key(&mut l, &real) else { panic!("no form") };
         assert_eq!((tag, fields.iter().map(|f| (f.label.as_str(), f.value.as_str())).collect::<Vec<_>>()), ("cx-look", vec![("Read packets", "yes"), ("Interface", "any"), ("Ask the kernel who", "yes")]));

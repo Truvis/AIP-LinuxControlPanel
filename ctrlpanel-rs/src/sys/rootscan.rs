@@ -1267,10 +1267,11 @@ p_raw 0      0             [2048]:*                  *     \n";
         let f = parse_ss_filters("p_raw 0 0 [2048]:* * users:((\"x\",pid=812,\",pid=999,fd=3))\n\tbpf filter (1):  0x15 0 1 29269,\n");
         assert_eq!(f[0].pid, 999);
         // a socket that very many processes hold
-        let t = std::time::Instant::now();
+        let from = crate::sys::conns::worked();
         let many = u(&(0..200_000).map(|i| format!("(\"a),(\"b\",pid={i},fd=3)")).collect::<Vec<_>>().join(","));
         assert!(many.len() == 200_000 && many[199_999] == ("a),(\"b".to_string(), 199_999), "{:?}", many.last());
-        assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+        let took = crate::sys::conns::worked() - from;
+        assert!(took.as_secs() < 20, "{took:?}");
     }
 
     /// enabled_functions as Debian 12 prints it, and with an IPMODIFY hook from a module.

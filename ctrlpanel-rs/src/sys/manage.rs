@@ -1861,9 +1861,11 @@ mod tests {
             ("/etc/shadow", &format!("{LOCKED}{}", some(&|i| format!("u{i}:!:20000::::::\n")))),
         ]);
         let ctx = Ctx::fake(root.clone(), Family::Debian, &[("sshd -T", 0, ADMINS_SSHD)]);
-        let from = std::time::Instant::now();
+        // (the processor's time: on a busy machine the clock on the wall says little)
+        let from = crate::sys::conns::worked();
         assert!(delete_user(&ctx, "alice").unwrap_err().contains("nobody could become root") && delete_user(&ctx, "u77").is_ok() && delete_group(&ctx, "mail").is_ok());
-        assert!(from.elapsed().as_secs() < 5, "{:?}", from.elapsed());
+        let took = crate::sys::conns::worked() - from;
+        assert!(took.as_secs() < 5, "{took:?}");
         let _ = std::fs::remove_dir_all(&root.0);
     }
 

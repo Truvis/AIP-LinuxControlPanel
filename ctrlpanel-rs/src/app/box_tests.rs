@@ -522,6 +522,8 @@ fn a_job_that_writes_is_stopped_however_its_box_is_closed() {
             let _ = wait.recv();
             Ok(format!("saved: {written}"))
         }));
+        // (its thread may not have begun yet, on a busy machine)
+        (0..3000).take_while(|_| files(&dir) == 0).for_each(|_| thread::sleep(Duration::from_millis(10)));
         assert_eq!(files(&dir), 1);
         let rows = frame(&mut app, (140, 40));
         let said = words(&rows);
@@ -538,12 +540,14 @@ fn a_job_that_writes_is_stopped_however_its_box_is_closed() {
         app.status = None;
     }
     // past stopping: it says so, and what came of it follows
-    let (go, wait) = channel::<()>();
+    let ((go, wait), (sealed, begun)) = (channel::<()>(), channel::<()>());
     app.handle(Act::Background { title: "Removing it".into(), note: "deleting it".into(), job: Box::new(move || {
         assert!(crate::progress::seal());
+        sealed.send(()).unwrap();
         let _ = wait.recv();
         Ok("removed".into())
     }) });
+    begun.recv().unwrap();
     for close in [&esc as &dyn Fn(&mut App), &ctrl_w] {
         close(&mut app);
         assert!(status(&app).contains("too late to stop it") && matches!(app.dialog, Some(Dialog::Preparing { .. })));

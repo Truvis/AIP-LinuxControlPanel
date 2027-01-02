@@ -1203,11 +1203,12 @@ for h in web1 web2; do ssh $h uptime; done
         for t in ["", "'", "\"", "\\", "$(", "`", "\"$(", "\"`", ">", ">>", "2>", "&>", "<<", "$'", "\"\\", "#", "$", "a=", "-", "sudo", "sudo -u", "timeout", "nsenter -t", "kill -9", "é>ü'ß\"$(ä"] {
             judge(t);
         }
-        let began = std::time::Instant::now();
+        let began = crate::sys::conns::worked();
         for t in ["sudo ", "\"$(", "`", "eval ", "(", "a;", "docker nsenter ", "x=1 ", "ssh -R ", "'\"", "> "] {
             judge(&t.repeat(200_000 / t.len()));
         }
-        assert!(began.elapsed().as_secs() < 60, "{:?}", began.elapsed());
+        let took = crate::sys::conns::worked() - began;
+        assert!(took.as_secs() < 60, "{took:?}");
     }
 
     #[test]

@@ -14,7 +14,8 @@
 //! | What | Where | Reference |
 //! |---|---|---|
 //! | the sockets a process has open | /proc/PID/fd: links to `socket:[INODE]` | proc_pid_fd(5) |
-//! | the same, once its first thread has ended | /proc/PID/task/TID/fd | proc_pid_task(5) |
+//! | the same, once its first thread has ended, or for a thread with descriptors of its own | /proc/PID/task/TID/fd | proc_pid_task(5), unshare(2) |
+//! | sockets that a process has left to an io_uring | /proc/PID/fdinfo/FD | io_uring/fdinfo.c in Linux 6.14 and later |
 //! | whether a PID still is that process | its start time, field 22 of /proc/PID/stat | proc_pid_stat(5) |
 //! | its network namespace | /proc/PID/ns/net: a link to `net:[INODE]` | namespaces(7) |
 //! | its container | /proc/PID/cgroup | cgroups(7), and the engines' sources (see [`container_of`]) |
@@ -23,7 +24,7 @@
 //! | who made a socket, also when that process has gone | [`crate::sys::connhook`]; its container by its cgroup's number, the inode of the directory | [`Finder::born`] |
 //! | whether every process is seen from here | /proc/self/ns/pid: the first PID namespace has a fixed number | include/linux/proc_ns.h, pid_namespaces(7) |
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -167,11 +168,13 @@ pub const UNSEEN: [&str; 5] = [SHUT, BARRED, OUTSIDE, SHUT_OR_OUTSIDE, BARRED_OR
 /// The number of the machine's first PID namespace (PROC_PID_INIT_INO in include/linux/proc_ns.h).
 const FIRST_PIDS: u64 = 0xEFFF_FFFC;
 /// An engine is asked for names this often at most, sooner for an ID nobody was asked about yet; it is
-/// waited for this long at most, and asked for one ID so often.
+/// waited for this long at most, and asked for one ID so often; after that only now and then, as it can have been
+/// stopped all the while (its containers go on, with live-restore or Podman).
 const NAMES_EVERY: Duration = Duration::from_secs(30);
 const NAMES_NEW: Duration = Duration::from_secs(3);
 const NAMES_WAIT: Duration = Duration::from_secs(10);
 const NAMES_TRIES: u8 = 3;
+const NAMES_LATER: Duration = Duration::from_secs(600);
 
 /// Time that may be spent on reading: a share of the time that passes, saved up to a limit. What a
 /// single process costs isn't known before, so more may be spent than there is; then nothing is done
@@ -217,6 +220,8 @@ struct Held {
 /// A socket that was found: by whom it is held, under which number, and when that was looked at.
 struct Found {
     held: Arc<Held>,
+    /// The thread whose list of descriptors that is, when it has one of its own; 0: the process's.
+    task: u32,
     fd: u32,
     at: Duration,
 }
@@ -226,6 +231,8 @@ type Socks = (u32, u64, Vec<(u32, u32)>);
 
 /// A walk over every process, in as many parts as the time allows.
 struct Walk {
+    /// It has been through the processes, and goes through their threads now.
+    deep: bool,
     /// Where to look yet, the next one last.
     left: Vec<u32>,
     /// What was asked for when it began: not found at its end, it is nowhere.
@@ -328,13 +335,17 @@ impl Names {
         }
         let Some(ask) = self.ask.clone() else { return };
         let mut engines: Vec<&'static str> = Vec::new();
-        for (engine, times) in self.open.values_mut().filter(|o| o.1 < NAMES_TRIES) {
+        for (engine, times) in self.open.values_mut() {
             // where containers start all the time, asking takes a thirtieth of the time
-            let every = |took: Duration| if *times == 0 { (took * 30).clamp(NAMES_NEW, NAMES_EVERY) } else { NAMES_EVERY };
+            let every = |took: Duration| match *times {
+                0 => (took * 30).clamp(NAMES_NEW, NAMES_EVERY),
+                1..NAMES_TRIES => NAMES_EVERY,
+                _ => NAMES_LATER,
+            };
             if self.asked.get(engine).is_some_and(|(at, took)| now < *at + every(*took)) {
                 continue;
             }
-            *times += 1;
+            *times = times.saturating_add(1);
             if !engines.contains(engine) {
                 engines.push(engine);
             }
@@ -397,6 +408,11 @@ pub struct Finder {
     ptrace: bool,
     /// The walk under way came to a process it may not look into; and one that is over did.
     denied: Cell<bool>,
+    /// The sockets that rings have, by process, thread and descriptor, as they were in this look: each is read once. (The kernel writes
+    /// the whole list anew each time, and has the ring locked for that long.)
+    rings: RefCell<HashMap<(u32, u32, u32), Vec<u32>>>,
+    #[cfg(test)]
+    rings_read: Cell<usize>,
     shut: bool,
     /// Processes whose network namespace may not be read, as [`Finder::spaces`] found them.
     refused: usize,
@@ -439,6 +455,9 @@ impl Finder {
             ptrace: proc::text("/proc/self/status").ok().and_then(|t| u64::from_str_radix(t.lines().find_map(|l| l.strip_prefix("CapEff:"))?.trim(), 16).ok()).is_some_and(|c| c >> 19 & 1 == 1),
             whole: proc != Path::new("/proc") || std::fs::metadata("/proc/self/ns/pid").is_ok_and(|m| m.ino() == FIRST_PIDS),
             denied: Cell::new(false),
+            rings: RefCell::default(),
+            #[cfg(test)]
+            rings_read: Cell::new(0),
             shut: false,
             refused: 0,
             // 10 ms of each second, 20 at once; 30 ms of each second, 100 at once, and a second to
@@ -481,6 +500,7 @@ impl Finder {
     }
 
     fn look_at(&mut self, inodes: &[u32], now: Duration) {
+        self.rings.take();
         // where the list of processes alone takes that long, there has to be time left for looking
         self.near.earn(now, 4.0 * self.listing);
         self.full.earn(now, 4.0 * self.listing);
@@ -523,11 +543,11 @@ impl Finder {
         before.sort_unstable();
         let mut fresh: HashMap<u32, Option<Arc<Held>>> = HashMap::new();
         for (n, (at, pid, i)) in before.into_iter().enumerate() {
-            let Some((start, fd)) = self.found.get(&i).map(|f| (f.held.start, f.fd)) else { continue };
+            let Some((start, task, fd)) = self.found.get(&i).map(|f| (f.held.start, f.task, f.fd)) else { continue };
             if now >= at + Duration::from_secs(1) && (n < CHECKED || t.elapsed().as_secs_f64() < most) {
                 let held = fresh.entry(pid).or_insert_with(|| self.confirm(pid, start).map(Arc::new)).clone();
-                match held.filter(|_| self.socket(pid, fd) == Some(i)) {
-                    Some(held) => self.found.insert(i, Found { held, fd, at: now }),
+                match held.filter(|_| self.holds(pid, task, fd, i)) {
+                    Some(held) => self.found.insert(i, Found { held, task, fd, at: now }),
                     None => self.found.remove(&i),
                 };
             }
@@ -571,7 +591,7 @@ impl Finder {
             if self.heavy(pid).is_some_and(|s| s > self.near.have) || !done.insert(pid) {
                 continue;
             }
-            let took = self.search_in(pid, want, due, now);
+            let took = self.search_in(pid, false, want, due, now);
             self.near.spend(took);
         }
         while !due.is_empty() && full && self.full.any() {
@@ -605,30 +625,40 @@ impl Finder {
             match &self.walk {
                 None => {
                     let left = in_order(rest().collect());
-                    self.walk = Some(Walk { left, asked: due.clone(), twice: false });
+                    self.walk = Some(Walk { deep: false, left, asked: due.clone(), twice: false });
                 }
                 // only slow ones are left, and there are sockets that nobody has looked for in the others
-                Some(w) if !w.twice && w.left.iter().all(|p| late(p) > 0) && due.iter().any(|i| !w.asked.contains(i)) => {
+                Some(w) if !w.twice && !w.deep && w.left.iter().all(|p| late(p) > 0) && due.iter().any(|i| !w.asked.contains(i)) => {
                     let quick = in_order(rest().filter(|p| late(p) == 0).collect());
                     if let Some(w) = &mut self.walk {
                         w.left.extend(quick);
                         w.twice = true;
                     }
                 }
+                // no process has them open. But a thread can have descriptors of its own (unshare(2), CLONE_FILES), which are in no list but
+                // that one's: a program can hide its sockets that way
+                Some(w) if w.left.is_empty() && !w.deep => {
+                    let left = in_order(all.iter().copied().filter(|p| self.threads(*p) > 1).collect());
+                    done.clear();
+                    if let Some(w) = &mut self.walk {
+                        (w.left, w.deep) = (left, true);
+                    }
+                }
                 Some(_) => {}
             }
             let Some(w) = self.walk.as_mut() else { break };
+            let deep = w.deep;
             if let Some(pid) = w.left.pop() {
                 w.twice &= !self.slow.contains_key(&pid);
                 // so does one that turns out to have very many only now
-                if !self.slow.contains_key(&pid) && self.heavy(pid).is_some() {
+                if !deep && !self.slow.contains_key(&pid) && self.heavy(pid).is_some() {
                     if let Some(w) = &mut self.walk {
                         w.left.insert(usize::from(w.left.first() == Some(&1)), pid);
                     }
                     continue;
                 }
                 if there.contains(&pid) && done.insert(pid) {
-                    let took = self.search_in(pid, want, due, now);
+                    let took = self.search_in(pid, deep, want, due, now);
                     self.full.spend(took);
                 }
                 continue;
@@ -668,41 +698,58 @@ impl Finder {
         (n > MANY).then(|| *self.slow.entry(pid).or_insert(n as f64 * 2e-6))
     }
 
-    /// Look among one process's descriptors; how long it took.
-    fn search_in(&mut self, pid: u32, want: &mut HashSet<u32>, due: &mut HashSet<u32>, now: Duration) -> Duration {
+    /// Look among one process's descriptors, or (`deep`) among those that single threads of it have; how long it took.
+    fn search_in(&mut self, pid: u32, deep: bool, want: &mut HashSet<u32>, due: &mut HashSet<u32>, now: Duration) -> Duration {
         let t = Instant::now();
         self.headless.remove(&pid);
-        let mut fds = self.fds(pid);
+        let mut fds: Vec<(u32, u32)> = self.fds(pid, 0).into_iter().map(|fd| (0, fd)).collect();
         if fds.is_empty() && self.find_head(pid) {
-            fds = self.fds(pid);
+            fds = self.fds(pid, 0).into_iter().map(|fd| (0, fd)).collect();
+        }
+        if deep {
+            fds = self.apart(pid).into_iter().flat_map(|task| self.fds(pid, task).into_iter().map(move |fd| (task, fd))).collect();
         }
         fds.sort_unstable();
         // Its start time is read before its links are: what gets the PID later has another. Only one with
         // something to find is asked for it, so its first find is read twice.
         let mut start = None;
         let mut hits: Vec<(u32, u32)> = Vec::new();
+        let mut of_threads: Vec<(u32, u32, u32)> = Vec::new();
         let mut got: HashSet<u32> = HashSet::new();
         let mut left = due.len();
         // a new socket nearly always has one of the highest numbers: from there down, until all are found
-        for fd in fds.into_iter().rev() {
-            let Some(i) = self.socket(pid, fd).filter(|i| want.contains(i) && !got.contains(i)) else { continue };
-            if start.is_none() {
-                start = self.life(pid).map(|l| l.0);
-                if start.is_none() || self.socket(pid, fd) != Some(i) {
+        'all: for (task, fd) in fds.into_iter().rev() {
+            let these = match self.behind(pid, task, fd) {
+                Some(Behind::Socket(i)) => vec![i],
+                Some(Behind::Ring) => self.ring(pid, task, fd, &|i| want.contains(&i)),
+                None => continue,
+            };
+            for i in these.into_iter().filter(|i| want.contains(i)) {
+                if got.contains(&i) {
                     continue;
                 }
-            }
-            hits.push((fd, i));
-            got.insert(i);
-            left -= usize::from(due.contains(&i));
-            if left == 0 {
-                break;
+                if start.is_none() {
+                    start = self.life(pid).map(|l| l.0);
+                    self.rings.borrow_mut().remove(&(pid, task, fd));
+                    if start.is_none() || !self.holds(pid, task, fd, i) {
+                        continue;
+                    }
+                }
+                if task == 0 { hits.push((fd, i)) } else { of_threads.push((task, fd, i)) }
+                got.insert(i);
+                left -= usize::from(due.contains(&i));
+                if left == 0 {
+                    break 'all;
+                }
             }
         }
-        for (holder, start, socks) in start.map(|s| self.first_holders(pid, s, hits)).unwrap_or_default() {
+        let whole = start.filter(|_| !hits.is_empty()).map(|s| self.first_holders(pid, s, hits)).unwrap_or_default();
+        let whole = whole.into_iter().map(|(pid, start, v)| (pid, start, v.into_iter().map(|(fd, i)| (0, fd, i)).collect::<Vec<_>>()));
+        let apart = start.filter(|_| !of_threads.is_empty()).map(|s| (pid, s, of_threads));
+        for (holder, start, socks) in whole.chain(apart).collect::<Vec<_>>() {
             let Some(held) = self.confirm(holder, start).map(Arc::new) else { continue };
-            for (fd, i) in socks {
-                self.found.insert(i, Found { held: held.clone(), fd, at: now });
+            for (task, fd, i) in socks {
+                self.found.insert(i, Found { held: held.clone(), task, fd, at: now });
                 // systemd only until the service has it: that one stays asked for
                 if !held.systemd {
                     want.remove(&i);
@@ -720,6 +767,9 @@ impl Finder {
             self.headless.remove(&pid);
         }
         let took = t.elapsed();
+        if deep {
+            return took;
+        }
         if took > Duration::from_millis(5) {
             self.slow.insert(pid, took.as_secs_f64());
         } else {
@@ -739,8 +789,8 @@ impl Finder {
             let inside = |p| in_cgroup(&self.text(p, "cgroup")).map(|c| c.id);
             let Some((up, start)) = self.life(at).map(|l| l.1).filter(|p| *p > 1 && !self.systemd(*p) && inside(*p) == inside(at)).and_then(|p| Some((p, self.life(p)?.0))) else { break };
             // one link for each socket, or the parent's list where that is the shorter way
-            let list: Option<HashMap<u32, u32>> = (socks.len() > 32).then(|| self.fds(up).into_iter().filter_map(|fd| Some((fd, self.socket(up, fd)?))).collect());
-            let (theirs, own): (Vec<_>, Vec<_>) = socks.into_iter().partition(|(fd, i)| list.as_ref().map_or_else(|| self.socket(up, *fd), |l| l.get(fd).copied()) == Some(*i));
+            let list: Option<HashMap<u32, u32>> = (socks.len() > 32).then(|| self.fds(up, 0).into_iter().filter_map(|fd| Some((fd, self.socket(up, fd)?))).collect());
+            let (theirs, own): (Vec<_>, Vec<_>) = socks.into_iter().partition(|(fd, i)| list.as_ref().map_or_else(|| self.holds(up, 0, *fd, *i), |l| l.get(fd) == Some(i)));
             if !own.is_empty() {
                 out.push((at, since, own));
             }
@@ -799,6 +849,8 @@ impl Finder {
     /// the name of a thread, which says little about the program. Its container is that
     /// of its cgroup, if others are left in there.
     pub fn born(&mut self, b: &Birth) -> Who {
+        // (what was known of a process with this number before can have been another one)
+        self.headless.remove(&b.pid);
         let life = self.life(b.pid).filter(|l| b.fits(l.0));
         if life.is_some() && self.exe(b.pid).is_empty() {
             self.find_head(b.pid);
@@ -925,6 +977,14 @@ impl Finder {
         v.insert(0, Space { place: Place { ns: own, ..Default::default() }, way: Way::Process(me), rank: 0 });
         self.names.run(now);
         v
+    }
+
+    /// How long the containers are there, by their namespaces: as long as their first processes.
+    pub fn ages(&self) -> HashMap<u64, Duration> {
+        let up = proc::text(self.proc.join("uptime")).ok().and_then(|t| t.split_whitespace().next()?.parse::<f64>().ok());
+        let Some(up) = up.and_then(|s| Duration::try_from_secs_f64(s).ok()) else { return HashMap::new() };
+        let since = |start: u64| Duration::from_millis(start.saturating_mul(1000) / proc::clk_tck());
+        self.seen.iter().filter(|(_, s)| s.place.engine != "namespace").map(|(ns, s)| (*ns, up.saturating_sub(since(s.start)))).collect()
     }
 
     /// What the namespace `ns` is, by the processes in it.
@@ -1065,13 +1125,43 @@ impl Finder {
         self.proc.join(self.headless.get(&pid).map_or_else(|| format!("{pid}/{file}"), |t| format!("{pid}/task/{t}/{file}")))
     }
 
+    /// The same of one of its threads, where that isn't 0.
+    fn at_task(&self, pid: u32, task: u32, file: &str) -> PathBuf {
+        if task == 0 { self.at(pid, file) } else { self.proc.join(format!("{pid}/task/{task}/{file}")) }
+    }
+
+    /// How many threads a process has: its directory of them has a link for each, and two more.
+    fn threads(&self, pid: u32) -> u64 {
+        std::fs::metadata(self.proc.join(format!("{pid}/task"))).map_or(0, |m| m.nlink().saturating_sub(2))
+    }
+
+    /// The threads that have descriptors of their own. The kernel tells in a microsecond whether two share them (kcmp(2)); where it
+    /// can't be asked, the number of them tells (since Linux 6.2).
+    fn apart(&self, pid: u32) -> Vec<u32> {
+        let first = self.headless.get(&pid).copied().unwrap_or(pid);
+        let many = |t: u32| std::fs::metadata(self.at_task(pid, t, "fd")).map_or(0, |m| m.len());
+        let same = |t: u32| {
+            if self.proc != Path::new("/proc") {
+                return false;
+            }
+            // SAFETY: kcmp(2) takes numbers only. KCMP_FILES is 2 (linux/kcmp.h); 0: they are the same.
+            match unsafe { libc::syscall(libc::SYS_kcmp, first as libc::c_long, t as libc::c_long, 2 as libc::c_long, 0 as libc::c_long, 0 as libc::c_long) } {
+                0 => true,
+                n if n > 0 => false,
+                _ => many(t) == many(first),
+            }
+        };
+        let all = std::fs::read_dir(self.proc.join(format!("{pid}/task"))).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok());
+        all.filter(|t| *t != first && !same(*t)).collect()
+    }
+
     /// A process whose first thread has ended while others run has nothing left under its own number, and
     /// looks like a zombie: a program can hide its sockets that way. Its files are those of another thread
     /// (proc_pid_task(5)). Whether it is one.
     fn find_head(&mut self, pid: u32) -> bool {
         let threads = self.proc.join(format!("{pid}/task"));
-        // two links and one for each thread: those with a single one are done with
-        if std::fs::metadata(&threads).map_or(3, |m| m.nlink()) == 3 || self.life(pid).is_none() {
+        // those with a single one are done with
+        if self.threads(pid) <= 1 || self.life(pid).is_none() {
             return false;
         }
         let other = std::fs::read_dir(threads).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).find(|t| *t != pid && std::fs::read_link(self.proc.join(format!("{pid}/task/{t}/exe"))).is_ok());
@@ -1094,9 +1184,9 @@ impl Finder {
         self.ns(1).or_else(|| proc::text(self.proc.join("2/stat")).is_ok_and(|t| proc::is_kernel_thread(&t)).then(|| self.ns(2))?)
     }
 
-    /// The descriptors a process has open; none when they can't be read.
-    fn fds(&self, pid: u32) -> Vec<u32> {
-        let dir = std::fs::read_dir(self.at(pid, "fd"));
+    /// The descriptors a process has open, or one of its threads (`task`, 0 for none); none when they can't be read.
+    fn fds(&self, pid: u32, task: u32) -> Vec<u32> {
+        let dir = std::fs::read_dir(self.at_task(pid, task, "fd"));
         if !self.denied.get() && self.is_refused(pid, &dir) {
             self.denied.set(true);
         }
@@ -1105,12 +1195,52 @@ impl Finder {
 
     /// The socket behind a descriptor.
     fn socket(&self, pid: u32, fd: u32) -> Option<u32> {
-        let link = std::fs::read_link(self.at(pid, &format!("fd/{fd}")));
+        if let Some(Behind::Socket(i)) = self.behind(pid, 0, fd) { Some(i) } else { None }
+    }
+
+    fn holds(&self, pid: u32, task: u32, fd: u32, inode: u32) -> bool {
+        match self.behind(pid, task, fd) {
+            Some(Behind::Socket(i)) => i == inode,
+            Some(Behind::Ring) => !self.ring(pid, task, fd, &|i| i == inode).is_empty(),
+            None => false,
+        }
+    }
+
+    /// The sockets that are wanted among the files registered with an io_uring. A program can hand a socket to one
+    /// (io_uring_register(2)), close its descriptor and go on using it: then it is in no list of descriptors, and only the ring's
+    /// own text has it. Since Linux 6.14 with its number (io_uring/fdinfo.c), before that as "TCP" or "UDP".
+    fn ring(&self, pid: u32, task: u32, fd: u32, want: &dyn Fn(u32) -> bool) -> Vec<u32> {
+        if let Some(v) = self.rings.borrow().get(&(pid, task, fd)) {
+            return v.iter().copied().filter(|i| want(*i)).collect();
+        }
+        #[cfg(test)]
+        self.rings_read.set(self.rings_read.get() + 1);
+        let Ok(f) = std::fs::File::open(self.at_task(pid, task, &format!("fdinfo/{fd}"))) else { return Vec::new() };
+        // (the names of its files can be any bytes but the end of a line)
+        let lines = std::io::BufRead::split(std::io::BufReader::new(std::io::Read::take(f, RING_MAX)), b'\n').map_while(Result::ok);
+        let files = lines.skip_while(|l| !l.starts_with(b"UserFiles:")).skip(1).take_while(|l| !l.starts_with(b"UserBufs:"));
+        let number = |l: Vec<u8>| inode_in(Path::new(std::str::from_utf8(&l).ok()?.split_once(": ")?.1), "socket:[")?.try_into().ok();
+        let all: Vec<u32> = files.filter_map(number).collect();
+        let some = all.iter().copied().filter(|i| want(*i)).collect();
+        let mut rings = self.rings.borrow_mut();
+        // (the list of a ring that would be too many is read each time)
+        if rings.values().map(Vec::len).sum::<usize>() + all.len() <= RINGS_MAX {
+            rings.insert((pid, task, fd), all);
+        }
+        some
+    }
+
+    fn behind(&self, pid: u32, task: u32, fd: u32) -> Option<Behind> {
+        let link = std::fs::read_link(self.at_task(pid, task, &format!("fd/{fd}")));
         // root can list them in any case, and needs CAP_SYS_PTRACE for what is behind (proc_pid_fd(5))
         if !self.denied.get() && self.is_refused(pid, &link) {
             self.denied.set(true);
         }
-        inode_in(&link.ok()?, "socket:[")?.try_into().ok()
+        let link = link.ok()?;
+        if link.as_os_str() == "anon_inode:[io_uring]" {
+            return Some(Behind::Ring);
+        }
+        inode_in(&link, "socket:[")?.try_into().ok().map(Behind::Socket)
     }
 
     /// Whether this about a process may not be read. The kernel says the same of one that has just ended
@@ -1150,6 +1280,17 @@ impl Finder {
         v
     }
 }
+
+/// What a descriptor stands for: a socket, or an io_uring, which can have some of its own.
+enum Behind {
+    Socket(u32),
+    Ring,
+}
+
+/// So much is read of the files an io_uring has: some 150,000 of them, a line each.
+const RING_MAX: u64 = 4 << 20;
+/// How many sockets of rings are kept for the length of a look.
+const RINGS_MAX: usize = 256 << 10;
 
 /// The same by its /proc/PID/stat.
 fn alive(stat: &str) -> Option<(u64, u32)> {
@@ -1670,6 +1811,64 @@ mod tests {
         assert_eq!((pid(&f, 2004), pid(&f, 2005)), (Some(301), Some(302)), "also under the number that systemd has it");
     }
 
+    /// A thread with descriptors of its own: no list of the process's has them.
+    #[test]
+    fn a_socket_that_only_a_thread_has() {
+        let t = Tree::new("thread");
+        t.process(400, 1, 10, "/home/u/quiet", "0::/user.slice/user-1000.slice/session-2.scope\n", HOST);
+        t.open(400, 3, 3100);
+        for (task, fds) in [(400, vec![(3, 3100)]), (401, vec![(3, 3100)]), (402, vec![(3, 3101), (4, 3102)])] {
+            std::fs::create_dir_all(t.0.join(format!("400/task/{task}/fd"))).unwrap();
+            fds.iter().for_each(|(fd, i)| std::os::unix::fs::symlink(format!("socket:[{i}]"), t.0.join(format!("400/task/{task}/fd/{fd}"))).unwrap());
+        }
+        let mut f = t.finder();
+        f.look_at(&[3100, 3101, 3102, 3103], s(0));
+        assert_eq!([3100, 3101, 3102, 3103].map(|i| pid(&f, i)), [Some(400), Some(400), Some(400), None]);
+        assert_eq!((f.found[&3100].task, f.found[&3101].task), (0, 402));
+        // and as long as it does
+        std::fs::remove_file(t.0.join("400/task/402/fd/4")).unwrap();
+        f.look_at(&[3100, 3101, 3102], s(2));
+        assert_eq!([3100, 3101, 3102].map(|i| pid(&f, i)), [Some(400), Some(400), None]);
+        // for real: the kernel says which threads are apart
+        use std::os::fd::AsRawFd;
+        let (ready, is) = std::sync::mpsc::channel();
+        let (stays, gone) = std::sync::mpsc::channel::<()>();
+        let apart = std::thread::spawn(move || {
+            // SAFETY: unshare(2) with CLONE_FILES gives the calling thread a copy of the descriptors; gettid(2) has no arguments.
+            let tid = unsafe { if libc::unshare(libc::CLONE_FILES) == 0 { libc::gettid() } else { 0 } };
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let inode = std::fs::metadata(format!("/proc/thread-self/fd/{}", l.as_raw_fd())).unwrap().ino() as u32;
+            ready.send((tid as u32, inode)).unwrap();
+            let _ = gone.recv();
+        });
+        let (tid, inode) = is.recv().unwrap();
+        let mut f = Finder::new(Path::new("/proc"));
+        assert!(f.apart(std::process::id()).contains(&tid));
+        f.hurry();
+        f.look(&[inode]);
+        assert_eq!(pid(&f, inode), Some(std::process::id()));
+        drop(stays);
+        apart.join().unwrap();
+    }
+
+    /// A program gives its socket to an io_uring and closes the descriptor: it holds it all the same.
+    #[test]
+    fn a_socket_that_only_a_ring_has() {
+        let t = Tree::new("ring");
+        t.process(400, 1, 10, "/home/u/quiet", "0::/user.slice/user-1000.slice/session-2.scope\n", HOST);
+        std::os::unix::fs::symlink("anon_inode:[io_uring]", t.0.join("400/fd/4")).unwrap();
+        std::fs::create_dir_all(t.0.join("400/fdinfo")).unwrap();
+        let ring = |files: &[u8]| std::fs::write(t.0.join("400/fdinfo/4"), [b"pos:\t0\nflags:\t02000002\nSqMask:\t0x3\nSQEs:\t0\nUserFiles:\t3\n", files, b"UserBufs:\t1\n    0: socket:[3109]\n"].concat()).unwrap();
+        ring(b"    0: /home/u/\xff/socket:[3108]\n    1: socket:[3100]\n    2: socket:[3101]\n");
+        let mut f = t.finder();
+        f.look_at(&[3100, 3101, 3108, 3109], s(0));
+        assert_eq!([3100, 3101, 3108, 3109].map(|i| pid(&f, i)), [Some(400), Some(400), None, None]);
+        // and as long as it does
+        ring(b"    2: socket:[3101]\n");
+        f.look_at(&[3100, 3101], s(2));
+        assert_eq!([3100, 3101].map(|i| pid(&f, i)), [None, Some(400)]);
+    }
+
     /// A server hands a connection to the process it starts for it, and goes on itself. That process can
     /// become another program. Neither is named for what the other has.
     #[test]
@@ -1734,6 +1933,12 @@ mod tests {
         t.state(700, 1, 10, 'Z');
         f.look_at(&[3200], s(2));
         assert_eq!((pid(&f, 3200), f.headless.len()), (None, 0));
+        // who made a socket: it, and another one that gets its number later
+        t.state(700, 1, 10, 'S');
+        let mut f = t.finder();
+        assert_eq!(f.born(&birth(700, "x", None)).program, "/usr/bin/x");
+        t.process(700, 1, 20, "/usr/bin/y", "0::/\n", HOST);
+        assert_eq!(f.born(&birth(700, "y", None)).program, "/usr/bin/y");
     }
 
     /// Whoever can make cgroups can call them what a container or a service of somebody else is called:
@@ -1836,6 +2041,8 @@ mod tests {
         (0..50).for_each(|i| t.open(603, 10 + i, 4100 + i));
         t.open(601, 7, 4001);
         let mut f = t.finder();
+        // (on a busy machine the time for a look is over before it has been everywhere)
+        (f.near.have, f.full.have) = (1e9, 1e9);
         let many: Vec<u32> = (4100..4150).chain([4004]).collect();
         f.look(&many);
         assert!(many[..50].iter().all(|i| pid(&f, *i) == Some(603)) && pid(&f, 4004) == Some(600));
@@ -2087,7 +2294,7 @@ mod tests {
         assert!(found.is_some_and(|n| n < 105), "{found:?}");
         // 99 of them are known to be slow, and left; another socket of the service comes up
         f.slow = (100..200).map(|p| (p, 0.5)).collect();
-        f.walk = Some(Walk { left: (100..199).collect(), asked: HashSet::from([6999]), twice: false });
+        f.walk = Some(Walk { deep: false, left: (100..199).collect(), asked: HashSet::from([6999]), twice: false });
         t.open(50, 4, 6102);
         look(&mut f, &[6999, 6102], 201);
         assert_eq!((pid(&f, 6102), f.walk.as_ref().map(|w| (w.left.len(), w.twice))), (Some(50), Some((99, true))));
@@ -2143,6 +2350,8 @@ mod tests {
         std::fs::write(&blue, "").unwrap();
         let blue = std::fs::metadata(blue).unwrap().ino();
         t.process(20, 1, 5, "/usr/bin/bash", "0::/user.slice/user-0.slice/session-1.scope\n", HOST);
+        // (100 ticks a second, as everywhere but on Alpha)
+        std::fs::write(t.0.join("uptime"), "12.07 20.00\n").unwrap();
         // somebody went in from outside before the container's own programs, by number and by time
         t.process(30, 20, 6, "/usr/bin/nsenter", "0::/user.slice/user-0.slice/session-1.scope\n", 11);
         t.process(31, 1, 8, "/usr/sbin/nginx", &format!("0::/system.slice/docker-{A}.scope\n"), 11);
@@ -2159,6 +2368,7 @@ mod tests {
         let got: Vec<(u64, &str, String, u32)> = f.spaces().into_iter().map(|s| (s.place.ns, s.place.engine, s.place.name, pid_of(&s.way))).collect();
         let want = [(HOST, "", "", 1), (11, "docker", &A[..12], 32), (14, "namespace", "14", 70), (blue, "namespace", "blue", 50), (13, "namespace", "chrome", 60), (12, "namespace", "systemd-hostnamed.service", 40)];
         assert_eq!(got, want.map(|(n, e, w, p)| (n, e, w.to_string(), p)));
+        assert_eq!(f.ages().into_iter().map(|(ns, age)| (ns, age.as_secs_f64().round())).collect::<Vec<_>>(), [(11, 12.0)]);
         // in a user namespace it is a user's, whichever unit that user's program is in: a job of cron's, a cgroup
         // of the user's own; not where this very user looks
         for (pid, cgroup) in [(61, "0::/system.slice/cron.service\n"), (62, "0::/user.slice/user-1000.slice/user@1000.service/x\n"), (63, "0::/system.slice/hostnamed.service\n")] {
@@ -2277,7 +2487,7 @@ mod tests {
         for p in [place("namespace", "", &format!("x (in {})", &A[..12])), place("docker", A, "web"), place("podman", B, &B[..12]), place("docker", &c('c'), &format!("{} (user {})", &c('c')[..12], mine + 1)), place("lxc", "db", "db (in web)"), Place::default()] {
             assert_eq!(f.named(&p), Naming::Not, "{p:?}");
         }
-        // Podman's isn't known yet: asked again, no sooner than after 30 seconds, and not for ever
+        // Podman's isn't known yet: asked again, no sooner than after 30 seconds, and not all the time
         let mut at = Vec::new();
         for now in 3..1000 {
             let n = asked.load(Ordering::SeqCst);
@@ -2287,7 +2497,7 @@ mod tests {
                 at.push(now);
             }
         }
-        assert_eq!(at, [30, 60]);
+        assert_eq!(at, [30, 60, 660]);
         // A container that starts then: Docker's last question was long ago. The next one three seconds
         // after it, and the old ones without a name aren't asked about more often for that
         let new = |f: &mut Finder, n: u32, now: u64| {
@@ -2463,5 +2673,25 @@ mod tests {
         f.likely(&[1, 50]);
         f.look_at(&[7], Duration::ZERO);
         assert_eq!(pid(&f, 7), Some(50));
+    }
+
+    /// A server whose connections are all in one ring: its list is read once or twice a look, not once for each connection.
+    #[test]
+    fn a_ring_is_read_once() {
+        let t = Tree::new("rings");
+        t.process(400, 1, 10, "/home/u/server", "0::/user.slice/user-1000.slice/session-2.scope\n", HOST);
+        std::os::unix::fs::symlink("anon_inode:[io_uring]", t.0.join("400/fd/4")).unwrap();
+        std::fs::create_dir_all(t.0.join("400/fdinfo")).unwrap();
+        let all: Vec<u32> = (5000..5150).collect();
+        let files: String = all.iter().enumerate().map(|(n, i)| format!("    {n}: socket:[{i}]\n")).collect();
+        std::fs::write(t.0.join("400/fdinfo/4"), format!("SqMask:\t0x3\nUserFiles:\t150\n{files}UserBufs:\t0\n")).unwrap();
+        let mut f = t.finder();
+        f.look_at(&all, s(0));
+        assert!(all.iter().all(|i| pid(&f, *i) == Some(400)));
+        for now in 2..5 {
+            f.rings_read.set(0);
+            f.look_at(&all, s(now));
+            assert!(all.iter().all(|i| pid(&f, *i) == Some(400)) && f.rings_read.get() <= 2, "{}", f.rings_read.get());
+        }
     }
 }

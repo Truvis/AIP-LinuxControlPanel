@@ -522,7 +522,7 @@ to download or remove):
 | Usage | `[` `]` a shorter or longer range (1 hour to 30 days), Enter details, `m` monitoring on or off, `P` metrics for Prometheus, `r` read again |
 | Alerts | `a` add a rule, `e` change it, `x` remove it, Enter its state and history, `l` the alert log, `E` edit the rules file, `m` monitoring on or off, `P` metrics for Prometheus, `r` read again |
 | Egress | Enter a program's ports and destinations, `a` an alert when it does something new, `m` monitoring on or off, `P` metrics for Prometheus, `r` read again |
-| Capture | `s` capture (a form first) or stop, `o` open a pcap or pcapng file, `[` `]` packets, conversations, names, hosts and protocols, Enter details, `a` the packet with all its bytes, also those that can be a secret (Enter leaves those out and says so), `w` WHOIS, `c` clear |
+| Capture | `s` capture (a form first) or stop, `o` open a pcap or pcapng file, `[` `]` packets, conversations, names, hosts and protocols, Enter details, `a` the packet with all its bytes, also those that can be a secret (Enter leaves those out and says so), `w` WHOIS, `c` clear, once it has stopped |
 
 Storage:
 
@@ -605,7 +605,7 @@ direction, the user or the rates: that is `is:` and `user:`).
 | `proto:udp`, `proto:tcp` | UDP or TCP; also the words of `app:` |
 | `app:tls`, `app:dns,quic` | (while [packets are read](#looking-closer)) its bytes were recognised as this [protocol](#protocols), one of several, or one that begins like that. What only its port says doesn't count: `port:443 not app:tls` finds what goes there and isn't TLS |
 | `name:example.com`, `sni:`, `domain:` | (the same) the site it asked for, or the name a DNS connection asks for; `name:.example.com` is that domain and all in it |
-| `iface:eth0`, `vlan:12` | (the same) the interface it was seen on, and its VLAN |
+| `iface:eth0`, `vlan:12` | (the same) the interface it was seen on, and its VLAN: of one in another (802.1ad) the outer one, as on the cable |
 | `is:out`, `is:in`, `is:local`, `is:ipv6` | this machine started it; it came in; both ends are this machine; IPv6. The kernel's counters say who started a TCP connection (Linux 4.19 and later), so listening on the port it connects from hides no program; where this machine refused some of what one sent, its counters say nothing, and `-` stands there; before that, for UDP and for one that was reset or over between two looks, it is told by what listens and by the ports, or not at all. `not is:in` also keeps those whose direction nobody can tell |
 | `where:DE`, `where:US,DE`, `where:hetzner` | two letters: the country, or one of several; more: part of what the GeoIP databases say of the other end (`net geoip update` gets them; without them only what needs none is known: `where:private`, loopback, link-local and the like) |
 | `not WORD`, `!WORD`, `-WORD` | the word doesn't hold (on the command line `-WORD` goes after `--`) |
@@ -629,7 +629,7 @@ port is therefore `not is:in not dst:10.0.0.0/8 not dport:80,443`.
 | It says | That is |
 |---|---|
 | `nginx (listener)` | no look saw which process had the connection: the program that listens on its port |
-| `- (user 33)`, `no process (user 33)` | whose it is; its program can't be looked into, or no process has it open |
+| `- (user 33)`, `no process (user 33)` | whose it is; its program can't be looked into, or no process has it open (one that a program has left to an io_uring alone is found since Linux 6.14) |
 | `python3 -c`, `perl -e`, `php -r`, `python3 -m NAME` | the program was given as text (which is never shown), or is a module; no script: it came from standard input |
 | `web (user 1000)` as a container or a unit | an ordinary user made it, and gave it that name |
 | `3f2a91c04b7e (in 91c04b7e3f2a)` as a container | a container in a container |
@@ -667,7 +667,15 @@ they come from the traffic itself. A client says the site's name at the start, s
 packets were read stays without one. Packets are read where the panel runs: what a container sends over its own
 loopback, or to another one without passing this machine's interfaces, is in the list without protocol and name.
 What a site is called is what the client asked for, which it can choose; with an
-Encrypted ClientHello it may be a front.
+Encrypted ClientHello it may be a front. Where the name comes from DNS, any program here can have asked for it, and
+asked a server of its own; what a container was told names that container's connections alone.
+
+Root in a container can give itself any address, and write any sender into its packets. So which container a
+connection belongs to is told by the interface its packets come and go by (the container's veth pair, or its part of a
+network card), and where there are none of its own (a published port) by this machine's routes, never by what is
+said inside. What it sends over its veth pair in this machine's name, or with an address that nobody in its network has,
+is a line of its own; what it sends in another container's name is nobody's. A container with its own part of a network
+card (macvlan, ipvlan) can still send in this machine's name: such a line names the program here that has that port, or none.
 
 ### Protocols
 
@@ -783,7 +791,7 @@ looked up. The sum at the end and what may be missing go to standard error.
 | `source`, `destination` | `ip`, `port` and, once closed, `bytes` sent from there. The source started the connection (this machine, where the direction is unknown). With `packets`: `domain`, the name whose address this end was, as looked up here before; and of UDP, once closed, `packets` sent from there |
 | `network.protocol` | (with `packets`) the protocol its bytes showed, one of [these words](#protocols); what only its port says is in `ctrlpanel.protocol.by_port` |
 | `tls.client.server_name`, `url.domain`, `dns.question.name` | (with `packets`) the site a TLS or QUIC client asked for; the Host of an HTTP request; the name a DNS connection asked for |
-| `network.vlan.id`, `observer.ingress.interface.name` | (with `packets`) the VLAN and the interface it was seen on |
+| `network.vlan.id`, `observer.ingress.interface.name` | (with `packets`) the VLAN (of one in another the outer one) and the interface it was seen on |
 | `destination.geo.country_iso_code`, `destination.as.number`, `destination.as.organization.name` | where the other end is, from the GeoIP databases here (`source.` for a connection that came in); without a database there are none |
 | `process.pid`, `process.name`, `process.executable`, `user.id`, `user.name`, `container.id`, `container.name`, `container.runtime` | the program, its user and its container. `user.name` is the name in this machine's /etc/passwd, so not for a program in a container, where the number can be another user's |
 | `ctrlpanel.connection` | `id` (the same in every line about this connection), `state`, `kernel_state`, `end`, `local_only`, `rtt_ms`, `segments_resent`, and until it closes `bytes_in_so_far`, `bytes_out_so_far`; `bytes_at_least` (true) where more UDP can have gone over it than was counted |

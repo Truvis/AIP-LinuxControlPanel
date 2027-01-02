@@ -538,9 +538,10 @@ mod tests {
         // modules each with two answers, a jump for either: the ways double with each, the places
         // they lead to don't
         let long = "auth [user_unknown=ignore auth_err=1 default=bad] pam_here.so\n".repeat(2000);
-        let t = std::time::Instant::now();
+        let from = crate::sys::conns::worked();
         assert_eq!(sshd("ways-many", &[&[("/etc/pam.d/sshd", long.as_str())], modules].concat()), Verdict::Refuses);
-        assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+        let took = crate::sys::conns::worked() - from;
+        assert!(took.as_secs() < 20, "{took:?}");
     }
 
     /// The walk against libpam itself, where this machine has one: stacks made at random of

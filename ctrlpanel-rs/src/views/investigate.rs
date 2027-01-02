@@ -133,7 +133,15 @@ impl Investigate {
             return;
         }
         let (fam, (from, to)) = (sh.distro.family, self.window());
-        self.line_job.start(move || timeline::collect(&Ctx::system(fam), from, to));
+        self.line_job.start(move || {
+            // The tests open this page dozens of times at once, and each time line has the dates of up to 400,000 files of the
+            // real machine: together that took gigabytes. One after the other there
+            #[cfg(test)]
+            static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            #[cfg(test)]
+            let _one = ONE.lock();
+            timeline::collect(&Ctx::system(fam), from, to)
+        });
     }
 
     fn load(&mut self, sh: &Shared) {

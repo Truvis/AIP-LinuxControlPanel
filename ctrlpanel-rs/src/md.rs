@@ -400,9 +400,10 @@ mod tests {
     fn unclosed_marks_in_a_long_line_are_quick() {
         for s in ["[", "![", "[a](", "[ ] ", "`a``b", "`", "<", "<a ", "_a ", "*a "] {
             let line = format!("x {}", s.repeat(60_000 / s.len()));
-            let t = std::time::Instant::now();
+            let from = crate::sys::conns::worked();
             let out = text(&render(&line));
-            assert!(t.elapsed() < std::time::Duration::from_secs(2), "{s:?}: {:?}", t.elapsed());
+            let took = crate::sys::conns::worked() - from;
+            assert!(took < std::time::Duration::from_secs(2), "{s:?}: {took:?}");
             assert!(!out.is_empty());
         }
         // what an unclosed mark leaves is its own text

@@ -180,12 +180,9 @@ pub fn capture_cmd(rest: &[String], o: &Opts) -> ExitCode {
     }
     let code = if end.failed { ExitCode::from(1) } else { ExitCode::SUCCESS };
     if o.json {
-        let mut flows: Vec<&nc::Flow> = st.flows.values().collect();
-        flows.sort_by_key(|f| std::cmp::Reverse(f.bytes_ab + f.bytes_ba));
-        let mut names: Vec<&nc::Name> = st.names.values().collect();
-        names.sort_by(|a, b| b.count.cmp(&a.count).then(a.name.cmp(&b.name)));
-        let mut hosts: Vec<(&String, &nc::Host)> = st.hosts.iter().collect();
-        hosts.sort_by_key(|h| std::cmp::Reverse(h.1.sent + h.1.received));
+        let flows: Vec<&nc::Flow> = st.busiest_flows().into_iter().map(|f| f.1).collect();
+        let names: Vec<&nc::Name> = st.busiest_names().into_iter().map(|n| n.1).collect();
+        let hosts = st.busiest_hosts();
         let packets: Vec<serde_json::Value> = packets
             .iter()
             .map(|r| {
@@ -241,8 +238,7 @@ fn print_capture_summary(st: &nc::Stats, end: &nc::Ended) {
     let mut protos: Vec<(&String, &(u64, u64))> = st.protos.iter().collect();
     protos.sort_by_key(|p| std::cmp::Reverse(p.1.1));
     println!("Protocols: {}", protos.iter().take(12).map(|(k, (n, b))| format!("{k} {n} ({})", util::fmt_bytes(*b))).collect::<Vec<_>>().join(", "));
-    let mut flows: Vec<&nc::Flow> = st.flows.values().collect();
-    flows.sort_by_key(|f| std::cmp::Reverse(f.bytes_ab + f.bytes_ba));
+    let flows: Vec<&nc::Flow> = st.busiest_flows().into_iter().map(|f| f.1).collect();
     if !flows.is_empty() {
         println!("{}", paint("Conversations, by bytes", "1"));
         for f in flows.iter().take(15) {
@@ -254,8 +250,7 @@ fn print_capture_summary(st: &nc::Stats, end: &nc::Ended) {
             println!("  and {} more", flows.len() - 15);
         }
     }
-    let mut names: Vec<&nc::Name> = st.names.values().collect();
-    names.sort_by(|a, b| b.count.cmp(&a.count).then(a.name.cmp(&b.name)));
+    let names: Vec<&nc::Name> = st.busiest_names().into_iter().map(|n| n.1).collect();
     if !names.is_empty() {
         println!("{}", paint("Names", "1"));
         for n in names.iter().take(25) {
@@ -265,8 +260,7 @@ fn print_capture_summary(st: &nc::Stats, end: &nc::Ended) {
             println!("  and {} more", names.len() - 25);
         }
     }
-    let mut hosts: Vec<(&String, &nc::Host)> = st.hosts.iter().collect();
-    hosts.sort_by_key(|h| std::cmp::Reverse(h.1.sent + h.1.received));
+    let hosts = st.busiest_hosts();
     if !hosts.is_empty() {
         println!("{}", paint("Hosts, by bytes", "1"));
         for (k, h) in hosts.iter().take(10) {

@@ -1180,9 +1180,10 @@ mod tests {
             let mut all = vec![("/etc/passwd", users), ("/usr/lib/systemd/system/a.service", "[Service]\nExecStart=/usr/bin/ls\n")];
             all.extend(files);
             let ctx = with_db(tag, &all, &["/usr/lib/systemd/system/a.service"]);
-            let t = std::time::Instant::now();
+            let from = crate::sys::conns::worked();
             let f = detect(&ctx, &crate::security::catalog::all().remove(0));
-            assert!(t.elapsed().as_secs() < 20, "{tag}: {:?}", t.elapsed());
+            let took = crate::sys::conns::worked() - from;
+            assert!(took.as_secs() < 20, "{tag}: {took:?}");
             let _ = std::fs::remove_dir_all(&ctx.root.0);
             f
         };

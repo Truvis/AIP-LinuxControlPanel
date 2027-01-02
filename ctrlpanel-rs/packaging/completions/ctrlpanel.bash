@@ -589,7 +589,16 @@ _ctrlpanel() {
                     if [[ ${args[n-1]-} == write || ${args[n-1]-} == read ]]; then
                         compopt -o default 2>/dev/null
                         cand=()
+                    elif [[ " ${args[*]:2} " == *" filter "* ]]; then
+                        [[ ${args[n-1]} =~ ^(host|net|port|portrange)$ ]] || cand=(host net port portrange src dst and or not tcp udp icmp icmp6 arp ip ip6 dns mdns llmnr tls http ssh dhcp ntp quic mysql postgresql redis mqtt ftp wireguard openvpn snmp stun bittorrent ssdp netbios)
+                    elif [[ ${args[n-1]} =~ ^(seconds|count|snap|size)$ ]]; then
+                        cand=()
+                    elif [[ ${args[2]-} == read ]]; then
+                        cand=(count quiet whole filter)
+                    elif ((n > 2)); then
+                        cand=(seconds count snap size write promisc quiet whole filter)
                     else
+                        # an interface, any or read come first, if at all
                         cand=(/sys/class/net/*)
                         cand=("${cand[@]##*/}" any read seconds count snap size write promisc quiet whole filter)
                     fi

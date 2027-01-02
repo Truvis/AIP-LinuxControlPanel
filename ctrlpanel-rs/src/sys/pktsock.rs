@@ -28,6 +28,7 @@
 //! behaviour: net/packet/af_packet.c and net/core/dev.c, in Linux 4.18 (RHEL 8.10), 5.15, 6.1, 6.8, 6.12
 //! and 6.18.
 
+use std::net::IpAddr;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
@@ -494,10 +495,13 @@ pub struct Link {
     /// The interface it stands on: the network card under a VLAN. None also where that is in another
     /// network namespace, as the other end of a container's veth.
     pub lower: Option<i32>,
+    /// Then the number that namespace has here, and the number the interface has there.
+    pub elsewhere: Option<(i32, i32)>,
+    /// A VLAN's own number.
+    pub vlan: Option<u16>,
 }
 
 impl Link {
-    #[cfg(test)]
     pub fn loopback(&self) -> bool {
         self.hatype == ARPHRD_LOOPBACK
     }
@@ -513,13 +517,21 @@ impl Link {
 /// The interfaces of this network namespace, asked for over rtnetlink(7): needs no rights, and loads no
 /// module.
 pub fn links() -> Result<Vec<Link>, String> {
-    let bad = |e: std::io::Error| format!("the kernel's list of interfaces couldn't be read: {}", plain(&e));
-    let fd = netlink(libc::NETLINK_ROUTE, Duration::from_secs(3)).map_err(bad)?;
+    let fd = netlink(libc::NETLINK_ROUTE, Duration::from_secs(3)).map_err(bad_links)?;
+    links_of(&fd)
+}
+
+fn bad_links(e: std::io::Error) -> String {
+    format!("the kernel's list of interfaces couldn't be read: {}", plain(&e))
+}
+
+fn links_of(fd: &OwnedFd) -> Result<Vec<Link>, String> {
+    let bad = bad_links;
     // struct ifinfomsg, empty
-    send(&fd, &message(libc::RTM_GETLINK, libc::NLM_F_DUMP, 1, &[0; 16])).map_err(bad)?;
+    send(fd, &message(libc::RTM_GETLINK, libc::NLM_F_DUMP, 1, &[0; 16])).map_err(bad)?;
     let (mut out, mut buf, start) = (Vec::new(), vec![0u8; 256 << 10], Instant::now());
     while start.elapsed() < Duration::from_secs(10) {
-        let n = match receive(&fd, &mut buf) {
+        let n = match receive(fd, &mut buf) {
             Ok(Some(n)) => n,
             Ok(None) => continue,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -537,23 +549,28 @@ pub fn links() -> Result<Vec<Link>, String> {
     Err(bad(std::io::ErrorKind::TimedOut.into()))
 }
 
+/// A VLAN's number among its own attributes (linux/if_link.h).
+const IFLA_VLAN_ID: u16 = 1;
+
 /// One interface: struct ifinfomsg, then the attributes (linux/if_link.h).
 fn link(body: &[u8]) -> Option<Link> {
     let text = |v: &[u8]| String::from_utf8_lossy(v.split(|c| *c == 0).next().unwrap_or_default()).into_owned();
     let number = |v: &[u8]| n32(v, 0).map(|i| i as i32).filter(|i| *i > 0);
     let mut l = Link { hatype: n16(body, 2)?, index: n32(body, 4)? as i32, up: n32(body, 8)? & libc::IFF_UP as u32 != 0, ..Default::default() };
-    let mut elsewhere = false;
+    let (mut elsewhere, mut lower, mut id) = (None, None, None);
     for (kind, v) in attributes(body.get(16..)?) {
         match kind {
             libc::IFLA_IFNAME => l.name = text(v),
-            libc::IFLA_LINK => l.lower = number(v).filter(|i| *i != l.index),
+            libc::IFLA_LINK => lower = number(v),
             libc::IFLA_MASTER => l.master = number(v),
             // the number in IFLA_LINK is one of another namespace
-            libc::IFLA_LINK_NETNSID => elsewhere = true,
+            libc::IFLA_LINK_NETNSID => elsewhere = Some(n32(v, 0).map_or(-1, |i| i as i32)),
             libc::IFLA_LINKINFO => {
                 for (kind, v) in attributes(v) {
                     match kind {
                         libc::IFLA_INFO_KIND => l.kind = text(v),
+                        // what the numbers in there mean depends on the kind
+                        libc::IFLA_INFO_DATA => id = attributes(v).find(|a| a.0 == IFLA_VLAN_ID).and_then(|a| n16(a.1, 0)),
                         libc::IFLA_INFO_SLAVE_KIND => l.port_of = text(v),
                         _ => {}
                     }
@@ -562,9 +579,140 @@ fn link(body: &[u8]) -> Option<Link> {
             _ => {}
         }
     }
-    l.lower = l.lower.filter(|_| !elsewhere);
+    // (where both have the same number, Linux 4.18 leaves it out: nla_put_iflink() in net/core/rtnetlink.c)
+    l.elsewhere = elsewhere.map(|ns| (ns, lower.unwrap_or(l.index)));
+    l.lower = lower.filter(|i| elsewhere.is_none() && *i != l.index);
+    l.vlan = id.filter(|_| l.kind == "vlan");
     Some(l)
 }
+
+// ---------------------------------------------------------------- where a container is tied to
+
+/// What the interfaces of another network namespace are tied to, as the kernel has it there: nobody in it can change that,
+/// whatever they call them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ties {
+    /// Interfaces of this one that it has a part of (macvlan, ipvlan), or the other end of (veth).
+    pub here: Vec<i32>,
+    /// Which of the others that were asked about it is joined to.
+    pub others: Vec<usize>,
+}
+
+/// linux/net_namespace.h.
+const NETNSA_NSID: u16 = 1;
+const NETNSA_PID: u16 = 2;
+const NETNSA_FD: u16 = 3;
+
+/// The ties of the network namespace `ns` (its inode) that `pid` is in; `others`: processes in others that it may be joined to. It is
+/// entered for that, which takes root, and which audit rules record: once is enough as long as its addresses are the same.
+pub fn ties(pid: u32, ns: u64, others: &[u32]) -> Result<Ties, String> {
+    let others = others.to_vec();
+    let go = move || -> Result<Ties, String> {
+        let open = |p: &str| std::fs::File::open(p).map_err(|e| plain(&e));
+        let (here, there) = (open("/proc/thread-self/ns/net")?, open(&format!("/proc/{pid}/ns/net"))?);
+        // (the process can have ended, and its number be another's)
+        if std::os::unix::fs::MetadataExt::ino(&there.metadata().map_err(|e| plain(&e))?) != ns {
+            return Err("its process has gone".into());
+        }
+        // SAFETY: there is an open descriptor; setns(2) moves this thread alone, and it ends here.
+        if unsafe { libc::setns(there.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+            return Err(plain(&std::io::Error::last_os_error()));
+        }
+        let fd = netlink(libc::NETLINK_ROUTE, Duration::from_secs(1)).map_err(|e| plain(&e))?;
+        let links = links_of(&fd)?;
+        let here = number_of(&fd, NETNSA_FD, here.as_raw_fd() as u32);
+        let to = |n: Option<i32>| links.iter().filter_map(move |l| l.elsewhere.filter(|e| Some(e.0) == n && e.0 >= 0)).map(|e| e.1);
+        let joined = |p: &u32| to(number_of(&fd, NETNSA_PID, *p)).next().is_some();
+        Ok(Ties { here: to(here).collect(), others: (0..others.len()).filter(|i| others.get(*i).is_some_and(joined)).collect() })
+    };
+    std::thread::Builder::new().name("ties".into()).spawn(go).map_err(|e| plain(&e))?.join().unwrap_or_else(|_| Err("a fault in looking".into()))
+}
+
+/// The number that the namespace of this socket has for another one (RTM_GETNSID), which a process or a descriptor stands for.
+fn number_of(fd: &OwnedFd, by: u16, value: u32) -> Option<i32> {
+    // struct rtgenmsg, padded, and one attribute
+    let body = [&[0; 4][..], &8u16.to_ne_bytes(), &by.to_ne_bytes(), &value.to_ne_bytes()].concat();
+    let found = ask(fd, libc::RTM_GETNSID, libc::RTM_NEWNSID, &body, |b| attributes(b.get(4..)?).find(|a| a.0 == NETNSA_NSID).and_then(|a| n32(a.1, 0)));
+    found.map(|n| n as i32).filter(|n| *n >= 0)
+}
+
+/// One question over rtnetlink with one answer.
+fn ask<T>(fd: &OwnedFd, question: u16, answer: u16, body: &[u8], read: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+    const SEQ: u32 = 7;
+    send(fd, &message(question, 0, SEQ, body)).ok()?;
+    let mut buf = [0u8; 4096];
+    for _ in 0..16 {
+        let n = match receive(fd, &mut buf) {
+            Ok(Some(n)) => n,
+            Ok(None) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        // (an answer to the question before can still be there)
+        if let Some((kind, _, body)) = messages(buf.get(..n)?).find(|m| m.1 == SEQ) {
+            return if kind == answer { read(body) } else { None };
+        }
+    }
+    None
+}
+
+/// Where this machine sends what is meant for an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Road {
+    pub ifindex: i32,
+    /// Who passes it on; None when that address itself is reached there.
+    pub via: Option<IpAddr>,
+}
+
+/// Asks for it (RTM_GETROUTE), a few microseconds each. Needs no rights.
+pub struct Roads(OwnedFd);
+
+impl Roads {
+    pub fn open() -> Option<Roads> {
+        netlink(libc::NETLINK_ROUTE, Duration::from_secs(1)).ok().map(Roads)
+    }
+
+    /// None: nowhere, or it is an address of this machine, or one that many have.
+    pub fn to(&self, ip: IpAddr) -> Option<Road> {
+        let (family, bytes) = match ip {
+            IpAddr::V4(a) => (libc::AF_INET, a.octets().to_vec()),
+            IpAddr::V6(a) => (libc::AF_INET6, a.octets().to_vec()),
+        };
+        // struct rtmsg: family and the length of the destination, then nothing that matters; and RTA_DST
+        let mut body = vec![0u8; 12];
+        (body[0], body[1]) = (family as u8, 8 * bytes.len() as u8);
+        body.extend_from_slice(&(4 + bytes.len() as u16).to_ne_bytes());
+        body.extend_from_slice(&libc::RTA_DST.to_ne_bytes());
+        body.extend_from_slice(&bytes);
+        ask(&self.0, libc::RTM_GETROUTE, libc::RTM_NEWROUTE, &body, road)
+    }
+}
+
+/// struct rtmsg, then the attributes (linux/rtnetlink.h).
+fn road(body: &[u8]) -> Option<Road> {
+    if *body.get(7)? != libc::RTN_UNICAST {
+        return None;
+    }
+    let address = |v: &[u8]| match v.len() {
+        4 => v.first_chunk::<4>().map(|a| IpAddr::from(*a)),
+        16 => v.first_chunk::<16>().map(|a| IpAddr::from(*a)),
+        _ => None,
+    };
+    let (mut ifindex, mut via) = (None, None);
+    for (kind, v) in attributes(body.get(12..)?) {
+        match kind {
+            libc::RTA_OIF => ifindex = n32(v, 0).map(|i| i as i32),
+            libc::RTA_GATEWAY => via = address(v),
+            // struct rtvia: an IPv4 address behind an IPv6 one; the family, then the address
+            RTA_VIA => via = v.get(2..).and_then(address),
+            _ => {}
+        }
+    }
+    Some(Road { ifindex: ifindex.filter(|i| *i > 0)?, via })
+}
+
+/// linux/rtnetlink.h; libc doesn't have it for every system.
+const RTA_VIA: u16 = 18;
 
 #[cfg(test)]
 mod tests {
@@ -805,11 +953,6 @@ mod tests {
 
     #[test]
     fn an_interface_is_what_the_kernel_says_it_is() {
-        let attr = |kind: u16, v: &[u8]| {
-            let mut b = [&(4 + v.len() as u16).to_ne_bytes()[..], &kind.to_ne_bytes(), v].concat();
-            b.resize(b.len().next_multiple_of(4), 0);
-            b
-        };
         // struct ifinfomsg: Ethernet, index 3, up
         let mut head = vec![0u8; 16];
         head[2..4].copy_from_slice(&1u16.to_ne_bytes());
@@ -819,10 +962,20 @@ mod tests {
         let (name, lower, master) = (attr(libc::IFLA_IFNAME, b"eth0\0"), attr(libc::IFLA_LINK, &9u32.to_ne_bytes()), attr(libc::IFLA_MASTER, &5u32.to_ne_bytes()));
         let b = [head.clone(), name, lower, master, attr(libc::IFLA_LINKINFO | 0x8000, &info)].concat();
         let l = link(&b).unwrap();
-        assert_eq!(l, Link { index: 3, name: "eth0".into(), hatype: 1, up: true, kind: "veth".into(), port_of: "bond".into(), master: Some(5), lower: Some(9) });
+        assert_eq!(l, Link { index: 3, name: "eth0".into(), hatype: 1, up: true, kind: "veth".into(), port_of: "bond".into(), master: Some(5), lower: Some(9), elsewhere: None, vlan: None });
         assert!(l.repeated() && !l.loopback());
         // its other end is in a container: number 9 is another interface here
-        assert_eq!(link(&[b.clone(), attr(libc::IFLA_LINK_NETNSID, &[0; 4])].concat()).unwrap().lower, None);
+        let l = link(&[b.clone(), attr(libc::IFLA_LINK_NETNSID, &[0; 4])].concat()).unwrap();
+        assert_eq!((l.lower, l.elsewhere), (None, Some((0, 9))));
+        // the same number in both, as Linux 4.18 tells it; and a namespace without a number
+        let l = link(&[head.clone(), attr(libc::IFLA_LINK_NETNSID, &4u32.to_ne_bytes())].concat()).unwrap();
+        assert_eq!((l.lower, l.elsewhere), (None, Some((4, 3))));
+        assert_eq!(link(&[head.clone(), attr(libc::IFLA_LINK_NETNSID, &u32::MAX.to_ne_bytes())].concat()).unwrap().elsewhere, Some((-1, 3)));
+        // a VLAN has its number, and what stands in the same place for another kind isn't one
+        for (kind, want) in [("vlan\0", Some(340)), ("macvlan\0", None)] {
+            let info = [attr(libc::IFLA_INFO_KIND, kind.as_bytes()), attr(libc::IFLA_INFO_DATA, &[attr(5, &[0x88, 0xa8]), attr(IFLA_VLAN_ID, &340u16.to_ne_bytes())].concat())].concat();
+            assert_eq!(link(&[head.clone(), attr(libc::IFLA_LINKINFO, &info)].concat()).unwrap().vlan, want, "{kind}");
+        }
         // cut short anywhere it is less, not a panic
         assert!((0..b.len()).all(|n| link(&b[..n]).is_none_or(|l| l.index == 3)));
         assert!((0..16).all(|n| link(&head[..n]).is_none()));
@@ -859,6 +1012,98 @@ mod tests {
         r.ifr_ifru.ifru_flags = flags as libc::c_short;
         // SAFETY: r is a valid ifreq with a name that ends in a zero.
         assert_eq!(unsafe { libc::ioctl(s.as_raw_fd(), libc::SIOCSIFFLAGS as _, &r) }, 0);
+    }
+
+    fn attr(kind: u16, v: &[u8]) -> Vec<u8> {
+        let mut b = [&(4 + v.len() as u16).to_ne_bytes()[..], &kind.to_ne_bytes(), v].concat();
+        b.resize(b.len().next_multiple_of(4), 0);
+        b
+    }
+
+    /// A new interface of a kind; `more`: further attributes, `data`: those of its kind. An error in words, where the kernel has none.
+    fn add_link(name: &str, kind: &str, more: &[u8], data: &[u8]) -> Result<(), String> {
+        let info = [attr(libc::IFLA_INFO_KIND, kind.as_bytes()), attr(libc::IFLA_INFO_DATA, data)].concat();
+        let body = [&[0; 16][..], &attr(libc::IFLA_IFNAME, format!("{name}\0").as_bytes()), more, &attr(libc::IFLA_LINKINFO, &info)].concat();
+        let fd = netlink(libc::NETLINK_ROUTE, Duration::from_secs(1)).unwrap();
+        send(&fd, &message(libc::RTM_NEWLINK, libc::NLM_F_CREATE | libc::NLM_F_EXCL | libc::NLM_F_ACK, 1, &body)).unwrap();
+        let mut b = [0; 4096];
+        let n = receive(&fd, &mut b).unwrap().unwrap();
+        match n32(&b[..n], 16).unwrap() as i32 {
+            0 => Ok(()),
+            e => Err(std::io::Error::from_raw_os_error(-e).to_string()),
+        }
+    }
+
+    /// A network namespace of its own, for as long as the sender lives: the thread that is in it.
+    fn another() -> (u32, std::sync::mpsc::Sender<()>) {
+        let (ready, is) = std::sync::mpsc::channel();
+        let (stays, gone) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            // SAFETY: unshare(2) with this flag moves the calling thread alone; gettid(2) has no arguments.
+            let tid = unsafe { if libc::unshare(libc::CLONE_NEWNET) == 0 { libc::gettid() } else { 0 } };
+            ready.send(tid as u32).unwrap();
+            let _ = gone.recv();
+        });
+        (is.recv().unwrap(), stays)
+    }
+
+    /// What ties a container to this machine and to others: the other end of a cable, a part of an interface, both or neither.
+    #[test]
+    fn what_a_namespace_is_tied_to() {
+        alone(|| {
+            let ((one, _a), (two, _b), (three, _c)) = (another(), another(), another());
+            let inside = |pid: u32| attr(libc::IFLA_NET_NS_PID, &pid.to_ne_bytes());
+            // struct ifinfomsg and attributes of the other end (VETH_INFO_PEER, linux/veth.h)
+            let peer = |pid: u32| attr(1, &[&[0; 16][..], &attr(libc::IFLA_IFNAME, b"eth0\0"), &inside(pid)].concat());
+            if let Err(e) = add_link("v1", "veth", &[], &peer(one)) {
+                return eprintln!("skipped: no veth: {e}");
+            }
+            let ties = |pid: u32, others: &[u32]| super::ties(pid, std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(format!("/proc/{pid}/ns/net")).unwrap()), others);
+            let index = |name: &str| links().unwrap().iter().find(|l| l.name == name).unwrap().index;
+            assert_eq!(ties(one, &[two, three]), Ok(Ties { here: vec![index("v1")], others: vec![] }));
+            // this end is moved over to the second one
+            add_link("v2", "veth", &inside(two), &peer(three)).unwrap();
+            assert_eq!(ties(three, &[one, two]), Ok(Ties { here: vec![], others: vec![1] }));
+            assert_eq!(ties(two, &[one]), Ok(Ties::default()));
+            match add_link("part", "macvlan", &[attr(libc::IFLA_LINK, &(index("v1") as u32).to_ne_bytes()), inside(two)].concat(), &[]) {
+                Ok(()) => assert_eq!(ties(two, &[one, three]), Ok(Ties { here: vec![index("v1")], others: vec![1] })),
+                Err(e) => eprintln!("skipped: no macvlan: {e}"),
+            }
+            let n = links().unwrap().iter().find(|l| l.name == "v1").unwrap().elsewhere;
+            assert!(n.is_some_and(|(ns, index)| ns >= 0 && index > 1), "{n:?}");
+            // another one has its number now, or none
+            assert!(super::ties(one, 1, &[]).is_err() && super::ties(u32::MAX, 1, &[]).is_err());
+        });
+    }
+
+    /// Where the kernel would send: over the interface whose network it is, to whoever passes it on; and nowhere.
+    #[test]
+    fn the_way_to_an_address() {
+        alone(|| {
+            let roads = Roads::open().unwrap();
+            assert_eq!(["127.0.0.1", "192.0.2.1", "::1", "2001:db8::1"].map(|a| roads.to(a.parse().unwrap())), [None; 4]);
+            if let Err(e) = add_link("v1", "veth", &[], &[]) {
+                return eprintln!("skipped: no veth: {e}");
+            }
+            let s = UdpSocket::bind("0.0.0.0:0").unwrap();
+            // SAFETY: ifreq is plain data; zeroed is a valid value.
+            let mut r: libc::ifreq = unsafe { std::mem::zeroed() };
+            r.ifr_name.iter_mut().zip(b"v1").for_each(|(to, c)| *to = *c as libc::c_char);
+            // struct sockaddr_in: 192.0.2.1, whose network is the old class C
+            r.ifr_ifru.ifru_addr = libc::sockaddr { sa_family: libc::AF_INET as u16, sa_data: [0, 0, 192, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0].map(|b: u8| b as libc::c_char) };
+            // SAFETY: r is a valid ifreq with a name that ends in a zero.
+            assert_eq!(unsafe { libc::ioctl(s.as_raw_fd(), libc::SIOCSIFADDR as _, &r) }, 0);
+            up("v1", libc::IFF_UP);
+            let v1 = links().unwrap().iter().find(|l| l.name == "v1").unwrap().index;
+            assert_eq!(["192.0.2.9", "192.0.2.1", "198.51.100.1"].map(|a| roads.to(a.parse().unwrap())), [Some(Road { ifindex: v1, via: None }), None, None]);
+        });
+        // struct rtmsg of a unicast route, and its attributes
+        let head = [&[0; 7][..], &[libc::RTN_UNICAST], &[0; 4]].concat();
+        let oif = attr(libc::RTA_OIF, &7u32.to_ne_bytes());
+        assert_eq!(road(&[head.clone(), oif.clone(), attr(libc::RTA_GATEWAY, &[10, 0, 0, 1])].concat()), Some(Road { ifindex: 7, via: Some("10.0.0.1".parse().unwrap()) }));
+        assert_eq!(road(&[head.clone(), oif.clone(), attr(RTA_VIA, &[&10u16.to_ne_bytes()[..], &[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]].concat())].concat()), Some(Road { ifindex: 7, via: Some("fe80::1".parse().unwrap()) }));
+        let whole = [head, oif].concat();
+        assert!((0..whole.len()).all(|n| road(&whole[..n]).is_none()));
     }
 
     fn listen(light: bool, iface: Option<&str>) -> Live {

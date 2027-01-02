@@ -350,7 +350,12 @@ complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a connections -d 'Every connect
 complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a geoip -d 'Where addresses are, from GeoIP databases'
 complete -c ctrlpanel -n '__ctrlpanel_at 1 net' -a whois -d 'The registry record of an address, AS or domain'
 complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subcommand_from geoip' -a 'update remove'
-complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subcommand_from capture' -a '(path basename /sys/class/net/*) any read seconds count snap size write promisc quiet whole filter'
+# an interface, any or read come first, if at all; after filter, the words of a filter
+complete -c ctrlpanel -n '__ctrlpanel_at 2 net capture' -a '(path basename /sys/class/net/*) any read'
+complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subcommand_from capture; and not __fish_seen_subcommand_from filter; and not contains -- (commandline -opc)[-1] read write seconds count snap size' -a 'count quiet whole filter'
+complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subcommand_from capture; and not __fish_seen_subcommand_from filter read; and not contains -- (commandline -opc)[-1] write seconds count snap size' -a 'seconds snap size write promisc'
+complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subcommand_from capture; and contains -- (commandline -opc)[-1] read write' -F
+complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subcommand_from capture; and __fish_seen_subcommand_from filter; and not contains -- (commandline -opc)[-1] host net port portrange' -a 'host net port portrange src dst and or not tcp udp icmp icmp6 arp ip ip6 dns mdns llmnr tls http ssh dhcp ntp quic mysql postgresql redis mqtt ftp wireguard openvpn snmp stun bittorrent ssdp netbios'
 complete -c ctrlpanel -n '__ctrlpanel_at 2 net connections' -a 'all watch filter'
 complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subcommand_from connections; and __fish_seen_subcommand_from watch; and not __fish_seen_subcommand_from filter; and not test (commandline -opc)[-1] = seconds' -a 'all seconds packets hook filter'
 complete -c ctrlpanel -n '__fish_seen_subcommand_from net; and __fish_seen_subcommand_from connections; and test (commandline -opc)[-1] = packets' -a '(path basename /sys/class/net/*) any'

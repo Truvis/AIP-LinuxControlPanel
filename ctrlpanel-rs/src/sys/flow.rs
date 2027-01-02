@@ -96,11 +96,14 @@ const NOTE: usize = 160;
 /// What the one who reads packets can't look up itself, and has to be told: at the start and when it changes.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Place {
-    /// The addresses of this machine, and of the containers on it. Empty when not known (a capture file): then only the
-    /// direction the packet was seen in tells.
+    /// The addresses of this machine itself. Empty when not known (a capture file): then only the direction the packet was seen
+    /// in tells.
     pub here: HashSet<IpAddr>,
-    /// Interfaces on which what comes in was sent on this machine: the host's ends of containers' veth pairs,
-    /// and the tap devices of virtual machines.
+    /// The addresses of containers on it, each with the interface it is behind (one of `inner`), or that the container shares with
+    /// this machine (macvlan). Root in a container can give itself any address, and send in any name: only those are in here
+    /// that this machine reaches there itself ([`crate::sys::closer`]).
+    pub there: HashSet<(i32, IpAddr)>,
+    /// Interfaces on which what comes in was sent on this machine: the host's ends of containers' veth pairs.
     pub inner: HashSet<i32>,
     /// Ports of a bond or a team: their packets are seen once more on the bond, which has all of them.
     pub ports: HashSet<i32>,
@@ -137,8 +140,12 @@ pub struct Flow {
     pub key: Key,
     /// Whether this machine began it: `a` is here (true) or `b` is (false). None: neither is, or it isn't known who began.
     pub ours: Option<bool>,
-    /// The interface each direction is counted on; 0: nothing seen yet.
+    /// The interface each direction is counted on; 0: nothing seen yet. And whether it left there, or came in.
     pub ifindex: [i32; 2],
+    pub out: [bool; 2],
+    /// The last interface by which each direction left; 0: none. What goes to a container leaves by the bridge and then by that
+    /// container's cable, what goes to another machine by a network card.
+    pub down: [i32; 2],
     pub vlan: Option<u16>,
     /// The protocol, a word of proto::APPS, "" for none; `sure` when its bytes said so and not only its port.
     pub app: Cow<'static, str>,
@@ -220,8 +227,10 @@ enum Rank {
 struct Path {
     ifindex: i32,
     out: bool,
-    /// It was sent on this machine: that can't be forged from outside.
+    /// It was sent on this machine by the one whose address it bears: that can't be forged from outside, and not by a container.
     here: bool,
+    /// That is a container with a part of the interface ([`Place::there`]).
+    part: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -248,7 +257,11 @@ struct Slot {
     proven: bool,
     began: i64,
     path: [Option<Path>; 2],
+    /// How much the best of them that was counted is to be believed ([`Path::worth`]).
+    best: [u8; 2],
     counted: [i64; 2],
+    /// The interfaces where it was last seen going out, and where its VLAN's number is from (0: where it came in).
+    below: [i32; 2],
     looked: [u8; 2],
     /// The number of TCP's first SYN; None when the beginning wasn't seen. And that of the SYN-ACK this machine sent.
     syn: Option<u32>,
@@ -294,6 +307,8 @@ struct Tries {
 
 pub struct Tracker {
     place: Place,
+    /// The addresses in `place` that are behind some interface.
+    there: HashSet<IpAddr>,
     /// Tell a TCP flow also when only its counters moved. The list of connections takes those from the kernel.
     pub tcp_sums: bool,
     /// Add up what comes in and isn't taken up, by source ("4,211 ports tried"). Without it each is a flow like any other: a
@@ -328,7 +343,14 @@ pub struct Tracker {
     budget: [i64; 2],
     refilled: i64,
     asked: Recent<(SocketAddr, SocketAddr, u16, String), i64>,
-    named: Recent<IpAddr, String>,
+    /// Questions that others asked, by ID and name: a container's leave with this machine's address, whatever sender it wrote, and a program
+    /// here hands them on as they are (docker-proxy, to another server than was asked). They aren't this machine's own for that.
+    passed: Recent<(u16, String), i64>,
+    /// By address. What a container was told holds for that one alone (its address): any program in there can ask a server that says
+    /// what it likes.
+    named: Recent<(Option<IpAddr>, IpAddr), String>,
+    /// The same for those that nobody knows (yet): others, who ask a server here, can be very many.
+    fresh_names: Recent<(Option<IpAddr>, IpAddr), String>,
     /// The last UDP flow between two addresses: the later pieces of a packet have no ports. And how many octets they may
     /// still have: anybody can send such pieces, in any name.
     whole: Vec<Option<(IpAddr, IpAddr, u32, u64, u32)>>,
@@ -338,6 +360,7 @@ pub struct Tracker {
 impl Tracker {
     pub fn new(place: Place) -> Tracker {
         Tracker {
+            there: place.there.iter().map(|x| x.1).collect(),
             place,
             tcp_sums: true,
             sum_tries: true,
@@ -362,7 +385,9 @@ impl Tracker {
             budget: [OPENED * 1000; 2],
             refilled: 0,
             asked: Recent::new(ASKED),
+            passed: Recent::new(ASKED),
             named: Recent::new(NAMED),
+            fresh_names: Recent::new(NAMED / 8),
             whole: vec![None; 64],
             sums: Sums::default(),
         }
@@ -375,6 +400,7 @@ impl Tracker {
 
     /// The addresses or interfaces have changed.
     pub fn place(&mut self, place: Place) {
+        self.there = place.there.iter().map(|x| x.1).collect();
         self.place = place;
     }
 
@@ -391,13 +417,17 @@ impl Tracker {
             return None;
         }
         self.time(wall(p));
-        let path = Path { ifindex: p.ifindex, out: p.pkttype == PACKET_OUTGOING, here: self.sent_here(p, src) };
+        let mut path = self.path(p, src);
         if h.piece {
             return self.piece(p, h, src, dst, path);
         }
         let (from, to) = (SocketAddr::new(src, h.sport), SocketAddr::new(dst, h.dport));
         let ends = ends(h.l4, from, to);
         let mut known = self.index.get(&ends).copied();
+        // where this machine itself reaches that address out there, it is another machine's, and the container only says so
+        if let (true, Some(Some(s))) = (path.part, known.and_then(|i| self.slots.get(i as usize))) {
+            path.here = s.flow.down[usize::from(s.flow.key.a == from)] != path.ifindex;
+        }
         if let Some(i) = known {
             if self.forged(i, from, path) {
                 // the same number: whoever was told of it hears the truth now
@@ -413,10 +443,10 @@ impl Tracker {
                     s.flow = Flow { id: s.flow.id, ours: s.flow.ours, ..before.flow };
                 }
                 known = Some(i);
-            } else if self.again(i, h, path) {
+            } else if self.again(i, from, h, path) {
                 self.remove(i);
                 known = None;
-            } else if h.l4 == UDP {
+            } else if h.l4 == UDP && self.slots.get(i as usize).and_then(Option::as_ref).is_some_and(|s| s.weigh(usize::from(s.flow.key.a != from), path, self.now).is_some()) {
                 self.renew(i, wall(p));
             }
         }
@@ -442,9 +472,10 @@ impl Tracker {
         Some(&self.slot(i)?.flow)
     }
 
-    /// Flows that were not told yet, as soon as they are there: whoever wants to know their program has to be quick.
+    /// Flows that were not told yet, as soon as they are there: whoever wants to know their program has to be quick. What had to go comes
+    /// before them: it can be the connection before one of these, between the same ends.
     pub fn fresh(&mut self) -> Vec<Flow> {
-        let mut out = vec![];
+        let mut out = if self.fresh.is_empty() { vec![] } else { std::mem::take(&mut self.gone) };
         for i in std::mem::take(&mut self.fresh) {
             if let Some(s) = self.slot(i)
                 && !s.told
@@ -546,14 +577,34 @@ impl Tracker {
 
     // ------------------------------------------------------------ beginning and end
 
-    /// Whether it was sent on this machine: it goes out, or runs over loopback, or a container's end sent it, and it bears an
-    /// address from here. Nobody outside can make a packet that looks like that.
-    fn sent_here(&self, p: &Packet, src: IpAddr) -> bool {
-        (p.pkttype == PACKET_OUTGOING || p.hatype == ARPHRD_LOOPBACK || self.place.inner.contains(&p.ifindex)) && (self.place.here.is_empty() || self.is_here(src))
+    /// Where a packet was seen, and who sent it: this machine, when it goes out or runs over loopback and bears an address of its own; a
+    /// container, when it comes in on its cable, and that is who it says it is when that address is at home there. Nobody outside can
+    /// make a packet that looks like that, and a container none that looks like this machine's or another one's.
+    fn path(&self, p: &Packet, src: IpAddr) -> Path {
+        let (out, lo, inner) = (p.pkttype == PACKET_OUTGOING, p.hatype == ARPHRD_LOOPBACK, self.place.inner.contains(&p.ifindex));
+        let (own, there) = (src.is_loopback() || self.place.here.contains(&src), || self.place.there.contains(&(p.ifindex, src)));
+        // (what goes down a container's cable isn't that container's)
+        let part = out && !lo && !own && !inner && there();
+        let here = match () {
+            _ if self.place.here.is_empty() => out || lo || inner,
+            _ if out || lo => own || part,
+            _ => inner && there(),
+        };
+        Path { ifindex: p.ifindex, out, here, part }
     }
 
     fn is_here(&self, ip: IpAddr) -> bool {
-        ip.is_loopback() || self.place.here.contains(&ip)
+        ip.is_loopback() || self.place.here.contains(&ip) || self.there.contains(&ip)
+    }
+
+    /// This machine's own. Where its addresses aren't known (a capture file), everybody is.
+    fn is_own(&self, ip: IpAddr) -> bool {
+        self.place.here.is_empty() || ip.is_loopback() || self.place.here.contains(&ip)
+    }
+
+    /// A container, by its address; None for this machine itself and for anybody else.
+    fn asker(&self, ip: IpAddr) -> Option<IpAddr> {
+        Some(ip).filter(|ip| self.there.contains(ip) && !self.place.here.contains(ip))
     }
 
     /// Whether all that is known of a flow comes from outside, though it bears an address from here: this is the first packet that this
@@ -565,8 +616,10 @@ impl Tracker {
     }
 
     /// Whether a packet of a known flow is the first of another connection between the same ports.
-    fn again(&self, i: u32, h: &Head, path: Path) -> bool {
+    fn again(&self, i: u32, from: SocketAddr, h: &Head, path: Path) -> bool {
         let Some(Some(s)) = self.slots.get(i as usize) else { return false };
+        // of two containers that say they have the same address, the one whose connection it was
+        let own = path.here && s.path.get(usize::from(s.flow.key.a != from)).copied().flatten().is_none_or(|w| !w.here || (w.ifindex, w.out) == (path.ifindex, path.out));
         let silent = self.now - s.counted[0].max(s.counted[1]) > REUSED;
         match h.l4 {
             // another SYN with another number: this machine's own word, or the one before is over. A stranger's SYN in the middle of a
@@ -577,10 +630,10 @@ impl Tracker {
                 let here = |w: &Option<Path>| w.is_some_and(|w| w.here);
                 let broken = s.side == THEIRS || s.path.get(s.reset_by).is_some_and(here);
                 let other = !s.path.iter().any(here) && silent;
-                s.syn != Some(h.seq) && (path.here || other || s.flow.ended == Some(Over::Fin) || s.flow.ended == Some(Over::Reset) && broken)
+                s.syn != Some(h.seq) && (own || other || s.flow.ended == Some(Over::Fin) || s.flow.ended == Some(Over::Reset) && broken)
             }
             TCP => {
-                h.flags & (SYN | ACK) == SYN | ACK && path.here && s.attempt.is_none() && s.accepted.map_or(silent && s.syn.is_none(), |n| n != h.seq)
+                h.flags & (SYN | ACK) == SYN | ACK && own && s.attempt.is_none() && s.accepted.map_or(silent && s.syn.is_none(), |n| n != h.seq)
             }
             // a stranger sent something first, but it is this machine that begins a QUIC connection with it
             UDP => path.here && s.attempt == Some(0) && s.initials == 0 && quic::long_header(h.payload, h.payload_len as usize).is_some_and(|l| l.kind == Kind::Initial),
@@ -659,6 +712,8 @@ impl Tracker {
             key,
             ours,
             ifindex: [0; 2],
+            out: [false; 2],
+            down: [0; 2],
             vlan: h.vlan,
             app: "".into(),
             sure: false,
@@ -686,7 +741,9 @@ impl Tracker {
             proven,
             began: self.now,
             path: [None; 2],
+            best: [0; 2],
             counted: [self.now; 2],
+            below: [0; 2],
             looked: [0; 2],
             syn: (h.l4 == TCP && h.flags & (SYN | ACK) == SYN).then_some(h.seq),
             accepted: None,
@@ -704,7 +761,9 @@ impl Tracker {
             moved: false,
             news: true,
         };
-        if let Some(n) = [key.b.ip(), key.a.ip()].iter().filter(|ip| !self.is_here(**ip)).find_map(|ip| self.named.get(ip)) {
+        let known = |of: IpAddr, other: IpAddr| self.named.get(&(Some(other), of)).or_else(|| self.fresh_names.get(&(Some(other), of))).or_else(|| if self.asker(other).is_some() { None } else { self.named.get(&(None, of)) }).filter(|_| !self.is_here(of));
+        // (one that is taken up in the middle was there before that answer: another program can have asked for another name there)
+        if (h.l4 != TCP || proven) && let Some(n) = known(key.b.ip(), key.a.ip()).or_else(|| known(key.a.ip(), key.b.ip())) {
             (s.flow.name, s.flow.name_by, s.trust) = (n.clone(), Some(NameBy::Dns), 1);
         }
         s.rank = s.rank_now();
@@ -787,7 +846,12 @@ impl Tracker {
         let sum = &mut t.flow;
         sum.key = Key { l4: f.key.l4, a: SocketAddr::new(who.ip(), 0), b: SocketAddr::new(on.ip(), 0) };
         sum.last = sum.last.max(f.last);
-        (sum.ifindex, sum.vlan) = (if from == 0 { f.ifindex } else { [f.ifindex[1], f.ifindex[0]] }, f.vlan);
+        (sum.ifindex, sum.out, sum.down, sum.vlan) = (f.ifindex, f.out, f.down, f.vlan);
+        if from == 1 {
+            sum.ifindex.reverse();
+            sum.out.reverse();
+            sum.down.reverse();
+        }
         for (mine, dir) in [(0, from), (1, 1 - from)] {
             sum.packets[mine] += f.packets[dir];
             sum.payload[mine] += f.payload[dir];
@@ -851,33 +915,46 @@ impl Tracker {
 
     /// Count a packet on the one interface its direction is counted on. False: this isn't that one.
     fn count(&mut self, i: u32, dir: usize, p: &Packet, h: &Head, path: Path) -> bool {
-        let now = self.now;
-        let Some(s) = self.slot(i) else { return false };
+        let (now, inner) = (self.now, &self.place.inner);
+        let Some(Some(s)) = self.slots.get_mut(i as usize) else { return false };
+        let weight = s.weigh(dir, path, now);
         let (Some(way), Some(at)) = (s.path.get_mut(dir), s.counted.get_mut(dir)) else { return false };
-        let silent = now - *at > SILENT;
-        let counts = match *way {
-            None => true,
-            Some(w) if w == path => true,
-            // seen where nobody outside can send it: from now on only that is believed, and what was counted elsewhere was
+        let counts = weight.is_some();
+        if let Some(best) = weight {
+            // seen where nobody else can send it: from now on only that is believed, and what was counted elsewhere was
             // forged, or the same
-            Some(w) if path.here && !w.here => {
+            if best > s.best[dir] && way.is_some_and(|w| w != path) {
                 (s.flow.packets[dir], s.flow.payload[dir], s.flow.bytes[dir], s.looked[dir]) = (0, 0, 0, 0);
-                true
             }
-            // the interface went down, or the route changed
-            Some(w) => path.here == w.here && silent,
-        };
+            s.best[dir] = s.best[dir].max(best);
+        }
+        if path.out {
+            // a container's cable, below its bridge, says who gets it; of the others the last one the first packet passes
+            let d = &mut s.flow.down[dir];
+            let below = if counts { *way != Some(path) } else { !inner.contains(d) && s.flow.packets[dir] == 1 };
+            if *d != path.ifindex && (*d == 0 || below || inner.contains(&path.ifindex)) {
+                (*d, s.news) = (path.ifindex, true);
+            }
+        }
+        let [above, from] = s.below;
+        if path.out {
+            s.below[0] = path.ifindex;
+        }
         if !counts {
-            // what goes out has its VLAN's number only on the interface below, where it isn't counted
-            if let (None, Some(v), true) = (s.flow.vlan, h.vlan, way.is_some_and(|w| w.here == path.here)) {
-                (s.flow.vlan, s.moved) = (Some(v), true);
+            // What goes out has its VLAN's number only on the interface below, where it isn't counted. Of two (802.1ad) the outer
+            // one is meant, which what comes in has at first: that is on the last interface. (Of what comes in only what the same one sent
+            // tells it, as anybody can write a number there)
+            if let (Some(v), true) = (h.vlan, path.out || way.is_some_and(|w| w.here == path.here))
+                && (s.flow.vlan.is_none() || from != 0 && path.out && above == from)
+            {
+                (s.flow.vlan, s.below[1], s.moved) = (Some(v), path.ifindex, true);
             }
             return false;
         }
         *way = Some(path);
         *at = now;
         let f = &mut s.flow;
-        f.ifindex[dir] = path.ifindex;
+        (f.ifindex[dir], f.out[dir]) = (path.ifindex, path.out);
         f.vlan = f.vlan.or(h.vlan);
         f.packets[dir] += 1;
         f.payload[dir] += u64::from(h.payload_len);
@@ -1052,14 +1129,24 @@ impl Tracker {
         let name = name.to_ascii_lowercase();
         let (from, to) = if dir == 0 { (key.a, key.b) } else { (key.b, key.a) };
         if !seen.reply {
-            if path.here {
-                s.open = s.open.saturating_add(1);
-                self.asked.put((from, to, id, cut(name, NAME)), now);
+            s.open = s.open.saturating_add(u16::from(path.here));
+            let (name, own) = (cut(name, NAME), self.is_own(from.ip()));
+            // (a container that has just started: nobody has told of its address yet)
+            let new = !path.out && !self.is_here(from.ip()) && (!self.tcp_sums || self.place.inner.contains(&path.ifindex));
+            // (a capture isn't told of containers, and has one name for all)
+            let list = !self.tcp_sums || !self.place.inner.is_empty();
+            if !own && list {
+                self.passed.put((id, name.clone()), now);
+            }
+            if new || path.here && (!own || self.passed.get(&(id, name.clone())).is_none_or(|t| now - t > WAIT)) {
+                self.asked.put((from, to, id, name), now);
             }
         } else if self.asked.take(&(to, from, id, cut(name.clone(), NAME))).is_some_and(|t| now - t <= WAIT) {
             // named after the question: what stands beside the address was the server's choice
+            let asker = Some(to.ip()).filter(|ip| !self.is_own(*ip));
+            let new = asker.is_some_and(|ip| !self.there.contains(&ip));
             for (ip, _) in seen.answers.into_iter().take(ANSWERS) {
-                self.named.put(ip, cut(name.clone(), NAME));
+                if new { &mut self.fresh_names } else { &mut self.named }.put((asker, ip), cut(name.clone(), NAME));
             }
         }
     }
@@ -1263,7 +1350,26 @@ impl Tracker {
     }
 }
 
+impl Path {
+    /// How much is to be believed that it came from the one whose address it bears: sent on this machine; or in by the interface
+    /// `back` by which this machine reaches that one.
+    fn worth(&self, back: i32) -> u8 {
+        if self.here { 2 } else { u8::from(!self.out && self.ifindex == back) }
+    }
+}
+
 impl Slot {
+    /// Whether a packet of one direction that was seen there counts (each does on one interface), and how much the way it came is to be
+    /// believed.
+    fn weigh(&self, dir: usize, path: Path, now: i64) -> Option<u8> {
+        let (back, silent) = (self.flow.down.get(1 - dir)?, now - self.counted.get(dir)?);
+        let is = path.worth(*back);
+        let Some(w) = self.path.get(dir)?.filter(|w| *w != path) else { return Some(is) };
+        let was = w.worth(*back);
+        // or the interface went down, or the route changed
+        (is > was || is == was && silent > SILENT || !w.here && silent > REUSED).then_some(is)
+    }
+
     fn rank_now(&self) -> Rank {
         if self.attempt.is_some() {
             Rank::Attempt
@@ -1565,6 +1671,22 @@ pub mod tests {
         assert_eq!((g.answered, g.ended), (false, Some(Over::Reset)));
     }
 
+    /// Two connections between the same ends, right after each other: what the first one said is told before the second one is.
+    #[test]
+    fn the_connection_before_is_told_first() {
+        let mut t = tracker();
+        opened(&mut t, MINE, WEB, true, 1000);
+        assert_eq!(t.fresh().len(), 1);
+        Sent::out(TCP, MINE, WEB).tcp(ACK, 101).at(1010).with(&in_records(&of_the_rfc(), 9000)).add(&mut t);
+        Sent::out(TCP, MINE, WEB).tcp(RST | ACK, 300).at(1020).add(&mut t);
+        assert!(t.fresh().is_empty(), "a name has its turn with the next second");
+        Sent::out(TCP, MINE, WEB).tcp(SYN, 7000).at(1030).add(&mut t);
+        let v = t.fresh();
+        assert_eq!(v.iter().map(|f| (f.name.as_str(), f.ended)).collect::<Vec<_>>(), [("example.com", Some(Over::Reset)), ("", None)]);
+        assert!(v.is_sorted_by_key(|f| f.id));
+        assert!(t.fresh().is_empty() && t.changed().is_empty());
+    }
+
     /// The list of connections takes TCP's counters from the kernel: then a flow is told when something else changes.
     #[test]
     fn tcp_told_without_its_counters() {
@@ -1608,6 +1730,29 @@ pub mod tests {
         }
         let f = only(&mut one);
         assert_eq!((f.packets, f.ifindex, f.vlan), ([1, 0], [8, 0], Some(30)));
+        // one VLAN in another: the number that the cable has, whichever way the first packet went
+        for came_first in [false, true] {
+            let mut two = tracker();
+            for (n, out) in [!came_first, came_first, true, true].into_iter().enumerate() {
+                let way = if out { [(8, None), (5, Some(34)), (2, Some(340))] } else { [(2, Some(340)), (5, Some(34)), (8, None)] };
+                for (i, vlan) in way {
+                    let mut s = if out { Sent::out(UDP, MINE, "192.0.2.9:514").on(i, 4) } else { Sent::into(UDP, "192.0.2.9:514", MINE).on(i, 0) };
+                    s.p.vlan = vlan;
+                    let seen = s.with(b"x").add(&mut two).unwrap().vlan;
+                    // (also when it is told of in the middle of a packet)
+                    assert!(n == 0 || seen == Some(340), "{n} {i}: {seen:?}");
+                }
+            }
+        }
+        // the same of a container whose own address goes out, and nobody answers it
+        let mut c = with_containers();
+        for (out, i, vlan) in [(false, 7, None), (true, 9, None), (true, 2, Some(30))] {
+            let mut s = if out { Sent::out(UDP, "172.17.0.2:5000", "192.0.2.9:514").on(i, 4) } else { Sent::into(UDP, "172.17.0.2:5000", "192.0.2.9:514").on(i, 0) };
+            s.p.vlan = vlan;
+            s.with(b"a log line").add(&mut c);
+        }
+        let f = only(&mut c);
+        assert_eq!((f.packets, f.ifindex, f.vlan), ([1, 0], [7, 0], Some(30)));
         // two containers on one bridge, in a capture file: in at one's end, out at the other's
         let mut b = Tracker::new(Place::default());
         for n in 0..5 {
@@ -1704,7 +1849,7 @@ pub mod tests {
         Sent::out(TCP, MINE, "203.0.113.9:80").tcp(SYN, 1).on(1, 255).add(&mut t);
         assert_eq!(only(&mut t).ours, None);
         // a container's, at the host's end of its veth pair
-        let mut t = Tracker::new(Place { here: ["172.17.0.2".parse().unwrap()].into(), inner: [7].into(), ..Default::default() });
+        let mut t = Tracker::new(Place { here: [ME.parse().unwrap()].into(), there: [(7, "172.17.0.2".parse().unwrap())].into(), inner: [7].into(), ..Default::default() });
         Sent::into(TCP, "172.17.0.2:5000", WEB).tcp(SYN, 1).on(7, 0).add(&mut t);
         assert_eq!(only(&mut t).ours, Some(true));
     }
@@ -2100,6 +2245,12 @@ pub mod tests {
             tell(&mut t, from, id, name, ms);
             assert_eq!(named(&mut t), if good { ("good.example".into(), Some(NameBy::Dns)) } else { none.clone() }, "{what}");
         }
+        // a connection that was there before the answer isn't named by it
+        let mut t = tracker();
+        ask(&mut t, 5, "good.example");
+        tell(&mut t, SERVER, 5, "good.example", 1000);
+        Sent::out(TCP, "10.0.0.5:6000", "198.51.100.7:443").tcp(ACK, 1).at(2_000).add(&mut t);
+        assert_eq!(t.changed().into_iter().find(|f| f.key.l4 == TCP).map(|f| (f.name, f.name_by)), Some(none.clone()));
         // nobody asked; a stranger asked and answered himself; the question came from outside with this machine's address
         let mut t = tracker();
         tell(&mut t, SERVER, 5, "good.example", 1000);
@@ -2197,7 +2348,7 @@ pub mod tests {
     #[test]
     fn a_container_that_was_not_known_yet() {
         let (web, dns) = ("172.17.0.9:40000", "9.9.9.9:5353");
-        let known = Place { here: [ME, "172.17.0.9"].map(|a| a.parse().unwrap()).into(), inner: [7].into(), ..Default::default() };
+        let known = Place { here: [ME.parse().unwrap()].into(), there: [(7, "172.17.0.9".parse().unwrap())].into(), inner: [7].into(), ..Default::default() };
         let mut t = tracker();
         for ms in [0, 10, 20] {
             Sent::out(UDP, web, dns).on(7, 3).at(ms).with(b"abc").add(&mut t);
@@ -2214,6 +2365,134 @@ pub mod tests {
         Sent::into(UDP, web, dns).at(0).with(b"forged").add(&mut t);
         Sent::out(UDP, web, dns).on(7, 3).at(10).with(b"abc").add(&mut t);
         assert_eq!(t.changed().iter().map(|f| (f.ours, f.packets, f.payload)).collect::<Vec<_>>(), [(Some(true), [1, 0], [3, 0])]);
+    }
+
+    /// This machine, with a bridge (3) and two containers on it, behind 7 and 8.
+    fn with_containers() -> Tracker {
+        let there = [(7, "172.17.0.2"), (8, "172.17.0.3")].map(|(i, a)| (i, a.parse().unwrap()));
+        Tracker::new(Place { here: [ME, "172.17.0.1"].map(|a| a.parse().unwrap()).into(), there: there.into(), inner: [7, 8].into(), ..Default::default() })
+    }
+
+    /// Root in a container can write any sender into its packets. They don't pass for this machine's, or for another container's, and
+    /// nothing in them counts for a connection of those.
+    #[test]
+    fn a_container_speaks_for_itself_alone() {
+        const SERVER: &str = "203.0.113.9:123";
+        let mut t = with_containers();
+        // in the name of this machine, of the other container, and its own
+        for (from, ours) in [("10.0.0.5:123", None), ("172.17.0.3:50000", None), ("172.17.0.2:50000", Some(true))] {
+            Sent::into(UDP, from, "203.0.113.66:4444").on(7, 0).with(b"abc").add(&mut t);
+            assert_eq!(only(&mut t).ours, ours, "{from}");
+        }
+        // to a port here it has only tried
+        Sent::into(UDP, "172.17.0.3:50001", "172.17.0.1:9").on(7, 0).add(&mut t);
+        assert!(t.changed().is_empty());
+        // this machine and a server; then the container says it is that server, or this machine, for as long as it likes
+        let mut t = with_containers();
+        Sent::out(UDP, "10.0.0.5:5600", SERVER).with(b"ask").add(&mut t);
+        Sent::into(UDP, SERVER, "10.0.0.5:5600").at(1010).with(&[1; 100]).add(&mut t);
+        for s in 0..20 {
+            for (from, to) in [(SERVER, "10.0.0.5:5600"), ("10.0.0.5:5600", SERVER)] {
+                Sent::into(UDP, from, to).on(7, 0).at(4000 + s * 3000).with(&[2; 1000]).add(&mut t);
+            }
+        }
+        Sent::into(UDP, SERVER, "10.0.0.5:5600").at(63_500).with(&[1; 100]).add(&mut t);
+        // (after ten seconds without a packet that counts it is told as another one)
+        let v = t.changed();
+        assert_eq!(v.iter().map(|f| (f.payload, f.packets, f.ifindex)).collect::<Vec<_>>(), [([3, 100], [1, 1], [2, 2]), ([0, 100], [0, 1], [2, 2])]);
+        // it began, before this machine did: what comes the way this machine asks is the answer
+        let mut t = with_containers();
+        Sent::into(UDP, SERVER, "10.0.0.5:5600").on(7, 0).with(&[2; 1000]).add(&mut t);
+        Sent::out(UDP, "10.0.0.5:5600", SERVER).at(1005).with(b"ask").add(&mut t);
+        Sent::into(UDP, SERVER, "10.0.0.5:5600").at(1010).with(&[1; 100]).add(&mut t);
+        let f = only(&mut t);
+        assert_eq!((f.payload.iter().sum::<u64>(), f.ifindex), (103, [2, 2]));
+        // another connection begins only where the one before was, also when two containers have the same address
+        let mut t = with_containers();
+        let mut two = t.at().clone();
+        two.there.insert((7, "172.17.0.3".parse().unwrap()));
+        t.place(two);
+        Sent::into(TCP, "172.17.0.3:40000", WEB).on(8, 0).tcp(SYN, 100).add(&mut t);
+        let id = only(&mut t).id;
+        Sent::into(TCP, "172.17.0.3:40000", WEB).on(7, 0).tcp(SYN, 9).at(1100).add(&mut t);
+        assert!(t.changed().iter().all(|f| f.id == id));
+        Sent::into(TCP, "172.17.0.3:40000", WEB).on(8, 0).tcp(SYN, 9).at(1200).add(&mut t);
+        assert_ne!(only(&mut t).id, id);
+    }
+
+    /// A program in a container asks a server of its own, whose answer gives an address a name: that container's connections to it have
+    /// the name, not this machine's and not another container's.
+    #[test]
+    fn a_container_names_what_it_asked_for_alone() {
+        const SERVER: &str = "203.0.113.66:53";
+        let mut t = with_containers();
+        let (ask, answer) = (dns(7, "bank.example", None), dns(7, "bank.example", Some([203, 0, 113, 9])));
+        // inside, and with this machine's address outside; the answer the other way round
+        Sent::into(UDP, "172.17.0.2:5000", SERVER).on(7, 0).with(&ask).add(&mut t);
+        Sent::out(UDP, "10.0.0.5:61000", SERVER).on(2, 4).with(&ask).add(&mut t);
+        Sent::into(UDP, SERVER, "10.0.0.5:61000").on(2, 0).with(&answer).add(&mut t);
+        Sent::out(UDP, SERVER, "172.17.0.2:5000").on(3, 4).with(&answer).add(&mut t);
+        t.changed();
+        for (from, i, kind, name) in [("10.0.0.5:5001", 2, 4, ""), ("172.17.0.3:5002", 8, 0, ""), ("172.17.0.2:5003", 7, 0, "bank.example")] {
+            Sent::into(UDP, from, "203.0.113.9:4444").on(i, kind).with(b"x").add(&mut t);
+            assert_eq!(only(&mut t).name, name, "{from}");
+        }
+        // what this machine asks itself
+        let (ask, answer) = (dns(8, "shop.example", None), dns(8, "shop.example", Some([203, 0, 113, 10])));
+        Sent::out(UDP, "10.0.0.5:5010", SERVER).with(&ask).add(&mut t);
+        Sent::into(UDP, SERVER, "10.0.0.5:5010").with(&answer).add(&mut t);
+        t.changed();
+        Sent::out(UDP, "10.0.0.5:5011", "203.0.113.10:4444").with(b"x").add(&mut t);
+        assert_eq!(only(&mut t).name, "shop.example");
+    }
+
+    /// A container with a part of the network card says it has the address of a server beside this machine, and sends in its name: that
+    /// leaves by the card, and is no answer of the server's. Of its own connections it counts.
+    #[test]
+    fn a_container_on_the_card_is_no_machine_beside_it() {
+        let there = ["10.0.0.50", "10.0.0.7"].map(|a| (2, a.parse().unwrap()));
+        let mut t = Tracker::new(Place { here: [ME.parse().unwrap()].into(), there: there.into(), ..Default::default() });
+        Sent::out(UDP, "10.0.0.5:5600", "10.0.0.7:514").with(b"ask").add(&mut t);
+        Sent::into(UDP, "10.0.0.7:514", "10.0.0.5:5600").at(1010).with(&[1; 100]).add(&mut t);
+        for s in 0..10 {
+            Sent::out(UDP, "10.0.0.7:514", "10.0.0.5:5600").at(2000 + s * 900).with(&[2; 1000]).add(&mut t);
+        }
+        Sent::into(UDP, "10.0.0.7:514", "10.0.0.5:5600").at(10_500).with(&[1; 100]).add(&mut t);
+        let f = t.changed().into_iter().fold([0, 0], |sum, f| [sum[0] + f.payload[0], sum[1] + f.payload[1]]);
+        assert_eq!(f, [3, 200]);
+        Sent::out(UDP, "10.0.0.50:5000", "203.0.113.9:53").at(11_000).with(b"own").add(&mut t);
+        Sent::into(UDP, "203.0.113.9:53", "10.0.0.50:5000").at(11_010).with(b"answer").add(&mut t);
+        let f = only(&mut t);
+        assert_eq!((f.ours, f.payload), (Some(true), [3, 6]));
+    }
+
+    /// Where packets went: down the cable below the bridge, or out by the card below it. It is told once.
+    #[test]
+    fn the_last_interface_says_where_they_went() {
+        let mut t = with_containers();
+        Sent::out(UDP, "172.17.0.1:5000", "172.17.0.2:53").on(3, 4).with(b"a").add(&mut t);
+        assert_eq!((t.fresh()[0].down, t.fresh().len()), ([3, 0], 0));
+        Sent::out(UDP, "172.17.0.1:5000", "172.17.0.2:53").on(7, 4).with(b"a").add(&mut t);
+        let f = only(&mut t);
+        assert_eq!((f.ifindex, f.out, f.down, f.payload), ([3, 0], [true, false], [7, 0], [1, 0]));
+        Sent::into(UDP, "172.17.0.2:53", "172.17.0.1:5000").on(7, 0).with(b"bc").add(&mut t);
+        let f = only(&mut t);
+        assert_eq!((f.ifindex, f.out, f.down), ([3, 7], [true, false], [7, 0]));
+        // what passes the bridge alone stays where it was; nothing new is told of TCP for it
+        let mut t = with_containers();
+        t.tcp_sums = false;
+        for n in 0..5 {
+            for i in [4, 2] {
+                Sent::out(TCP, MINE, WEB).on(i, 4).tcp(ACK, 100 + n).with(b"x").at(1000 + i64::from(n)).add(&mut t);
+            }
+        }
+        assert_eq!(only(&mut t).down, [2, 0]);
+        Sent::out(TCP, MINE, WEB).on(4, 4).tcp(ACK, 200).with(b"x").at(1100).add(&mut t);
+        Sent::out(TCP, MINE, WEB).on(2, 4).tcp(ACK, 200).with(b"x").at(1100).add(&mut t);
+        assert!(t.changed().is_empty());
+        // the route changes
+        Sent::out(TCP, MINE, WEB).on(5, 4).tcp(ACK, 300).with(b"x").at(9000).add(&mut t);
+        assert_eq!((only(&mut t).down), [5, 0]);
     }
 
     /// Refused by a forged packet: TCP goes on, and so does the flow.
@@ -2546,5 +2825,43 @@ pub mod tests {
         }
         sound(&t);
         assert!(t.sums().flows > 1000);
+    }
+
+    /// A container names nothing of this machine's in a roundabout way either: by a program here that hands its question on (docker-proxy,
+    /// for a published port), with a sender that nobody has, or before its address is known. What it asked names its own connections.
+    #[test]
+    fn a_container_names_nothing_by_way_of_this_machine() {
+        const SERVER: &str = "203.0.113.66:53";
+        let (ask, answer) = (dns(7, "bank.example", None), dns(7, "bank.example", Some([203, 0, 113, 9])));
+        let named = |t: &mut Tracker, from: &str, i, kind| {
+            Sent::into(UDP, from, "203.0.113.9:4444").on(i, kind).with(b"x").add(t);
+            only(t).name
+        };
+        // its own server, behind a port of this machine
+        let mut t = with_containers();
+        Sent::into(UDP, "172.17.0.2:5000", "172.17.0.1:5354").on(7, 0).with(&ask).add(&mut t);
+        Sent::out(UDP, "172.17.0.1:61000", "172.17.0.2:53").on(3, 4).with(&ask).add(&mut t);
+        Sent::into(UDP, "172.17.0.2:53", "172.17.0.1:61000").on(7, 0).with(&answer).add(&mut t);
+        Sent::out(UDP, "172.17.0.1:5354", "172.17.0.2:5000").on(3, 4).with(&answer).add(&mut t);
+        t.changed();
+        let got = [named(&mut t, "10.0.0.5:5001", 2, 4), named(&mut t, "172.17.0.3:5002", 8, 0), named(&mut t, "172.17.0.2:5003", 7, 0)];
+        assert_eq!(got, ["", "", "bank.example"], "handed on");
+        // a sender that nobody has, and one that has just started
+        for (from, what) in [("172.17.0.77:5000", "bank.example"), ("172.17.0.9:5000", "bank.example")] {
+            let mut t = with_containers();
+            Sent::into(UDP, from, SERVER).on(7, 0).with(&ask).add(&mut t);
+            Sent::out(UDP, "10.0.0.5:61000", SERVER).on(2, 4).with(&ask).add(&mut t);
+            Sent::into(UDP, SERVER, "10.0.0.5:61000").on(2, 0).with(&answer).add(&mut t);
+            Sent::out(UDP, SERVER, from).on(3, 4).with(&answer).add(&mut t);
+            t.changed();
+            assert_eq!(named(&mut t, "10.0.0.5:5001", 2, 4), "", "{from}");
+            assert_eq!(named(&mut t, &from.replace(":5000", ":5009"), 7, 0), what, "{from}");
+        }
+        // what this machine asks itself, and a program here that asks in its own name, count as before
+        let mut t = with_containers();
+        Sent::out(UDP, "10.0.0.5:5010", SERVER).with(&ask).add(&mut t);
+        Sent::into(UDP, SERVER, "10.0.0.5:5010").with(&answer).add(&mut t);
+        t.changed();
+        assert_eq!(named(&mut t, "10.0.0.5:5001", 2, 4), "bank.example");
     }
 }

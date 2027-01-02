@@ -669,9 +669,9 @@ fn audit_readers_never_panic() {
         if seed % 8 == 0 {
             let root = crate::sys::startup::testutil::tree(&format!("fuzzaudit{seed}"), &[("/etc/pam.d/sshd", &a), ("/etc/pam.d/sub", &b), ("/etc/sudoers", &a), ("/etc/sudoers.d/x", &b)]);
             let ctx = Ctx::fake(root.clone(), Family::Debian, &[]);
-            let t = std::time::Instant::now();
+            let from = crate::sys::conns::worked();
             let _ = (pamstack::judge(&ctx, "sshd"), pamstack::files(&ctx), sudoers::Sudoers::of(&ctx));
-            assert!(t.elapsed().as_secs() < 20, "{a}\n--\n{b}");
+            assert!((crate::sys::conns::worked() - from).as_secs() < 20, "{a}\n--\n{b}");
             let _ = std::fs::remove_dir_all(&root.0);
         }
     }

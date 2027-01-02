@@ -998,10 +998,12 @@ mod tests {
         for unit in ["nc ", "nc -", "curl http://a/b ./b ", "curl -o a ./c ", "$(curl", "`curl", "\"$(curl -c ", "-c $(curl ", "cd /tmp ", "cd /tmp;", "./x;", "sh -c ", "base64 -", "socat exec:", "find -exec ", "sh -i ", "> ", "/.", "((((", "wget x|sh -x|", "a=$(base64 -d b);", "base64 -d b > /c;", "$a $", "\\\n", "a\n"] {
             for start in ["", "cd /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;", "curl "] {
                 let text = format!("{start}{}", unit.repeat(1_500_000 / unit.len()));
-                let t = std::time::Instant::now();
+                // (the processor's time: a busy machine gives a test a tenth of it)
+                let from = crate::sys::conns::worked();
                 let (strong, weak) = crate::security::persist::exec_signs(&text);
                 startup_signs(&text);
-                assert!(t.elapsed().as_secs() < 20, "{start:?} {unit:?}: {:?}", t.elapsed());
+                let took = crate::sys::conns::worked() - from;
+                assert!(took.as_secs() < 20, "{start:?} {unit:?}: {took:?}");
                 assert!(strong.iter().chain(&weak).any(|s| s.contains("only the start of it was judged")), "{unit:?}: says what it left out");
             }
         }
