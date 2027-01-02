@@ -259,7 +259,8 @@ def as_text(kind, last, hook):
     odd = []
     for t in told:
         mine = [l for l in lines if re.search(r"  out :%d +10\.93\.0\.%s:\d+%s(  |$)" % (t["port"], last, udp), l)]
-        words = [l.split()[1] for l in mine]
+        # (looked at just before the answer came: then a line says so first)
+        words = [l.split()[1] for l in mine if not (kind == "tcp" and l is mine[0] and l.split()[1] == "new" and "no answer yet" in l)]
         who = r'("%s"|%s closer-lab\.py|python\S* closer-lab\.py) +%d  ' % (t["name"], t["name"], t["pid"]) if hook == "1" else ""
         ends = ("no connection" if kind == "refused" else r"received (%s) B, sent %d B" % ("|".join(str(t["received"] + x) for x in ((0, 1) if kind == "tcp" else (0,))), t["sent"]))
         if words != (["failed"] if kind == "refused" else BOTH) or not all(re.search(who, l) for l in mine) or not re.search(ends, mine[-1]) and t["sent"] < 1024 and t["received"] < 1023:
