@@ -1506,15 +1506,10 @@ impl Table {
                 } else {
                     (c.who, o.row.named) = (Who { uid: c.who.uid, place, ..Default::default() }, false);
                 }
-                // what packets say of it can be known already, also as this one's, or come later
-                if let Some(talks) = &mut self.talks {
-                    let (e, id, new) = (Ends::new(sid, c.l4, c.local, c.remote), c.id, c.seen.is_none());
+                // what packets say of it can be known already, or come later
+                if self.talks.is_some() {
+                    let e = Ends::new(sid, c.l4, c.local, c.remote);
                     keep_late(&mut self.late, e, k);
-                    if new {
-                        self.bring(&e, self.last);
-                    } else if let Some(t) = talks.all.get_mut(&e).filter(|t| t.row == 0) {
-                        t.row = id;
-                    }
                     self.join(&e, self.last);
                 }
             }
@@ -6708,6 +6703,22 @@ mod tests {
                 assert!(t.brief.is_empty() && rows(&t).len() <= v.len(), "{what}");
             }
         }
+        // the number of another container (11) that has gone since: first what the packets of the two ends say, in which neither is told, then
+        // by whose cable they went, and whose the number is, the one or the other first
+        for number_first in [false, true] {
+            let mut t = machine((11, &[]));
+            t.numbers(HashMap::from([(7, c(11))]));
+            let f = |down, name: &str| by(Flow { app: if name.is_empty() { "" } else { "http" }.into(), ..named(flow(1, TCP, "10.0.0.5:4000", "172.17.0.3:80", [1, 2], 1000, 1050), "", name) }, [(-3, down), (0, 0)]);
+            hear(&mut t, &[f(3, "")], Known::Plain, at(1060));
+            t.close(&closing(&sock(6, ESTAB, "172.17.0.3:80", "10.0.0.5:4000"), 1, 2), Some(7), at(1100));
+            t.begun = HashMap::from([(12, at(950).mono)]);
+            for first in [number_first, !number_first] {
+                if first { t.numbers(HashMap::from([(7, c(12))])) } else { hear(&mut t, &[f(6, "")], Known::Plain, at(1200)) }
+            }
+            hear(&mut t, &[f(6, "shop.example")], Known::Plain, at(1300));
+            let v: Vec<_> = rows(&t).iter().map(|c| (c.local.port(), c.who.place.name.clone(), app(c).1.to_string())).collect();
+            assert_eq!(v, [(80, "c12".to_string(), "shop.example".to_string())], "number first: {number_first}");
+        }
         // one that is at home where it closed is told by its packets alone; and who only says it has an address takes nothing of the one
         // whose connection that is
         let mut t = machine((11, &[]));
@@ -6918,6 +6929,8 @@ mod tests {
             let mut programs: Vec<(String, State)> = rows(&t).iter().map(|c| (c.who.name.clone(), c.state)).collect();
             programs.sort_by(|a, b| a.0.cmp(&b.0));
             assert_eq!(programs, [(String::new(), State::Open), (String::new(), State::Open), ("ntpd".into(), State::Open)]);
+            let how: HashSet<&str> = rows(&t).iter().filter(|c| c.who.name.is_empty()).map(|c| if c.who.how == How::Gone { "gone" } else { "looked for" }).collect();
+            assert!(!two || how == ["gone"].into(), "nothing more will be known: {how:?}");
         }
     }
 
@@ -7531,13 +7544,15 @@ mod tests {
                 let doors = [listener(900_000, "0.0.0.0:443"), udp(900_001, CLOSE, "0.0.0.0:443", "0.0.0.0:0")];
                 t.dump(&own(), &(151..=many).map(|n| sock(n, ESTAB, server, &far(n))).chain(doors).collect::<Vec<_>>(), at(1400));
             }
-            let before = worked();
+            let (before, mut of_udp) = (worked(), Duration::ZERO);
             for n in 1..=150 {
                 // one whose packets were read, one of which none is known, and then those come
                 t.close(&cleared(&sock(n, ESTAB, server, &far(n)), true), None, at(1500));
                 t.close(&cleared(&sock(50_000 + n, ESTAB, server, &format!("198.18.0.{n}:9")), true), None, at(1500));
                 hear(&mut t, &[Flow { ours: Some(false), ..flow(60_000 + n, TCP, &format!("198.18.0.{n}:900"), server, [1, 2], 1400, 1400) }], Known::Plain, at(1510));
+                let before = worked();
                 t.close(&udp(70_000 + n, CLOSE, server, &far(n)), None, at(1500));
+                of_udp += worked() - before;
             }
             let cost = worked() - before;
             // each has its port again, and none has another one's
@@ -7545,13 +7560,34 @@ mod tests {
             assert!(over.iter().all(|r| r.port() > 0) && (over.len(), over.iter().collect::<HashSet<_>>().len()) == (300, 300), "{over:?}");
             assert!(balanced && !in_rows || (1..=150).all(|n| over.contains(&a(&far(n)))), "{over:?}");
             assert!(t.portless.values().all(VecDeque::is_empty));
-            cost
+            [cost, of_udp]
         };
         for (balanced, in_rows) in [(false, false), (true, true), (true, false)] {
             let (few, lots) = (cost(200, balanced, in_rows), cost(19_000, balanced, in_rows));
-            eprintln!("450 closes: {few:?} beside 200, {lots:?} beside 19,000; from one address: {balanced}, in rows: {in_rows}");
-            assert!(lots < few * 10, "{few:?} beside 200, {lots:?} beside 19,000; from one address: {balanced}, in rows: {in_rows}");
+            let what = format!("450 closes, and UDP's of them: {few:?} beside 200, {lots:?} beside 19,000; from one address: {balanced}, in rows: {in_rows}");
+            eprintln!("{what}");
+            assert!(few.into_iter().zip(lots).all(|(few, lots)| lots < few * 10), "{what}");
         }
+    }
+
+    /// Thousands of resets from one address wait for their packets, which were never read: a connection that begins after them doesn't go
+    /// through them all.
+    #[test]
+    fn what_waits_for_its_packets_holds_up_nobody() {
+        let cost = |many: u64| {
+            let mut t = closer_table();
+            t.dump(&own(), &[listener(900_000, "0.0.0.0:443")], at(1000));
+            let server = "10.0.0.5:443";
+            (1..=many).for_each(|n| t.close(&cleared(&sock(n, ESTAB, server, &format!("100.64.0.1:{n}")), true), None, at(1100)));
+            assert_eq!(t.portless.values().map(VecDeque::len).sum::<usize>() as u64, many);
+            let v: Vec<Flow> = (1..=300).map(|n| Flow { ours: Some(false), ..flow(n, TCP, &format!("100.64.0.1:{}", 20_000 + n), server, [1, 2], 2500, 2500) }).collect();
+            let before = worked();
+            hear(&mut t, &v, Known::Plain, at(2510));
+            worked() - before
+        };
+        let (few, lots) = (cost(10), cost(CLOSED_MAX as u64 - 10));
+        eprintln!("300 connections: {few:?} beside 10, {lots:?} beside {}", CLOSED_MAX - 10);
+        assert!(lots < few * 5, "{few:?} beside 10, {lots:?} beside {}", CLOSED_MAX - 10);
     }
 
     /// A tunnel that has something to say every half a minute, for days: each time its flow has a new number and begins at 0. It is one

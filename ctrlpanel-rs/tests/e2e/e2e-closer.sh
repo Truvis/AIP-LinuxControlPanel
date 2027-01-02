@@ -690,7 +690,7 @@ def claimed(name, box):
 def parted(name, part):
     """cz-part has a part of cz0 (macvlan): its own lines, and what it sends and asks in this machine's name isn't this machine's."""
     w, part = Watch(name), os.stat("/proc/%s/ns/net" % part).st_ino
-    rows = [x[-1] for x in w.conns.values() if (at(x[-1], "destination.ip"), at(x[-1], "destination.port")) in ((OTHER + "32", 7004), (OTHER + "20", 7004))]
+    rows = [x[-1] for x in w.conns.values() if (at(x[-1], "destination.ip"), at(x[-1], "destination.port")) in ((OTHER + "21", 7004), (OTHER + "20", 7004))]
     where = sorted((at(e, "source.ip"), at(e, "ctrlpanel.network_namespace.inode") == part, at(e, "process.name")) for e in rows)
     check(where == [(HERE, True, None), (OTHER + "60", True, where[-1][2] if where else None)], "what cz-part, with a part of cz0, sends in the name of this machine, from a port that a program here has: its own line, without that program", (where, rows))
     its = [x[-1] for x in w.conns.values() if at(x[-1], "destination.port") == 9444]
@@ -934,7 +934,8 @@ if ip link add cz4 link cz0 type macvlan mode bridge 2> "$L/part.err" && ip link
     ready part
     sleep 8
     part() { ip netns exec cz-part "$PY" "$LABPY" "$@" > "$L/part1.out" 2> "$L/part1.err" || bad "the lab's part: $(tail -1 "$L/part1.err")"; }
-    part forge 10.93.0.1 7003 10.93.0.32 7004 6
+    # (to addresses that somebody has: it asks for their link addresses itself)
+    part forge 10.93.0.1 7003 10.93.0.21 7004 6
     part forge 10.93.0.60 7006 10.93.0.20 7004 6
     part forge 10.93.0.1 7007 10.93.0.2 53 1 part.closer.test
     sleep 1

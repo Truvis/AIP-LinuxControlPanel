@@ -1146,11 +1146,11 @@ impl Tracker {
         let (from, to) = if dir == 0 { (key.a, key.b) } else { (key.b, key.a) };
         if !seen.reply {
             s.open = s.open.saturating_add(u16::from(path.here));
-            let (name, own) = (cut(name, NAME), self.is_own(from.ip()) && !path.other);
+            let (name, own) = (cut(name, NAME), self.is_own(from.ip()));
             // (a container that has just started: nobody has told of its address yet)
             let new = !path.out && !self.is_here(from.ip()) && (!self.tcp_sums || self.place.inner.contains(&path.ifindex));
             // (a capture isn't told of containers, and has one name for all)
-            let list = !self.tcp_sums || !self.place.inner.is_empty() || !self.cards.is_empty();
+            let list = !self.tcp_sums || !self.place.inner.is_empty();
             if !own && list {
                 self.passed.put((id, name.clone()), now);
             }
