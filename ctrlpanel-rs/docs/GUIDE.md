@@ -272,6 +272,8 @@ The ports programs wait on, and from where each can be reached: this machine onl
 
 **Look for.** Databases, admin pages and caches open to everybody (3306, 5432, 6379, 9200, 2375), and ports whose program you don't know.
 
+A program can keep its socket where `ss` and a plain `lsof` don't look: with a thread that has files of its own, or in an io_uring. It is named here all the same (one in an io_uring since Linux 6.14). Not if the program closed the io_uring's own descriptor as well and goes on with its registered number: then no file of any process has it, and the row says that no process here holds it.
+
 **Do.** Enter shows the row in full, with the process. To close a port, bind the service to 127.0.0.1 or stop it; Firewall and Rules decide who may reach it.
 
 **More.** ss(8), T1571, T1190, T1133

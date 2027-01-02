@@ -1192,16 +1192,9 @@ pub fn app_pids(app: &App) -> BTreeSet<i32> {
 pub fn ports(app: &App) -> Vec<String> {
     let pids = app_pids(app);
     let mut inodes = BTreeSet::new();
-    // each socket a process holds is an fd link to `socket:[INODE]` (proc_pid_fd(5)); another
-    // user's fds need root to read, so an unprivileged run sees fewer ports
+    // another user's files need root to read, so an unprivileged run sees fewer ports
     for pid in pids {
-        if let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
-            for e in rd.flatten() {
-                if let Some(i) = std::fs::read_link(e.path()).ok().and_then(|t| t.to_string_lossy().strip_prefix("socket:[")?.strip_suffix(']')?.parse::<u64>().ok()) {
-                    inodes.insert(i);
-                }
-            }
-        }
+        inodes.extend(crate::sys::fds::sockets(std::path::Path::new("/proc"), pid as u32).into_iter().map(|s| s.inode));
     }
     // look the inodes up in /proc/net/{tcp,tcp6,udp,udp6}: TCP sockets in LISTEN, and every UDP
     // socket (UDP has no listening state, so a client socket shows too)

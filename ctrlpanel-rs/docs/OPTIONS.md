@@ -629,10 +629,11 @@ port is therefore `not is:in not dst:10.0.0.0/8 not dport:80,443`.
 | It says | That is |
 |---|---|
 | `nginx (listener)` | no look saw which process had the connection: the program that listens on its port |
-| `- (user 33)`, `no process (user 33)` | whose it is; its program can't be looked into, or no process has it open (one that a program has left to an io_uring alone is found since Linux 6.14) |
+| `- (user 33)`, `no process (user 33)` | whose it is; its program can't be looked into, or no process has it open (one that a program has left to an io_uring alone is found since Linux 6.14, unless it closed that one's descriptor too) |
 | `python3 -c`, `perl -e`, `php -r`, `python3 -m NAME` | the program was given as text (which is never shown), or is a module; no script: it came from standard input |
 | `web (user 1000)` as a container or a unit | an ordinary user made it, and gave it that name |
 | `3f2a91c04b7e (in 91c04b7e3f2a)` as a container | a container in a container |
+| `a container on the card` as a container | (with `packets`) one of several that have a part of this network card, or are on one bridge, sent it in this machine's name, or another container's: [which, nothing tells](#looking-closer). It can be a virtual machine too |
 | `over between two looks` | it opened and closed within a second or so, and only the kernel's message tells of it |
 | `reset by its program, bytes not known` | the program closed it with SO_LINGER 0: the kernel clears the counters first |
 | `received 1 B` of an empty one | once the other end is done, its FIN counts as a byte |
@@ -668,16 +669,35 @@ packets were read stays without one. Packets are read where the panel runs: what
 loopback, or to another one without passing this machine's interfaces, is in the list without protocol and name.
 What a site is called is what the client asked for, which it can choose; with an
 Encrypted ClientHello it may be a front. Where the name comes from DNS, any program here can have asked for it, and
-asked a server of its own; what a container was told names that container's connections alone (but see below for one with
-its own part of a network card).
+asked a server of its own; what a container was told names that container's connections alone.
 
 Root in a container can give itself any address, and write any sender into its packets. So which container a
 connection belongs to is told by the interface its packets come and go by (the container's veth pair, or its part of a
 network card), and where there are none of its own (a published port) by this machine's routes, never by what is
 said inside. What it sends over its veth pair in this machine's name, or with an address that nobody in its network has,
-is a line of its own; what it sends in another container's name is nobody's. A container with its own part of a network
-card (macvlan, ipvlan) can still send and ask in this machine's name: such a line names the program here that has that
-port, or none.
+is a line of its own; what it sends in another container's name is nobody's.
+
+A container with its own part of a network card (macvlan) sends by that card itself, as does a virtual machine with one
+(macvtap), and so does one on a bridge that the card is plugged into. There the link address tells: this machine has those
+of the card, its VLANs, its bond and its bridge, and of macvlans of its own (keepalived makes one). What goes out with
+another one wasn't sent here, whatever its packets say: it has a line of its own, also beside one of this machine's with
+the same addresses and ports. Where one container has a part of that card the line is that one's; of several nothing tells
+which it was, so it says `a container on the card` and names no program. Not told apart, so that a line can still name the
+program here that has that port:
+
+- a container with an ipvlan, a macvlan in passthru mode, or a VLAN of the card that was moved into it: all of them have
+  the card's own link address
+- one that writes whole frames with this machine's link address, or on a bridge gives itself that address. The first takes
+  CAP_NET_RAW, which Docker gives unless told otherwise (`--cap-drop NET_RAW`), the second CAP_NET_ADMIN
+- one whose part of the card never had an address since the reading began: it isn't known to have one
+- what passes an Open vSwitch, which can write other link addresses into it
+- what has the same addresses and ports as a connection that this machine has by another interface: it can be that, passed on by
+  a router, so it has no line and counts nowhere
+
+And the other way round where a single interface is read (`packets eth0`): what this machine sends by way of a container or a
+virtual machine that is its router, and translates nothing, comes by the card in that one's frames and is taken for that one's.
+And what a container on a bridge sends, in this machine's name, to somebody who asked a port here that didn't answer looks like
+the answer of a published port. Reading every interface tells them apart.
 
 ### Protocols
 
@@ -691,11 +711,15 @@ own QUIC, OpenVPN with a static key, and tunnels (OpenVPN, WireGuard) that ran a
 ## What a list of connections may lack
 
 `net connections` says it in its last line, `watch` as it starts and in its sum, `--json` as `missing`,
-and the panel in the page's title and boxes. Two things none of them says, as they are always so. A
+and the panel in the page's title and boxes. Three things none of them says, as they are always so. A
 network namespace that only a single thread is in, or that no process is in and `ip netns` doesn't
-list, isn't found. And UDP is listed only where a program connected its socket. What is sent without that (sendto(2): many DNS and
+list, isn't found. TCP is what the kernel's own sockets have: what a program makes up by itself with a raw or packet socket
+(a TCP of its own, a port scanner) has no line, here or in a container, whosever name it bears; `net capture` shows it. And
+UDP is listed only where a program connected its socket. What is sent without that (sendto(2): many DNS and
 QUIC servers, a tunnel through DNS) has no other end the kernel could name. Network › Listening shows
-such a socket with its program, [reading packets](#looking-closer) (or `net capture`) where it sends. Two looks are a second apart, and further
+such a socket with its program (also one that only a thread with files of its own has, or an io_uring since Linux 6.14, as long
+as that has a descriptor),
+[reading packets](#looking-closer) (or `net capture`) where it sends. Two looks are a second apart, and further
 (30 seconds at most) where reading takes more than a thirtieth of a processor's time.
 
 | It says | Because, and what helps |
@@ -774,7 +798,7 @@ names stay. What isn't known is null, never 0; times are UTC with milliseconds.
 | `rtt_ms`, `segments_resent` | the round trip as TCP measures it, and segments sent again |
 | `process` | `pid`, `name`, `executable`, `deleted` (its file was removed or replaced since it started), `script` (what an interpreter runs; `-c`, `-e`, `-r` for a program given as text, `-m NAME` for a module), `unit`, `uid`, and `known_by`: holder (it has the socket open), listener (no look saw which process has it: the program listening on that port), gone (over before it could be looked up), needs-root (another user's, or no process of this user that can be looked into has it: root may see which one does), not-yet, no-process (every process was looked into and none has it open: the kernel holds it itself, as for NFS, and then `uid` is 0; or it is on its way between two programs (SCM_RIGHTS in unix(7)), or its process is hidden), unseen (no process that can be looked into from here has it, and not every one can: `missing` has the reason) |
 | `container` | `engine`, `id` and `name`; null where no engine made one |
-| `network_namespace` | `inode`, as in /proc/PID/ns/net, and `name` for one that is neither this machine's own nor a container's (`ip netns`, or a program in it). Of one that isn't read only the kernel's message about a closed connection tells: `inode` is then null and `name` its number here, `nsid 1` (`ip netns list-id`) |
+| `network_namespace` | `inode`, as in /proc/PID/ns/net, and `name` for one that is neither this machine's own nor a container's (`ip netns`, or a program in it). Of one that isn't read only the kernel's message about a closed connection tells: `inode` is then null and `name` its number here, `nsid 1` (`ip netns list-id`). Null is it too with the `name` `a container on the card`: [one of several](#looking-closer) |
 
 `net connections watch --json` prints one object a line, as it happens, with the names of the
 [Elastic Common Schema](https://www.elastic.co/docs/reference/ecs) 9.6; what isn't known is left out.

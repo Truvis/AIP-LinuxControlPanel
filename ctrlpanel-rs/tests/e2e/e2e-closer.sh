@@ -19,7 +19,7 @@
 #   docker run --rm --privileged --pid=host --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup -v DIR:/work ...
 #
 # Elsewhere the refusal's words are checked, what needs that program is left out, and the last line says so.
-# Not twice at a time on one machine. What it makes is gone at the end: the namespaces cz-other and cz-box, the
+# Not twice at a time on one machine. What it makes is gone at the end: the namespaces cz-other, cz-box and cz-part, the
 # links cz0 and cz2, nft's table cz_nat, a folder under /tmp, and /dev/log where there was none.
 #
 # Each address of the other end takes one kind of connection, so that no port number says it twice.
@@ -99,7 +99,7 @@ cleanup() {
     PIDS=
     [ -n "$FW" ] && firewall-cmd -q --zone=trusted --remove-interface=cz0 --remove-interface=cz2 2>/dev/null
     nft delete table ip cz_nat 2>/dev/null
-    for ns in cz-other cz-box; do ip netns del "$ns" 2>/dev/null; done
+    for ns in cz-other cz-box cz-part; do ip netns del "$ns" 2>/dev/null; done
     for l in cz0 cz2; do ip link del "$l" 2>/dev/null; done
     [ -n "$LOG" ] && rm -f /dev/log
     LOG=
@@ -259,7 +259,8 @@ def as_text(kind, last, hook):
     odd = []
     for t in told:
         mine = [l for l in lines if re.search(r"  out :%d +10\.93\.0\.%s:\d+%s(  |$)" % (t["port"], last, udp), l)]
-        words = [l.split()[1] for l in mine]
+        # (looked at just before the answer came: then a line says so first)
+        words = [l.split()[1] for l in mine if not (kind == "tcp" and l is mine[0] and l.split()[1] == "new" and "no answer yet" in l)]
         who = r'("%s"|%s closer-lab\.py|python\S* closer-lab\.py) +%d  ' % (t["name"], t["name"], t["pid"]) if hook == "1" else ""
         ends = ("no connection" if kind == "refused" else r"received (%s) B, sent %d B" % ("|".join(str(t["received"] + x) for x in ((0, 1) if kind == "tcp" else (0,))), t["sent"]))
         if words != (["failed"] if kind == "refused" else BOTH) or not all(re.search(who, l) for l in mine) or not re.search(ends, mine[-1]) and t["sent"] < 1024 and t["received"] < 1023:
@@ -687,6 +688,16 @@ def claimed(name, box):
     check(where == [(HERE, True)], "what cz-box sends in the name of this machine, and of cz-other, from ports that programs have there: neither is said to have sent it, and the first is a line of its own", (where, rows[:2]))
 
 
+def parted(name, part):
+    """cz-part has a part of cz0 (macvlan): its own lines, and what it sends and asks in this machine's name isn't this machine's."""
+    w, part = Watch(name), os.stat("/proc/%s/ns/net" % part).st_ino
+    rows = [x[-1] for x in w.conns.values() if (at(x[-1], "destination.ip"), at(x[-1], "destination.port")) in ((OTHER + "21", 7004), (OTHER + "20", 7004))]
+    where = sorted((at(e, "source.ip"), at(e, "ctrlpanel.network_namespace.inode") == part, at(e, "process.name")) for e in rows)
+    check(where == [(HERE, True, None), (OTHER + "60", True, where[-1][2] if where else None)], "what cz-part, with a part of cz0, sends in the name of this machine, from a port that a program here has: its own line, without that program", (where, rows))
+    its = [x[-1] for x in w.conns.values() if at(x[-1], "destination.port") == 9444]
+    check(len(its) == 1 and at(its[0], "source.ip") == HERE and "part.closer.test" not in json.dumps(its), "and the name that it asked for that way isn't that of this machine's connection to the address it got", its)
+
+
 def one_link(name, whole):
     """A watch of one interface, beside one of all."""
     lo, cz = lab("lo.out")["port"], lab("cz.out")["port"]
@@ -914,6 +925,25 @@ ready named
 sleep 4
 lab crowd-claim crowd sendto 10.93.0.30 7003 20 4
 for f in "10.93.0.1 7003 10.93.0.31 7004" "10.93.0.2 7003 10.93.0.77 7004"; do box "$PY" "$LABPY" forge $f 6 > "$L/forge.out" 2> "$L/forge.err" || bad "the lab's forge: $(tail -1 "$L/forge.err")"; done
+# one with a part of a card sends by that card, as this machine does: only the link address is another
+PART=
+ip netns add cz-part
+if ip link add cz4 link cz0 type macvlan mode bridge 2> "$L/part.err" && ip link set cz4 netns cz-part; then
+    PART=1
+    for c in "link set lo up" "link set cz4 up" "addr add 10.93.0.60/24 dev cz4"; do ip -n cz-part $c; done
+    bg part ip netns exec cz-part "$PY" "$LABPY" serve 7005
+    ready part
+    sleep 8
+    part() { ip netns exec cz-part "$PY" "$LABPY" "$@" > "$L/part1.out" 2> "$L/part1.err" || bad "the lab's part: $(tail -1 "$L/part1.err")"; }
+    # (to addresses that somebody has: it asks for their link addresses itself)
+    part forge 10.93.0.1 7003 10.93.0.21 7004 6
+    part forge 10.93.0.60 7006 10.93.0.20 7004 6
+    part forge 10.93.0.1 7007 10.93.0.2 53 1 part.closer.test
+    sleep 1
+    lab after-part junk udp 10.93.0.78 9444
+else
+    not "a container with a part of a network card" "$(tail -1 "$L/part.err")"
+fi
 stop named
 
 section "closed ports, tried from outside"
@@ -942,6 +972,7 @@ judge since_before w.out
 judge knocked w.out 300
 [ -n "$NAT" ] && judge translated w.out
 judge claimed w.out "$P_box"
+[ -n "$PART" ] && judge parted w.out "$P_part"
 said
 judge syslog w.err "$HOOKED" all
 judge syslog one.err "" one

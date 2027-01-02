@@ -243,22 +243,28 @@ pub struct Listener {
 /// Listening sockets (or, with false, all the others: connected and closing ones) with the
 /// process holding each, sorted by port.
 pub fn sockets(listening_only: bool) -> Vec<Listener> {
-    sockets_from(&proc::socket_owners(), proc::sockets(), listening_only)
+    let mut all = proc::sockets();
+    all.retain(|s| listens(s) == listening_only);
+    sockets_from(&proc::socket_owners(all.iter().map(|s| s.inode)), all, listening_only)
 }
 
 /// The listening sockets and the connections, from one walk of every process's descriptors
 /// (the costly part of [`sockets`]: it reads every fd's link).
 pub fn sockets_both() -> (Vec<Listener>, Vec<Listener>) {
-    let owners = proc::socket_owners();
     let all = proc::sockets();
+    let owners = proc::socket_owners(all.iter().map(|s| s.inode));
     (sockets_from(&owners, all.clone(), true), sockets_from(&owners, all, false))
+}
+
+/// For UDP, an unconnected socket (UNCONN) is the listening kind.
+fn listens(s: &proc::Sock) -> bool {
+    matches!(s.state, "LISTEN" | "UNCONN")
 }
 
 fn sockets_from(owners: &std::collections::HashMap<u64, String>, all: Vec<proc::Sock>, listening_only: bool) -> Vec<Listener> {
     let mut v: Vec<Listener> = all
         .into_iter()
-        // For UDP, an unconnected socket (UNCONN) is the listening kind.
-        .filter(|s| if listening_only { s.state == "LISTEN" || s.state == "UNCONN" } else { s.state != "LISTEN" && s.state != "UNCONN" })
+        .filter(|s| listens(s) == listening_only)
         .map(|s| {
             let exposed = !(s.local.starts_with("127.") || s.local.starts_with("[::1]"));
             Listener {

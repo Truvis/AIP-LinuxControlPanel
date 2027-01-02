@@ -55,6 +55,8 @@ pub struct Homes {
     cables: HashMap<i32, Vec<Place>>,
     /// The interfaces that namespaces have a part of (macvlan, ipvlan): what these send leaves there.
     shared: HashMap<i32, Vec<Place>>,
+    /// With the link address that each has there.
+    parts: Vec<(i32, Option<[u8; 6]>)>,
     /// The same the other way round: the cables and shared interfaces that lead to a namespace.
     lead: HashMap<u64, Vec<i32>>,
     /// The namespaces whose packets pass an interface of this machine: those, and the ones behind them.
@@ -85,17 +87,18 @@ const TIES_WAIT: Duration = Duration::from_secs(5);
 pub type Space = (Place, u32, bool);
 
 /// How packets of one direction passed: the interface they were seen on first and whether they left there, and the last one by which
-/// they left. 0: none.
+/// they left (0: none); and whether that was the work of somebody else with a part of that card.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Way {
     pub ifindex: i32,
     pub out: bool,
     pub down: i32,
+    pub other: bool,
 }
 
 /// What `a` and what `b` sent.
 pub fn ways(f: &Flow) -> [Way; 2] {
-    [0, 1].map(|i| Way { ifindex: f.ifindex[i], out: f.out[i], down: f.down[i] })
+    [0, 1].map(|i| Way { ifindex: f.ifindex[i], out: f.out[i], down: f.down[i], other: f.other[i] })
 }
 
 /// What tells whose an end of a flow is.
@@ -114,6 +117,8 @@ pub enum By {
 pub enum Whose<'a> {
     Own,
     In(&'a Place),
+    /// One of the containers with a part of that card, and nothing tells which ([`Place::one_of_several`]).
+    OneOf,
     /// Nobody here: another machine, or somebody who uses a false address.
     Nobody,
     /// The packets don't tell so far, on their way over a bridge or between two containers: the next interface will.
@@ -127,7 +132,7 @@ struct Tied {
     at: Instant,
     ips: BTreeSet<IpAddr>,
     /// Interfaces of this machine, and other namespaces.
-    here: Vec<i32>,
+    here: Vec<pktsock::Tie>,
     to: Vec<u64>,
 }
 
@@ -161,7 +166,7 @@ impl Survey {
                 h.nets.entry(l.index).or_default().push((ip, bits));
             }
         }
-        let open = |l: &pktsock::Link, numbers: &HashMap<i32, Place>| is_cable(l) && l.elsewhere.is_some_and(|e| !numbers.contains_key(&e.0));
+        let open = |l: &pktsock::Link, numbers: &HashMap<i32, Place>| l.cable() && l.elsewhere.is_some_and(|e| !numbers.contains_key(&e.0));
         let mut numbers = numbers.clone();
         if links.iter().any(|l| open(l, &numbers)) {
             // one that has just been made: the list hasn't looked since
@@ -201,6 +206,7 @@ impl Survey {
         }
         let new = links.iter().any(|l| open(l, &numbers));
         self.settle(&mut h, &links, &said, new);
+        h.cards(&links);
         h
     }
 
@@ -222,7 +228,9 @@ impl Survey {
                 // (every interface has a link-local address of its own, and the same ones can be anywhere)
                 odd |= !h.claim(s, *ip, road, &links) && (h.of(*ip).is_empty() || !h.lead.contains_key(&ns)) && !matches!(ip, IpAddr::V6(a) if a.is_unicast_link_local());
             }
-            let (Some(pid), true) = (s.pid, odd) else {
+            // (root in there can take its address away: it has its part of the card all the same)
+            let has_part = self.tied.get(&ns).is_some_and(|t| !t.here.is_empty());
+            let Some(pid) = s.pid.filter(|_| odd || has_part) else {
                 self.odd.remove(&ns);
                 continue;
             };
@@ -236,7 +244,10 @@ impl Survey {
             }
             let Some(t) = self.tied.get(&ns).filter(|t| !t.here.is_empty()) else { continue };
             for i in &t.here {
-                h.lead(*i, s.place, links.get(i).is_some_and(|l| is_cable(l)));
+                h.lead(i.ifindex, s.place, i.cable);
+                if !i.cable {
+                    h.parts.push((i.ifindex, i.address));
+                }
             }
             for ip in &s.ips {
                 h.claim(s, *ip, *known.entry(*ip).or_insert_with(|| roads.to(*ip)), &links);
@@ -277,7 +288,7 @@ impl Homes {
         let on = |i: &i32| mine.iter().any(|m| m == i || links.get(m).is_some_and(|l| l.master == Some(*i)));
         let leads = std::iter::successors(Some(road.ifindex), |i| links.get(i)?.lower).take(5).any(|i| on(&i));
         // a switch of another kind (Open vSwitch, Cilium's) doesn't say what is plugged into it
-        let other = links.get(&road.ifindex).is_some_and(|l| l.kind == "openvswitch" || is_cable(l) && l.elsewhere.is_none());
+        let other = links.get(&road.ifindex).is_some_and(|l| l.kind == "openvswitch" || l.cable() && l.elsewhere.is_none());
         if leads || other {
             self.add(s.place, [ip]);
         }
@@ -308,7 +319,7 @@ impl Homes {
             }
             // what comes in there was sent on this machine, by a container. (A tap device is a virtual machine's or a
             // tunnel's, whose addresses aren't this machine's)
-            if let Some(p) = l.elsewhere.filter(|_| is_cable(l)).and_then(|e| numbers.get(&e.0)) {
+            if let Some(p) = l.elsewhere.filter(|_| l.cable()).and_then(|e| numbers.get(&e.0)) {
                 self.lead(l.index, p, true);
                 self.plugged.extend(l.master.map(|m| (l.index, m)));
             }
@@ -316,10 +327,54 @@ impl Homes {
         // of a bridge that containers are plugged into, of a cable whose other end isn't known (yet), and of what stands on these nobody
         // can say who is behind it
         let by: HashMap<i32, &pktsock::Link> = all.iter().map(|l| (l.index, l)).collect();
-        let plugged: HashSet<i32> = all.iter().filter(|l| is_cable(l)).filter_map(|l| l.master).collect();
-        let plain = |l: &pktsock::Link| !is_cable(l) && !l.loopback() && !plugged.contains(&l.index) && !matches!(l.kind.as_str(), "openvswitch" | "macvlan" | "macvtap" | "ipvlan" | "ipvtap" | "vrf" | "ifb");
+        let plugged: HashSet<i32> = all.iter().filter(|l| l.cable()).filter_map(|l| l.master).collect();
+        let plain = |l: &pktsock::Link| !l.cable() && !l.loopback() && !plugged.contains(&l.index) && !matches!(l.kind.as_str(), "openvswitch" | "macvlan" | "macvtap" | "ipvlan" | "ipvtap" | "vrf" | "ifb");
         let all_plain = |l: &pktsock::Link| std::iter::successors(Some(l), |l| by.get(&l.lower?).copied()).take(5).all(plain);
         self.wires.extend(all.iter().filter(|l| all_plain(l)).map(|l| l.index));
+    }
+
+    /// By which interfaces others send as well, whose frames bear a link address of their own: a card that containers or virtual machines
+    /// (by a macvtap) have a part of, the ports of a bridge that they are plugged into, and what these stand on. And which link addresses this
+    /// machine has there: those of all its interfaces that are joined to that one (a VLAN and its card, a bond and its ports, a macvlan
+    /// of its own or keepalived's, a bridge), whatever each of them has for one.
+    fn cards(&mut self, all: &[pktsock::Link]) {
+        let by: HashMap<i32, &pktsock::Link> = all.iter().map(|l| (l.index, l)).collect();
+        let plugged = |l: &pktsock::Link| (l.cable() && l.elsewhere.is_some() || l.kind == "tun") && l.master.and_then(|m| by.get(&m)).is_some_and(|m| m.kind == "bridge");
+        let bridges: HashSet<i32> = all.iter().filter(|l| plugged(l)).filter_map(|l| l.master).collect();
+        let on = |l: &pktsock::Link, v: &HashSet<i32>| l.master.is_some_and(|m| v.contains(&m));
+        // (what goes out by a macvtap a virtual machine sends, whose link address it has: drivers/net/macvtap.c)
+        let machines = |l: &&pktsock::Link| l.kind == "macvtap";
+        let mut open: HashSet<i32> = self.shared.keys().copied().chain(all.iter().filter(|l| machines(l) || on(l, &bridges)).map(|l| l.index)).collect();
+        if open.is_empty() {
+            return;
+        }
+        // down to the card, by as many steps as the kernel allows
+        for _ in 0..8 {
+            let below: Vec<i32> = all.iter().filter(|l| on(l, &open)).map(|l| l.index).chain(open.iter().filter_map(|i| by.get(i)?.lower)).collect();
+            open.extend(below);
+        }
+        // those that are joined are a group, which has the lowest number in it: each leads to a lower one of them
+        let mut lower: HashMap<i32, i32> = HashMap::new();
+        fn first(lower: &HashMap<i32, i32>, i: i32) -> i32 {
+            std::iter::successors(Some(i), |i| lower.get(i).copied()).last().unwrap_or(i)
+        }
+        for (x, y) in all.iter().flat_map(|l| [l.lower, l.master].into_iter().flatten().map(|to| (l.index, to))) {
+            let (x, y) = (first(&lower, x), first(&lower, y));
+            if x != y {
+                lower.insert(x.max(y), x.min(y));
+            }
+        }
+        // (Open vSwitch writes other link addresses into what passes it)
+        let of = |l: &pktsock::Link| first(&lower, l.index);
+        let switched: HashSet<i32> = all.iter().filter(|l| l.kind == "openvswitch").map(of).collect();
+        self.place.cards = all.iter().filter(|l| open.contains(&l.index) && l.address.is_some()).map(|l| (l.index, of(l))).filter(|x| !switched.contains(&x.1)).collect();
+        // (this machine sends nothing from its end of a cable that is plugged into a bridge)
+        self.place.macs = all.iter().filter(|l| !plugged(l) && !machines(l) && !l.loopback()).filter_map(|l| Some((of(l), l.address?))).collect();
+        // (an ipvlan has this machine's, and so can others: a VLAN of the card's, a macvlan that has the card for itself)
+        let same = |(i, mac): &(i32, Option<[u8; 6]>)| mac.is_none_or(|mac| self.place.macs.contains(&(first(&lower, *i), mac)));
+        let twins: HashSet<i32> = self.parts.iter().filter(|p| same(p)).map(|p| p.0).collect();
+        self.place.shared = self.shared.keys().copied().collect();
+        self.place.apart = self.place.cards.iter().map(|c| c.0).filter(|i| self.parts.iter().any(|p| p.0 == *i) && !twins.contains(i)).collect();
     }
 
     /// Who is at the end of a flow that has this address, by the way of what was sent from there, and of what was sent there.
@@ -333,6 +388,15 @@ impl Homes {
             let mut all = v.iter().filter_map(|p| said.iter().find(|x| x.ns == p.ns));
             all.next().filter(|_| all.next().is_none())
         };
+        if from.other {
+            // the link address says so: in the name of this machine, of somebody who has no part of that card, or of nobody in that network
+            let v = self.shared.get(&from.ifindex).map_or(&[][..], Vec::as_slice);
+            let of = self.of(ip);
+            let elsewhere = !of.is_empty() && !of.iter().any(|p| v.iter().any(|x| x.ns == p.ns));
+            if own || !v.is_empty() && (elsewhere || said.is_empty() && self.is_beside(ip, from.ifindex)) {
+                return if let [p] = v { Whose::In(p) } else { Whose::OneOf };
+            }
+        }
         if from.ifindex > 0 && !from.out {
             if let Some(v) = self.cables.get(&from.ifindex) {
                 // in the name of this machine, or of nobody in that network: it was sent there, and not passed on for somebody else
@@ -348,6 +412,7 @@ impl Homes {
             return Whose::Own;
         }
         if from.out
+            && (from.other || !self.place.apart.contains(&from.ifindex))
             && let Some(p) = self.shared.get(&from.ifindex).and_then(|v| only(v))
         {
             return Whose::In(p);
@@ -369,14 +434,14 @@ impl Homes {
         if [from.ifindex, to.ifindex].iter().any(|i| self.names.contains_key(i)) { Whose::Soon } else { Whose::Open }
     }
 
-    /// Whether an address is one of the network of the bridge that a cable is plugged into.
-    fn is_beside(&self, ip: IpAddr, cable: i32) -> bool {
+    /// Whether an address is one of the network of the bridge that a cable is plugged into, or of a card.
+    fn is_beside(&self, ip: IpAddr, ifindex: i32) -> bool {
         let same = |(net, bits): &(IpAddr, u32)| match (*net, ip) {
             (IpAddr::V4(n), IpAddr::V4(ip)) => (n.to_bits() ^ ip.to_bits()).leading_zeros() >= *bits,
             (IpAddr::V6(n), IpAddr::V6(ip)) => (n.to_bits() ^ ip.to_bits()).leading_zeros() >= *bits,
             _ => false,
         };
-        self.plugged.get(&cable).and_then(|b| self.nets.get(b)).is_some_and(|v| v.iter().any(same))
+        self.nets.get(self.plugged.get(&ifindex).unwrap_or(&ifindex)).is_some_and(|v| v.iter().any(same))
     }
 
     /// Whether it was looked already whose this address of a namespace's is, and nothing more will be known. It needn't be at home there.
@@ -393,7 +458,7 @@ impl Homes {
     /// Whether a flow can have an end here: one of its addresses is at home here, or its packets passed a container's cable.
     pub fn near(&self, f: &Flow) -> bool {
         let [a, b] = ways(f);
-        let here = |ip: IpAddr, from, to| !self.of(ip).is_empty() || matches!(self.whose(ip, from, to), Whose::In(_));
+        let here = |ip: IpAddr, from, to| !self.of(ip).is_empty() || matches!(self.whose(ip, from, to), Whose::In(_) | Whose::OneOf);
         here(f.key.a.ip(), a, b) || here(f.key.b.ip(), b, a)
     }
 
@@ -433,11 +498,6 @@ fn put(v: &mut Vec<Place>, p: &Place) {
     if !v.iter().any(|x| x.ns == p.ns && x.engine.is_empty() == p.engine.is_empty()) {
         v.push(p.clone());
     }
-}
-
-/// An interface whose other end is another interface (drivers/net/veth.c, drivers/net/netkit.c).
-fn is_cable(l: &pktsock::Link) -> bool {
-    matches!(l.kind.as_str(), "veth" | "netkit")
 }
 
 /// The addresses in /proc/PID/net/fib_trie (net/ipv4/fib_trie.c): a line for each, and below it a line that says
@@ -491,9 +551,9 @@ impl Ends {
     }
 }
 
-/// Those of one port in a namespace whose other end is at `to`, whatever this end's own address is. A port that everybody comes to
-/// has thousands: the others are stepped over.
-pub fn of_port_to<V>(all: &BTreeMap<Ends, V>, sid: u32, l4: u8, port: u16, to: IpAddr) -> impl Iterator<Item = (&Ends, &V)> {
+/// Those of one port in a namespace whose other end is at `to`, on `there` (None: on any port), whatever this end's own address is. A
+/// port that everybody comes to has thousands: the others are stepped over.
+pub fn of_port_to<V>(all: &BTreeMap<Ends, V>, sid: u32, l4: u8, port: u16, to: IpAddr, there: Option<u16>) -> impl Iterator<Item = (&Ends, &V)> {
     let (first, last) = Ends::of_port(sid, l4, port).into_inner();
     let mut from = Included(first);
     let own = std::iter::from_fn(move || {
@@ -502,7 +562,7 @@ pub fn of_port_to<V>(all: &BTreeMap<Ends, V>, sid: u32, l4: u8, port: u16, to: I
         Some(ip)
     });
     let end = move |ip, p| Ends { sid, l4, port, ip, remote: SocketAddr::new(to, p) };
-    own.flat_map(move |ip| all.range(end(ip, 0)..=end(ip, u16::MAX)))
+    own.flat_map(move |ip| all.range(end(ip, there.unwrap_or(0))..=end(ip, there.unwrap_or(u16::MAX))))
 }
 
 /// One flow's part in it, seen from the socket: received, then sent.
@@ -667,6 +727,24 @@ impl Talk {
     }
 }
 
+/// The same talk as the socket at its other end has it.
+fn mirror(e: &Ends, t: &Talk) -> Talk {
+    let across = t.across.map(|_| (e.local(), e.remote));
+    let mut m = Talk { row: 0, out: t.out.map(|o| !o), rate: None, base: [0; 2], spent: Default::default(), closed: None, across, ..t.clone() };
+    for (payload, packets) in m.parts.iter_mut().map(|p| (&mut p.payload, &mut p.seen.packets)).chain(m.past.iter_mut().map(|s| (&mut s.0, &mut s.1))) {
+        payload.reverse();
+        packets.reverse();
+    }
+    m.ways.iter_mut().for_each(|w| w.reverse());
+    if across.is_some() {
+        // what has the same ends as the one socket is on the other side of the translation for the other
+        m.parts.iter_mut().for_each(|p| p.own = !p.own);
+        m.ways.reverse();
+        m.past.reverse();
+    }
+    m
+}
+
 /// Of these connections between the same ends the one that a flow shows, made when nothing has been told of it: they stand in
 /// the order they began, as flows are numbered. None when there are too many.
 fn before(past: &mut Vec<Talk>, id: u64, own: bool) -> Option<&mut Talk> {
@@ -684,6 +762,14 @@ fn before(past: &mut Vec<Talk>, id: u64, own: bool) -> Option<&mut Talk> {
 
 /// A flow, and the sockets at its two ends: a socket's connection, and whether the flow has the same ends as that.
 pub type Sides = [Option<(Ends, bool)>; 2];
+
+/// The namespace's number, this end's port, the other end's address, when it began; and the rest of its ends: this end's address, and
+/// the other end's port.
+type Rowless = (u32, u16, IpAddr, i64, IpAddr, u16);
+
+fn rowless(e: &Ends, t: &Talk) -> Option<Rowless> {
+    (e.l4 == TCP && t.row == 0).then_some((e.sid, e.port, e.remote.ip(), t.first, e.ip, e.remote.port()))
+}
 
 /// A flow that is followed.
 #[derive(Clone, Copy, Debug, Default)]
@@ -717,9 +803,14 @@ pub struct Talks {
     pub all: BTreeMap<Ends, Talk>,
     /// TCP's earlier connections between the same ends, the oldest first: packets can be told of when the next one has begun.
     pub past: BTreeMap<Ends, Vec<Talk>>,
+    /// TCP connections that had no row when they were told of: by namespace, port and the other end's address, in the order they began.
+    rowless: BTreeSet<Rowless>,
     flows: HashMap<u64, Followed>,
     /// Flows whose ends are nobody's here: since when, when they were told last, and as they were then.
     strange: HashMap<u64, (Duration, Duration, Flow)>,
+    /// Ends that nobody here is known to have, as their socket would have them, where they may be a container's: by which flow, at which
+    /// of its ends, and whether it has the same ends as that ([`Talks::found`]).
+    lone: HashMap<(u8, SocketAddr, SocketAddr), (u64, usize, bool)>,
     /// Flows of which nobody could say whether their addresses are translated, since when, and whether that was asked twice.
     pub doubts: HashMap<u64, (Duration, Flow, bool)>,
     /// Flows with an end of which their packets don't say yet whose it is, and since when.
@@ -766,6 +857,7 @@ impl Talks {
                     && let Some(t) = before(self.past.entry(ends).or_default(), f.id, own)
                 {
                     t.hear(f, side, own, &self.homes, now);
+                    self.rowless.extend(rowless(&ends, t));
                 }
                 continue;
             }
@@ -778,6 +870,7 @@ impl Talks {
                 }
             }
             t.hear(f, side, own, &self.homes, now);
+            self.rowless.extend(rowless(&ends, t));
             // (a beat comes every second, unless that process isn't ours any more)
             if self.moving.len() < 4 * TALKS_MAX {
                 self.moving.push(ends);
@@ -797,6 +890,8 @@ impl Talks {
     /// One end of a flow is somebody else's than was thought, or nobody's. Gives the one it was taken for, when nothing is left there.
     pub fn move_to(&mut self, f: &Flow, side: usize, to: Option<Ends>, now: Duration) -> Option<Ends> {
         let old = std::mem::replace(self.flows.get_mut(&f.id)?.sides.get_mut(side)?, to.map(|e| (e, true)));
+        // (the kernel tells of TCP: it is the same connection, whose end it was taken for doesn't matter to its row)
+        let row = old.filter(|(e, _)| e.l4 == TCP).and_then(|(e, _)| self.all.get(&e)).filter(|t| t.is_only(f.id)).map_or(0, |t| t.row);
         let left = old.and_then(|(e, _)| {
             let t = self.all.get_mut(&e)?;
             t.parts.retain(|p| p.id != f.id);
@@ -808,6 +903,9 @@ impl Talks {
         let mut one = [None; 2];
         *one.get_mut(side)? = to.map(|e| (e, true));
         self.tell(f, one, now);
+        if let Some(t) = to.and_then(|e| self.all.get_mut(&e)).filter(|t| t.row == 0) {
+            t.row = row;
+        }
         left
     }
 
@@ -844,6 +942,34 @@ impl Talks {
             v[..STRANGE_MAX / 4].iter().for_each(|x| _ = self.strange.remove(&x.1));
         }
         self.strange.insert(f.id, (now, now, f.clone()));
+        self.alone(f, 0, (f.key.a, f.key.b));
+        self.alone(f, 1, (f.key.b, f.key.a));
+    }
+
+    /// Nobody here is known to have this end of a flow; `ends`: as its socket would have them.
+    pub fn alone(&mut self, f: &Flow, side: usize, ends: (SocketAddr, SocketAddr)) {
+        let own = ends == if side == 0 { (f.key.a, f.key.b) } else { (f.key.b, f.key.a) };
+        if self.lone.len() < TALKS_MAX {
+            self.lone.insert((f.key.l4, ends.0, ends.1), (f.id, side, own));
+        }
+    }
+
+    /// There was a socket with exactly these ends, which nobody here was known to have: what its packets said, or those that the other
+    /// side has. False: nothing was heard of it so far.
+    pub fn found(&mut self, e: Ends, now: Duration) -> bool {
+        let Some((id, side, own)) = self.lone.remove(&(e.l4, e.local(), e.remote)) else { return false };
+        if let Some((_, _, f)) = self.strange.remove(&id) {
+            let mut sides = Sides::default();
+            if let Some(s) = sides.get_mut(side) {
+                *s = Some((e, own));
+            }
+            return self.begin(&f, sides, [!own && side == 0, !own && side == 1], now);
+        }
+        let Some(x) = self.flows.get(&id).filter(|x| x.sides.get(side) == Some(&None)) else { return false };
+        let other = x.sides.iter().flatten().find_map(|(o, _)| Some((o, self.all.get(o)?)));
+        let Some(t) = other.filter(|(o, t)| t.across.unwrap_or((o.remote, o.local())) == (e.local(), e.remote)).map(|(o, t)| mirror(o, t)) else { return false };
+        self.add(e, t);
+        true
     }
 
     /// Those that have waited for so long that nothing more will come.
@@ -861,22 +987,6 @@ impl Talks {
     /// has it, with its own end and the other one. `new`: whether an address is one of those. Not one that had its other end
     /// here already, or that is long over: another container can have got the address since.
     pub fn mirrored(&self, now: Duration, new: impl Fn(IpAddr) -> bool) -> Vec<(u8, SocketAddr, SocketAddr, Talk)> {
-        let mirror = |e: &Ends, t: &Talk| {
-            let across = t.across.map(|_| (e.local(), e.remote));
-            let mut m = Talk { row: 0, out: t.out.map(|o| !o), rate: None, base: [0; 2], spent: Default::default(), closed: None, across, ..t.clone() };
-            for (payload, packets) in m.parts.iter_mut().map(|p| (&mut p.payload, &mut p.seen.packets)).chain(m.past.iter_mut().map(|s| (&mut s.0, &mut s.1))) {
-                payload.reverse();
-                packets.reverse();
-            }
-            m.ways.iter_mut().for_each(|w| w.reverse());
-            if across.is_some() {
-                // what has the same ends as the one socket is on the other side of the translation for the other
-                m.parts.iter_mut().for_each(|p| p.own = !p.own);
-                m.ways.reverse();
-                m.past.reverse();
-            }
-            m
-        };
         let alone = |t: &Talk| t.parts.iter().any(|p| self.flows.get(&p.id).is_some_and(|x| x.sides.contains(&None)));
         let there = |e: &Ends, t: &Talk| now.saturating_sub(t.moved.max(t.since)) < STRANGE_FOR || e.l4 == TCP && !t.ended;
         let ends = self.all.iter().filter(|(e, t)| there(e, t) && alone(t)).map(|(e, t)| (t.across.unwrap_or((e.remote, e.local())), e, t));
@@ -894,7 +1004,33 @@ impl Talks {
         if t.row != 0 {
             (t.row, t.closed) = (0, Some((now.wall, t.sums(), now.mono)));
         }
-        self.all.entry(to).or_insert(t);
+        self.put(to, t);
+    }
+
+    fn put(&mut self, ends: Ends, t: Talk) {
+        self.rowless.extend(rowless(&ends, &t));
+        self.all.entry(ends).or_insert(t);
+    }
+
+    /// Of the TCP connections on a port in a namespace with somebody at this address that have no row the last one that began, not after
+    /// `until`, and that is `it`. All of a load balancer's come from one address: those that have a row aren't looked at.
+    pub fn last_without_row(&mut self, sid: u32, port: u16, to: IpAddr, until: i64, it: impl Fn(&Ends, &Talk) -> bool) -> Option<(i64, Ends)> {
+        let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let (mut stale, mut found) = (Vec::new(), None);
+        for x in self.rowless.range((sid, port, to, i64::MIN, any, 0)..(sid, port, to, until.saturating_add(1), any, 0)).rev() {
+            let e = Ends { sid, l4: TCP, port, ip: x.4, remote: SocketAddr::new(to, x.5) };
+            let Some(t) = self.past.get(&e).into_iter().flatten().chain(self.all.get(&e)).find(|t| rowless(&e, t) == Some(*x)) else {
+                // it has one by now, or has gone: it is looked at this once
+                stale.push(*x);
+                continue;
+            };
+            if it(&e, t) {
+                found = Some((x.3, e));
+                break;
+            }
+        }
+        stale.iter().for_each(|x| _ = self.rowless.remove(x));
+        found
     }
 
     /// Take over such an end, for the flows it is made of.
@@ -904,7 +1040,7 @@ impl Talks {
                 *s = Some((ends, p.own));
             }
         }
-        self.all.entry(ends).or_insert(t);
+        self.put(ends, t);
     }
 
     /// Other addresses are at home now: the flows that may have to do with them, to be looked at once more.
@@ -1001,12 +1137,16 @@ impl Talks {
             v.retain(|t| now.saturating_sub(t.moved) <= SPOKEN_FOR);
             !v.is_empty()
         });
+        // (most of those that began since have got one)
+        let left = self.past.iter().flat_map(|(e, v)| v.iter().map(move |t| (e, t))).chain(&self.all).filter_map(|(e, t)| rowless(e, t));
+        self.rowless = left.collect();
         if now.saturating_sub(self.kept) < Duration::from_secs(10) && self.flows.len() < TALKS_MAX / 2 {
             return;
         }
         self.kept = now;
         let (all, past) = (&self.all, &self.past);
         self.flows.retain(|id, x| x.sides.iter().flatten().any(|(e, _)| all.get(e).into_iter().chain(past.get(e).into_iter().flatten()).any(|t| t.has(*id))));
+        self.lone.retain(|_, (id, ..)| self.flows.contains_key(id) || self.strange.contains_key(id));
     }
 
     /// One of a flow's ends is nobody's: its address is only what a translation put there, and the socket behind it has others.
@@ -1025,6 +1165,14 @@ impl Talks {
     }
     pub fn sides(&self, id: u64) -> Sides {
         self.flows.get(&id).map(|x| x.sides).unwrap_or_default()
+    }
+
+    /// How many TCP connections without a row there are, and entries in the list of them: each has its own, and some have got one since.
+    #[cfg(test)]
+    pub fn without_row(&self) -> (usize, usize) {
+        let all: BTreeSet<Rowless> = self.past.iter().flat_map(|(e, v)| v.iter().map(move |t| (e, t))).chain(&self.all).filter_map(|(e, t)| rowless(e, t)).collect();
+        assert!(all.is_subset(&self.rowless), "a connection without a row isn't in the list of those");
+        (all.len(), self.rowless.len())
     }
 
     /// How many flows are followed.
@@ -1402,7 +1550,7 @@ pub mod tests {
     }
 
     fn flow(id: u64, l4: u8, from: &str, to: &str, payload: [u64; 2]) -> Flow {
-        Flow { id, key: Key { l4, a: a(from), b: a(to) }, ours: Some(true), ifindex: [2, 3], out: [true, false], down: [2, 0], vlan: None, app: "".into(), sure: false, note: String::new(), name: String::new(), name_by: None, packets: [1, 2], payload, bytes: payload, first: 1000, last: 2000, answered: true, ended: None, tried: 0 }
+        Flow { id, key: Key { l4, a: a(from), b: a(to) }, ours: Some(true), ifindex: [2, 3], out: [true, false], other: [false; 2], down: [2, 0], vlan: None, app: "".into(), sure: false, note: String::new(), name: String::new(), name_by: None, packets: [1, 2], payload, bytes: payload, first: 1000, last: 2000, answered: true, ended: None, tried: 0 }
     }
 
     fn ends(sid: u32, l4: u8, local: &str, remote: &str) -> Ends {
@@ -1492,6 +1640,13 @@ pub mod tests {
         h
     }
 
+    /// The same with one more on the card (15).
+    pub fn with_two_on_the_card() -> Homes {
+        let mut h = with_containers(&[(11, &["172.17.0.2"]), (12, &["172.17.0.3"]), (14, &["10.0.0.50"])]);
+        h.lead(2, &place(15), false);
+        h
+    }
+
     /// Anybody with the right to can give a namespace any address. At home there is what this machine reaches over an interface of that
     /// one's, and not past it.
     #[test]
@@ -1517,11 +1672,111 @@ pub mod tests {
         assert_eq!(h.wires, [2].into());
     }
 
+    /// What goes out by a card that containers have a part of, with a link address that isn't this machine's: no address in the packet makes
+    /// it this machine's, or somebody's without a part of that card. Of two containers with one, neither is blamed.
+    #[test]
+    fn whose_it_is_by_the_link_address() {
+        let out = |ifindex| Way { ifindex, out: true, down: ifindex, other: true };
+        let mut h = with_containers(&[(11, &["172.17.0.2"]), (12, &["172.17.0.3"]), (14, &["10.0.0.50", "10.0.0.5"])]);
+        for two in [false, true] {
+            if two {
+                h.lead(2, &place(15), false);
+            }
+            let one = place(14);
+            let some = if two { Whose::OneOf } else { Whose::In(&one) };
+            // this machine's, a container's without a part of the card, its own, that of nobody in the card's network; one it passes on for
+            for (ip, who) in [("10.0.0.5", some), ("172.17.0.1", some), ("172.17.0.3", some), ("10.0.0.50", Whose::In(&one)), ("10.0.0.77", some), ("198.51.100.9", Whose::Nobody)] {
+                let to = if who == Whose::Nobody { Way { ifindex: 2, out: true, down: 2, other: false } } else { Way::default() };
+                assert_eq!(h.whose(ip.parse().unwrap(), out(2), to), who, "{ip}, two: {two}");
+            }
+            // somebody on a bridge used the address of one with a part of the card, and this machine handed it on
+            let (mut apart, on) = (h.clone(), Way { other: false, ..out(2) });
+            assert_eq!(apart.whose("10.0.0.50".parse().unwrap(), on, Way::default()), Whose::In(&one));
+            apart.place.apart = [2].into();
+            assert_eq!(apart.whose("10.0.0.50".parse().unwrap(), on, Way::default()), Whose::Soon);
+            // read on a card below a bridge alone, where nothing tells more
+            assert_eq!(h.whose("10.0.0.5".parse().unwrap(), out(9), Way::default()), Whose::OneOf);
+            assert_eq!(h.whose("172.17.0.3".parse().unwrap(), out(9), Way::default()), Whose::Open);
+        }
+    }
+
+    /// Which link addresses are this machine's own where others send as well: also those that its own interfaces there have for
+    /// themselves.
+    #[test]
+    fn link_addresses_of_this_machine() {
+        let mac = |n: u8| [2, 0, 0, 0, 0, n];
+        let on = |index: i32, kind: &str, lower, master| Link { lower, master, address: Some(mac(index as u8)), ..link(index, kind) };
+        let cable = |index, master| Link { elsewhere: Some((0, 2)), ..on(index, "veth", None, master) };
+        let all = [
+            Link { hatype: 772, ..on(1, "", None, None) },
+            // a card with a VLAN, a macvlan of this machine's own and keepalived's (RFC 9568 7.3)
+            on(2, "", None, None),
+            on(3, "vlan", Some(2), None),
+            on(4, "macvlan", Some(2), None),
+            Link { address: Some([0, 0, 0x5e, 0, 1, 51]), ..on(5, "macvlan", Some(2), None) },
+            // a bond of two cards, with a VLAN that containers have a part of
+            on(6, "bond", None, None),
+            on(7, "", None, Some(6)),
+            on(8, "", None, Some(6)),
+            on(9, "vlan", Some(6), None),
+            // a bridge with a card, a container and a virtual machine, and a VLAN on it
+            on(10, "bridge", None, None),
+            on(11, "", None, Some(10)),
+            cable(12, Some(10)),
+            on(13, "tun", None, Some(10)),
+            on(14, "vlan", Some(10), None),
+            // Docker's own bridge, a container on a cable of its own, a tunnel, and a switch of another kind
+            on(20, "bridge", None, None),
+            cable(21, Some(20)),
+            cable(22, None),
+            Link { address: None, ..on(23, "wireguard", None, None) },
+            on(30, "openvswitch", None, None),
+            on(31, "", None, Some(30)),
+            cable(32, Some(30)),
+        ];
+        let mut h = Homes::default();
+        h.links(&all, &[(0, place(11))].into());
+        h.cards(&all);
+        let cards = |h: &Homes, group| h.place.cards.iter().filter(|x| x.1 == group).map(|x| x.0).collect::<BTreeSet<i32>>();
+        let macs = |h: &Homes, group| h.place.macs.iter().filter(|x| x.0 == group).map(|x| x.1[5]).collect::<BTreeSet<u8>>();
+        // (for whoever reads one interface alone, those of the others too)
+        assert_eq!(macs(&h, 6), [6, 7, 8, 9].into());
+        // the bridge itself only has what this machine sends, or a container with a part of it
+        assert_eq!((cards(&h, 10), macs(&h, 10)), ([11, 12, 13].into(), [10, 11, 14].into()));
+        assert_eq!((cards(&h, 20), macs(&h, 20), h.place.cards.len()), ([21].into(), [20].into(), 4), "{:?}", h.place.cards);
+        for i in [2, 9] {
+            h.lead(i, &place(14), false);
+        }
+        h.cards(&all);
+        assert_eq!((cards(&h, 2), macs(&h, 2)), ([2].into(), [2, 3, 4, 51].into()));
+        assert_eq!((cards(&h, 6), macs(&h, 6)), ([6, 7, 8, 9].into(), [6, 7, 8, 9].into()));
+        assert!(cards(&h, 30).is_empty() && cards(&h, 1).is_empty());
+        // each container there has a link address of its own; or one has this machine's, as an ipvlan does
+        for (second, apart) in [(Some(mac(99)), vec![2]), (Some(mac(3)), vec![]), (None, vec![])] {
+            h.parts = vec![(2, Some(mac(98))), (2, second)];
+            h.cards(&all);
+            assert_eq!(h.place.apart, apart.into_iter().collect(), "{second:?}");
+        }
+        // and a container with a part of the bridge
+        h.lead(10, &place(15), false);
+        h.cards(&all);
+        assert_eq!(cards(&h, 10), [10, 11, 12, 13].into());
+        // nobody else sends by any of them
+        let mut h = Homes::default();
+        h.links(&all[..9], &HashMap::new());
+        h.cards(&all[..9]);
+        assert!(h.place.cards.is_empty() && h.place.macs.is_empty());
+        // but for a virtual machine, by a part of its own of that card
+        let all: Vec<Link> = all[..9].iter().cloned().chain([on(40, "macvtap", Some(2), None)]).collect();
+        h.cards(&all);
+        assert_eq!((cards(&h, 2), macs(&h, 2), h.place.cards.len()), ([2, 40].into(), [2, 3, 4, 51].into(), 2));
+    }
+
     /// The way of the packets says whose an end is, whatever address it has.
     #[test]
     fn whose_an_end_is() {
         let h = with_containers(&[(11, &["172.17.0.2", "172.17.0.3", "10.0.0.7", "10.0.0.5"]), (12, &["172.17.0.3"]), (13, &["10.244.0.5"]), (14, &["10.0.0.50", "10.0.0.7"])]);
-        let (none, came, left) = (Way::default(), |ifindex| Way { ifindex, out: false, down: 0 }, |ifindex, down| Way { ifindex, out: true, down });
+        let (none, came, left) = (Way::default(), |ifindex| Way { ifindex, ..Way::default() }, |ifindex, down| Way { ifindex, out: true, down, other: false });
         let is = |ip: &str, from, to| match h.whose(ip.parse().unwrap(), from, to) {
             Whose::Own => "own".to_string(),
             Whose::In(p) => p.name.clone(),
@@ -1581,10 +1836,12 @@ pub mod tests {
             all.insert(Ends { sid, l4, port, ..e("10.0.0.5:443", "192.0.2.7:7") }, 99);
         }
         all.insert(e("10.0.0.6:443", "192.0.2.7:65535"), 1);
-        let found = |to: &str| of_port_to(&all, 1, TCP, 443, to.parse().unwrap()).map(|(e, n)| (e.ip.to_string(), e.remote.port(), *n)).collect::<Vec<_>>();
+        let found = |to: &str| of_port_to(&all, 1, TCP, 443, to.parse().unwrap(), None).map(|(e, n)| (e.ip.to_string(), e.remote.port(), *n)).collect::<Vec<_>>();
         assert_eq!(found("192.0.2.7"), [("10.0.0.5", 7, 0), ("10.0.0.6", 1007, 1), ("10.0.0.6", 65535, 1), ("::1", 2007, 2), ("2001:db8::1", 3007, 3)].map(|(a, p, n)| (a.to_string(), p, n)));
         assert_eq!(found("2001:db8::27").len(), 4);
-        assert!(found("192.0.2.99").is_empty() && of_port_to(&all, 1, TCP, 80, "192.0.2.7".parse().unwrap()).next().is_none());
+        assert!(found("192.0.2.99").is_empty() && of_port_to(&all, 1, TCP, 80, "192.0.2.7".parse().unwrap(), None).next().is_none());
+        let exact: Vec<IpAddr> = of_port_to(&all, 1, TCP, 443, "192.0.2.7".parse().unwrap(), Some(1007)).map(|x| x.0.ip).collect();
+        assert_eq!(exact, ["10.0.0.6".parse::<IpAddr>().unwrap()]);
     }
 
     /// The same bytes on both sides of a translation count once; a flow that had to go and goes on counts on.
@@ -1787,9 +2044,26 @@ pub mod tests {
                     h.claim(&s, *ip, Some(pktsock::Road { ifindex: 2, via: None }), &by);
                 }
             }
-            let out = Way { ifindex: 2, out: true, down: 2 };
+            let out = Way { ifindex: 2, out: true, down: 2, other: false };
             assert_eq!(h.whose("10.0.0.51".parse().unwrap(), out, Way::default()), Whose::In(&place(15)));
             assert_eq!(h.whose("10.0.0.50".parse().unwrap(), out, Way::default()), Whose::Soon, "{order:?}");
+        }
+    }
+
+    /// Root in a container with a part of the card takes its address away. It has that part all the same.
+    #[test]
+    fn a_part_of_the_card_stays_known() {
+        let (p, links) = (place(14), [Link { address: Some([2, 0, 0, 0, 0, 2]), ..link(2, "") }]);
+        let mut s = Survey::default();
+        s.tied.insert(14, Tied { at: Instant::now(), ips: ["10.0.0.50".parse().unwrap()].into(), here: vec![pktsock::Tie { ifindex: 2, cable: false, address: Some([2, 0, 0, 0, 0, 9]) }], to: vec![] });
+        for ips in [vec!["10.0.0.50".parse().unwrap()], vec![]] {
+            let mut h = Homes::default();
+            h.add(&Place::default(), ["10.0.0.5".parse().unwrap()]);
+            h.links(&links, &HashMap::new());
+            s.settle(&mut h, &links, &[Said { place: &p, pid: Some(1), ips: ips.into_iter().collect() }], false);
+            h.cards(&links);
+            assert_eq!((h.place.cards.clone(), h.place.apart.clone()), ([(2, 2)].into(), [2].into()));
+            assert_eq!(h.whose("10.0.0.5".parse().unwrap(), Way { ifindex: 2, out: true, down: 2, other: true }, Way::default()), Whose::In(&p));
         }
     }
 
@@ -1799,7 +2073,7 @@ pub mod tests {
         let mut h = Homes::default();
         h.add(&Place::default(), ["10.0.0.5".parse().unwrap()]);
         h.links(&[link(2, ""), Link { elsewhere: Some((0, 2)), ..link(5, "veth") }], &[(0, place(11))].into());
-        let came = Way { ifindex: 5, out: false, down: 0 };
+        let came = Way { ifindex: 5, ..Way::default() };
         assert_eq!(h.whose("192.168.77.2".parse().unwrap(), came, Way::default()), Whose::Nobody);
         h.unlisted = [11].into();
         assert_eq!(h.whose("192.168.77.2".parse().unwrap(), came, Way::default()), Whose::In(&place(11)));

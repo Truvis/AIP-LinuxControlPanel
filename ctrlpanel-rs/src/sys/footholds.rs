@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::security::Ctx;
+use crate::sys::fds;
 use crate::sys::preload::{raw, Hit, Level};
 use crate::sys::rootscan::unchecked;
 
@@ -177,14 +178,16 @@ pub fn nft_hooks(ctx: &Ctx) -> (Vec<Hit>, String) {
 
 // ------------------------------------------------------------------------------- io_uring
 
-/// Processes using io_uring: descriptors to anon_inode:[io_uring], and threads named iou-sqp-
+/// Processes using io_uring: descriptors to anon_inode:[io_uring], a thread's own ones among them, and threads named iou-sqp-
 /// or iou-wrk-. Inventory; a review when no package installed the program.
 pub fn io_uring(ctx: &Ctx) -> (Vec<Hit>, String) {
     let mut hits = Vec::new();
     let mut users = Vec::new();
     for pid in pids(ctx) {
-        let fds = ctx.list(&format!("/proc/{pid}/fd"));
-        let rings = fds.iter().filter(|f| std::fs::read_link(ctx.root.p(&format!("/proc/{pid}/fd/{f}"))).is_ok_and(|t| t.to_string_lossy() == "anon_inode:[io_uring]")).count();
+        // (a thread with files of its own began with a copy of the process's)
+        let mut by: BTreeMap<u32, usize> = BTreeMap::new();
+        fds::each(&ctx.root.p("/proc"), pid, |o| *by.entry(o.task).or_default() += usize::from(o.what.as_os_str() == fds::RING));
+        let rings = by.into_values().max().unwrap_or(0);
         let pollers = ctx.list(&format!("/proc/{pid}/task")).iter().filter(|t| read(ctx, &format!("/proc/{pid}/task/{t}/comm")).is_some_and(|c| c.starts_with("iou-sqp-"))).count();
         if rings == 0 && pollers == 0 {
             continue;

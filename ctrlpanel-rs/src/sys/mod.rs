@@ -53,6 +53,8 @@ pub mod links;
 pub mod proctree;
 // The kernel's list of sockets, asked over netlink, and its messages when one closes.
 pub mod sockdiag;
+// What a process has open: its own files, those of its threads, and the sockets of its io_urings.
+pub mod fds;
 // Which program holds a socket, and the container it runs in, from /proc.
 pub mod who;
 // The live list of connections: rows that open, move data and close.

@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::sys::connhook::Birth;
+use crate::sys::fds::{self, inode_in};
 use crate::sys::{containers, netegress, proc, sockdiag::Way};
 use crate::util::sanitize;
 
@@ -78,7 +79,19 @@ pub struct Place {
     pub name: String,
 }
 
+/// See [`Place::one_of_several`].
+const ONE_OF_SEVERAL: &str = "a container on the card";
+
 impl Place {
+    /// Of several containers (or virtual machines) with a part of a network card, or on one bridge, the one that sent something in another's
+    /// name: nothing tells which.
+    pub fn one_of_several() -> Place {
+        Place { ns: 0, engine: "namespace", id: String::new(), name: ONE_OF_SEVERAL.into() }
+    }
+    pub fn is_one_of_several(&self) -> bool {
+        self.ns == 0 && self.name == ONE_OF_SEVERAL
+    }
+
     /// The start of an ID that stands in the name until an engine has told that container's: its own, or
     /// the one around it. What a user made has none: no engine is asked about it; and what is no container
     /// can only look like it, as a program can have any name.
@@ -638,7 +651,7 @@ impl Finder {
                 // no process has them open. But a thread can have descriptors of its own (unshare(2), CLONE_FILES), which are in no list but
                 // that one's: a program can hide its sockets that way
                 Some(w) if w.left.is_empty() && !w.deep => {
-                    let left = in_order(all.iter().copied().filter(|p| self.threads(*p) > 1).collect());
+                    let left = in_order(all.iter().copied().filter(|p| fds::threads(&self.proc, *p) > 1).collect());
                     done.clear();
                     if let Some(w) = &mut self.walk {
                         (w.left, w.deep) = (left, true);
@@ -890,7 +903,7 @@ impl Finder {
         if !self.groups.contains_key(&id) && now >= self.groups_again {
             let t = Instant::now();
             let root = Some(self.cgroups.join("unified")).filter(|d| d.is_dir()).unwrap_or_else(|| self.cgroups.clone());
-            let texts: Vec<String> = self.pids().into_iter().map(|p| self.text(p, "cgroup")).collect();
+            let texts: Vec<String> = fds::pids(&self.proc).into_iter().map(|p| self.text(p, "cgroup")).collect();
             let lines: HashSet<&str> = texts.iter().filter_map(|t| t.lines().find(|l| l.starts_with("0::"))).collect();
             self.groups = lines.into_iter().filter_map(|l| Some((std::fs::metadata(root.join(path_of(l).trim_start_matches('/'))).ok()?.ino(), l.to_string()))).collect();
             self.groups_again = now + Duration::from_secs(1).max(t.elapsed() * 30);
@@ -940,7 +953,7 @@ impl Finder {
     fn spaces_at(&mut self, now: Duration) -> Vec<Space> {
         let own = self.own();
         let mut by: HashMap<u64, Vec<u32>> = HashMap::new();
-        let pids = self.pids();
+        let pids = fds::pids(&self.proc);
         // hidden ones can't be counted: PID 1, which is always there, stands for them
         self.refused = usize::from(self.root && !pids.is_empty() && !pids.contains(&1));
         for pid in pids {
@@ -1130,42 +1143,18 @@ impl Finder {
         if task == 0 { self.at(pid, file) } else { self.proc.join(format!("{pid}/task/{task}/{file}")) }
     }
 
-    /// How many threads a process has: its directory of them has a link for each, and two more.
-    fn threads(&self, pid: u32) -> u64 {
-        std::fs::metadata(self.proc.join(format!("{pid}/task"))).map_or(0, |m| m.nlink().saturating_sub(2))
-    }
-
-    /// The threads that have descriptors of their own. The kernel tells in a microsecond whether two share them (kcmp(2)); where it
-    /// can't be asked, the number of them tells (since Linux 6.2).
+    /// The threads that have descriptors of their own.
     fn apart(&self, pid: u32) -> Vec<u32> {
-        let first = self.headless.get(&pid).copied().unwrap_or(pid);
-        let many = |t: u32| std::fs::metadata(self.at_task(pid, t, "fd")).map_or(0, |m| m.len());
-        let same = |t: u32| {
-            if self.proc != Path::new("/proc") {
-                return false;
-            }
-            // SAFETY: kcmp(2) takes numbers only. KCMP_FILES is 2 (linux/kcmp.h); 0: they are the same.
-            match unsafe { libc::syscall(libc::SYS_kcmp, first as libc::c_long, t as libc::c_long, 2 as libc::c_long, 0 as libc::c_long, 0 as libc::c_long) } {
-                0 => true,
-                n if n > 0 => false,
-                _ => many(t) == many(first),
-            }
-        };
-        let all = std::fs::read_dir(self.proc.join(format!("{pid}/task"))).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok());
-        all.filter(|t| *t != first && !same(*t)).collect()
+        fds::apart(&self.proc, pid, self.headless.get(&pid).copied().unwrap_or(pid))
     }
 
-    /// A process whose first thread has ended while others run has nothing left under its own number, and
-    /// looks like a zombie: a program can hide its sockets that way. Its files are those of another thread
-    /// (proc_pid_task(5)). Whether it is one.
+    /// Whether its first thread has ended while others run: then its files are those of another thread ([`fds::stand_in`]).
     fn find_head(&mut self, pid: u32) -> bool {
-        let threads = self.proc.join(format!("{pid}/task"));
         // those with a single one are done with
-        if self.threads(pid) <= 1 || self.life(pid).is_none() {
+        if fds::threads(&self.proc, pid) <= 1 || self.life(pid).is_none() {
             return false;
         }
-        let other = std::fs::read_dir(threads).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).find(|t| *t != pid && std::fs::read_link(self.proc.join(format!("{pid}/task/{t}/exe"))).is_ok());
-        other.is_some_and(|t| self.headless.insert(pid, t).is_none())
+        fds::stand_in(&self.proc, pid).is_some_and(|t| self.headless.insert(pid, t).is_none())
     }
 
     /// Whether a process is systemd: the machine's, one in a container, or a user's.
@@ -1206,21 +1195,14 @@ impl Finder {
         }
     }
 
-    /// The sockets that are wanted among the files registered with an io_uring. A program can hand a socket to one
-    /// (io_uring_register(2)), close its descriptor and go on using it: then it is in no list of descriptors, and only the ring's
-    /// own text has it. Since Linux 6.14 with its number (io_uring/fdinfo.c), before that as "TCP" or "UDP".
+    /// The sockets that are wanted among the files registered with an io_uring ([`fds::in_ring`]).
     fn ring(&self, pid: u32, task: u32, fd: u32, want: &dyn Fn(u32) -> bool) -> Vec<u32> {
         if let Some(v) = self.rings.borrow().get(&(pid, task, fd)) {
             return v.iter().copied().filter(|i| want(*i)).collect();
         }
         #[cfg(test)]
         self.rings_read.set(self.rings_read.get() + 1);
-        let Ok(f) = std::fs::File::open(self.at_task(pid, task, &format!("fdinfo/{fd}"))) else { return Vec::new() };
-        // (the names of its files can be any bytes but the end of a line)
-        let lines = std::io::BufRead::split(std::io::BufReader::new(std::io::Read::take(f, RING_MAX)), b'\n').map_while(Result::ok);
-        let files = lines.skip_while(|l| !l.starts_with(b"UserFiles:")).skip(1).take_while(|l| !l.starts_with(b"UserBufs:"));
-        let number = |l: Vec<u8>| inode_in(Path::new(std::str::from_utf8(&l).ok()?.split_once(": ")?.1), "socket:[")?.try_into().ok();
-        let all: Vec<u32> = files.filter_map(number).collect();
+        let all: Vec<u32> = fds::in_ring(&self.at_task(pid, task, &format!("fdinfo/{fd}"))).into_iter().filter_map(|i| i.try_into().ok()).collect();
         let some = all.iter().copied().filter(|i| want(*i)).collect();
         let mut rings = self.rings.borrow_mut();
         // (the list of a ring that would be too many is read each time)
@@ -1237,7 +1219,7 @@ impl Finder {
             self.denied.set(true);
         }
         let link = link.ok()?;
-        if link.as_os_str() == "anon_inode:[io_uring]" {
+        if link.as_os_str() == fds::RING {
             return Some(Behind::Ring);
         }
         inode_in(&link, "socket:[")?.try_into().ok().map(Behind::Socket)
@@ -1267,14 +1249,10 @@ impl Finder {
         proc::text(self.at(pid, file)).unwrap_or_default()
     }
 
-    fn pids(&self) -> Vec<u32> {
-        std::fs::read_dir(&self.proc).map(|d| d.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()).unwrap_or_default()
-    }
-
     /// Every process, the one started last first. PIDs start again from the bottom once they reach
     /// their limit: the last one given is the last word of /proc/loadavg (proc_loadavg(5)).
     fn newest_first(&self) -> Vec<u32> {
-        let mut v = self.pids();
+        let mut v = fds::pids(&self.proc);
         let last: u32 = proc::text(self.proc.join("loadavg")).ok().and_then(|t| t.split_whitespace().nth(4)?.parse().ok()).unwrap_or(u32::MAX);
         v.sort_unstable_by_key(|p| last.wrapping_sub(*p));
         v
@@ -1287,8 +1265,6 @@ enum Behind {
     Ring,
 }
 
-/// So much is read of the files an io_uring has: some 150,000 of them, a line each.
-const RING_MAX: u64 = 4 << 20;
 /// How many sockets of rings are kept for the length of a look.
 const RINGS_MAX: usize = 256 << 10;
 
@@ -1296,11 +1272,6 @@ const RINGS_MAX: usize = 256 << 10;
 fn alive(stat: &str) -> Option<(u64, u32)> {
     let (_, state, ppid, _, _, threads, start, _) = proc::parse_stat(stat)?;
     (!matches!(state, 'Z' | 'X' | 'x') || threads > 1).then(|| (start, u32::try_from(ppid).unwrap_or(0)))
-}
-
-/// The number in a link such as "socket:[12345]" or "net:[4026531840]".
-fn inode_in(link: &Path, kind: &str) -> Option<u64> {
-    link.to_str()?.strip_prefix(kind)?.strip_suffix(']')?.parse().ok()
 }
 
 /// A container by its cgroup.
