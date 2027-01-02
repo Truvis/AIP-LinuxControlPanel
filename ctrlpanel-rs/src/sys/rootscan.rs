@@ -502,11 +502,11 @@ fn held(ctx: &Ctx) -> (BTreeMap<u32, Vec<String>>, BTreeMap<u32, Vec<String>>) {
     let (mut progs, mut maps) = (BTreeMap::new(), BTreeMap::new());
     for pid in raw::list_dir(&ctx.root.p("/proc")).map(numbers).unwrap_or_default() {
         // (of its threads' too: one with files of its own can be all that holds a program)
-        for o in fds::open(&ctx.root.p("/proc"), pid) {
+        fds::each(&ctx.root.p("/proc"), pid, |o| {
             let (key, into) = match o.what.to_str() {
                 Some("anon_inode:bpf-prog") => ("prog_id:", &mut progs),
                 Some("anon_inode:bpf-map") => ("map_id:", &mut maps),
-                _ => continue,
+                _ => return,
             };
             let info = std::fs::read(fds::at(&ctx.root.p("/proc"), pid, o.task, &format!("fdinfo/{}", o.fd))).unwrap_or_default();
             if let Some(id) = fdinfo_ids(&String::from_utf8_lossy(&info), key) {
@@ -515,7 +515,7 @@ fn held(ctx: &Ctx) -> (BTreeMap<u32, Vec<String>>, BTreeMap<u32, Vec<String>>) {
                     v.push(who);
                 }
             }
-        }
+        });
     }
     (progs, maps)
 }

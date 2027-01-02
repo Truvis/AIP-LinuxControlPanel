@@ -14,6 +14,7 @@
 //!
 //! Reading the first alone, a socket that is only in one of the others looks like one that no process has.
 
+use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -46,23 +47,25 @@ pub fn at(proc: &Path, pid: u32, task: u32, file: &str) -> PathBuf {
     proc.join(if task == 0 { format!("{pid}/{file}") } else { format!("{pid}/task/{task}/{file}") })
 }
 
-/// Everything a process has open. Nothing of one that can't be looked into.
-pub fn open(proc: &Path, pid: u32) -> Vec<Open> {
-    let mut out = Vec::new();
+/// Everything a process has open, one after another: it can have a million files, and a thousand threads with as long a list of their
+/// own. Nothing of one that can't be looked into.
+pub fn each(proc: &Path, pid: u32, mut see: impl FnMut(Open)) {
     let mut list = |task| {
-        let d = std::fs::read_dir(at(proc, pid, task, "fd"))?;
-        let before = out.len();
-        for e in d.flatten() {
+        let mut some = false;
+        for e in std::fs::read_dir(at(proc, pid, task, "fd"))?.flatten() {
             let fd = e.file_name().to_str().and_then(|n| n.parse().ok());
-            out.extend(fd.and_then(|fd| Some(Open { task, fd, what: std::fs::read_link(e.path()).ok()? })));
+            if let Some(o) = fd.and_then(|fd| Some(Open { task, fd, what: std::fs::read_link(e.path()).ok()? })) {
+                some = true;
+                see(o);
+            }
         }
-        Ok::<bool, std::io::Error>(out.len() > before)
+        Ok::<bool, std::io::Error>(some)
     };
     let own = list(0);
     // (of somebody else's process nothing may be read, and of one whose first thread has ended nothing is left there)
     let ended = || proc::text(at(proc, pid, 0, "stat")).ok().and_then(|t| Some(proc::parse_stat(&t)?.1)) == Some('Z');
     if own.is_err() && !ended() {
-        return out;
+        return;
     }
     let some = own.unwrap_or(false);
     if threads(proc, pid) > 1 {
@@ -74,19 +77,31 @@ pub fn open(proc: &Path, pid: u32) -> Vec<Open> {
             let _ = list(t);
         }
     }
-    out
 }
 
-/// The sockets among them, and those that its io_urings have.
-pub fn sockets(proc: &Path, pid: u32) -> Vec<Socket> {
-    let mut out = Vec::new();
-    for o in open(proc, pid) {
-        let of = |inode, ring| Socket { inode, task: o.task, fd: o.fd, ring };
-        if let Some(i) = inode_in(&o.what, "socket:[") {
-            out.push(of(i, false));
+/// The sockets among them, each once, where it was found first: in the process's own list if it is in there. And its io_urings, which can
+/// have more: their threads and numbers ([`in_ring`]).
+pub fn sockets_and_rings(proc: &Path, pid: u32) -> (Vec<Socket>, Vec<(u32, u32)>) {
+    let (mut out, mut rings, mut known) = (Vec::new(), Vec::new(), HashSet::new());
+    each(proc, pid, |o| {
+        if let Some(inode) = inode_in(&o.what, "socket:[") {
+            if known.insert(inode) {
+                out.push(Socket { inode, task: o.task, fd: o.fd, ring: false });
+            }
         } else if o.what.as_os_str() == RING {
-            out.extend(in_ring(&at(proc, pid, o.task, &format!("fdinfo/{}", o.fd))).into_iter().map(|i| of(i, true)));
+            rings.push((o.task, o.fd));
         }
+    });
+    (out, rings)
+}
+
+/// All sockets of a process, those that only its io_urings have among them.
+pub fn sockets(proc: &Path, pid: u32) -> Vec<Socket> {
+    let (mut out, rings) = sockets_and_rings(proc, pid);
+    let mut known: HashSet<u64> = out.iter().map(|s| s.inode).collect();
+    for (task, fd) in rings {
+        let all = in_ring(&at(proc, pid, task, &format!("fdinfo/{fd}")));
+        out.extend(all.into_iter().filter(|i| known.insert(*i)).map(|inode| Socket { inode, task, fd, ring: true }));
     }
     out
 }
@@ -224,12 +239,38 @@ pub mod tests {
             v
         };
         assert_eq!(all(400), [(1, 0, 3, false), (2, 0, 4, true), (3, 401, 6, false), (4, 401, 7, true)]);
+        assert_eq!(sockets(&t, 400).len(), 4, "a thread began with a copy of the process's: those are told of once");
         assert_eq!(all(500), [(5, 501, 3, false)]);
         assert!(all(600).is_empty());
         let says = |pid, inode| aside(&sockets(&t, pid).into_iter().filter(|s| s.inode == inode).collect::<Vec<_>>()).unwrap_or_default();
         assert_eq!(says(400, 1), "");
         assert_eq!([says(400, 2), says(400, 3), says(400, 4)], ["only an io_uring of it has it (descriptor 4), not its own list of open files", "only its thread 401 has it (descriptor 6), not its own list of open files", "only an io_uring of its thread 401 has it (descriptor 7), not its own list of open files"]);
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// A process with very many files, and threads with a list each: what the scan asks of them takes as long as there are files.
+    #[test]
+    fn many_files_of_many_threads() {
+        let cost = |threads: usize| {
+            let root = crate::sys::startup::testutil::tree(&format!("fds-many-{threads}"), &[("/proc/400/comm", "busy\n")]);
+            let dir = root.p("/proc/400/fd");
+            std::fs::create_dir_all(&dir).unwrap();
+            (0..2000).for_each(|n| symlink(if n == 7 { RING } else { "socket:[5]" }, dir.join(n.to_string())).unwrap());
+            for t in 0..threads {
+                std::fs::create_dir_all(root.p(&format!("/proc/400/task/{}", 400 + t))).unwrap();
+                symlink(&dir, root.p(&format!("/proc/400/task/{}/fd", 400 + t))).unwrap();
+            }
+            let ctx = crate::security::Ctx::fake(root.clone(), crate::distro::Family::Debian, &[]);
+            let before = crate::sys::conns::worked();
+            let (hits, _) = crate::sys::footholds::io_uring(&ctx);
+            let cost = crate::sys::conns::worked() - before;
+            assert!(hits.len() == 1 && hits[0].what.starts_with("1 io_uring instance(s)"), "{hits:?}");
+            let _ = std::fs::remove_dir_all(&root.0);
+            cost
+        };
+        let (few, lots) = (cost(2), cost(20));
+        eprintln!("io_uring: {few:?} with 4,000 files, {lots:?} with 40,000");
+        assert!(lots < few * 30, "{few:?} with 4,000 files, {lots:?} with 40,000");
     }
 
     /// For real: the kernel says which threads are apart. Listening names the program, the hunting checks see what it reads with, and the

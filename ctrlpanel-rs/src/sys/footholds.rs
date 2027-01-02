@@ -184,10 +184,10 @@ pub fn io_uring(ctx: &Ctx) -> (Vec<Hit>, String) {
     let mut hits = Vec::new();
     let mut users = Vec::new();
     for pid in pids(ctx) {
-        let all = fds::open(&ctx.root.p("/proc"), pid);
-        let of = |task: u32| all.iter().filter(|o| o.task == task && o.what.as_os_str() == fds::RING).count();
         // (a thread with files of its own began with a copy of the process's)
-        let rings = all.iter().map(|o| of(o.task)).max().unwrap_or(0);
+        let mut by: BTreeMap<u32, usize> = BTreeMap::new();
+        fds::each(&ctx.root.p("/proc"), pid, |o| *by.entry(o.task).or_default() += usize::from(o.what.as_os_str() == fds::RING));
+        let rings = by.into_values().max().unwrap_or(0);
         let pollers = ctx.list(&format!("/proc/{pid}/task")).iter().filter(|t| read(ctx, &format!("/proc/{pid}/task/{t}/comm")).is_some_and(|c| c.starts_with("iou-sqp-"))).count();
         if rings == 0 && pollers == 0 {
             continue;
