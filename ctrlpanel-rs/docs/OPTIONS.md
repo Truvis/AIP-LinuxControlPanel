@@ -714,7 +714,7 @@ own QUIC, OpenVPN with a static key, and tunnels (OpenVPN, WireGuard) that ran a
 and the panel in the page's title and boxes. Three things none of them says, as they are always so. A
 network namespace that only a single thread is in, or that no process is in and `ip netns` doesn't
 list, isn't found. TCP is what the kernel's own sockets have: what a program makes up by itself with a raw or packet socket
-(a TCP of its own, a port scanner) has no line, here or in a container, whoever's name it bears; `net capture` shows it. And
+(a TCP of its own, a port scanner) has no line, here or in a container, whosever name it bears; `net capture` shows it. And
 UDP is listed only where a program connected its socket. What is sent without that (sendto(2): many DNS and
 QUIC servers, a tunnel through DNS) has no other end the kernel could name. Network › Listening shows
 such a socket with its program (also one that only a thread with files of its own has, or an io_uring since Linux 6.14, as long
