@@ -14,7 +14,7 @@
 //! | program from memfd_create | /proc/PID/exe → `/memfd:NAME (deleted)` | ATT&CK T1620; PUMAKIT's `/memfd:wpn` (Elastic Security Labs) |
 //! | program in /tmp, /var/tmp, /dev/shm | /proc/PID/exe | BPFDoor runs from /dev/shm (Sandfly, Elastic) |
 //! | program deleted after start, nothing in its place | /proc/PID/exe → `... (deleted)` | ATT&CK T1070.004 |
-//! | packet or raw socket | /proc/net/packet, /proc/net/raw, raw6 inodes; /proc/PID/fd | ATT&CK T1205.002 (BPFDoor) |
+//! | packet or raw socket | /proc/net/packet, /proc/net/raw, raw6 inodes; the process's files, its threads' own and its io_urings' (sys::fds) | ATT&CK T1205.002 (BPFDoor) |
 //!
 //! Limits: a kernel rootkit answers every one of these reads and can hide from all of them;
 //! these catch what userland implants and careless kernel ones leave in plain view.
@@ -25,6 +25,7 @@ use std::sync::Mutex;
 use serde::Serialize;
 
 use crate::fsys::Root;
+use crate::sys::fds;
 use crate::sys::preload::Level;
 
 /// One sign on one process.
@@ -246,17 +247,12 @@ pub fn signs(root: &Root, pid: i32, raw: &BTreeMap<u64, &'static str>) -> Vec<Si
     }
     // 4. packet and raw sockets
     if !raw.is_empty() {
-        let dir = format!("/proc/{pid}/fd");
+        let mut has = fds::sockets(&root.p("/proc"), pid as u32);
+        has.retain(|s| raw.contains_key(&s.inode));
         let mut kinds: Vec<&str> = Vec::new();
-        for fd in root.list(&dir) {
-            if let Ok(t) = std::fs::read_link(root.p(&format!("{dir}/{fd}"))) {
-                let t = t.to_string_lossy().to_string();
-                if let Some(i) = t.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']')).and_then(|i| i.parse::<u64>().ok())
-                    && let Some(k) = raw.get(&i)
-                    && !kinds.contains(k)
-                {
-                    kinds.push(k);
-                }
+        for k in has.iter().filter_map(|s| raw.get(&s.inode)) {
+            if !kinds.contains(k) {
+                kinds.push(k);
             }
         }
         if !kinds.is_empty() {
@@ -267,13 +263,15 @@ pub fn signs(root: &Root, pid: i32, raw: &BTreeMap<u64, &'static str>) -> Vec<Si
                 level,
                 attack: "T1205.002",
                 what: format!(
-                    "holds a {} socket: it sees network traffic without listening on a port{}",
+                    "holds a {} socket: it sees network traffic without listening on a port{}{}",
                     kinds.join(" and "),
                     if ours {
                         " (ctrlpanel's own: Network › Capture, net capture, or Connections looking closer)"
                     } else if known {
                         " (expected for this program)"
-                    } else { "; backdoors such as BPFDoor wait for a magic packet this way" }
+                    } else { "; backdoors such as BPFDoor wait for a magic packet this way" },
+                    // whoever looks for it there has to know
+                    fds::aside(&has).map(|w| format!("; {w}")).unwrap_or_default()
                 ),
             });
         }

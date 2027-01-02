@@ -12,6 +12,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 
+use crate::sys::fds;
 use crate::util::{read, read_trim, sanitize};
 
 /// The plan that sends `sig` (named `name`, such as SIGTERM) to process `pid`, whose command is
@@ -424,6 +425,13 @@ pub fn detail(pid: i32, sockets: &HashMap<u64, String>) -> Detail {
         }
         Err(e) => fd_error = Some(format!("open files: {} (root needed for other users' processes)", e.kind())),
     }
+    // those that aren't among them: of a thread with files of its own, and of an io_uring
+    let all = fds::sockets(Path::new("/proc"), pid as u32);
+    let own: std::collections::HashSet<u64> = all.iter().filter(|s| s.task == 0 && !s.ring).map(|s| s.inode).collect();
+    for s in all.iter().filter(|s| !own.contains(&s.inode)) {
+        let thread = if s.task == 0 { String::new() } else { format!("thread {}, ", s.task) };
+        socks.push(format!("{thread}{}fd {}: {}", if s.ring { "io_uring of " } else { "" }, s.fd, sockets.get(&s.inode).cloned().unwrap_or_else(|| format!("socket inode {}", s.inode))));
+    }
     // a list cut at its limit ends in a line that says so, in the popup and in the exported report
     let cut_at = |max: usize, what: &str| format!("(cut here: only the first {} of its {what} is read)", crate::util::fmt_bytes(max as u64));
     let (env, env_cut) = strings(format!("{base}/environ"), ENV_MAX).unwrap_or_default();
@@ -479,7 +487,7 @@ pub struct Sock {
     pub remote: String,
     /// The TCP state as ss(8) names it; UNCONN or ESTAB for UDP.
     pub state: &'static str,
-    /// The socket's inode, which links it to the process holding it (/proc/PID/fd).
+    /// The socket's inode, which links it to the process holding it ([`fds::sockets`]).
     pub inode: u64,
     /// The local port.
     pub port: u16,
@@ -568,22 +576,20 @@ pub fn sockets() -> Vec<Sock> {
     out
 }
 
-/// socket inode -> "pid/name"; complete only when run as root.
+/// socket inode -> "pid/name"; complete only when run as root. Also those that only a thread of a process has, or an io_uring.
 pub fn socket_owners() -> HashMap<u64, String> {
     let mut map = HashMap::new();
     for pid in pids() {
-        let Ok(rd) = fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
-        let comm = text(format!("/proc/{pid}/comm")).unwrap_or_default().trim().to_string();
-        for e in rd.flatten() {
-            if let Ok(t) = fs::read_link(e.path())
-                && let Some(inode) = t.to_str().and_then(|s| s.strip_prefix("socket:[")?.strip_suffix(']')?.parse::<u64>().ok())
-            {
-                // The first process seen keeps the socket: one shared across a fork lists under one of
-                // them. systemd (PID 1) gives way, though: with socket activation it holds the listening
-                // socket for the service it starts (ssh.socket for sshd), and the service says more.
-                let who = format!("{pid}/{}", sanitize(&comm));
-                map.entry(inode).and_modify(|e: &mut String| if e.starts_with("1/") && pid != 1 { e.clone_from(&who) }).or_insert(who);
-            }
+        let has = fds::sockets(Path::new("/proc"), pid as u32);
+        if has.is_empty() {
+            continue;
+        }
+        let who = format!("{pid}/{}", sanitize(text(format!("/proc/{pid}/comm")).unwrap_or_default().trim()));
+        for s in has {
+            // The first process seen keeps the socket: one shared across a fork lists under one of
+            // them. systemd (PID 1) gives way, though: with socket activation it holds the listening
+            // socket for the service it starts (ssh.socket for sshd), and the service says more.
+            map.entry(s.inode).and_modify(|e: &mut String| if e.starts_with("1/") && pid != 1 { e.clone_from(&who) }).or_insert_with(|| who.clone());
         }
     }
     map

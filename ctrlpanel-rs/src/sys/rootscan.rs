@@ -37,6 +37,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::security::Ctx;
+use crate::sys::fds;
 use crate::sys::preload::{raw, Hit, Level};
 
 /// What a scan found, and what each check looked at.
@@ -480,8 +481,8 @@ const WATCHING: [&str; 12] = ["kprobe", "tracepoint", "raw_tracepoint", "raw_tra
 /// are generic enough to be a review alone.
 const BAD_MAPS: [(&str, Level); 6] = [("pids_to_hide_ma", Level::Alert), ("knock_map", Level::Alert), ("main_ebpf_progs", Level::Alert), ("hideEbpfMap", Level::Alert), ("conf_map", Level::Review), ("rev_port", Level::Review)];
 
-/// Programs and maps held through /proc/PID/fd, from their fdinfo ("prog_id:" or "map_id:"
-/// lines): id -> holders "comm[pid]".
+/// The ID of a program or map that a process has open, from its fdinfo ("prog_id:" or "map_id:"
+/// lines).
 pub fn fdinfo_ids(fdinfo: &str, key: &str) -> Option<u32> {
     fdinfo.lines().find_map(|l| l.strip_prefix(key)).and_then(|v| v.trim().parse().ok())
 }
@@ -500,19 +501,19 @@ pub fn comm_of(ctx: &Ctx, pid: u32) -> String {
 fn held(ctx: &Ctx) -> (BTreeMap<u32, Vec<String>>, BTreeMap<u32, Vec<String>>) {
     let (mut progs, mut maps) = (BTreeMap::new(), BTreeMap::new());
     for pid in raw::list_dir(&ctx.root.p("/proc")).map(numbers).unwrap_or_default() {
-        let fd_dir = ctx.root.p(&format!("/proc/{pid}/fd"));
-        let Ok(rd) = std::fs::read_dir(&fd_dir) else { continue };
-        for e in rd.flatten() {
-            let Ok(target) = std::fs::read_link(e.path()) else { continue };
-            let t = target.to_string_lossy();
-            let (key, into) = match t.as_ref() {
-                "anon_inode:bpf-prog" => ("prog_id:", &mut progs),
-                "anon_inode:bpf-map" => ("map_id:", &mut maps),
+        // (of its threads' too: one with files of its own can be all that holds a program)
+        for o in fds::open(&ctx.root.p("/proc"), pid) {
+            let (key, into) = match o.what.to_str() {
+                Some("anon_inode:bpf-prog") => ("prog_id:", &mut progs),
+                Some("anon_inode:bpf-map") => ("map_id:", &mut maps),
                 _ => continue,
             };
-            let info = read(ctx, &format!("/proc/{pid}/fdinfo/{}", e.file_name().to_string_lossy())).unwrap_or_default();
-            if let Some(id) = fdinfo_ids(&info, key) {
-                into.entry(id).or_insert_with(Vec::new).push(format!("{}[{pid}]", comm(ctx, pid)));
+            let info = std::fs::read(fds::at(&ctx.root.p("/proc"), pid, o.task, &format!("fdinfo/{}", o.fd))).unwrap_or_default();
+            if let Some(id) = fdinfo_ids(&String::from_utf8_lossy(&info), key) {
+                let (who, v) = (format!("{}[{pid}]", comm(ctx, pid)), into.entry(id).or_insert_with(Vec::new));
+                if o.task == 0 || !v.contains(&who) {
+                    v.push(who);
+                }
             }
         }
     }
@@ -635,6 +636,8 @@ pub struct PacketFilter {
     /// The program holding the socket, and its PID.
     pub holder: String,
     pub pid: u32,
+    /// The socket's inode, 0 when ss didn't tell.
+    pub inode: u64,
     /// The instructions: code, jt, jf, k.
     pub insns: Vec<(u16, u8, u8, u32)>,
 }
@@ -675,11 +678,11 @@ pub(crate) fn ss_users(line: &str) -> Vec<(String, u32)> {
     v
 }
 
-/// `ss -0 -p -b -n`: a socket line naming its users (users:(("name",pid=N,fd=M))), then
+/// `ss -0 -p -b -n -e`: a socket line naming its users (users:(("name",pid=N,fd=M))) and its inode (ino:N), then
 /// "bpf filter (N):  0x28 0 0 12, 0x15 0 1 29269, ..." with k in decimal.
 pub fn parse_ss_filters(out: &str) -> Vec<PacketFilter> {
     let mut v = Vec::new();
-    let mut holder = (String::new(), 0u32);
+    let (mut holder, mut inode) = ((String::new(), 0u32), 0);
     for l in out.lines() {
         if let Some(rest) = l.trim_start().strip_prefix("bpf filter (") {
             let insns = rest
@@ -695,11 +698,12 @@ pub fn parse_ss_filters(out: &str) -> Vec<PacketFilter> {
                     Some((u16::from_str_radix(w[0].trim_start_matches("0x"), 16).ok()?, w[1].parse().ok()?, w[2].parse().ok()?, w[3].parse().ok()?))
                 })
                 .collect();
-            v.push(PacketFilter { holder: holder.0.clone(), pid: holder.1, insns });
-        } else if l.contains("users:((\"") {
-            holder = ss_users(l).into_iter().next().unwrap_or_default();
-        } else if !l.starts_with(char::is_whitespace) {
-            holder = (String::new(), 0);
+            v.push(PacketFilter { holder: holder.0.clone(), pid: holder.1, inode, insns });
+        } else if l.contains("users:((\"") || !l.starts_with(char::is_whitespace) {
+            // (after the names, which can have any text in them)
+            let (names, rest) = l.rsplit_once(" ino:").filter(|x| !x.1.contains('"')).unwrap_or((l, ""));
+            holder = ss_users(names).into_iter().next().unwrap_or_default();
+            inode = rest.split(' ').next().and_then(|i| i.parse().ok()).unwrap_or(0);
         }
     }
     v
@@ -717,8 +721,17 @@ pub fn packet_filters(ctx: &Ctx) -> (Vec<Hit>, String) {
     if !ctx.have("ss") {
         return unchecked("ss isn't installed (iproute2)");
     }
-    let o = ctx.cmd(&["ss", "-0", "-p", "-b", "-n"]);
-    let filters = parse_ss_filters(&o.out);
+    let o = ctx.cmd(&["ss", "-0", "-p", "-b", "-n", "-e"]);
+    let mut filters = parse_ss_filters(&o.out);
+    // ss looks into /proc/PID/fd alone
+    if ctx.root.is_real() && filters.iter().any(|f| f.pid == 0 && f.inode != 0) {
+        let owners = crate::sys::proc::socket_owners();
+        for f in filters.iter_mut().filter(|f| f.pid == 0) {
+            if let Some((pid, name)) = owners.get(&f.inode).and_then(|o| o.split_once('/')) {
+                (f.holder, f.pid) = (name.to_string(), pid.parse().unwrap_or(0));
+            }
+        }
+    }
     let mut hits = Vec::new();
     for f in &filters {
         let who = if f.holder.is_empty() { "an unknown process".to_string() } else { format!("{}[{}]", f.holder, f.pid) };
@@ -1192,17 +1205,39 @@ mod tests {
         let out = "Netid Recv-Q Send-Q Local Address:Port   Peer Address:PortProcess\n\
 p_raw 0      0            [35020]:enp0s2             *     users:((\"systemd-network\",pid=268,fd=17))\n\
 \tbpf filter (12):  0x20 0 0 0, 0x15 1 0 25215488, 0x06 0 0 0, 0x28 0 0 4, 0x15 3 0 0, 0x15 2 0 3, 0x15 1 0 14, 0x06 0 0 0, 0x28 0 0 12, 0x15 1 0 35020, 0x06 0 0 0, 0x06 0 0 4294967295,\n\
-p_raw 0      0             [2048]:*                  *     users:((\"python3\",pid=1176,fd=3))\n\
+p_raw 0      0             [2048]:*                  *     users:((\"x ino:7\",pid=1176,fd=3)) ino:38718300 sk:cf4e7f\n\
 \tbpf filter (4):  0x28 0 0 12, 0x15 0 1 29269, 0x06 0 0 0, 0x06 0 0 0,\n\
+p_raw 0      0             [2048]:*                  *     ino:38724402 sk:cc4de2\n\
+\tbpf filter (1):  0x06 0 0 0,\n\
+p_raw 0      0             [2048]:*                  *     users:((\"y ino:7\",pid=12,fd=3))\n\
+\tbpf filter (1):  0x06 0 0 0,\n\
 p_raw 0      0             [2048]:*                  *     \n";
         let f = parse_ss_filters(out);
-        assert_eq!(f.len(), 2);
+        assert_eq!(f.iter().map(|f| (f.holder.as_str(), f.pid, f.inode)).collect::<Vec<_>>(), [("systemd-network", 268, 0), ("x ino:7", 1176, 38718300), ("", 0, 38724402), ("y ino:7", 12, 0)]);
         assert_eq!((f[0].holder.as_str(), f[0].pid, f[0].insns.len()), ("systemd-network", 268, 12));
         assert_eq!(f[0].insns[11], (0x06, 0, 0, 4294967295));
-        assert_eq!((f[1].holder.as_str(), f[1].pid), ("python3", 1176));
         assert_eq!(f[1].insns[1], (0x15, 0, 1, 0x7255));
         assert!(f[1].insns.iter().any(|i| BPFDOOR_K.contains(&i.3)));
         assert!(!f[0].insns.iter().any(|i| BPFDOOR_K.contains(&i.3)), "networkd's filter has none of the constants");
+    }
+
+    /// A thread with files of its own holds an eBPF program and an io_uring: neither is said to be nobody's. What the process has as well
+    /// counts once.
+    #[test]
+    fn what_only_a_thread_holds() {
+        let root = crate::sys::startup::testutil::tree("rootscan-thread", &[("/proc/400/comm", "quiet\n"), ("/proc/400/task/400/comm", "quiet\n"), ("/proc/400/fdinfo/3", "prog_type:\t2\nprog_id:\t70\n"), ("/proc/400/task/401/fdinfo/3", "prog_type:\t2\nprog_id:\t70\n"), ("/proc/400/task/401/fdinfo/4", "prog_id:\t77\n"), ("/proc/400/task/401/fdinfo/5", "map_id:\t78\n")]);
+        for (at, what) in [("fd/3", "anon_inode:bpf-prog"), ("task/401/fd/3", "anon_inode:bpf-prog"), ("task/401/fd/4", "anon_inode:bpf-prog"), ("task/401/fd/5", "anon_inode:bpf-map"), ("task/401/fd/6", "anon_inode:[io_uring]")] {
+            let at = root.p(&format!("/proc/400/{at}"));
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(what, at).unwrap();
+        }
+        let ctx = Ctx::fake(root.clone(), crate::distro::Family::Debian, &[]);
+        let (progs, maps) = held(&ctx);
+        let by = || vec!["quiet[400]".to_string()];
+        assert_eq!((progs, maps), ([(70, by()), (77, by())].into(), [(78, by())].into()));
+        let (hits, sum) = crate::sys::footholds::io_uring(&ctx);
+        assert!(sum.contains("quiet[400]") && hits[0].what.starts_with("1 io_uring instance(s)"), "{sum}: {hits:?}");
+        let _ = std::fs::remove_dir_all(&root.0);
     }
 
     /// A socket that is only bound is taken, not in /proc/net/tcp and answers nothing: a review. One
@@ -1244,7 +1279,7 @@ p_raw 0      0             [2048]:*                  *     \n";
         other[0].3 ^= 1;
         let scan = |name: &str, pid, insns: &[_]| {
             let out = line(name, pid, insns);
-            let ctx = Ctx::fake(crate::fsys::Root::default(), crate::distro::Family::Debian, &[("ss", 0, ""), ("ss -0 -p -b -n", 0, &out)]);
+            let ctx = Ctx::fake(crate::fsys::Root::default(), crate::distro::Family::Debian, &[("ss", 0, ""), ("ss -0 -p -b -n -e", 0, &out)]);
             packet_filters(&ctx).0
         };
         assert!(scan("ctrlpanel-cap", me, &filter(true)).is_empty() && scan("ctrlpanel-cap", me, &filter(false)).is_empty());
