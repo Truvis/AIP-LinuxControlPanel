@@ -117,9 +117,12 @@ pub struct Place {
 }
 
 impl Place {
-    /// For one interface alone. It can be a bond's port: nothing on it is seen a second time then.
+    /// For one interface alone. It can be a bond's port: nothing on it is seen a second time then. And what this machine sent by another
+    /// card into the same network comes by with that one's link address, and wasn't seen before: here all of them are its own.
     pub fn alone(mut self) -> Place {
         self.ports.clear();
+        self.cards = self.cards.into_iter().map(|(i, _)| (i, 0)).collect();
+        self.macs = self.macs.into_iter().map(|(_, mac)| (0, mac)).collect();
         self
     }
 }
@@ -2525,6 +2528,11 @@ pub mod tests {
         Sent::out(UDP, "10.0.0.5:8003", "172.17.0.2:5000").by(theirs).with(b"abc").add(&mut t);
         let f = t.changed().into_iter().find(|f| f.key.b == "10.0.0.5:8003".parse().unwrap()).unwrap();
         assert_eq!((f.other, f.payload), ([false; 2], [0, 3]));
+        // one interface is read, and what this machine sent by its other card (3) came back there: that has its own link address all the same
+        let mut t = machine();
+        t.place(t.at().clone().alone());
+        Sent::out(UDP, MINE, "203.0.113.66:4444").by(theirs).add(&mut t);
+        assert_eq!(only(&mut t).ours, Some(true));
         // an interface whose packets have no link address, and one that others have no part of
         for s in [Sent::out(UDP, MINE, WEB), Sent::out(UDP, MINE, WEB).on(4, 4).by(theirs)] {
             let mut t = machine();

@@ -366,9 +366,8 @@ impl Homes {
         let of = |l: &pktsock::Link| first(&lower, l.index);
         let switched: HashSet<i32> = all.iter().filter(|l| l.kind == "openvswitch").map(of).collect();
         self.place.cards = all.iter().filter(|l| open.contains(&l.index) && l.address.is_some()).map(|l| (l.index, of(l))).filter(|x| !switched.contains(&x.1)).collect();
-        let used: HashSet<i32> = self.place.cards.iter().map(|x| x.1).collect();
         // (this machine sends nothing from its end of a cable that is plugged into a bridge)
-        self.place.macs = all.iter().filter(|l| !plugged(l)).filter_map(|l| Some((of(l), l.address?))).filter(|x| used.contains(&x.0)).collect();
+        self.place.macs = all.iter().filter(|l| !plugged(l) && !l.loopback()).filter_map(|l| Some((of(l), l.address?))).collect();
         // (an ipvlan has this machine's, and so can others: a VLAN of the card's, a macvlan that has the card for itself)
         let same = |(i, mac): &(i32, Option<[u8; 6]>)| mac.is_none_or(|mac| self.place.macs.contains(&(first(&lower, *i), mac)));
         let twins: HashSet<i32> = self.parts.iter().filter(|p| same(p)).map(|p| p.0).collect();
