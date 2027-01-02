@@ -3,7 +3,7 @@
 // https://truv.is
 // SPDX-License-Identifier: MIT
 
-//! What a process has open, wherever it keeps that: every page that asks which program holds a socket reads it here.
+//! What a process has open, wherever it keeps that: the pages that ask which program holds a socket read it here.
 //!
 //! | What | Where | Reference |
 //! |---|---|---|

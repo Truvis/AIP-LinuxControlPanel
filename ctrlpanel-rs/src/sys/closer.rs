@@ -1739,6 +1739,8 @@ pub mod tests {
         h.cards(&all);
         let cards = |h: &Homes, group| h.place.cards.iter().filter(|x| x.1 == group).map(|x| x.0).collect::<BTreeSet<i32>>();
         let macs = |h: &Homes, group| h.place.macs.iter().filter(|x| x.0 == group).map(|x| x.1[5]).collect::<BTreeSet<u8>>();
+        // (for whoever reads one interface alone, those of the others too)
+        assert_eq!(macs(&h, 6), [6, 7, 8, 9].into());
         // the bridge itself only has what this machine sends, or a container with a part of it
         assert_eq!((cards(&h, 10), macs(&h, 10)), ([11, 12, 13].into(), [10, 11, 14].into()));
         assert_eq!((cards(&h, 20), macs(&h, 20), h.place.cards.len()), ([21].into(), [20].into(), 4), "{:?}", h.place.cards);

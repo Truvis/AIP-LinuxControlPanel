@@ -694,7 +694,8 @@ program here that has that port:
 
 And the other way round where a single interface is read (`packets eth0`): what this machine sends by way of a container or a
 virtual machine that is its router, and translates nothing, comes by the card in that one's frames and is taken for that one's.
-Reading every interface tells them apart.
+And what a container on a bridge sends, in this machine's name, to somebody who asked a port here that didn't answer looks like
+the answer of a published port. Reading every interface tells them apart.
 
 ### Protocols
 
