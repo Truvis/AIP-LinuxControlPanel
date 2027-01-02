@@ -891,10 +891,12 @@ def last_look(*names):
 def picked():
     """Watches with a filter saw only what it picks."""
     f = Watch("f.out")
-    check(len(f.conns) >= 20 and all(e["ctrlpanel"]["connection"]["state"] == "failed" for e in f.events) and sum(e.get("destination", {}).get("ip") == OTHER + "11" for e in f.events) == 20, "watch filter state:failed: the 20 refused ones, and nothing that opened", collections.Counter(e["ctrlpanel"]["connection"]["state"] for e in f.events))
+    # (what the kernel lost is said in between, and is no connection)
+    of = lambda w: [e for e in w.events if "ctrlpanel" in e]
+    check(len(f.conns) >= 20 and all(e["ctrlpanel"]["connection"]["state"] == "failed" for e in of(f)) and sum(e.get("destination", {}).get("ip") == OTHER + "11" for e in of(f)) == 20, "watch filter state:failed: the 20 refused ones, and nothing that opened", collections.Counter(e["ctrlpanel"]["connection"]["state"] for e in of(f)))
     n, out = short("n.out")
     names = set(c[-1].get("process", {}).get("name") for c in out)
-    check(names == {None} and not any("network_namespace" in e["ctrlpanel"] and e["ctrlpanel"]["network_namespace"].get("inode") != netns("self") for e in n.events), "the same as nobody: the counts of root, no program of another user, nothing of other namespaces", names)
+    check(names == {None} and not any("network_namespace" in e["ctrlpanel"] and e["ctrlpanel"]["network_namespace"].get("inode") != netns("self") for e in of(n)), "the same as nobody: the counts of root, no program of another user, nothing of other namespaces", names)
     check("may be missing: the programs of other users" in text("n.err"), "and it says so at the start")
 
 

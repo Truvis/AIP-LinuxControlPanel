@@ -36,8 +36,8 @@ ENV = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor", LANG="C.UTF
 # misses) and removed before the new one is written, so the write doesn't go through the symlink
 # into systemd-resolved's file. ufw off gives the firewall fix something to do; flush-all takes
 # away the empty chains it leaves, which would fill the Firewall page. ssh is socket-activated on
-# Ubuntu 24.04, hence ssh.socket first. chrony stops asking its servers, so that no real NTP
-# server's address is among the connections. Three listeners for the Network pages: 9100 on
+# Ubuntu 24.04, hence ssh.socket first. chrony runs without its servers, so that no real NTP
+# server's address is among the connections (told to go offline it still finishes what it began). Three listeners for the Network pages: 9100 on
 # loopback only, 8443 on every address (the host can reach it), and a client holding a connection
 # to 9100 open; each is started only if it isn't running (systemd-run won't reuse a loaded unit
 # name), and the client after a second, once 9100 listens.
@@ -51,19 +51,19 @@ printf 'nameserver 10.42.0.1\nsearch lab.internal\n' > /etc/resolv.conf
 ufw --force disable >/dev/null 2>&1
 /usr/lib/ufw/ufw-init flush-all >/dev/null 2>&1
 systemctl start ssh.socket >/dev/null 2>&1 || systemctl start ssh >/dev/null 2>&1
-timeout 10 chronyc -n offline >/dev/null 2>&1
+[ -e /etc/chrony/chrony.conf.capture.bak ] || { cp -p /etc/chrony/chrony.conf /etc/chrony/chrony.conf.capture.bak; sed -i 's/^pool /#&/' /etc/chrony/chrony.conf; systemctl restart chrony; }
 systemctl is-active -q demo-metrics || systemd-run --quiet --unit=demo-metrics python3 -m http.server --bind 127.0.0.1 9100
 systemctl is-active -q demo-web || systemd-run --quiet --unit=demo-web python3 -m http.server --bind 0.0.0.0 8443
 sleep 1
 systemctl is-active -q demo-client || systemd-run --quiet --unit=demo-client python3 -c 'import socket, time; s = socket.create_connection(("127.0.0.1", 9100)); time.sleep(3600)'
 """
-# UNDO stops the demo units, lets chrony ask its servers again and puts resolv.conf back, deleting
+# UNDO stops the demo units, gives chrony its servers back and puts resolv.conf back, deleting
 # the copy only if that worked. The link's address and route and ssh stay as they are. ufw is off
 # again by then, as rolling back the firewall fix at the end turns it off; it is turned off here
 # for a run that stopped before that.
 UNDO = r"""
 ufw --force disable >/dev/null 2>&1
-timeout 10 chronyc -n online >/dev/null 2>&1
+[ -e /etc/chrony/chrony.conf.capture.bak ] && mv /etc/chrony/chrony.conf.capture.bak /etc/chrony/chrony.conf && systemctl restart chrony
 systemctl stop demo-metrics demo-web demo-client >/dev/null 2>&1
 rm -f /etc/resolv.conf
 cp -P /tmp/resolv.conf.capture.bak /etc/resolv.conf 2>/dev/null && rm -f /tmp/resolv.conf.capture.bak

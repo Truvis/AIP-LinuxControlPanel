@@ -328,8 +328,7 @@ def names(name):
         one(w, "DNS over TCP, a name that isn't: nope.closer.test", 24, here, 53, lab("dns2.out"), {tls: "dns", "dns.question.name": "nope.closer.test", note: "~.*NXDOMAIN.*", proto: "tcp"})
     one(w, "bytes of no protocol, to an address that a DNS answer had just named: a1.closer.test", 78, True, 9443, lab("after.out"), {tls: None, "destination.domain": "a1.closer.test", server: None, "ctrlpanel.protocol.by_port": None})
     its = [[at(e, server) for e in c] for c in w.to(29) if at(c[-1], "source.port") == lab("twice.out")["port"]]
-    # (both are over before the first is told of: then nobody can say any more which of them had its name)
-    check(len(its) == 2 and its[0][-1] in ("first.closer.test", None) and its[1][-1] == "second.closer.test" and all(len(set(x)) == 1 for x in its), "two connections with the same two ends, right after each other: none has the other's name", its)
+    check(its == [["first.closer.test"] * 2, ["second.closer.test"] * 2], "two connections with the same two ends, right after each other: each has its own name", its)
     said = {"QUIC one.closer.test": "22:443/udp", "TLS pieces.closer.test": "21:9443", "HTTP shop.closer.test": "23:8081", "DNS a1.closer.test": "24:53/udp", "DNS nope.closer.test": "24:53"}
     lines = text("t.out")
     odd = [k for k, v in said.items() if not re.search(r"^\S+  closed .*  10\.93\.0\.%s +%s, " % (re.escape(v), re.escape(k)), lines, re.M)]
@@ -654,13 +653,14 @@ def scan(pid):
 
 def translated(name):
     """A port here that is another namespace's, by nft's dnat: one connection, one line at each end."""
-    w, c = Watch(name), lab("nat.out")
-    rows = [x for x in w.conns.values() if at(x[-1], "source.port") == c["port"] and at(x[-1], "source.ip") in (OTHER + "2", OTHER + "1")]
-    ends = sorted((at(x[-1], "source.ip"), at(x[-1], "destination.ip"), at(x[-1], "destination.port"), at(x[-1], "network.direction"), at(x[-1], "network.protocol"), at(x[-1], "url.domain")) for x in rows)
-    want = sorted([(OTHER + "2", HERE, 8088, "egress", "http", "nat.closer.test"), (OTHER + "2", "10.93.1.2", 8081, "ingress", "http", "nat.closer.test")])
-    check(ends == want, "a port here that nft hands on to cz-box: one connection with a line at each end, named at both", ends)
-
-
+    w = Watch(name)
+    for file, site, what in (("nat1.out", "new.closer.test", ", while nobody knew its address yet"), ("nat.out", "nat.closer.test", "")):
+        c = lab(file)
+        # (one of the 2,200 can have had the same port)
+        rows = [x for x in w.conns.values() if at(x[-1], "source.port") == c["port"] and at(x[-1], "source.ip") in (OTHER + "2", HERE) and at(x[-1], "destination.port") in (8088, 8081)]
+        ends = sorted((at(x[-1], "source.ip"), at(x[-1], "destination.ip"), at(x[-1], "destination.port"), at(x[-1], "network.direction"), at(x[-1], "network.protocol"), at(x[-1], "url.domain")) for x in rows)
+        want = sorted([(OTHER + "2", HERE, 8088, "egress", "http", site), (OTHER + "2", "10.93.1.2", 8081, "ingress", "http", site)])
+        check(ends == want, "a port here that nft hands on to cz-box%s: one connection with a line at each end, named at both" % what, ends)
     there = os.stat("/proc/%s/ns/net" % text("server.pid").strip()).st_ino
     for t in lab("crowd-nat.out"):
         rows = [x for x in w.conns.values() if at(x[-1], "source.port") == t["port"] and at(x[-1], "source.ip") == OTHER + "2" and at(x[-1], "network.transport") == "udp"]
@@ -672,13 +672,28 @@ def translated(name):
         check(True, "20 clients over UDP the same way: each a line at each end, with its bytes")
 
 
+def claimed(name, box):
+    """cz-box says that it has an address of cz-other's, and sends in the name of this machine, and of cz-other."""
+    w, box = Watch(name), os.stat("/proc/%s/ns/net" % box).st_ino
+    odd = []
+    for t in lab("crowd-claim.out"):
+        rows = [x[-1] for x in w.conns.values() if at(x[-1], "source.port") == t["port"] and at(x[-1], "destination.ip") == OTHER + "30"]
+        where = sorted("there" if n == w.there else "box" if n == box else "here" for n in (at(e, "ctrlpanel.network_namespace.inode") for e in rows))
+        if where != ["here", "there"] or not all(at(e, "source.bytes") in (None, t["sent"]) and at(e, "destination.bytes") in (None, t["received"]) for e in rows):
+            odd.append((t, where, rows))
+    check(not odd, "an address of cz-other's that cz-box gives itself too: 20 clients, each with a line here and one in cz-other, none in cz-box", (len(odd), odd[:1]))
+    rows = [x[-1] for x in w.conns.values() if (at(x[-1], "destination.ip"), at(x[-1], "destination.port")) in ((OTHER + "31", 7004), (OTHER + "77", 7004))]
+    where = [(at(e, "source.ip"), at(e, "ctrlpanel.network_namespace.inode") == box) for e in rows]
+    check(where == [(HERE, True)], "what cz-box sends in the name of this machine, and of cz-other, from ports that programs have there: neither is said to have sent it, and the first is a line of its own", (where, rows[:2]))
+
+
 def one_link(name, whole):
     """A watch of one interface, beside one of all."""
     lo, cz = lab("lo.out")["port"], lab("cz.out")["port"]
     for w, want in ((Watch(whole), "lo.closer.test"), (Watch(name), None)):
-        # (its server is there for less than a second: where no look saw it listen, nobody can say which end began)
-        its = [c[-1] for c in w.conns.values() if lo in (at(c[-1], "source.port"), at(c[-1], "destination.port")) and at(c[-1], "destination.ip") == "127.0.0.1"]
-        check(len(its) == 2 and set(at(e, "tls.client.server_name") for e in its) == {want}, "over loopback: %s" % ("lo.closer.test, for the watch of all interfaces" if want else "no name for the one of cz0, but both ends"), (len(its), its[:2]))
+        its = [c[-1] for c in w.conns.values() if {at(c[-1], "source.port"), at(c[-1], "destination.port")} == {lo, 7443} and at(c[-1], "destination.ip") == "127.0.0.1"]
+        # (its server is there for less than a second, and maybe no look saw it listen: the other end says which side began)
+        check(sorted(at(e, "network.direction") for e in its) == ["egress", "ingress"] and set(at(e, "tls.client.server_name") for e in its) == {want}, "over loopback: both ends, and %s" % ("lo.closer.test, for the watch of all interfaces" if want else "no name for the one of cz0"), [(at(e, "network.direction"), e["source"], e["destination"], at(e, "tls.client.server_name"), at(e, "ctrlpanel.connection")) for e in its])
     its = [c[-1] for c in Watch(name).to(45) if at(c[-1], "source.port") == cz]
     check(len(its) == 1 and at(its[0], "tls.client.server_name") == "cz.closer.test" and at(its[0], "observer.ingress.interface.name") == "cz0", "and over cz0 its name", its)
 
@@ -880,7 +895,7 @@ for l in cz0 cz2; do sysctl -qw net.ipv4.conf.$l.forwarding=1 2>/dev/null || ech
 bg box ip netns exec cz-box "$PY" "$LABPY" serve 8081 7003
 ready box
 echo 'table ip cz_nat { chain pre { type nat hook prerouting priority -100; iifname "cz0" tcp dport 8088 dnat to 10.93.1.2:8081; iifname "cz0" udp dport 8003 dnat to 10.93.1.2:7003; }; }' > "$L/nat.nft"
-if nft -f "$L/nat.nft" 2> "$L/nft.err" && other timeout 20 "$PY" "$LABPY" http 10.93.0.1 8088 first.closer.test > /dev/null 2>&1; then
+if nft -f "$L/nat.nft" 2> "$L/nft.err" && other timeout 20 "$PY" "$LABPY" http 10.93.0.1 8088 new.closer.test > "$L/nat1.out" 2> "$L/nat1.err"; then
     other "$PY" "$LABPY" http 10.93.0.1 8088 nat.closer.test > "$L/nat.out" 2> "$L/nat.err" || bad "the lab's nat: $(tail -1 "$L/nat.err")"
     other "$PY" "$LABPY" crowd udp 10.93.0.1 8003 20 4 > "$L/crowd-nat.out" 2> "$L/crowd-nat.err" || bad "the lab's crowd-nat: $(tail -1 "$L/crowd-nat.err")"
     NAT=1
@@ -889,11 +904,25 @@ else
     not "translated addresses" "nft can't translate here, or a firewall drops what is handed on: $(tail -1 "$L/nft.err")"
 fi
 
+section "an address of somebody else"
+# root in a container can give itself any address, and write any sender into its packets
+ip -n cz-other addr add 10.93.0.30/24 dev cz1
+ip -n cz-box addr add 10.93.0.30/32 dev lo
+bg named "$PY" "$LABPY" serve 7003
+ready named
+# (a look at the addresses there are, every three seconds)
+sleep 4
+lab crowd-claim crowd sendto 10.93.0.30 7003 20 4
+for f in "10.93.0.1 7003 10.93.0.31 7004" "10.93.0.2 7003 10.93.0.77 7004"; do box "$PY" "$LABPY" forge $f 6 > "$L/forge.out" 2> "$L/forge.err" || bad "the lab's forge: $(tail -1 "$L/forge.err")"; done
+stop named
+
 section "closed ports, tried from outside"
 bg door "$PY" "$LABPY" serve 7000
 ready door
 other env LAB_MAC="$(cat /sys/class/net/cz0/address)" "$PY" "$LABPY" knock 10.93.0.77 10.93.0.1 cz1 300 7000 > "$L/knock.out" 2> "$L/knock.err" || bad "the lab's knock: $(tail -1 "$L/knock.err")"
 stop door
+# (what nobody answers counts as tried after ten seconds)
+sleep 12
 
 section "the watches end"
 stop before
@@ -912,6 +941,7 @@ judge one_link one.out w.out
 judge since_before w.out
 judge knocked w.out 300
 [ -n "$NAT" ] && judge translated w.out
+judge claimed w.out "$P_box"
 said
 judge syslog w.err "$HOOKED" all
 judge syslog one.err "" one

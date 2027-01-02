@@ -38,6 +38,7 @@ const PACKETS: usize = 0;
 const FLOWS: usize = 1;
 const NAMES: usize = 2;
 const HOSTS: usize = 3;
+const PROTOCOLS: usize = 4;
 /// Where the tab saves captures: root's, 0700 (they can hold passwords sent in the clear).
 pub const CAPTURE_DIR: &str = "/var/lib/ctrlpanel-net/captures";
 
@@ -279,6 +280,48 @@ fn answer(x: Shown, waiting: &mut VecDeque<Ask>) {
     }
 }
 
+/// The columns of a page, and their widths.
+fn columns(page: usize) -> (&'static [&'static str], Vec<Constraint>) {
+    use Constraint::{Length, Min};
+    match page {
+        PACKETS => (&["NO.", "TIME", "IFACE", "DIR", "PROTO", "SOURCE", "DESTINATION", "LEN", "INFO", "PROGRAM"], vec![Length(7), Length(9), Length(9), Length(5), Length(7), Length(24), Length(24), Length(6), Min(30), Length(24)]),
+        FLOWS => (&["PROTO", "A", "B", "WHERE", "PACKETS", "A → B", "B → A", "SECONDS", "NAME", "PROGRAM"], vec![Length(10), Length(26), Length(26), Length(24), Length(8), Length(10), Length(10), Length(8), Min(20), Length(24)]),
+        NAMES => (&["KIND", "NAME", "TIMES", "ASKED BY", "PROGRAM", "FIRST"], vec![Length(5), Min(30), Length(6), Length(26), Length(24), Length(9)]),
+        HOSTS => (&["HOST", "WHERE", "SENT", "RECEIVED", "PACKETS"], vec![Length(40), Min(30), Length(12), Length(12), Length(10)]),
+        _ => (&["PROTOCOL", "PACKETS", "BYTES", "SHARE"], vec![Min(16), Length(10), Length(12), Length(8)]),
+    }
+}
+
+/// The title in `room` columns, and what it has no room for. First goes what stands elsewhere too: the other pages
+/// (the key bar), what is captured (the form offers it again), the page's name (the button says it). That it runs
+/// or how it ended stays to the last. `why`: why it stopped; `more`: what was lost, and where it was saved.
+#[allow(clippy::too_many_arguments)]
+fn title(room: usize, page: &str, source: &str, n: u64, listed: &str, state: &str, why: &str, more: &[String]) -> (String, String) {
+    let others = PAGES.iter().filter(|p| **p != page).copied().collect::<Vec<_>>().join(", ");
+    let count = format!("{n} packet{}", if n == 1 { "" } else { "s" });
+    let ends = if why.is_empty() { state.to_string() } else { format!("{state}: {why}") };
+    let join = |parts: &[&str]| parts.iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(" · ");
+    let listed_count = if listed.is_empty() { count.clone() } else { format!("{count}, {listed}") };
+    let more = more.join(" · ");
+    let full = join(&[page, source, &listed_count, &ends, &more]);
+    let (rest, all) = (join(&[why, &more]), join(&[why, listed, &more]));
+    let tries = [
+        (format!("{full}  ([ ]: {others})"), ""),
+        (full, ""),
+        (join(&[page, &listed_count, &ends, &more]), ""),
+        (join(&[page, source, &listed_count, &ends]), more.as_str()),
+        (join(&[page, &listed_count, &ends]), &more),
+        (join(&[page, source, &listed_count, state]), &rest),
+        (join(&[page, &listed_count, state]), &rest),
+        (join(&[page, &count, state]), &all),
+        (join(&[&count, state]), &all),
+        (state.into(), &all),
+    ];
+    let last = tries.len() - 1;
+    let at = tries.iter().position(|t| t.0.chars().count() <= room).unwrap_or(last);
+    (tries[at].0.clone(), tries[at].1.to_string())
+}
+
 impl Cap {
     pub fn set_page(&mut self, p: usize) {
         self.page = p.min(PAGES.len() - 1);
@@ -406,25 +449,21 @@ impl Cap {
                 })
                 .collect(),
             FLOWS => {
-                let mut v: Vec<(&String, &nc::Flow)> = s.stats.flows.iter().collect();
-                v.sort_by_key(|f| std::cmp::Reverse(f.1.bytes_ab + f.1.bytes_ba));
                 let labels = &mut self.labels;
-                v.into_iter()
+                s.stats
+                    .busiest_flows()
+                    .into_iter()
                     .map(|(k, f)| {
                         TRow::new(k.clone(), vec![f.proto.clone(), f.a.clone(), f.b.clone(), labels.far(&[&f.b, &f.a]), (f.packets_ab + f.packets_ba).to_string(), fmt_bytes(f.bytes_ab), fmt_bytes(f.bytes_ba), format!("{:.1}", f.last - f.first), f.name.clone(), f.program.clone()]).color(3, MUTED).color(8, CYAN).color(9, MUTED)
                     })
                     .collect()
             }
             NAMES => {
-                let mut v: Vec<(&String, &nc::Name)> = s.stats.names.iter().collect();
-                v.sort_by(|a, b| b.1.count.cmp(&a.1.count).then(a.1.name.cmp(&b.1.name)));
-                v.into_iter().map(|(k, n)| TRow::new(k.clone(), vec![n.kind.clone(), n.name.clone(), n.count.to_string(), n.client.clone(), n.program.clone(), nc::clock(n.first as i64, 0)[..8].to_string()]).color(1, CYAN).color(4, MUTED)).collect()
+                s.stats.busiest_names().into_iter().map(|(k, n)| TRow::new(k.clone(), vec![n.kind.clone(), n.name.clone(), n.count.to_string(), n.client.clone(), n.program.clone(), nc::clock(n.first as i64, 0)[..8].to_string()]).color(1, CYAN).color(4, MUTED)).collect()
             }
             HOSTS => {
-                let mut v: Vec<(&String, &nc::Host)> = s.stats.hosts.iter().collect();
-                v.sort_by_key(|h| std::cmp::Reverse(h.1.sent + h.1.received));
                 let labels = &mut self.labels;
-                v.into_iter().map(|(k, h)| TRow::new(k.clone(), vec![k.clone(), labels.of(k), fmt_bytes(h.sent), fmt_bytes(h.received), h.packets.to_string()]).color(1, MUTED)).collect()
+                s.stats.busiest_hosts().into_iter().map(|(k, h)| TRow::new(k.clone(), vec![k.clone(), labels.of(k), fmt_bytes(h.sent), fmt_bytes(h.received), h.packets.to_string()]).color(1, MUTED)).collect()
             }
             _ => {
                 let total = s.stats.bytes.max(1) as f64;
@@ -456,16 +495,20 @@ impl Cap {
             );
             return;
         }
-        let state = if running {
-            format!("{} capturing", spinner())
-        } else {
-            match &end {
-                Some(e) if e.failed => format!("stopped: {}", e.why),
-                Some(e) => format!("done ({})", e.why),
-                None => String::new(),
-            }
+        let (state, why) = match &end {
+            _ if running => (format!("{} capturing", spinner()), ""),
+            Some(e) if e.failed => ("stopped".into(), e.why.as_str()),
+            Some(e) => (format!("done ({})", e.why), ""),
+            None => (String::new(), ""),
         };
-        let extra = [
+        let listed = match n {
+            _ if self.page != PACKETS => String::new(),
+            n if n > ROWS_MAX as u64 && !running => format!("the last {ROWS_MAX} listed"),
+            // they come faster than anybody could read them: the list has the newest, with gaps until it is calmer
+            n if n > listed + 100 => format!("{listed} of the last {ROWS_MAX} listed so far"),
+            _ => String::new(),
+        };
+        let more: Vec<String> = [
             (dropped > 0).then(|| format!("the kernel dropped {dropped}")),
             end.as_ref().map(|e| e.notes.join(" · ")).filter(|n| !n.is_empty()),
             (untracked > 0).then(|| format!("{untracked} past the limits not summed")),
@@ -473,32 +516,26 @@ impl Cap {
         ]
         .into_iter()
         .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
-        let title = format!("{} · {} · {n} packet(s){} · {state}{}  ([ ]: {})", PAGES[self.page], self.source, match n {
-            _ if self.page != PACKETS => String::new(),
-            n if n > ROWS_MAX as u64 && !running => format!(", the last {ROWS_MAX} listed"),
-            // they come faster than anybody could read them: the list has the newest, with gaps until it is calmer
-            n if n > listed + 100 => format!(", {listed} of the last {ROWS_MAX} listed so far"),
-            _ => String::new(),
-        }, if extra.is_empty() { String::new() } else { format!(" · {extra}") }, PAGES.iter().enumerate().filter(|(i, _)| *i != self.page).map(|x| *x.1).collect::<Vec<_>>().join(", "));
-        // why it failed, whole: where the title has no room for it, it stands nowhere else
+        .collect();
+        let (head, widths) = columns(self.page);
+        // the corners and the title's own spaces; then what the table adds: how many rows, and which columns
+        let (shown, of) = self.table.counts();
+        let rows = if self.table.filter.is_empty() { format!(" · {of}") } else { format!(" · {shown} of {of}") };
+        let all: usize = widths.iter().map(|w| 1 + usize::from(match w { Constraint::Length(n) | Constraint::Min(n) => *n, _ => 0 })).sum();
+        let scrolled = if self.table.hscroll > 0 { 15 } else if wide() || all + 2 > usize::from(area.width) { 11 } else { 0 };
+        let room = usize::from(area.width).saturating_sub(4 + rows.chars().count() + scrolled);
+        let (title, left) = title(room, PAGES[self.page], &self.source, n, &listed, &state, why, &more);
+        // what the title has no room for stands nowhere else
         let mut area = area;
-        if let Some(e) = end.as_ref().filter(|e| e.failed && !running)
-            && title.find(&e.why).is_none_or(|at| title[..at + e.why.len()].chars().count() + 4 > area.width as usize)
-        {
-            let why: Vec<Line> = crate::app::wrap_words(&crate::util::sanitize(&e.why), area.width.saturating_sub(2) as usize).into_iter().map(|l| Line::from(Span::styled(format!(" {l}"), fg(YELLOW)))).collect();
-            let [note, rest] = Layout::vertical([Constraint::Length(why.len() as u16), Constraint::Min(5)]).areas(area);
-            f.render_widget(Paragraph::new(why), note);
+        if !left.is_empty() {
+            // where it was saved is no reason to worry; the rest is
+            let lost = !why.is_empty() || dropped + untracked > 0 || end.as_ref().is_some_and(|e| !e.notes.is_empty());
+            let lines: Vec<Line> = crate::app::wrap_words(&crate::util::sanitize(&left), area.width.saturating_sub(2) as usize).into_iter().map(|l| Line::from(Span::styled(format!(" {l}"), fg(if lost { YELLOW } else { FG })))).collect();
+            let [note, rest] = Layout::vertical([Constraint::Length(lines.len() as u16), Constraint::Min(5)]).areas(area);
+            f.render_widget(Paragraph::new(lines), note);
             area = rest;
         }
-        match self.page {
-            PACKETS => self.table.render(f, area, &title, &["NO.", "TIME", "IFACE", "DIR", "PROTO", "SOURCE", "DESTINATION", "LEN", "INFO", "PROGRAM"], &[Constraint::Length(7), Constraint::Length(9), Constraint::Length(9), Constraint::Length(5), Constraint::Length(7), Constraint::Length(24), Constraint::Length(24), Constraint::Length(6), Constraint::Min(30), Constraint::Length(24)], true),
-            FLOWS => self.table.render(f, area, &title, &["PROTO", "A", "B", "WHERE", "PACKETS", "A → B", "B → A", "SECONDS", "NAME", "PROGRAM"], &[Constraint::Length(10), Constraint::Length(26), Constraint::Length(26), Constraint::Length(24), Constraint::Length(8), Constraint::Length(10), Constraint::Length(10), Constraint::Length(8), Constraint::Min(20), Constraint::Length(24)], true),
-            NAMES => self.table.render(f, area, &title, &["KIND", "NAME", "TIMES", "ASKED BY", "PROGRAM", "FIRST"], &[Constraint::Length(5), Constraint::Min(30), Constraint::Length(6), Constraint::Length(26), Constraint::Length(24), Constraint::Length(9)], true),
-            HOSTS => self.table.render(f, area, &title, &["HOST", "WHERE", "SENT", "RECEIVED", "PACKETS"], &[Constraint::Length(40), Constraint::Min(30), Constraint::Length(12), Constraint::Length(12), Constraint::Length(10)], true),
-            _ => self.table.render(f, area, &title, &["PROTOCOL", "PACKETS", "BYTES", "SHARE"], &[Constraint::Min(16), Constraint::Length(10), Constraint::Length(12), Constraint::Length(8)], true),
-        }
+        self.table.render(f, area, &title, head, &widths, true);
     }
 
     fn start_form(&self, sh: &Shared) -> Act {
@@ -537,7 +574,8 @@ impl Cap {
                 tag: "cap-open",
                 fields: vec![Field::new("File", "", "a pcap or pcapng file (Wireshark's, tcpdump's, this panel's)"), Field::new("Filter", "", "empty for all")],
             },
-            KeyCode::Char('c') if !self.running() => {
+            KeyCode::Char('c') if self.running() => Act::info("it is still capturing: s stops that, and then c clears the page"),
+            KeyCode::Char('c') => {
                 // its thread ends with the last one who could ask, and with it the process that kept the packets
                 (self.asks, self.thread, self.sess) = (None, None, Arc::default());
                 (self.table, self.source, self.seen) = (TableView::default(), String::new(), u64::MAX);
@@ -625,7 +663,7 @@ impl Cap {
                 };
                 Act::Detail(
                     "Name".into(),
-                    vec![kv("Name", n.name.clone(), CYAN), kv("Seen as", what.to_string(), FG), kv("Times", n.count.to_string(), FG), kv("Asked by", n.client.clone(), FG), kv("Program", n.program.clone(), FG), kv("First and last", format!("{} and {}", nc::clock(n.first as i64, 0), nc::clock(n.last as i64, 0)), FG)],
+                    vec![kv("Name", n.name.clone(), CYAN), kv("Seen as", what.to_string(), FG), kv("Times", n.count.to_string(), FG), kv("Asked by", n.client.clone(), FG), kv("Program", n.program.clone(), FG), kv("First and last", format!("{} and {}", &nc::clock(n.first as i64, 0)[..8], &nc::clock(n.last as i64, 0)[..8]), FG)],
                 )
             }
             _ => Act::None,
@@ -646,7 +684,7 @@ impl Cap {
 
     pub fn chips(&self) -> Vec<Chip> {
         let running = self.running();
-        vec![
+        let mut v = vec![
             Chip::button(if running { "■ Stop (s)" } else { "▶ Capture… (s)" }, KeyCode::Char('s')),
             Chip::button("📂 Open a file… (o)", KeyCode::Char('o')),
             Chip::button("◀ ([)", KeyCode::Char('[')),
@@ -656,16 +694,27 @@ impl Cap {
             Chip::button("🔎 WHOIS (w)", KeyCode::Char('w')),
             Chip::button("🌐 GeoIP… (G)", KeyCode::Char('G')),
             Chip::button("✕ Clear (c)", KeyCode::Char('c')),
-        ]
+        ];
+        v.retain(|c| self.does(c.key, running));
+        v
     }
 
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
-        let mut v = vec![("s", "capture / stop"), ("o", "open a file"), ("[ ]", "packets, conversations, names, hosts, protocols"), ("Enter", "details")];
-        if self.page == PACKETS {
-            v.push(("a", "show all bytes"));
-        }
-        v.extend([("w", "WHOIS"), ("G", "GeoIP databases"), ("c", "clear")]);
+        let running = self.running();
+        let mut v = vec![("s", if running { "stop the capture" } else { "capture packets" }), ("o", "open a file"), ("[ ]", "packets, conversations, names, hosts, protocols"), ("Enter", "details"), ("a", "show all bytes"), ("w", "WHOIS"), ("G", "GeoIP databases"), ("c", "clear")];
+        v.retain(|(k, _)| self.does(KeyCode::Char(k.chars().next().unwrap_or(' ')), running));
         v
+    }
+
+    /// Whether a key has something to do on the page shown: only packets have bytes, a protocol has no address to
+    /// look up, and a capture is stopped before it is cleared.
+    fn does(&self, k: KeyCode, running: bool) -> bool {
+        match k {
+            KeyCode::Char('a') => self.page == PACKETS,
+            KeyCode::Char('w') => self.page != PROTOCOLS,
+            KeyCode::Char('c') => !running,
+            _ => true,
+        }
     }
 
     pub fn note(&self, root: bool) -> String {
@@ -682,7 +731,7 @@ fn apart(asks: Option<std::sync::mpsc::Sender<Ask>>, n: u64, whole: bool) -> Res
     let gone = || "the capture was cleared meanwhile".to_string();
     let (to, answer) = sync_channel(1);
     asks.ok_or_else(gone)?.send(Ask { n, whole, to }).map_err(|_| gone())?;
-    // a process that hangs is ended after ten seconds without a word
+    // (a process that hangs is ended after half a minute without a word: nobody waits so long for a box)
     match answer.recv_timeout(Duration::from_secs(12)) {
         Ok(r) => r,
         Err(RecvTimeoutError::Timeout) => Err("the process that reads packets didn't answer".into()),
@@ -882,6 +931,39 @@ mod tests {
         assert!(page(&mut c).contains("Capture packets on an interface") && c.asks.is_none());
     }
 
+    /// On the narrowest terminal, too, the title says whether packets still come, and what it has no room for
+    /// stands above the list. The key says what it does now.
+    #[test]
+    fn a_narrow_title_says_how_it_goes() {
+        let more = ["the kernel dropped 12".to_string(), "445 saved to /var/lib/ctrlpanel-net/captures/capture-any-20270101-171750.pcap".into()];
+        let of = |room, state: &str, why: &str, more: &[String]| title(room, "Packets", "every interface, host 10.80.0.1, 5 s", 445, "", state, why, more);
+        assert_eq!(of(200, "done (5 s)", "", &[]).0, "Packets · every interface, host 10.80.0.1, 5 s · 445 packets · done (5 s)  ([ ]: Conversations, Names, Hosts, Protocols)");
+        assert_eq!(of(80, "done (5 s)", "", &[]).0, "Packets · every interface, host 10.80.0.1, 5 s · 445 packets · done (5 s)");
+        // 80 columns leave 35, and fewer once the list has thousands of rows
+        for (room, head) in [(40, "Packets · 445 packets · ◆ capturing"), (30, "445 packets · ◆ capturing"), (12, "◆ capturing")] {
+            assert_eq!(of(room, "◆ capturing", "", &[]), (head.into(), String::new()));
+            assert_eq!(of(room, "◆ capturing", "", &more), (head.into(), more.join(" · ")));
+        }
+        assert_eq!(of(100, "stopped", "it was killed", &more), ("Packets · every interface, host 10.80.0.1, 5 s · 445 packets · stopped: it was killed".into(), more.join(" · ")));
+        assert_eq!(of(40, "stopped", "it was killed", &more[..1]), ("Packets · 445 packets · stopped".into(), "it was killed · the kernel dropped 12".into()));
+        assert_eq!(title(30, "Packets", "lo", 9_000, "the last 5000 listed", "done (stopped)", "", &[]), ("9000 packets · done (stopped)".into(), "the last 5000 listed".into()));
+
+        let mut c = Cap::default();
+        let says = |c: &Cap| c.hints()[0].1;
+        assert_eq!(says(&c), "capture packets");
+        let script = (1..=3).map(|n| tells(FromWorker::Row(Box::new(row(n))))).collect::<String>() + &tells(FromWorker::Beat(Beat { read: 3, passed: 3, bytes: 180, ..Default::default() }));
+        c.begin("every interface, tcp port 80 or udp port 53, 60 s".into(), Box::new(move || Ok(fake(&format!("{script}exec sleep 60"))))).unwrap();
+        wait("its packets come", || page_of(&mut c, 57).contains("3 packets"));
+        for width in [57, 77, 97, 127, 200] {
+            assert!(page_of(&mut c, width).contains(" 3 packets · ") && page_of(&mut c, width).contains(" capturing "), "{width}: {}", page_of(&mut c, width));
+        }
+        assert_eq!(says(&c), "stop the capture");
+        // c waits for the end, and says so
+        assert!(!c.hints().iter().any(|h| h.0 == "c") && !c.chips().iter().any(|x| x.key == KeyCode::Char('c')));
+        assert!(matches!(c.key(KeyCode::Char('c').into(), &panel()), Act::Status(s, _) if s.contains("s stops that")) && c.running());
+        assert!(c.open("/nonexistent.pcap", "").is_err_and(|e| e.ends_with("No such file or directory")));
+    }
+
     /// A fault of our own in the thread that listens: the page says so and goes on.
     #[test]
     fn a_fault_in_the_thread_is_said() {
@@ -922,6 +1004,11 @@ mod tests {
         assert!(c.hints().iter().any(|h| h.0 == "a") && matches!(c.key(KeyCode::Char('a').into(), &panel()), Act::Lookup { .. }));
         c.set_page(FLOWS);
         assert!(!c.hints().iter().any(|h| h.0 == "a") && matches!(c.key(KeyCode::Char('a').into(), &panel()), Act::None));
+        // a protocol's row has nothing to look up
+        let offered = |c: &Cap, k: char| (c.hints().iter().any(|h| h.0 == k.to_string()), c.chips().iter().any(|x| x.key == KeyCode::Char(k)));
+        assert_eq!((offered(&c, 'w'), offered(&c, 'c')), ((true, true), (true, true)));
+        c.set_page(PROTOCOLS);
+        assert_eq!(offered(&c, 'w'), (false, false));
     }
 
     /// A conversation's box has no line without a value.

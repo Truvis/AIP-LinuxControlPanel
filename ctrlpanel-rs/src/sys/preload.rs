@@ -1052,9 +1052,10 @@ mod tests {
     fn a_line_of_many_libraries() {
         let long = format!("export LD_PRELOAD={}/tmp/evil.so\n", (0..150_000).map(|i| format!("/no{i}:")).collect::<String>());
         let root = tree("many", &[("/root/.profile", &long)]);
-        let t = std::time::Instant::now();
+        let from = crate::sys::conns::worked();
         let hits = settings(&root, None);
-        assert!(t.elapsed().as_secs() < 30, "{:?}", t.elapsed());
+        let took = crate::sys::conns::worked() - from;
+        assert!(took.as_secs() < 30, "{took:?}");
         assert!(hits.len() == 1 && hits[0].level == Level::Alert && hits[0].note.starts_with("/tmp/evil.so is in a temporary directory. ") && hits[0].note.contains("and 149998 more") && hits[0].note.len() < 1000, "{}", crate::util::ellipsize(&hits[0].note, 300));
         let _ = std::fs::remove_dir_all(&root.0);
     }

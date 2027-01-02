@@ -339,6 +339,28 @@ pub struct Stats {
     left_here: u64,
 }
 
+impl Stats {
+    /// Conversations with their keys, those with the most bytes first. Of equals always the same one: two readings of a file give the
+    /// same text, and no row of a page jumps.
+    pub fn busiest_flows(&self) -> Vec<(&String, &Flow)> {
+        let mut v: Vec<_> = self.flows.iter().collect();
+        v.sort_by(|a, b| (b.1.bytes_ab + b.1.bytes_ba).cmp(&(a.1.bytes_ab + a.1.bytes_ba)).then(a.0.cmp(b.0)));
+        v
+    }
+    /// The same of hosts.
+    pub fn busiest_hosts(&self) -> Vec<(&String, &Host)> {
+        let mut v: Vec<_> = self.hosts.iter().collect();
+        v.sort_by(|a, b| (b.1.sent + b.1.received).cmp(&(a.1.sent + a.1.received)).then(a.0.cmp(b.0)));
+        v
+    }
+    /// Names, those seen most often first.
+    pub fn busiest_names(&self) -> Vec<(&String, &Name)> {
+        let mut v: Vec<_> = self.names.iter().collect();
+        v.sort_by(|a, b| b.1.count.cmp(&a.1.count).then(a.1.name.cmp(&b.1.name)).then(a.0.cmp(b.0)));
+        v
+    }
+}
+
 const FLOWS_MAX: usize = 20_000;
 const HOSTS_MAX: usize = 5_000;
 const NAMES_MAX: usize = 5_000;
@@ -451,26 +473,13 @@ impl Stats {
 
 // ---------------------------------------------------------------- running a capture
 
-/// What the process that reads packets can't look up itself ([`Place`]): this machine's addresses, the
-/// interfaces behind which its own containers and virtual machines are, and the ports of bonds. Asked for
-/// before it starts, and again now and then: an address can come later. `one`: only one interface is
-/// listened to.
+/// What the process that reads packets can't look up itself ([`Place`]): this machine's addresses, and the
+/// ports of bonds. Asked for before it starts, and again now and then: an address can come later. `one`:
+/// only one interface is listened to.
 pub fn place(one: bool) -> Place {
     let links = pktsock::links().unwrap_or_default();
-    let mut p = Place { ports: links.iter().filter(|l| l.repeated()).map(|l| l.index).collect(), ..Default::default() };
-    let mut addressed = std::collections::HashSet::new();
-    for (name, a) in crate::sys::net::getifaddrs() {
-        let Some(ip) = a.split('/').next().and_then(|a| a.parse::<IpAddr>().ok()) else { continue };
-        p.here.insert(ip);
-        // every interface makes itself an address for its own link
-        if !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local()) {
-            // (IPv4 addresses can have a label of their own, eth0:1)
-            addressed.insert(name.split(':').next().unwrap_or_default().to_string());
-        }
-    }
-    // The host's end of a container's veth pair and the tap device of a virtual machine have no address: the bridge
-    // has it. The other end has one, and so has a VPN's tun device: what comes in there is from outside.
-    p.inner = links.iter().filter(|l| matches!(l.kind.as_str(), "veth" | "tun") && !addressed.contains(&l.name)).map(|l| l.index).collect();
+    let here = crate::sys::net::getifaddrs().into_iter().filter_map(|(_, a)| a.split('/').next()?.parse::<IpAddr>().ok());
+    let p = Place { here: here.collect(), ports: links.iter().filter(|l| l.repeated()).map(|l| l.index).collect(), ..Default::default() };
     if one { p.alone() } else { p }
 }
 
@@ -606,14 +615,14 @@ impl Capture {
 
     /// Read a capture file, as whoever this is: only what it may read.
     pub fn file(path: &std::path::Path, s: &Setup) -> Result<Capture, String> {
-        let file = pcapfile::open_file(path).map_err(|e| crate::util::sanitize(&e))?;
+        let file = pcapfile::open_file(path).map_err(|e| crate::util::plain_io(&crate::util::sanitize(&e)))?;
         Capture::start(&Setup { iface: None, promisc: false, write: None, seconds: 0, ..s.clone() }, Feed::File(file), None, Some(crate::util::sanitize(&path.display().to_string())))
     }
 
     fn start(s: &Setup, feed: Feed, place: Option<Place>, from: Option<String>) -> Result<Capture, String> {
         parse_filter(&s.filter)?;
         let save = match &s.write {
-            Some(p) => Some((pcapfile::new_file(p).map_err(|e| crate::util::sanitize(&e))?, s.size)),
+            Some(p) => Some((pcapfile::new_file(p).map_err(|e| crate::util::plain_io(&crate::util::sanitize(&e)))?, s.size)),
             None => None,
         };
         let snap = s.snap.clamp(64, if s.write.is_some() { SNAP_MAX } else { LOOKED_AT }) as u32;
@@ -975,13 +984,33 @@ pub(crate) mod tests {
         assert_eq!(e.notes, ["the process that reads packets says: the file ends in the middle of a packet", "/tmp/b.pcap has only the first 3 packet(s): the process that reads packets says: No space left on device"]);
     }
 
+    /// Equal ones stand in the same order each time, however they came.
+    #[test]
+    fn the_busiest_first_and_equals_in_order() {
+        let sums = |turn: u32| {
+            let mut st = Stats::default();
+            for n in (0..500u32).map(|n| (n + turn) % 500) {
+                let bytes = if n == 77 { 9 } else { 5 };
+                st.flows.insert(format!("f{n:03}"), Flow { bytes_ab: bytes, ..Default::default() });
+                st.hosts.insert(format!("h{n:03}"), Host { received: bytes, ..Default::default() });
+                st.names.insert(format!("n{n:03}"), Name { count: bytes, name: "same".into(), ..Default::default() });
+            }
+            let own = |v: Vec<&String>| v.into_iter().map(|k| k[1..].parse::<u32>().unwrap()).collect::<Vec<_>>();
+            [own(st.busiest_flows().into_iter().map(|x| x.0).collect()), own(st.busiest_hosts().into_iter().map(|x| x.0).collect()), own(st.busiest_names().into_iter().map(|x| x.0).collect())]
+        };
+        let want: Vec<u32> = [77].into_iter().chain((0..500).filter(|n| *n != 77)).collect();
+        for turn in [0, 250] {
+            assert!(sums(turn).iter().all(|v| *v == want));
+        }
+    }
+
     /// Loopback is there on every machine, and it is this machine.
     #[test]
     fn a_place_has_this_machines_addresses() {
         let p = place(false);
         assert!(p.here.contains(&"127.0.0.1".parse().unwrap()), "{p:?}");
         let lo = pktsock::links().unwrap().into_iter().find(|l| l.loopback()).unwrap();
-        assert!(!p.inner.contains(&lo.index) && !p.ports.contains(&lo.index));
+        assert!(!p.ports.contains(&lo.index));
         assert!(known("tls") && !known("evil") && !known(""));
     }
 
@@ -1051,7 +1080,7 @@ pub(crate) mod tests {
 
     fn flow(id: u64, a: &str, b: &str, n: u64) -> Sum {
         let key = Key { l4: 6, a: a.parse().unwrap(), b: b.parse().unwrap() };
-        Sum(FromWorker::Flow(Box::new(flow::Flow { id, key, ours: Some(true), ifindex: [2, 2], vlan: None, app: Cow::Borrowed(""), sure: false, note: String::new(), name: String::new(), name_by: None, packets: [n, 1], payload: [0; 2], bytes: [n * 100, 60], first: 1_000, last: 2_500, answered: true, ended: None, tried: 0 })))
+        Sum(FromWorker::Flow(Box::new(flow::Flow { id, key, ours: Some(true), ifindex: [2, 2], out: [true, false], down: [2, 0], vlan: None, app: Cow::Borrowed(""), sure: false, note: String::new(), name: String::new(), name_by: None, packets: [n, 1], payload: [0; 2], bytes: [n * 100, 60], first: 1_000, last: 2_500, answered: true, ended: None, tried: 0 })))
     }
 
     #[test]

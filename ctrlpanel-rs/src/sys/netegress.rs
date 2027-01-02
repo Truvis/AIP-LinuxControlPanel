@@ -368,7 +368,12 @@ pub fn identify(proc: &Path, pid: u32) -> Option<Who> {
     let exe = std::fs::read_link(d.join("exe")).ok()?.to_string_lossy().into_owned();
     let (mut program, mut was) = (exe.clone(), exe.clone());
     let base = exe.rsplit('/').next().unwrap_or("").trim_end_matches(" (deleted)");
-    if interpreter(base) && let Ok((raw, _)) = crate::sys::proc::strings(d.join("cmdline"), crate::sys::proc::ARGS_MAX) {
+    if interpreter(base) {
+        let (raw, _) = crate::sys::proc::strings(d.join("cmdline"), crate::sys::proc::ARGS_MAX).unwrap_or_default();
+        // (it can end between the two: then its script isn't known, and "python3" alone would be another program)
+        if raw.is_empty() && std::fs::read_link(d.join("exe")).is_err() {
+            return None;
+        }
         let args: Vec<String> = raw[..raw.iter().rposition(|b| *b != 0).map_or(0, |n| n + 1)].split(|b| *b == 0).skip(1).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
         was += &ran(&args);
         // each part whole, or without its middle: that a file was deleted stands at the end
@@ -853,6 +858,21 @@ tcp   SYN-SENT 0    1      192.0.2.2:41003   203.0.113.60:22 users:((\"ssh\",pid
         mk(13, "/usr/bin/python3", &["python3", &long[..202]], "0::/\n");
         assert!(w(13).program.starts_with("/usr/bin/python3 /tmp/ddd") && w(13).program.ends_with("/x/evil"), "{}", w(13).program);
         assert!(identify(&root, 9999).is_none());
+        // it ends as it is looked at: who reads its command line waits until somebody writes one, and that one takes it away
+        mk(14, "/usr/bin/python3", &[], "0::/\n");
+        assert_eq!(w(14).program, "/usr/bin/python3", "one that has no arguments");
+        let (line, exe) = (root.join("14/cmdline"), root.join("14/exe"));
+        std::fs::remove_file(&line).unwrap();
+        let path = std::ffi::CString::new(line.to_str().unwrap()).unwrap();
+        // SAFETY: a path that ends in a zero, and a mode.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let end = std::thread::spawn(move || {
+            let writer = std::fs::OpenOptions::new().write(true).open(line).unwrap();
+            std::fs::remove_file(exe).unwrap();
+            drop(writer);
+        });
+        assert!(identify(&root, 14).is_none());
+        end.join().unwrap();
         assert!(matches("nginx", "/usr/sbin/nginx", "nginx.service") && matches("nginx.service", "/usr/sbin/nginx", "nginx.service"));
         assert!(matches("/usr/bin/python3.11", "/usr/bin/python3.11 /opt/app/sync.py", "") && matches("sync", "/x", "sync.service"));
         assert!(!matches("ngin", "/usr/sbin/nginx", "nginx.service") && !matches("curl", "/usr/sbin/nginx", ""));

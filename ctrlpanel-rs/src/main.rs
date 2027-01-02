@@ -349,8 +349,9 @@ USAGE
                                               capture packets (root): a line each (DNS names, TLS
                                               and QUIC server names, HTTP hosts, DHCP, ARP, ICMP,
                                               SSH and more) with the local program, then the
-                                              conversations, names and hosts; write saves a pcap
-                                              (0600); 30 s unless told (seconds 0: until Ctrl-C);
+                                              conversations, names, hosts and protocols; write
+                                              saves a pcap (0600); 30 s unless told (seconds 0:
+                                              until Ctrl-C);
                                               request lines end at their ?, whole shows all of them;
                                               filter: host A, net A/N, port N, portrange N-M,
                                               src/dst, tcp udp icmp arp, a protocol (dns tls http

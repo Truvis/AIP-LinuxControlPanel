@@ -69,8 +69,9 @@ pub struct Tcp {
     pub rcv_space: u32,
     /// Whether this end connected to the other one, or the other way round, where the counters prove it.
     pub out: Option<bool>,
-    /// The same while bytes are on their way, where the counters were read a moment apart: it can be wrong
-    /// by a byte, once in a very long time.
+    /// The same as far as one look can tell. With bytes on their way the counters were read a moment apart: it can be wrong
+    /// by a byte, once in a very long time. And one that this end opened looks like one that it has just closed: when it is
+    /// still open at the next look, which says the same, that is proof.
     pub seems: Option<bool>,
     /// It is open, and its counters don't fit together: some of what it sent was refused in this machine
     /// itself. Who began it can't be told from them, and what listens on its port proves nothing either.
@@ -190,45 +191,67 @@ fn tcp_info(state: u8, queued: u32, b: &[u8]) -> Option<Tcp> {
         // before Linux 4.19: tcpi_bytes_acked, which counts the SYN of the side that connected
         _ => n64(b, 120)?.saturating_sub(1),
     };
-    let (out, seems) = (connected(state, 0, b), connected(state, queued, b));
+    let (out, seems) = connected(state, queued, b).unwrap_or_default();
     let odd = matches!(state, 1 | 8) && b.len() >= 216 && out.or(seems).is_none();
     Some(Tcp { rtt_us: n32(b, 68)?, resent: n32(b, 100)?, rx, tx, rcv_space: n32(b, 96)?, out, seems, odd })
 }
 
-/// Which side connected: tcpi_bytes_acked counts the SYN of the side that did (tcp_snd_una_update() in
-/// net/ipv4/tcp_input.c), and nothing for the side that answered it, which begins after its own
-/// (tcp_create_openreq_child() in tcp_minisocks.c). It counts a FIN too, once that is acknowledged. What
-/// listens on a port, and its number, are any program's choice; this isn't. `queued` (idiag_wqueue): what
-/// isn't acknowledged yet, for a socket that has something on its way; 0: only without that.
-fn connected(state: u8, queued: u32, b: &[u8]) -> Option<bool> {
-    let (mut acked, mut on_the_way) = (n64(b, 120)?, n32(b, 24)? > 0);
-    if queued > 0 && on_the_way && state != 7 {
-        // tcpi_notsent_bytes, since Linux 4.6: that wasn't counted as sent either
-        acked += u64::from(queued.checked_sub(n32(b, 144)?)?);
-        on_the_way = false;
-    }
+/// Which side connected, proven, and as it seems: tcpi_bytes_acked counts the SYN of the side that did
+/// (tcp_snd_una_update() in net/ipv4/tcp_input.c), and nothing for the side that answered it, which begins after
+/// its own (tcp_create_openreq_child() in tcp_minisocks.c). What listens on a port, and its number, are any
+/// program's choice; this isn't.
+///
+/// It counts a FIN too, once that is acknowledged: one byte more than was sent is the SYN, or the FIN of the side that
+/// answered. The state doesn't say which. The kernel reads it first, and the counters when it has the socket for itself
+/// (tcp_get_info() in tcp.c; the same in Linux 4.18 of RHEL 8.10, 4.19, 5.4, 5.14, 6.8 and 6.18), and a program that
+/// closes it has it until it is done: one in LAST-ACK nearly always comes with the counters of its end, and now and then
+/// one in CLOSE-WAIT or ESTAB. The counters say it themselves: tcpi_delivered has one for the SYN or SYN-ACK, those
+/// with data, which tcpi_data_segs_out has alone, and one for a FIN that went without data.
+///
+/// `queued` (idiag_wqueue): what isn't acknowledged yet, for a socket that has something on its way.
+fn connected(state: u8, queued: u32, b: &[u8]) -> Option<(Option<bool>, Option<bool>)> {
+    let (acked, way, open) = (n64(b, 120)?, n32(b, 24)?, matches!(state, 1 | 8));
     let Some((sent, again)) = n64(b, 200).zip(n64(b, 208)) else {
         // before Linux 4.19: without what was sent, only nothing at all says something
-        return (matches!(state, 1 | 8) && acked == 0 && !on_the_way).then_some(false);
+        let none = (open && acked == 0 && way == 0).then_some(false);
+        return Some((none, none));
     };
+    let (sent, unsent, lost) = (sent.checked_sub(again)?, n32(b, 144)?, n32(b, 100)?);
+    // segments without data, which arrived or are on their way
+    // (tcpi_sacked: one that overtook another has arrived, and is still on its way for the other two)
+    let bare = n32(b, 192)?.wrapping_add(way).wrapping_sub(n32(b, 28)?).wrapping_sub(n32(b, 156)?) as i32;
+    // Where some were sent again (tcpi_total_retrans), or arrived twice, their numbers say less. What arrived twice is the
+    // other end's word, and counts as arrived: with SACK (TCPI_OPT_SACK in tcpi_options) tcpi_dsack_dups says so, and
+    // without it nothing does (tcp_add_reno_sack() in net/ipv4/tcp_input.c).
+    let fin = bare == 2 && lost == 0 && b.get(5)? & 2 != 0 && n32(b, 216).is_none_or(|n| n == 0);
     // What this machine itself refuses to send (no route, a rule, a full queue) counts as sent, and once more
     // when it goes: with one byte of it the side that connected looks like the other one. But then more
-    // segments went out than arrived (tcpi_data_segs_out, tcpi_total_retrans; tcpi_delivered and tcpi_unacked,
-    // where the first is the SYN's).
-    let whole = n32(b, 100)? > 0 || n32(b, 156)? < n32(b, 192)?.saturating_add(n32(b, 24)?);
-    match (state, acked.checked_sub(sent.checked_sub(again)?)?) {
-        // no FIN of this end's yet, or one that is acknowledged
-        (1 | 8, 1) | (5, 2) => Some(true),
-        (1 | 8, 0) | (5, 1) if !on_the_way && whole => Some(false),
-        // it is on its way: counted with what is queued, else not
-        (4 | 9 | 11, 1) if queued == 0 => Some(true),
-        (4 | 9 | 11, 2) if queued > 0 => Some(true),
-        // closed: nobody knows whether it still was, and both are what only the side that connected can have
-        (7, 2) => Some(true),
+    // segments went out than arrived.
+    let whole = lost > 0 || bare > 0;
+    let proven = match acked.checked_sub(sent) {
+        // both are what only the side that connected can have
+        Some(2) => Some(true),
+        // a FIN that has yet to arrive isn't in it
+        Some(1) if way > 0 || unsent > 0 => Some(true),
+        Some(1) if fin || state == 5 => Some(false),
+        Some(0) if open && way == 0 && whole => Some(false),
         // it never opened: only the side that asks has a socket by then
-        (7, _) if n32(b, 96) == Some(0) => Some(true),
+        _ if state == 7 && n32(b, 96) == Some(0) => Some(true),
         _ => None,
-    }
+    };
+    let seems = || {
+        // tcpi_notsent_bytes, since Linux 4.6: that wasn't counted as sent either
+        let all = if queued > 0 && way > 0 && state != 7 { u64::from(queued.checked_sub(unsent)?) } else { 0 };
+        match acked.checked_add(all)?.checked_sub(sent)? {
+            2 => Some(true),
+            1 if fin => Some(false),
+            // (all that was queued a moment ago is acknowledged: that can have been the FIN as well)
+            1 if open && (queued == 0 || all > 0) => Some(true),
+            0 if open && (way == 0 || all > 0) && whole => Some(false),
+            _ => None,
+        }
+    };
+    Some((proven, proven.or_else(seems)))
 }
 
 /// What a dump leaves out: the kernel's remains of a closed connection.
@@ -744,19 +767,18 @@ mod tests {
         for ((name, l4, closed, m), w) in recorded::all().into_iter().zip(want) {
             assert_eq!(name, w.0);
             let s = Sock { l4, state: w.1, local: a(w.2), remote: a(w.3), cookie: w.4, uid: w.5, inode: w.6, tcp: w.7 };
-            // who connected: open, the counters tell each side; closed, only one that connected and whose own
-            // end was acknowledged is sure
+            // who connected: of one that is closed the counters tell it, as long as its own end was acknowledged; of one
+            // that is open they do for the side that was connected to
             let out = match name {
-                "open" | "closed" | "orphan" | "open 6" | "closed 6" | "mapped" | "mapped, closed" => Some(true),
+                "closed" | "orphan" | "closed 6" | "mapped, closed" => Some(true),
                 // these never opened
                 "refused" | "refused 6" | "never connected" => Some(true),
-                "accepted" => Some(false),
+                "accepted" | "accepted, closed" => Some(false),
                 _ => None,
             };
             let got = parse(l4, &m, closed).unwrap();
             assert_eq!(got.tcp.and_then(|t| t.out), out, "{name}");
-            // with bytes that aren't sent yet nobody knows whether the FIN is
-            assert_eq!(got.tcp.and_then(|t| t.seems), out.filter(|_| name != "orphan"), "{name}");
+            assert_eq!(got.tcp.and_then(|t| t.seems), out.or(["open", "open 6", "mapped"].contains(&name).then_some(true)), "{name}");
             assert_eq!(Sock { tcp: got.tcp.map(|t| Tcp { out: None, seems: None, odd: false, ..t }), ..got }, s, "{name}");
         }
     }
@@ -794,56 +816,134 @@ mod tests {
         assert_eq!(parse(TCP, &late, false).unwrap().cookie, (3 << 32) + 4102);
     }
 
+    /// struct tcp_info with these fields: acked, sent, sent again; then those of 32 bits, by their place.
+    fn info(bytes: [u64; 3], more: &[(usize, u32)]) -> Vec<u8> {
+        let mut b = vec![0; 280];
+        b[5] = 2; // with SACK, as nearly every connection has it
+        for (at, n) in [120, 200, 208].into_iter().zip(bytes) {
+            b[at..at + 8].copy_from_slice(&n.to_ne_bytes());
+        }
+        more.iter().for_each(|(at, n)| b[*at..*at + 4].copy_from_slice(&n.to_ne_bytes()));
+        b
+    }
+    const WAY: usize = 24;
+    const SACKED: usize = 28;
+    const SPACE: usize = 96;
+    const AGAIN: usize = 100;
+    const UNSENT: usize = 144;
+    const SEGMENTS: usize = 156;
+    const DELIVERED: usize = 192;
+    const TWICE: usize = 216;
+
     /// The SYN in tcpi_bytes_acked: state, acked, sent, sent again, segments on their way.
     #[test]
     fn the_side_that_connected() {
         let of = |state: u8, acked: u64, sent: u64, again: u64, way: u32| {
-            let mut b = [0; 280];
-            for (at, n) in [(120, acked), (200, sent), (208, again)] {
-                b[at..at + 8].copy_from_slice(&n.to_ne_bytes());
-            }
-            b[24..28].copy_from_slice(&way.to_ne_bytes());
-            (b[96], b[192]) = (1, 1);
-            (connected(state, 0, &b), connected(state, 0, &b[..192]))
+            let b = info([acked, sent, again], &[(WAY, way), (SPACE, 1), (DELIVERED, 1)]);
+            let ((proven, seems), old) = (connected(state, 0, &b).unwrap_or_default(), connected(state, 0, &b[..192]).unwrap_or_default());
+            assert_eq!(old.0, old.1);
+            (proven, seems, old.0)
         };
+        let (yes, no) = (Some(true), Some(false));
         // open, or the other end is done
         for state in [1, 8] {
-            assert_eq!(of(state, 1, 0, 0, 0), (Some(true), None));
-            assert_eq!(of(state, 0, 0, 0, 0), (Some(false), Some(false)));
-            assert_eq!(of(state, 113_153, 160_768, 47_616, 3).0, Some(true));
-            assert_eq!(of(state, 5000, 5000, 0, 0).0, Some(false));
+            // (or it has just been closed by the side that answered: see below)
+            assert_eq!(of(state, 1, 0, 0, 0), (None, yes, None));
+            assert_eq!(of(state, 0, 0, 0, 0), (no, no, no));
+            assert_eq!(of(state, 113_153, 160_768, 47_616, 3), (yes, yes, None));
+            assert_eq!(of(state, 5000, 5000, 0, 0), (no, no, None));
             // one byte is on its way: it could be either
-            assert_eq!(of(state, 5000, 5000, 0, 1), (None, None));
+            assert_eq!(of(state, 5000, 5000, 0, 1), (None, None, None));
             assert_eq!(of(state, 4000, 5000, 0, 1).0, None);
             // no kernel counts so
-            assert_eq!(of(state, 2, 0, 0, 0).0, None);
+            assert_eq!(of(state, 3, 0, 0, 0).0, None);
             assert_eq!(of(state, 2, 0, 1, 0).0, None);
             assert_eq!(of(state, u64::MAX, 0, 0, 0).0, None);
         }
         // this end is done and the other one knows
-        assert_eq!((of(5, 102, 100, 0, 0).0, of(5, 101, 100, 0, 0).0), (Some(true), Some(false)));
+        assert_eq!((of(5, 102, 100, 0, 0).0, of(5, 101, 100, 0, 0).0), (yes, no));
         // closed: one more can be the SYN, or the FIN
-        assert_eq!((of(7, 102, 100, 0, 0).0, of(7, 101, 100, 0, 0).0, of(7, 100, 100, 0, 0).0), (Some(true), None, None));
+        assert_eq!((of(7, 102, 100, 0, 0).0, of(7, 101, 100, 0, 0).0, of(7, 100, 100, 0, 0).0), (yes, None, None));
         // its FIN is on its way
-        assert_eq!((of(4, 101, 100, 0, 1).0, of(9, 101, 100, 0, 1).0, of(4, 100, 100, 0, 1).0), (Some(true), Some(true), None));
+        assert_eq!((of(4, 101, 100, 0, 1).0, of(9, 101, 100, 0, 1).0, of(4, 100, 100, 0, 1).0), (yes, yes, None));
         // cleared by SO_LINGER 0; refused
-        assert_eq!((of(7, 0, 0, 0, 0), connected(7, 0, &[0; 280])), ((None, None), Some(true)));
-        assert!((0..=280).all(|n| connected(1, 7, &vec![0xff; n]).is_none()));
+        assert_eq!((of(7, 0, 0, 0, 0), connected(7, 0, &[0; 280])), ((None, None, None), Some((yes, yes))));
+        assert!((0..=280).all(|n| connected(1, 7, &vec![0xff; n]).is_none_or(|(a, b)| a.is_none() && b.is_none())));
         // with bytes on their way: state, acked, sent, sent again, queued, not sent yet
-        let of = |state: u8, acked: u64, sent: u64, again: u64, queued: u32, unsent: u32| {
-            let mut b = [0; 280];
-            for (at, n) in [(120, acked), (200, sent), (208, again)] {
-                b[at..at + 8].copy_from_slice(&n.to_ne_bytes());
-            }
-            (b[24], b[192]) = (1, 1);
-            b[144..148].copy_from_slice(&unsent.to_ne_bytes());
-            connected(state, queued, &b)
-        };
+        let of = |state: u8, acked: u64, sent: u64, again: u64, queued: u32, unsent: u32| connected(state, queued, &info([acked, sent, again], &[(WAY, 1), (SEGMENTS, 1), (DELIVERED, 1), (UNSENT, unsent)])).unwrap_or_default().1;
         // an upload, the same from the side that was connected to, and one that nobody acknowledges any more
-        assert_eq!((of(1, 101, 5100, 0, 9000, 4000), of(1, 100, 5100, 0, 9000, 4000)), (Some(true), Some(false)));
-        assert_eq!(of(8, 101, 20_372, 4_344, 15_928, 0), Some(true));
-        assert_eq!((of(4, 1, 100, 0, 101, 0), of(4, 0, 100, 0, 101, 0)), (Some(true), None));
+        assert_eq!((of(1, 101, 5100, 0, 9000, 4000), of(1, 100, 5100, 0, 9000, 4000)), (yes, no));
+        assert_eq!(of(8, 101, 20_372, 4_344, 15_928, 0), yes);
+        assert_eq!((of(4, 1, 100, 0, 101, 0), of(4, 0, 100, 0, 101, 0)), (yes, None));
         assert_eq!(of(1, 5, 100, 0, 3, 9), None);
+    }
+
+    /// The kernel reads the state first and the counters once whoever closes the socket is done with it: the side that
+    /// answered can look open, with a FIN in its counters that looks like a SYN.
+    #[test]
+    fn counters_younger_than_the_state() {
+        // 50 bytes sent in one segment: how many bytes and segments arrived, and what else there is
+        let of = |state: u8, queued: u32, acked: u64, arrived: u32, more: &[(usize, u32)]| connected(state, queued, &info([acked, 50, 0], &[&[(SPACE, 1), (SEGMENTS, 1), (DELIVERED, arrived)], more].concat())).unwrap();
+        let (yes, no) = (Some(true), Some(false));
+        for state in [1, 4, 8, 9, 11, 7] {
+            let open = matches!(state, 1 | 8);
+            // as Linux 6.18 gives it for a server in LAST-ACK: the SYN-ACK, the 50 bytes and the FIN arrived
+            assert_eq!(of(state, 0, 51, 3, &[]), (no, no), "{state}");
+            // the same of the side that connected
+            assert_eq!(of(state, 0, 52, 3, &[]), (yes, yes), "{state}");
+            // no FIN, or one that went with the 50 bytes: only that it is still open at the next look says more
+            assert_eq!(of(state, 0, 51, 2, &[]), (None, open.then_some(true)), "{state}");
+            assert_eq!(of(state, 50, 51, 2, &[]), (None, None), "{state}");
+            // a segment that was sent again, or arrived twice, can be the third
+            for more in [(AGAIN, 1), (TWICE, 1)] {
+                assert_eq!(of(state, 0, 51, 3, &[more]), (None, open.then_some(true)), "{state}");
+            }
+        }
+        // the FIN is on its way, or can't be sent yet, as the other end takes nothing
+        for state in [1, 4, 8, 9] {
+            assert_eq!((of(state, 1, 51, 2, &[(WAY, 1)]), of(state, 1, 50, 2, &[(WAY, 1)])), ((yes, yes), (None, no)), "{state}");
+            assert_eq!(of(state, 9, 51, 2, &[(UNSENT, 9)]).0, yes, "{state}");
+        }
+    }
+
+    /// The side that was connected to, and closed between the reading of its state and that of its counters (each of them seen,
+    /// on Linux 6.18): its FIN isn't the other side's SYN.
+    #[test]
+    fn closed_while_it_was_read() {
+        // state, acked, sent, on their way, segments with data, delivered with the SYN's, not sent yet
+        let of = |state: u8, acked: u64, sent: u64, way: u32, segs: u32, done: u32, unsent: u32| connected(state, 0, &info([acked, sent, 0], &[(WAY, way), (SPACE, 1), (UNSENT, unsent), (SEGMENTS, segs), (DELIVERED, done)])).unwrap_or_default();
+        for (state, n) in [(1, 5000), (1, 1), (1, 100), (8, 312), (4, 5000), (9, 312), (9, 100)] {
+            assert_eq!(of(state, n + 1, n, 0, 1, 3, 0), (Some(false), Some(false)), "{state}, {n} bytes");
+        }
+        // the one that connected: open, also with nothing sent (with bytes on their way nothing is known); its FIN on its way, or behind bytes that the other end has no room for
+        assert_eq!((of(1, 5001, 5000, 0, 1, 2, 0).1, of(8, 1, 0, 0, 0, 1, 0).1, of(1, 101, 5100, 1, 2, 2, 0).1), (Some(true), Some(true), None));
+        assert_eq!((of(4, 5001, 5000, 1, 1, 2, 0).1, of(4, 5001, 5000, 0, 1, 2, 700).1), (Some(true), Some(true)));
+    }
+
+    /// The other end says that it got some of it twice, as often as it likes, and that counts as arrived: on every kernel
+    /// where the connection has no SACK, and with it before Linux 5.9. An outgoing connection stays one (6 segments
+    /// were seen on Linux 6.18 without SACK, 17 on RHEL 8's 4.18 with it).
+    #[test]
+    fn the_other_end_cannot_make_it_incoming() {
+        let of = |sack: bool, acked: u64, sent: u64, way: u32, segs: u32, done: u32, twice: u32| {
+            let mut b = info([acked, sent, 0], &[(WAY, way), (SPACE, 1), (SEGMENTS, segs), (DELIVERED, done), (TWICE, twice)]);
+            b[5] = if sack { 2 } else { 0 };
+            [1, 8].map(|state| connected(state, 0, &b).unwrap())
+        };
+        let (out, perhaps) = ([(Some(true), Some(true)); 2], [(None, Some(true)); 2]);
+        for arrived in 5..9 {
+            assert_eq!(of(false, 801, 800, 0, 4, arrived, 0), perhaps, "{arrived}");
+        }
+        assert_eq!([of(true, 1601, 1600, 0, 8, 10, 1), of(true, 1601, 1600, 0, 8, 17, 8)], [perhaps; 2]);
+        // this end closes in between: its FIN is on its way for as long as the line is
+        for n in [1, 100, 900] {
+            assert_eq!([of(true, n + 1, n, 1, 1, 2, 0), of(false, n + 1, n, 1, 1, 2, 0)], [out; 2], "{n}");
+        }
+        // what came in is still told from it where nothing can have arrived twice
+        assert_eq!(of(true, 801, 800, 0, 4, 6, 0), [(Some(false), Some(false)); 2]);
+        // one packet of an upload overtakes another: 100 bytes are acknowledged, and of three more segments one has arrived
+        let of = |acked: u64| connected(1, 5000, &info([acked, 5100, 0], &[(WAY, 3), (SACKED, 1), (SPACE, 1), (SEGMENTS, 4), (DELIVERED, 3)])).unwrap().1;
+        assert_eq!((of(101), of(100)), (Some(true), Some(false)));
     }
 
     /// What this machine itself refused to send (no route, a rule, a full queue) counts as sent, and again when
@@ -852,14 +952,8 @@ mod tests {
     fn refused_here_proves_nothing() {
         // acked, sent, segments with data, again, delivered with the SYN's
         let of = |acked: u64, sent: u64, segs: u32, again: u32, done: u32| {
-            let mut b = [0; 280];
-            b[120..128].copy_from_slice(&acked.to_ne_bytes());
-            b[200..208].copy_from_slice(&sent.to_ne_bytes());
-            for (at, n) in [(156, segs), (100, again), (192, done)] {
-                b[at..at + 4].copy_from_slice(&n.to_ne_bytes());
-            }
-            let t = tcp_info(1, 0, &b).unwrap();
-            (t.out, t.odd)
+            let t = tcp_info(1, 0, &info([acked, sent, 0], &[(SEGMENTS, segs), (AGAIN, again), (DELIVERED, done)])).unwrap();
+            (t.seems, t.odd)
         };
         assert_eq!((of(6, 5, 1, 0, 2), of(5, 5, 1, 0, 2)), ((Some(true), false), (Some(false), false)));
         // one byte of it, as measured; five; a connection that was restored (TCP_REPAIR) has nothing delivered
@@ -1019,7 +1113,7 @@ mod tests {
         assert_eq!((count(n), count(f)), ((43210, 1234), (1234, 43210)));
         assert!(n.tcp.unwrap().rcv_space > 0 && n.tcp.unwrap().rtt_us > 0);
         // which side connected, since Linux 4.19; the answer to the last bytes can still be on its way
-        let side = |s: &Sock, out| [None, Some(out)].contains(&s.tcp.unwrap().out);
+        let side = |s: &Sock, out| [None, Some(out)].contains(&s.tcp.unwrap().seems);
         assert!(side(n, true) && side(f, false), "{n:?} {f:?}");
         // SAFETY: getuid has no preconditions.
         assert_eq!(n.uid, Some(unsafe { libc::getuid() }));
@@ -1040,6 +1134,8 @@ mod tests {
         // the end that closed last got the other's FIN, which counts as a byte
         let what: Vec<_> = got.iter().map(|(s, n)| (s.cookie, s.local, s.remote, count(s), s.uid, s.inode, *n)).collect();
         assert_eq!(what, [(kn, me, to, (43210, 1234), None, None, None), (kf, to, me, (1235, 43210), None, None, None)]);
+        // and the end that was connected to can prove it now, unless something had to be sent twice
+        assert!(side(&got[0].0, true) && side(&got[1].0, false), "{got:?}");
         Some(())
     }
 

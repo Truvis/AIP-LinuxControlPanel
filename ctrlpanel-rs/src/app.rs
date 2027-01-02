@@ -890,6 +890,10 @@ enum Dialog {
     },
 }
 
+/// Two clicks on a row within this are a double click. (A test draws the screen between them, which can take a second on a busy
+/// machine.)
+const DOUBLE_CLICK: Duration = Duration::from_millis(if cfg!(test) { 30_000 } else { 500 });
+
 /// The running TUI: the views, the dialog on top, and the status line.
 pub struct App {
     /// What every view can read.
@@ -1005,19 +1009,19 @@ pub struct App {
     meters: crate::meters::Meters,
 }
 
-/// SIGTERM (kill, a session ending) and SIGHUP (the terminal or the SSH session went away) ask the
-/// panel to leave the way q does: the terminal is restored, a change being applied finishes first, and
+/// SIGTERM (kill, a session ending), SIGHUP (the terminal or the SSH session went away) and SIGINT (kill -INT:
+/// in raw mode Ctrl-C is a key) ask the panel to leave the way q does: the terminal is restored, a change being applied finishes first, and
 /// a file being written is taken away.
 static TERMINATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The handler of both: it only stores to an atomic, which is async-signal-safe.
+/// The handler of all three: it only stores to an atomic, which is async-signal-safe.
 extern "C" fn on_term(_: libc::c_int) {
     TERMINATE.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Let [`on_term`] handle SIGTERM and SIGHUP.
+/// Let [`on_term`] handle SIGTERM, SIGHUP and SIGINT.
 fn leave_on_signals() {
-    for sig in [libc::SIGTERM, libc::SIGHUP] {
+    for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
         // SAFETY: sigaction with initialized structs; the handler only stores to an atomic.
         unsafe {
             let mut old: libc::sigaction = std::mem::zeroed();
@@ -1175,7 +1179,7 @@ impl App {
         let hyperlinks = crate::refs::hyperlinks();
         let mut overlay = crate::refs::Overlay::default();
         while !self.quit {
-            // SIGTERM, SIGHUP: leave as q does; `main_loop` then lets a change in flight finish.
+            // SIGTERM, SIGHUP, SIGINT: leave as q does; `main_loop` then lets a change in flight finish.
             if TERMINATE.load(std::sync::atomic::Ordering::SeqCst) {
                 return Ok(());
             }
@@ -2849,7 +2853,7 @@ impl App {
                 let Some(t) = self.views[cur].table().filter(|t| t.id() == id) else { return };
                 t.click_row(pos);
                 let now = Instant::now();
-                let double = first.is_some_and(|(table, line, key, at)| (table, line) == (id, y) && now.duration_since(at) < Duration::from_millis(500) && t.follow(&key));
+                let double = first.is_some_and(|(table, line, key, at)| (table, line) == (id, y) && now.duration_since(at) < DOUBLE_CLICK && t.follow(&key));
                 self.last_click = t.selected().filter(|_| !double).map(|r| (id, y, r.key.clone(), now));
                 self.filter_done(true);
                 self.views[cur].on_filter();
@@ -3749,6 +3753,14 @@ impl App {
         let full = build(true);
         let width: usize = full.iter().map(|(s, _)| s.width()).sum();
         let mut parts = if width > row.width as usize { build(false) } else { full };
+        // the note comes last: what doesn't fit of it goes at a word, and shows that it does
+        if info.is_some() && !self.toolbar_note.is_empty() && let Some((note, _)) = parts.pop() {
+            let room = (row.width as usize).saturating_sub(parts.iter().map(|(s, _)| s.width()).sum::<usize>() + 3);
+            let text = toolbar_note(&self.toolbar_note, room);
+            if !text.is_empty() {
+                parts.push((Span::styled(format!("   {text}"), note.style), None));
+            }
+        }
         match tab_row {
             Some(t) => clickable_line(f, t, tabs_fit(t.width), Style::new().bg(PANEL)),
             // one row: the tabs first, the filter after them
@@ -5108,7 +5120,7 @@ fn page_action(what: &str) -> bool {
         // the page's own settings, and what it measures or watches as a whole
         "filters", "test message", "geoip", "rule set", "by interface", "masquerade", "ip forwarding", "what is left", "run the checks", "compare all", "who tried ports", "target", "monitoring", "prometheus", "alert log", "open a file", "deep scan", "what was checked", "next group", "start recording", "stop recording", "every n", "keep ", "apply all", "save current", "fail2ban bans",
     ];
-    const WHOLE: &[&str] = &["new", "add", "interface", "window", "export", "capture / stop", "clear"];
+    const WHOLE: &[&str] = &["new", "add", "interface", "window", "export", "capture packets", "stop the capture", "clear"];
     let w = what.to_lowercase();
     WHOLE.contains(&w.as_str()) || STARTS.iter().any(|s| w.starts_with(s))
 }
@@ -5340,6 +5352,12 @@ thread_local! {
 /// How wide the sidebar is: on a wide screen, room for the longest page name.
 fn side_width(screen: u16) -> u16 {
     if screen >= 120 { 25 } else { 22 }
+}
+
+/// A page's note in the `room` the toolbar leaves it: whole, or as many of its words as fit, and nothing where
+/// that would be a word or two.
+fn toolbar_note(note: &str, room: usize) -> String {
+    if note.chars().count() > room && room < 12 { String::new() } else { crate::views::short_text(note, room) }
 }
 
 /// The tree branch drawn before a section's tab `t` in the sidebar: "  ├ " or "  └ " (the last
@@ -5761,10 +5779,11 @@ mod tests {
     }
 
     /// A hang-up (the SSH session dropped, the window closed) asks the panel to leave, as SIGTERM does: it
-    /// ended the panel on the spot, and half an archive stayed behind. One that is ignored stays so.
+    /// ended the panel on the spot, and half an archive stayed behind. So does SIGINT, which left the terminal raw. One
+    /// that is ignored stays so.
     #[test]
     fn a_hang_up_leaves_the_ordinary_way() {
-        for (sig, ignored) in [(libc::SIGHUP, false), (libc::SIGTERM, false), (libc::SIGHUP, true)] {
+        for (sig, ignored) in [(libc::SIGHUP, false), (libc::SIGTERM, false), (libc::SIGINT, false), (libc::SIGHUP, true)] {
             // SAFETY: the child calls only what is async-signal-safe (signal, sigaction, raise, _exit).
             let status = unsafe {
                 match libc::fork() {
@@ -5828,6 +5847,23 @@ mod tests {
         t.draw(|f| app.draw(f)).unwrap();
         let b = t.backend().buffer().clone();
         (0..40).map(|y| (0..120).map(|x| b[(x, y)].symbol().to_string()).collect()).collect()
+    }
+
+    /// What the toolbar has no room for of a page's note goes at a word, and shows that it does; a word or two
+    /// of it would say nothing.
+    #[test]
+    fn a_note_is_cut_at_a_word() {
+        let note = "UDP's bytes: s on Connections counts them";
+        assert_eq!(toolbar_note(note, 41), note);
+        assert_eq!(toolbar_note(note, 40), "UDP's bytes: s on Connections counts…");
+        assert_eq!((toolbar_note(note, 12).as_str(), toolbar_note(note, 11).as_str(), toolbar_note("read-only", 9).as_str()), ("UDP's…", "", "read-only"));
+        // on the screen: a filter that can't be read leaves no room for the whole reason
+        let mut app = at_section(5);
+        app.toolbar_note = "nothing:here: not a word known here. Known: process: pid: unit: user: container:".into();
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(150, 3)).unwrap();
+        t.draw(|f| app.draw_toolbar(f, f.area(), Vec::new())).unwrap();
+        let row: String = (0..150).map(|x| t.backend().buffer()[(x, 1)].symbol().to_string()).collect();
+        assert!(row.contains("   nothing:here: not a word known") && row.trim_end_matches(['│', ' ']).ends_with('…'), "{row}");
     }
 
     /// The box on top: its title.

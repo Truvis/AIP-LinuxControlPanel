@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 /// How long a connect, a read or a write may take.
 pub const TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a whole reply may take: a peer that sends a byte now and then never lets a read time
-/// out.
-const TOTAL: Duration = Duration::from_secs(10);
+/// out. (The tests send 8 MiB and more at a debug build's speed, maybe on a busy machine.)
+const TOTAL: Duration = Duration::from_secs(if cfg!(test) { 120 } else { 10 });
 /// The most a reply may hold (8 MiB): Prometheus pages of large apps run to megabytes.
 const CAP: u64 = 8 << 20;
 

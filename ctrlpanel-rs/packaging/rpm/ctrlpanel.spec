@@ -3,7 +3,7 @@
 # of one version (build-rpm.sh passes PKG_RELEASE as pkg_release; 1 without it), followed by the
 # distribution's tag (the dist macro; build-rpm.sh empties it, as the package is for them all).
 Name:           ctrlpanel
-Version:        0.7.0
+Version:        0.7.1
 Release:        %{!?pkg_release:1}%{?pkg_release}%{?dist}
 Summary:        Linux control panel for the terminal
 License:        MIT
@@ -78,6 +78,13 @@ fi
 %dir %attr(0700,root,root) /var/lib/ctrlpanel
 
 %changelog
+* Sat Jan 02 2027 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.7.1-1
+- Release 0.7.1: repairs for the live list of connections. A container can no longer mislead it
+  with an address, a sender or a DNS name that isn't its own.
+- Both ends of a connection over an address translation are named, and several connections
+  between the same two ends each keep their own site name.
+- Capture says on a narrow terminal whether it still runs; completions of net capture fit.
+
 * Sun Dec 27 2026 ctrlpanel packagers <packagers@ctrlpanel.invalid> - 0.7.0-1
 - Release 0.7.0: a live list of every connection, on Network > Connections and Traffic and as
   "net connections", with watch as text or JSON.

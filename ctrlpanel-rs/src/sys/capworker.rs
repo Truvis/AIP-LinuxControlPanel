@@ -19,7 +19,7 @@
 //!
 //! In the panel (`Worker`): start and `next` belong to one thread, because the process ends with the
 //! thread that started it (prctl(2), PR_SET_PDEATHSIG); the type can't be sent to another. Every frame
-//! is checked, and the first one that can't be ours ends the process, as does a silence of ten seconds.
+//! is checked, and the first one that can't be ours ends the process, as does a silence of half a minute.
 //!
 //! Decoding is the coordinator's part (`Look`); nothing in there may open a file, look up a name or the
 //! time zone, or start a thread: the filter ends the process for it.
@@ -59,7 +59,9 @@ const ROWS_WAIT: usize = 64 << 10;
 const ALL_WAIT: usize = 256 << 10;
 /// The panel's patience: for the first frame, for any frame, and for the end once it was asked for.
 const HELLO: Duration = Duration::from_secs(5);
-const SILENCE: Duration = Duration::from_secs(10);
+/// (Nobody starts it again, and a list can look closer for days: a virtual machine whose host is overloaded can have one of its
+/// processors stand still for more than ten seconds while the others run.)
+const SILENCE: Duration = Duration::from_secs(30);
 const ENDING: Duration = Duration::from_secs(2);
 /// All the time `next` gives it to come to an end once it was asked to, whatever it still sends.
 const ENDED: Duration = Duration::from_secs(10);
@@ -507,6 +509,7 @@ impl<'a> Work<'a> {
                 ToWorker::Setup(_) => return Err("a second setup".into()),
                 ToWorker::Place(p, more) => {
                     self.place.here.extend(p.here);
+                    self.place.there.extend(p.there);
                     self.place.inner.extend(p.inner);
                     self.place.ports.extend(p.ports);
                     if !more {
@@ -908,7 +911,7 @@ impl Worker {
     }
 
     /// The next frame, waiting for it so long at most. An error is the end: the process has gone, or was
-    /// ended because of what it sent or because it was silent for ten seconds.
+    /// ended because of what it sent or because it was silent for half a minute.
     pub fn next(&mut self, wait: Duration) -> Result<Option<FromWorker>, String> {
         let from = Instant::now();
         let r = self.frame(wait);
@@ -1021,14 +1024,15 @@ impl Worker {
 
     /// Tell it the addresses and interfaces of this machine, when they have changed.
     pub fn place(&mut self, p: &Place) -> Result<(), String> {
-        let (here, inner, ports): (Vec<_>, Vec<_>, Vec<_>) = (p.here.iter().copied().collect(), p.inner.iter().copied().collect(), p.ports.iter().copied().collect());
+        let (here, there): (Vec<_>, Vec<_>) = (p.here.iter().copied().collect(), p.there.iter().copied().collect());
+        let (inner, ports): (Vec<_>, Vec<_>) = (p.inner.iter().copied().collect(), p.ports.iter().copied().collect());
         // in pieces that fit a frame: a node of a cluster can have thousands of addresses
-        let n = here.len().max(inner.len()).max(ports.len()).div_ceil(PLACE_MAX).max(1);
+        let n = here.len().max(there.len()).max(inner.len()).max(ports.len()).div_ceil(PLACE_MAX).max(1);
         for i in 0..n {
             fn piece<T: Copy + Eq + std::hash::Hash>(v: &[T], i: usize) -> std::collections::HashSet<T> {
                 v.iter().skip(i * PLACE_MAX).take(PLACE_MAX).copied().collect()
             }
-            self.say(&mut ToWorker::Place(Box::new(Place { here: piece(&here, i), inner: piece(&inner, i), ports: piece(&ports, i) }), i + 1 < n))?;
+            self.say(&mut ToWorker::Place(Box::new(Place { here: piece(&here, i), there: piece(&there, i), inner: piece(&inner, i), ports: piece(&ports, i) }), i + 1 < n))?;
         }
         Ok(())
     }
@@ -1132,10 +1136,12 @@ pub(crate) mod tests {
     use super::*;
     use crate::sys::flow::{Flow, Key, Over};
     use std::io::{pipe, PipeReader, PipeWriter, Read};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
 
     /// So many packets, then nothing (or the end of the file).
     struct Fake {
-        left: u32,
+        left: Arc<AtomicU32>,
         ends: bool,
         /// Never readable: its writer stays open beside it.
         quiet: (PipeReader, PipeWriter),
@@ -1146,11 +1152,12 @@ pub(crate) mod tests {
             (!self.ends).then(|| self.quiet.0.as_fd())
         }
         fn next(&mut self, p: &mut Packet) -> Result<Got, String> {
-            if self.left == 0 {
+            let left = self.left.load(Ordering::Relaxed);
+            if left == 0 {
                 return Ok(if self.ends { Got::Over("the end".into()) } else { Got::Nothing });
             }
-            self.left -= 1;
-            *p = Packet { sec: 5, len: self.left, data: vec![7; 3_000], ..Default::default() };
+            self.left.store(left - 1, Ordering::Relaxed);
+            *p = Packet { sec: 5, len: left - 1, data: vec![7; 3_000], ..Default::default() };
             Ok(Got::Packet)
         }
         fn dropped(&mut self) -> u64 {
@@ -1181,7 +1188,7 @@ pub(crate) mod tests {
         }
         fn changed(&mut self) -> Vec<FromWorker> {
             let any = "10.0.0.1:1".parse().unwrap();
-            vec![FromWorker::Flow(Box::new(Flow { id: 1, key: Key { l4: 17, a: any, b: any }, ours: None, ifindex: [0; 2], vlan: None, app: "".into(), sure: false, note: String::new(), name: String::new(), name_by: None, packets: [self.n, 0], payload: [0; 2], bytes: [0; 2], first: 0, last: 0, answered: false, ended: Some(Over::Fin), tried: 0 }))]
+            vec![FromWorker::Flow(Box::new(Flow { id: 1, key: Key { l4: 17, a: any, b: any }, ours: None, ifindex: [0; 2], out: [false; 2], down: [0; 2], vlan: None, app: "".into(), sure: false, note: String::new(), name: String::new(), name_by: None, packets: [self.n, 0], payload: [0; 2], bytes: [0; 2], first: 0, last: 0, answered: false, ended: Some(Over::Fin), tried: 0 }))]
         }
         fn line(&mut self, p: &Packet, m: &Mark) -> Line {
             Line { info: format!("late {}", p.len), l4: u8::from(m.app.is_some()), ..Default::default() }
@@ -1200,15 +1207,19 @@ pub(crate) mod tests {
         from: PipeReader,
         inbox: Inbox,
         thread: std::thread::JoinHandle<Result<(), String>>,
+        /// Packets it hasn't read yet.
+        left: Arc<AtomicU32>,
     }
 
     fn run(left: u32, ends: bool, setup: Setup) -> Run {
         let ((r1, to), (from, w2)) = (pipe().unwrap(), pipe().unwrap());
+        let rest = Arc::new(AtomicU32::new(left));
+        let left = rest.clone();
         let thread = std::thread::spawn(move || {
             caprights::dont_wait(w2.as_fd()).unwrap();
             Work::new(Box::new(Fake { left, ends, quiet: pipe().unwrap() }), Box::<Count>::default(), None, r1.as_fd(), w2.as_fd()).run()
         });
-        let mut r = Run { to, from, inbox: Inbox::default(), thread };
+        let mut r = Run { to, from, inbox: Inbox::default(), thread, left: rest };
         r.say(ToWorker::Setup(setup));
         r
     }
@@ -1249,6 +1260,10 @@ pub(crate) mod tests {
     fn a_reader_that_does_not_read_loses_old_rows_and_no_totals() {
         let mut r = run(30_000, false, Setup { rows: Rows::Newest, ..Default::default() });
         std::thread::sleep(Duration::from_millis(1_300));
+        // (longer on a busy machine)
+        while r.left.load(Ordering::Relaxed) > 0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         r.say(ToWorker::Stop);
         let (mut rows, flow, e) = r.all();
         assert_eq!((e.why, e.counts.read, e.counts.passed, e.counts.undecodable, e.counts.dropped, flow), (Why::Asked, 30_000, 30_000, 1, 3, 30_000));
@@ -1362,7 +1377,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_process_that_lies_or_hangs_or_dies_is_ended_and_the_reason_said() {
-        let flow = r#"{"Flow":{"id":1,"key":{"l4":6,"a":"1.2.3.4:1","b":"1.2.3.4:2"},"ours":null,"ifindex":[1,1],"vlan":null,"app":"tls","sure":true,"note":"","name":"","name_by":null,"packets":[1,1],"payload":[1,1],"bytes":[1,1],"first":1,"last":1,"answered":true,"ended":null,"tried":0}}"#;
+        let flow = r#"{"Flow":{"id":1,"key":{"l4":6,"a":"1.2.3.4:1","b":"1.2.3.4:2"},"ours":null,"ifindex":[1,1],"out":[false,false],"down":[0,0],"vlan":null,"app":"tls","sure":true,"note":"","name":"","name_by":null,"packets":[1,1],"payload":[1,1],"bytes":[1,1],"first":1,"last":1,"answered":true,"ended":null,"tried":0}}"#;
         let end = r#"{"End":{"why":"Count","note":"","counts":{"read":0,"passed":0,"bytes":0,"dropped":0,"rows_lost":0,"undecodable":0,"left_out":0,"file":null},"millis":0,"first":0,"last":0}}"#;
         let hello = r#"{"Hello":{"uid":65534,"gid":65534,"groups":0,"caps":0,"bounding":0,"no_new_privs":true,"seccomp":true,"stayed":false,"notes":[]}}"#;
         for (script, good, why) in [
@@ -1397,7 +1412,7 @@ pub(crate) mod tests {
         w.silent = SILENCE - Duration::from_millis(1_500);
         w.looked = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
         assert_eq!(w.next(Duration::ZERO), Ok(None), "away for five seconds isn't five seconds of silence");
-        assert!(w.next(Duration::from_secs(5)).unwrap_err().contains("silent for 10 seconds"));
+        assert!(w.next(Duration::from_secs(5)).unwrap_err().contains("silent for 30 seconds"));
         // frames without end after it was asked to stop: a few seconds, not as long as it likes
         let beat = said(r#"{"Beat":{"read":0,"passed":0,"bytes":0,"dropped":0,"rows_lost":0,"undecodable":0,"left_out":0,"file":null}}"#);
         let mut w = fake(&format!("while :; do {beat}sleep 0.2; done"));

@@ -2147,11 +2147,10 @@ mod tests {
     #[test]
     fn no_script_takes_long() {
         for unit in ["$(", "`", "\\`", "((", "$((", "(", "( ", "{ ", "if ", "${a:-", "\"$(", "<(", "<<E\n", "case x in a) ", "f() { ", "$'\\x", "a=(", "a=$a;", "$a ", "[[ ", "cd /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;./x;", "find -exec ", "env ", "sh -c '", "\u{e9}", "\\", "\"", "'", "a|", "a\n"] {
-            let t = std::time::Instant::now();
-            // on the small stack a thread has
+            // on the small stack a thread has; by the processor's time of that
             let text = unit.repeat(JUDGED / unit.len());
-            let v = std::thread::spawn(move || (judge(&text, true), umasks(&text)).0).join().unwrap();
-            assert!(t.elapsed().as_secs() < 10, "{unit:?}: {:?}", t.elapsed());
+            let (v, took) = std::thread::spawn(move || ((judge(&text, true), umasks(&text)).0, crate::sys::conns::worked())).join().unwrap();
+            assert!(took.as_secs() < 10, "{unit:?}: {took:?}");
             if ["$(", "( ", "{ ", "if ", "f() { "].contains(&unit) {
                 assert!(v.iter().any(|s| s.what == TOO_DEEP && !s.sure), "{unit:?}: {v:?}");
             }

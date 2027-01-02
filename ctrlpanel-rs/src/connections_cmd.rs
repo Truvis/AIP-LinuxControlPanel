@@ -53,6 +53,8 @@ const HEARD: i64 = 100;
 const STALLED: Duration = Duration::from_secs(1);
 /// Changes that wait to be printed; a reader slower than that is told that some were lost.
 const WAITING: usize = 10_000;
+/// How often connections are forgotten whose end nobody told.
+const FORGET_EVERY: Duration = Duration::from_secs(60);
 
 /// What was asked for.
 #[derive(Debug, Default, PartialEq)]
@@ -1075,6 +1077,9 @@ struct Watch {
     passed: HashSet<u64>,
     /// Those that the filter can't tell yet, as their packets are still to be read.
     waits: HashSet<u64>,
+    /// Of all those, the ones that the list didn't have when it was asked last, and when that was.
+    absent: HashSet<u64>,
+    swept: Instant,
     /// The number of the list that was last asked for answers; 0 when there is somebody new to ask for.
     asked_of: u64,
     /// Once it is over: when that was, how long it had watched, and when the first look after it was. What
@@ -1098,7 +1103,7 @@ struct Watch {
 impl Watch {
     fn new(ask: Ask, json: bool) -> Watch {
         let bases = Bases::here(&ask.filter);
-        Watch { ask, json, host: sanitize(crate::util::read_trim("/proc/sys/kernel/hostname").as_str()), run: now_ms(), bases, place: Box::new(|c| geo::shared().lookup(c.remote.ip())), user: Box::new(account_names()), told: HashMap::new(), before: HashSet::new(), passed: HashSet::new(), waits: HashSet::new(), asked_of: 0, until: None, took: Duration::ZERO, last_look: None, lacked: Status::default(), stalled: false, said: HashSet::new(), cut: None, unplaced: None, sum: Sum::default() }
+        Watch { ask, json, host: sanitize(crate::util::read_trim("/proc/sys/kernel/hostname").as_str()), run: now_ms(), bases, place: Box::new(|c| geo::shared().lookup(c.remote.ip())), user: Box::new(account_names()), told: HashMap::new(), before: HashSet::new(), passed: HashSet::new(), waits: HashSet::new(), absent: HashSet::new(), swept: Instant::now(), asked_of: 0, until: None, took: Duration::ZERO, last_look: None, lacked: Status::default(), stalled: false, said: HashSet::new(), cut: None, unplaced: None, sum: Sum::default() }
     }
 
     /// Print what comes until it is stopped, the time is up or nobody reads. A change comes with the look
@@ -1149,10 +1154,13 @@ impl Watch {
                 Err(RecvTimeoutError::Timeout) if closed() => return Ended::Pipe,
                 Err(RecvTimeoutError::Timeout) => {
                     quiet = true;
-                    if let Some(s) = look()
-                        && let Err(e) = self.answers(&s, false, out)
-                    {
-                        return self.broken(&e, &Change::Lost, begun);
+                    if let Some(s) = look() {
+                        if let Err(e) = self.answers(&s, false, out) {
+                            return self.broken(&e, &Change::Lost, begun);
+                        }
+                        if self.swept.elapsed() >= FORGET_EVERY {
+                            self.forget(&s);
+                        }
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => {
@@ -1452,6 +1460,22 @@ impl Watch {
             self.sum.asked = self.told.values().filter(|t| **t == Told::Asked).count();
         }
         Ok(())
+    }
+
+    /// Forget connections whose end is never told: a full list drops those that move the least, and changes are lost when the
+    /// reader is slow. A watch can run for days. One that has just closed can have left the list before its change is
+    /// here, so it goes when it isn't there the second time.
+    fn forget(&mut self, s: &Snapshot) {
+        let there: HashSet<u64> = s.rows.iter().map(|c| c.id).collect();
+        let all = self.told.keys().chain(&self.before).chain(&self.passed).chain(&self.waits);
+        let (gone, absent): (HashSet<u64>, HashSet<u64>) = all.filter(|id| !there.contains(id)).copied().partition(|id| self.absent.contains(id));
+        for id in &gone {
+            self.told.remove(id);
+            for set in [&mut self.before, &mut self.passed, &mut self.waits] {
+                set.remove(id);
+            }
+        }
+        (self.absent, self.swept) = (absent, Instant::now());
     }
 
     /// What may be missing, by this list and what was counted since the start; at the start only what stays
@@ -2586,23 +2610,25 @@ AGE  PROGRAM           PID  DIR         REMOTE                                  
             (s.seq, s.at) = (seq, at);
             Arc::new(s)
         };
-        let within = |second: u64, v: Vec<Arc<Snapshot>>| {
+        // (short limits only where one is to be reached: on a busy machine nothing may happen for a second)
+        let within = |[first, second, names]: [u64; 3], v: Vec<Arc<Snapshot>>| {
             let n = Cell::new(0);
-            two_looks(&|seen| { let s = v.get(n.get().min(v.len().max(1) - 1))?; n.set(n.get() + 1); (s.seq != seen).then(|| s.clone()) }, &mut |_| true, ms(60), ms(second), ms(100)).map(|s| s.seq)
+            two_looks(&|seen| { let s = v.get(n.get().min(v.len().max(1) - 1))?; n.set(n.get() + 1); (s.seq != seen).then(|| s.clone()) }, &mut |_| true, ms(first), ms(second), ms(names)).map(|s| s.seq)
         };
-        let play = |v| within(200, v);
-        assert_eq!(play(vec![]), None);
+        const LONG: u64 = 60_000;
+        let play = |v| within([LONG; 3], v);
+        assert_eq!(within([60, LONG, LONG], vec![]), None);
         let (h, r) = (How::Holder, Some(1.0));
         assert_eq!(play(vec![at(1, 0, None, h), at(2, 300, None, h), at(3, 1000, r, h), at(4, 2000, r, h)]), Some(3));
         // the name of a container that a row needs is waited for, but not for long
         let naming = |s: Arc<Snapshot>| { let mut s = (*s).clone(); s.status.naming = true; Arc::new(s) };
         assert_eq!(play(vec![at(1, 0, None, h), naming(at(2, 1000, r, h)), naming(at(3, 2000, r, h)), at(4, 3000, r, h), at(5, 4000, r, h)]), Some(4));
         let begun = Instant::now();
-        assert_eq!(within(60_000, vec![at(1, 0, None, h), naming(at(2, 1000, r, h))]), Some(2));
+        assert_eq!(within([LONG, LONG, 100], vec![at(1, 0, None, h), naming(at(2, 1000, r, h))]), Some(2));
         assert!((100..30_000).contains(&begun.elapsed().as_millis()), "{:?}", begun.elapsed());
         // a program is still looked for, or no rate comes: a little longer, then what there is
         assert_eq!(play(vec![at(1, 0, None, h), at(2, 1000, r, How::NotYet), at(3, 2000, r, h), at(4, 3000, r, h)]), Some(3));
-        assert_eq!(play(vec![at(1, 0, None, h), at(2, 1000, None, h)]), Some(2));
+        assert_eq!(within([LONG, 200, LONG], vec![at(1, 0, None, h), at(2, 1000, None, h)]), Some(2));
         // nothing that could have a rate: no need to wait for one
         let udp = |seq, at: i64| { let mut s = sample(); s.rows = vec![s.rows[9].clone()]; (s.seq, s.at) = (seq, at); s };
         assert!(rated(&udp(1, 0), &udp(2, 1000)) && !rated(&udp(1, 0), &udp(2, 100)));
@@ -2819,6 +2845,30 @@ AGE  PROGRAM           PID  DIR         REMOTE                                  
         assert!(out.got.is_empty() && (w.sum.opened, w.sum.already, w.told.len()) == (0, 1, 1));
     }
 
+    /// A watch for days beside a list that is full, or a reader that is slow: the end of many is never told. They don't stay for ever.
+    #[test]
+    fn a_watch_for_days_forgets_what_the_list_has_dropped() {
+        let s = sample();
+        for words in ["watch", "watch filter state:open", "watch packets filter app:tls"] {
+            let mut w = a_watch(words, false);
+            let c = |id, state| Arc::new(Conn { id, state, seen: None, ..(*s.rows[0]).clone() });
+            let kept = |w: &Watch| w.told.len() + w.before.len() + w.passed.len() + w.waits.len() + w.absent.len();
+            for day in 0..50u64 {
+                for n in 0..100 {
+                    w.change(&if n % 2 == 0 { Change::Opened(c(day * 100 + n, State::New)) } else { Change::Already(c(day * 100 + n, State::New)) }, &mut io::sink()).unwrap();
+                }
+                // the last two of each day are still there, and one that closed is just on its way
+                w.forget(&Snapshot { rows: vec![c(day * 100 + 98, State::New), c(day * 100 + 99, State::New)], ..Default::default() });
+            }
+            assert!(kept(&w) <= 800, "{words}: {}", kept(&w));
+            assert!(w.told.contains_key(&4998) || w.passed.contains(&4998), "{words}");
+            for _ in 0..2 {
+                w.forget(&Snapshot { rows: vec![c(4998, State::New)], ..Default::default() });
+            }
+            assert!(w.told.keys().chain(&w.before).chain(&w.passed).chain(&w.waits).all(|id| *id == 4998) && w.absent.is_empty(), "{words}");
+        }
+    }
+
     /// A program found late: the filter picks the connection only as it closes. Its opening is told then,
     /// and what the filter can't tell at the end is counted, once.
     #[test]
@@ -2866,10 +2916,12 @@ AGE  PROGRAM           PID  DIR         REMOTE                                  
     /// go: what was missing then is missing from the sum, though the last look lacks nothing.
     #[test]
     fn a_watch_remembers_what_its_looks_lacked() {
-        let begun = Instant::now();
+        // (by number, not by time: a busy machine can take a second for the first)
+        let looks = Cell::new(0);
         let look = || {
             let mut s = Snapshot { seq: 1, at: now_ms(), ..Default::default() };
-            if begun.elapsed() < Duration::from_millis(400) {
+            looks.set(looks.get() + 1);
+            if looks.get() < 4 {
                 s.status = Status { no_diag: Some("once".into()), no_closes: Some("too many".into()), deaf: 2, refused: 1, no_udp: true, left_out: 3, unseen: Some("why"), ..Default::default() };
             }
             Some(Arc::new(s))

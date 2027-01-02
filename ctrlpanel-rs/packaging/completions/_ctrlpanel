@@ -448,9 +448,21 @@ _ctrlpanel() {
           elif (( CURRENT >= 3 )) && [[ $words[2] == capture ]]; then
             if [[ $words[CURRENT-1] == (write|read) ]]; then
               _files && ret=0
-            else
+            elif (( ${words[3,CURRENT-1][(I)filter]} )); then
+              if [[ $words[CURRENT-1] != (host|net|port|portrange) ]]; then
+                local -a whole=(host net port portrange src dst and or not tcp udp icmp icmp6 arp ip ip6 dns mdns llmnr tls http ssh dhcp ntp quic mysql postgresql redis mqtt ftp wireguard openvpn snmp stun bittorrent ssdp netbios)
+                compadd -a whole && ret=0
+              fi
+            elif [[ $words[CURRENT-1] == (seconds|count|snap|size) ]]; then
+              _message 'a number'
+            elif [[ $words[3] == read ]]; then
+              _values 'keyword' 'count[packets at most]' 'quiet[the sums only]' 'whole[request lines with what follows their ?]' 'filter[which packets]' && ret=0
+            elif (( CURRENT == 3 )); then
+              # an interface, any or read come first, if at all
               local -a ifs=(/sys/class/net/*(N:t) any)
               _alternative 'interfaces:interface:compadd -a ifs' 'words:keyword:(read seconds count snap size write promisc quiet whole filter)' && ret=0
+            else
+              _values 'keyword' 'seconds[how long]' 'count[packets at most]' 'snap[bytes of each packet]' 'size[megabytes of the file at most]' 'write[save them as a pcap]' 'promisc[also other hosts'\'' packets]' 'quiet[the sums only]' 'whole[request lines with what follows their ?]' 'filter[which packets]' && ret=0
             fi
           elif (( CURRENT >= 3 )) && [[ $words[2] == connections ]]; then
             if (( ${words[3,CURRENT-1][(I)filter]} )); then

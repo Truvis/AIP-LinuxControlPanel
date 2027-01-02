@@ -24,6 +24,7 @@ mod netdiag;
 mod netcap;
 // Network › Connections and Traffic: the live list of connections.
 mod netlive;
+pub(crate) use netlive::short_text;
 mod netmon;
 // updates (security ones flagged), installed packages, search, install and remove
 mod packages;

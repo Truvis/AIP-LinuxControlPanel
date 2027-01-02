@@ -406,6 +406,38 @@ fn bash_offers_the_options_a_command_takes() {
     assert!(wrong.is_empty(), "the bash completion and the program differ:\n  {}", wrong.join("\n  "));
 }
 
+/// What the completions offer for `net capture` is what it takes there: an interface at the start alone, for a
+/// file only what reading one takes, and after `filter` the words of a filter, every one of them.
+#[test]
+fn completions_of_net_capture_follow_it() {
+    let filter = ["host", "net", "port", "portrange", "src", "dst", "and", "or", "not"].into_iter().chain(crate::sys::netcap::FILTER_PROTOS.iter().copied()).collect::<std::collections::BTreeSet<_>>();
+    for (shell, text) in [("bash", BASH), ("zsh", ZSH), ("fish", FISH)] {
+        let list = text.lines().find(|l| l.contains("host net port portrange src dst")).map(|l| l.split(['(', ')', '\'']).find(|p| p.starts_with("host net port portrange src")).unwrap_or("")).unwrap_or("");
+        assert_eq!(list.split(' ').collect::<std::collections::BTreeSet<_>>(), filter, "{shell}");
+    }
+    if !crate::util::which("bash") {
+        eprintln!("bash isn't installed: what its completion offers wasn't checked");
+        return;
+    }
+    let lines = ["", "eth0 ", "seconds ", "seconds 5 ", "read a.pcap ", "read a.pcap count ", "eth0 quiet filter ", "filter port ", "filter port 53 "];
+    let ask: String = lines.iter().map(|l| format!("COMP_LINE='ctrlpanel net capture {l}'; COMP_POINT=${{#COMP_LINE}}; COMPREPLY=(); _ctrlpanel; echo \"${{COMPREPLY[*]}}\"\n")).collect();
+    let out = std::process::Command::new("bash").args(["--norc", "-c", &format!("{BASH}\n{ask}")]).output().unwrap();
+    let out = String::from_utf8_lossy(&out.stdout);
+    let offered: Vec<Vec<&str>> = out.lines().map(|l| l.split_whitespace().collect()).collect();
+    assert_eq!(offered.len(), lines.len(), "{out}");
+    let words = ["seconds", "count", "snap", "size", "write", "promisc", "quiet", "whole", "filter"];
+    assert!(["any", "read", "filter"].iter().all(|w| offered[0].contains(w)), "{:?}", offered[0]);
+    for (i, want) in [(1, &words[..]), (2, &[]), (3, &words[..]), (4, &["count", "quiet", "whole", "filter"]), (5, &[]), (7, &[])] {
+        let (mut got, mut want) = (offered[i].clone(), want.to_vec());
+        got.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(got, want, "after net capture {}", lines[i]);
+    }
+    for i in [6, 8] {
+        assert_eq!(offered[i].iter().copied().collect::<std::collections::BTreeSet<_>>(), filter, "after net capture {}", lines[i]);
+    }
+}
+
 /// A number after a dash is an argument, not an option: a nice value, an OOM adjustment, a day of
 /// `troubleshoot history`, all of them documented and all refused as unknown options.
 #[test]

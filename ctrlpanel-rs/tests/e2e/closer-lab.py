@@ -27,6 +27,7 @@ are gone at once, each a process of its own; and connections whose bytes say wha
     closer-lab.py twice ADDR PORT NAME NAME  two TLS connections from one port, the second right after the first was reset
     closer-lab.py knock FROM TO DEV N OPEN   N closed ports asked for by an address that nobody has, and 40 half
                                              connections to the port OPEN: written straight to the link DEV
+    closer-lab.py forge FROM PORT TO PORT N  N datagrams with a sender of our choice, as root in a container can send them
     closer-lab.py proof                      its own AES, GCM and QUIC keys against the examples of RFC 9001
 
 KEEP: seconds that the connection stays, less at SIGTERM; it prints "ready" once everything has been said. What was
@@ -737,6 +738,16 @@ def knock(come_from, to, dev, n, is_open):
     print(json.dumps({"ports": int(n), "half": 40}), flush=True)
 
 
+def forge(come_from, own_port, to, port, n):
+    s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+    u = struct.pack("!HHHH", int(own_port), int(port), 108, 0) + b"z" * 100
+    for _ in range(int(n)):
+        # (the kernel fills in the length and the checksum: raw(7))
+        s.sendto(struct.pack("!BBHHHBBH", 0x45, 0, 0, 0, 0, 64, 17, 0) + socket.inet_aton(come_from) + socket.inet_aton(to) + u, (to, 0))
+        time.sleep(0.05)
+    print(json.dumps({"sent": int(n)}), flush=True)
+
+
 def main():
     signal.signal(signal.SIGTERM, lambda *_: told.set())
     a = sys.argv[1:]
@@ -746,7 +757,7 @@ def main():
         return proof()
     if a[:1] == ["crowd"] and len(a) == 6:
         return crowd(a[1], a[2], int(a[3]), int(a[4]), int(a[5]))
-    what = {"tls": tls, "pieces": pieces, "quic": quic, "http": http, "dns": dns, "many": many, "talk": talk, "junk": junk, "steady": steady, "reused": reused, "twice": twice, "knock": knock}
+    what = {"tls": tls, "pieces": pieces, "quic": quic, "http": http, "dns": dns, "many": many, "talk": talk, "junk": junk, "steady": steady, "reused": reused, "twice": twice, "knock": knock, "forge": forge}
     if len(a) < 3 or a[0] not in what:
         sys.exit(__doc__)
     what[a[0]](*a[1:])

@@ -19,6 +19,7 @@ Run as root in web01, the booted container capture-web01.sh makes (it runs `--se
   python3 capture.py --only history     # Troubleshoot › History on perfhist-demo.sh's day
   python3 capture.py --only storage-vm  # the kernel-backed Storage tabs only, for a VM
   python3 capture.py --only security-vm # Security's Controls, for a VM with SELinux
+  python3 capture.py --only closer-vm   # Connections as it looks closer, in capture-closer.sh's VM
 
 investigate and history come after the tour: their scripts leave traces in the machine. Each
 part starts the panel afresh and waits for what must be on the screen before it saves a picture;
@@ -400,8 +401,14 @@ def dim():
 
 
 def shot(name):
-    """Save the stream so far as OUT/NAME.raw, after 0.6 s more for the last redraw."""
+    """Save the stream so far as OUT/NAME.raw, after 0.6 s more for the last redraw, and in a pause of what
+    ctrlpanel writes: a slow machine's redraw comes in pieces, and a picture of half of it mixes two rows."""
     pump(0.6)
+    for _ in range(40):
+        had = len(buf)
+        pump(0.3)
+        if len(buf) == had:
+            break
     with open(f"{OUT}/{name}.raw", "wb") as f:
         f.write(buf)
     if (cols, rows) != (COLS, ROWS):
@@ -447,6 +454,40 @@ if ONLY == "security-vm":
     shot("32d-security-auditd-samples")
     key("X"); wait(r"sshd \(sshd_t\)", 600); wait(r"rpcbind \(rpcbind_t\)", 60); gone(BUSY, 300)
     shot("32c-security-selinux")
+    stop()
+    sys.exit(f"these didn't come: {', '.join(missed)}" if missed else 0)
+
+if ONLY == "closer-vm":
+    # Connections while it looks closer (s), then the box of one of them: capture-closer.sh's web01, a VM,
+    # as the kernel says who makes a socket only to a program outside every container. Without KVM it can
+    # take seconds for a key: the next one is pressed when the last has shown.
+    panel(WIDE)
+    missed.clear(); wait(r"0 Security +\d+%", 900)  # (longer than panel() waits for it)
+    marked = lambda: re.findall(r"▸ (.+?) *│", "\n".join(line[:30] for line in screen.display))[:1]
+    key("6"); wait("├ ▸ ", 60)
+    for _ in range(30):
+        if (was := marked()) == ["Connections"]:
+            break
+        key("v", 0.2)
+        until = time.time() + 60
+        while marked() == was and time.time() < until:
+            pump(0.2)
+    wait("metrics-push", 120)
+    key("s"); wait("Ask the kernel who", 120)
+    key(ENTER); wait("looking closer since", 120)
+    # (a client says the site's name as it connects: one that was there before has none)
+    subprocess.Popen("timeout 900 curl -sk --limit-rate 300K -o /dev/null 'https://www.example.net/__down?bytes=200000000'", shell=True)
+    # all of them on one screen, as the README describes it: a name, a login in the clear, a program in
+    # quotes, a guess, and who tried ports. Those that are over push the others down in time.
+    want = [r"eBPF program \d+", r"curl +198\.51\.100\.80:443 .* TLS +www\.example\.net", r"stock-sync .* HTTP! +stock\.example\.net", r'"curl" +198\.51\.100\.80:80 +closed', r"relay-agent .* QUIC\? ", r"192\.0\.2\.53:53 .* DNS +\S+\.example\.net", r"tried \d+ ports here"]
+    until = time.time() + 300
+    while (left := [w for w in want if not re.search(w, text())]) and time.time() < until:
+        pump(0.5)
+    missed.extend(left)
+    shot("13q-network-looking-closer")
+    key("/", 1); typed("process:stock-sync"); key(ENTER, 2); wait(r"1 of \d+", 60)
+    key(ENTER, 2); wait("login in the clear", 60)
+    dim(); shot("13r-network-connection-details")
     stop()
     sys.exit(f"these didn't come: {', '.join(missed)}" if missed else 0)
 

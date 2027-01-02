@@ -17,6 +17,8 @@
 # The image needs iproute2, python3, openssl, curl, dnsutils (dig), tcpdump, tshark (with
 # editcap), iperf3 and util-linux (setpriv).
 set -u
+# the names here are the lab's own: no proxy answers for them
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 CP=${1:-/work/ctrlpanel}
 HERE=$(dirname "$0")
 L=$(mktemp -d)
