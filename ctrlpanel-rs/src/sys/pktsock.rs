@@ -508,6 +508,11 @@ impl Link {
         self.hatype == ARPHRD_LOOPBACK
     }
 
+    /// One whose other end is another interface (drivers/net/veth.c, drivers/net/netkit.c).
+    pub fn cable(&self) -> bool {
+        matches!(self.kind.as_str(), "veth" | "netkit")
+    }
+
     /// A port of a bond or a team. Every packet on it is seen once more on the bond, which has them all
     /// whichever port they came by: whoever adds up leaves the ports out. (On a bridge it isn't so: what
     /// the bridge passes from port to port is seen on its ports alone.)
@@ -595,8 +600,8 @@ fn link(body: &[u8]) -> Option<Link> {
 /// whatever they call them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ties {
-    /// Interfaces of this one that it has a part of (macvlan, ipvlan), or the other end of (veth).
-    pub here: Vec<i32>,
+    /// Interfaces of this one that it has a part of (macvlan, ipvlan), or the other end of (veth: true).
+    pub here: Vec<(i32, bool)>,
     /// Which of the others that were asked about it is joined to.
     pub others: Vec<usize>,
 }
@@ -624,7 +629,7 @@ pub fn ties(pid: u32, ns: u64, others: &[u32]) -> Result<Ties, String> {
         let fd = netlink(libc::NETLINK_ROUTE, Duration::from_secs(1)).map_err(|e| plain(&e))?;
         let links = links_of(&fd)?;
         let here = number_of(&fd, NETNSA_FD, here.as_raw_fd() as u32);
-        let to = |n: Option<i32>| links.iter().filter_map(move |l| l.elsewhere.filter(|e| Some(e.0) == n && e.0 >= 0)).map(|e| e.1);
+        let to = |n: Option<i32>| links.iter().filter_map(move |l| Some((l.elsewhere.filter(|e| Some(e.0) == n && e.0 >= 0)?.1, l.cable())));
         let joined = |p: &u32| to(number_of(&fd, NETNSA_PID, *p)).next().is_some();
         Ok(Ties { here: to(here).collect(), others: (0..others.len()).filter(|i| others.get(*i).is_some_and(joined)).collect() })
     };
@@ -1063,13 +1068,13 @@ mod tests {
             }
             let ties = |pid: u32, others: &[u32]| super::ties(pid, std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(format!("/proc/{pid}/ns/net")).unwrap()), others);
             let index = |name: &str| links().unwrap().iter().find(|l| l.name == name).unwrap().index;
-            assert_eq!(ties(one, &[two, three]), Ok(Ties { here: vec![index("v1")], others: vec![] }));
+            assert_eq!(ties(one, &[two, three]), Ok(Ties { here: vec![(index("v1"), true)], others: vec![] }));
             // this end is moved over to the second one
             add_link("v2", "veth", &inside(two), &peer(three)).unwrap();
             assert_eq!(ties(three, &[one, two]), Ok(Ties { here: vec![], others: vec![1] }));
             assert_eq!(ties(two, &[one]), Ok(Ties::default()));
             match add_link("part", "macvlan", &[attr(libc::IFLA_LINK, &(index("v1") as u32).to_ne_bytes()), inside(two)].concat(), &[]) {
-                Ok(()) => assert_eq!(ties(two, &[one, three]), Ok(Ties { here: vec![index("v1")], others: vec![1] })),
+                Ok(()) => assert_eq!(ties(two, &[one, three]), Ok(Ties { here: vec![(index("v1"), false)], others: vec![1] })),
                 Err(e) => eprintln!("skipped: no macvlan: {e}"),
             }
             let n = links().unwrap().iter().find(|l| l.name == "v1").unwrap().elsewhere;

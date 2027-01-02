@@ -129,8 +129,8 @@ pub enum Whose<'a> {
 struct Tied {
     at: Instant,
     ips: BTreeSet<IpAddr>,
-    /// Interfaces of this machine, and other namespaces.
-    here: Vec<i32>,
+    /// Interfaces of this machine, each with whether it is a cable that leads there, and other namespaces.
+    here: Vec<(i32, bool)>,
     to: Vec<u64>,
 }
 
@@ -164,7 +164,7 @@ impl Survey {
                 h.nets.entry(l.index).or_default().push((ip, bits));
             }
         }
-        let open = |l: &pktsock::Link, numbers: &HashMap<i32, Place>| is_cable(l) && l.elsewhere.is_some_and(|e| !numbers.contains_key(&e.0));
+        let open = |l: &pktsock::Link, numbers: &HashMap<i32, Place>| l.cable() && l.elsewhere.is_some_and(|e| !numbers.contains_key(&e.0));
         let mut numbers = numbers.clone();
         if links.iter().any(|l| open(l, &numbers)) {
             // one that has just been made: the list hasn't looked since
@@ -241,8 +241,8 @@ impl Survey {
                 self.tied.insert(ns, Tied { at: Instant::now(), ips: s.ips.clone(), here: t.here, to });
             }
             let Some(t) = self.tied.get(&ns).filter(|t| !t.here.is_empty()) else { continue };
-            for i in &t.here {
-                h.lead(*i, s.place, links.get(i).is_some_and(|l| is_cable(l)));
+            for (i, cable) in &t.here {
+                h.lead(*i, s.place, *cable);
             }
             for ip in &s.ips {
                 h.claim(s, *ip, *known.entry(*ip).or_insert_with(|| roads.to(*ip)), &links);
@@ -283,7 +283,7 @@ impl Homes {
         let on = |i: &i32| mine.iter().any(|m| m == i || links.get(m).is_some_and(|l| l.master == Some(*i)));
         let leads = std::iter::successors(Some(road.ifindex), |i| links.get(i)?.lower).take(5).any(|i| on(&i));
         // a switch of another kind (Open vSwitch, Cilium's) doesn't say what is plugged into it
-        let other = links.get(&road.ifindex).is_some_and(|l| l.kind == "openvswitch" || is_cable(l) && l.elsewhere.is_none());
+        let other = links.get(&road.ifindex).is_some_and(|l| l.kind == "openvswitch" || l.cable() && l.elsewhere.is_none());
         if leads || other {
             self.add(s.place, [ip]);
         }
@@ -314,7 +314,7 @@ impl Homes {
             }
             // what comes in there was sent on this machine, by a container. (A tap device is a virtual machine's or a
             // tunnel's, whose addresses aren't this machine's)
-            if let Some(p) = l.elsewhere.filter(|_| is_cable(l)).and_then(|e| numbers.get(&e.0)) {
+            if let Some(p) = l.elsewhere.filter(|_| l.cable()).and_then(|e| numbers.get(&e.0)) {
                 self.lead(l.index, p, true);
                 self.plugged.extend(l.master.map(|m| (l.index, m)));
             }
@@ -322,8 +322,8 @@ impl Homes {
         // of a bridge that containers are plugged into, of a cable whose other end isn't known (yet), and of what stands on these nobody
         // can say who is behind it
         let by: HashMap<i32, &pktsock::Link> = all.iter().map(|l| (l.index, l)).collect();
-        let plugged: HashSet<i32> = all.iter().filter(|l| is_cable(l)).filter_map(|l| l.master).collect();
-        let plain = |l: &pktsock::Link| !is_cable(l) && !l.loopback() && !plugged.contains(&l.index) && !matches!(l.kind.as_str(), "openvswitch" | "macvlan" | "macvtap" | "ipvlan" | "ipvtap" | "vrf" | "ifb");
+        let plugged: HashSet<i32> = all.iter().filter(|l| l.cable()).filter_map(|l| l.master).collect();
+        let plain = |l: &pktsock::Link| !l.cable() && !l.loopback() && !plugged.contains(&l.index) && !matches!(l.kind.as_str(), "openvswitch" | "macvlan" | "macvtap" | "ipvlan" | "ipvtap" | "vrf" | "ifb");
         let all_plain = |l: &pktsock::Link| std::iter::successors(Some(l), |l| by.get(&l.lower?).copied()).take(5).all(plain);
         self.wires.extend(all.iter().filter(|l| all_plain(l)).map(|l| l.index));
     }
@@ -334,7 +334,7 @@ impl Homes {
     /// of its own or keepalived's, a bridge), whatever each of them has for one.
     fn cards(&mut self, all: &[pktsock::Link]) {
         let by: HashMap<i32, &pktsock::Link> = all.iter().map(|l| (l.index, l)).collect();
-        let plugged = |l: &pktsock::Link| (is_cable(l) && l.elsewhere.is_some() || l.kind == "tun") && l.master.and_then(|m| by.get(&m)).is_some_and(|m| m.kind == "bridge");
+        let plugged = |l: &pktsock::Link| (l.cable() && l.elsewhere.is_some() || l.kind == "tun") && l.master.and_then(|m| by.get(&m)).is_some_and(|m| m.kind == "bridge");
         let bridges: HashSet<i32> = all.iter().filter(|l| plugged(l)).filter_map(|l| l.master).collect();
         let on = |l: &pktsock::Link, v: &HashSet<i32>| l.master.is_some_and(|m| v.contains(&m));
         let mut open: HashSet<i32> = self.shared.keys().copied().chain(all.iter().filter(|l| on(l, &bridges)).map(|l| l.index)).collect();
@@ -486,11 +486,6 @@ fn put(v: &mut Vec<Place>, p: &Place) {
     if !v.iter().any(|x| x.ns == p.ns && x.engine.is_empty() == p.engine.is_empty()) {
         v.push(p.clone());
     }
-}
-
-/// An interface whose other end is another interface (drivers/net/veth.c, drivers/net/netkit.c).
-fn is_cable(l: &pktsock::Link) -> bool {
-    matches!(l.kind.as_str(), "veth" | "netkit")
 }
 
 /// The addresses in /proc/PID/net/fib_trie (net/ipv4/fib_trie.c): a line for each, and below it a line that says
@@ -1984,7 +1979,7 @@ pub mod tests {
     fn a_part_of_the_card_stays_known() {
         let (p, links) = (place(14), [Link { address: Some([2, 0, 0, 0, 0, 2]), ..link(2, "") }]);
         let mut s = Survey::default();
-        s.tied.insert(14, Tied { at: Instant::now(), ips: ["10.0.0.50".parse().unwrap()].into(), here: vec![2], to: vec![] });
+        s.tied.insert(14, Tied { at: Instant::now(), ips: ["10.0.0.50".parse().unwrap()].into(), here: vec![(2, false)], to: vec![] });
         for ips in [vec!["10.0.0.50".parse().unwrap()], vec![]] {
             let mut h = Homes::default();
             h.add(&Place::default(), ["10.0.0.5".parse().unwrap()]);
