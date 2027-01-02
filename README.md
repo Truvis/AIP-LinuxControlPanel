@@ -926,7 +926,8 @@ ctrlpanel. Details in [`docs/DEPLOY.md`](ctrlpanel-rs/docs/DEPLOY.md#audit-trail
 
 The screenshots come from the project's test machines, with demo entries made for the capture: Ubuntu
 24.04 in a container booted with systemd (web01), and Fedora 44 in QEMU (fed44) for what needs a kernel of
-its own: disks, RAID, auditd and SELinux. They are all in
+its own: disks, RAID, auditd and SELinux. Looking closer at connections needs one too: there web01 is a
+virtual machine. They are all in
 [`ctrlpanel-rs/screenshots/`](ctrlpanel-rs/screenshots/).
 
 ### Seeing the system
@@ -1038,6 +1039,11 @@ its own: disks, RAID, auditd and SELinux. They are all in
 
 <table>
 <tr>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/13c-network-connections.png" alt="Connections"><br><b>Connections.</b> Each as it opens, moves data and closes, with its program, rates and round trip. Closed ones stay for five minutes, dim.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/13q-network-looking-closer.png" alt="Connections, looking closer"><br><b>Looking closer</b> (<code>s</code>). Protocol and site, by their packets. <code>!</code> is a login in the clear, <code>?</code> a guess by the port, and a program in quotes was gone before anybody could look.</td>
+<td width="33%"><img src="ctrlpanel-rs/screenshots/13r-network-connection-details.png" alt="One connection"><br><b>One connection</b> (Enter), in words: what it is, how each of that is known, and where it is written down.</td>
+</tr>
+<tr>
 <td width="33%"><img src="ctrlpanel-rs/screenshots/13l-network-diagnose.png" alt="Diagnose"><br><b>Diagnose.</b> An interface checked layer by layer; the first failure is the verdict.</td>
 <td width="33%"><img src="ctrlpanel-rs/screenshots/13m-network-egress.png" alt="Egress"><br><b>Egress.</b> Which program connects out, to how many addresses and on which ports, with first and last seen.</td>
 <td width="33%"><img src="ctrlpanel-rs/screenshots/13n-network-capture.png" alt="Capture"><br><b>Capture.</b> Packets as they pass, each decoded into a line; with the program behind them further to the right.</td>
@@ -1103,34 +1109,35 @@ terminal's own palette).
 | ![](ctrlpanel-rs/screenshots/12-logs.png) Logs, overview | ![](ctrlpanel-rs/screenshots/12b-logs-files.png) Log files | ![](ctrlpanel-rs/screenshots/12c-logs-rules.png) Logging rules |
 | ![](ctrlpanel-rs/screenshots/12d-logs-sources.png) Log sources | ![](ctrlpanel-rs/screenshots/12e-logs-journal.png) Journal | ![](ctrlpanel-rs/screenshots/12f-logs-crashes.png) Crashes |
 | ![](ctrlpanel-rs/screenshots/12g-logs-forwarding.png) Forwarding logs | ![](ctrlpanel-rs/screenshots/13-network-interfaces.png) Interfaces | ![](ctrlpanel-rs/screenshots/13b-network-listening.png) Listening sockets |
-| ![](ctrlpanel-rs/screenshots/13c-network-connections.png) Connections | ![](ctrlpanel-rs/screenshots/13d-network-routes-dns.png) Routes and DNS | ![](ctrlpanel-rs/screenshots/13e-network-firewall.png) Firewall |
-| ![](ctrlpanel-rs/screenshots/13f-network-rules.png) Firewall rules | ![](ctrlpanel-rs/screenshots/13g-network-traffic.png) Traffic by program | ![](ctrlpanel-rs/screenshots/13h-network-tools.png) Network tools |
-| ![](ctrlpanel-rs/screenshots/13i-network-processes.png) Processes on the network | ![](ctrlpanel-rs/screenshots/13j-network-forwarding.png) Port forwarding | ![](ctrlpanel-rs/screenshots/13k-network-port-forward-form.png) A new port forward |
-| ![](ctrlpanel-rs/screenshots/13l-network-diagnose.png) Diagnose | ![](ctrlpanel-rs/screenshots/13m-network-egress.png) Egress | ![](ctrlpanel-rs/screenshots/13n-network-capture.png) Capture |
-| ![](ctrlpanel-rs/screenshots/13o-network-usage.png) Usage | ![](ctrlpanel-rs/screenshots/13p-network-alerts.png) Alerts | ![](ctrlpanel-rs/screenshots/14-storage.png) Storage, mounts |
-| ![](ctrlpanel-rs/screenshots/14b-storage-block-devices.png) Block devices | ![](ctrlpanel-rs/screenshots/14c-storage-disk-usage.png) Disk usage | ![](ctrlpanel-rs/screenshots/14d-storage-fstab.png) fstab |
-| ![](ctrlpanel-rs/screenshots/14f-storage-disks.png) Disks | ![](ctrlpanel-rs/screenshots/14g-storage-automount.png) Automount | ![](ctrlpanel-rs/screenshots/14h-storage-raid.png) RAID |
-| ![](ctrlpanel-rs/screenshots/14i-storage-btrfs.png) Btrfs | ![](ctrlpanel-rs/screenshots/14j-storage-backups.png) Backups | ![](ctrlpanel-rs/screenshots/14k-storage-network-disks.png) Network disks |
-| ![](ctrlpanel-rs/screenshots/14l-storage-disk-health.png) Disk health | ![](ctrlpanel-rs/screenshots/14m-storage-shares.png) Shares | ![](ctrlpanel-rs/screenshots/15-users.png) Accounts |
-| ![](ctrlpanel-rs/screenshots/15b-users-groups.png) Groups | ![](ctrlpanel-rs/screenshots/15c-users-sudo.png) sudo rules | ![](ctrlpanel-rs/screenshots/15d-users-ssh-keys.png) SSH keys |
-| ![](ctrlpanel-rs/screenshots/15e-users-recent-logins.png) Recent logins | ![](ctrlpanel-rs/screenshots/15f-users-failed-logins.png) Failed logins | ![](ctrlpanel-rs/screenshots/15g-users-login-environment.png) Login environment |
-| ![](ctrlpanel-rs/screenshots/15h-users-directory.png) Directory | ![](ctrlpanel-rs/screenshots/15i-users-ldap-join-form.png) Joining LDAP | ![](ctrlpanel-rs/screenshots/15j-users-key-pairs.png) Key pairs |
-| ![](ctrlpanel-rs/screenshots/15k-users-password-aging.png) Password aging | ![](ctrlpanel-rs/screenshots/16-packages.png) Updates | ![](ctrlpanel-rs/screenshots/16b-packages-installed.png) Installed packages |
-| ![](ctrlpanel-rs/screenshots/16c-packages-search.png) Package search | ![](ctrlpanel-rs/screenshots/16d-packages-sources.png) Package sources | ![](ctrlpanel-rs/screenshots/16e-packages-catalog.png) Repository catalog |
-| ![](ctrlpanel-rs/screenshots/16f-packages-recommended.png) Recommended tools | ![](ctrlpanel-rs/screenshots/16g-packages-flatpak.png) Flatpak | ![](ctrlpanel-rs/screenshots/17-kernel.png) Kernel |
-| ![](ctrlpanel-rs/screenshots/17c-kernel-could-load.png) Could load | ![](ctrlpanel-rs/screenshots/17e-kernel-sysctl.png) sysctl | ![](ctrlpanel-rs/screenshots/17f-kernel-cgroups.png) cgroups |
-| ![](ctrlpanel-rs/screenshots/17g-kernel-boot.png) Kernel, boot | ![](ctrlpanel-rs/screenshots/17h-kernel-hardware.png) Hardware | ![](ctrlpanel-rs/screenshots/18-security.png) Security checks |
-| ![](ctrlpanel-rs/screenshots/18b-security-certificates.png) Certificates | ![](ctrlpanel-rs/screenshots/19-security-check.png) One check | ![](ctrlpanel-rs/screenshots/20-fix-preview.png) Fix, preview |
-| ![](ctrlpanel-rs/screenshots/21-bulk-preview.png) Several fixes, preview | ![](ctrlpanel-rs/screenshots/22-firewall-preview.png) Firewall fix, preview | ![](ctrlpanel-rs/screenshots/23-history.png) Change history |
-| ![](ctrlpanel-rs/screenshots/24-cleanup.png) Clean-up | ![](ctrlpanel-rs/screenshots/25-help.png) The guide to a page (<code>?</code>) | ![](ctrlpanel-rs/screenshots/26-theme-day.png) The Day theme |
-| ![](ctrlpanel-rs/screenshots/27-tuning.png) Tuning | ![](ctrlpanel-rs/screenshots/27b-tuning-suggestions.png) Suggestions | ![](ctrlpanel-rs/screenshots/27c-tuning-profiles.png) Profiles |
-| ![](ctrlpanel-rs/screenshots/27d-tuning-system-settings.png) A system setting | ![](ctrlpanel-rs/screenshots/28-containers.png) Containers | ![](ctrlpanel-rs/screenshots/29-troubleshoot.png) Troubleshoot |
-| ![](ctrlpanel-rs/screenshots/29b-troubleshoot-use.png) Right now | ![](ctrlpanel-rs/screenshots/29c-troubleshoot-history.png) History of a day | ![](ctrlpanel-rs/screenshots/30-app.png) An app: nginx |
-| ![](ctrlpanel-rs/screenshots/30b-app-activity.png) An app's activity | ![](ctrlpanel-rs/screenshots/31-settings.png) Settings | ![](ctrlpanel-rs/screenshots/31b-settings-report.png) Report |
-| ![](ctrlpanel-rs/screenshots/31c-settings-about.png) About | ![](ctrlpanel-rs/screenshots/32-security-controls.png) Controls | ![](ctrlpanel-rs/screenshots/32b-security-controls-auditd.png) auditd, by purpose |
-| ![](ctrlpanel-rs/screenshots/32c-security-selinux.png) SELinux | ![](ctrlpanel-rs/screenshots/32d-security-auditd-samples.png) auditd, sample rules | ![](ctrlpanel-rs/screenshots/33-investigate.png) Investigate, Start here |
-| ![](ctrlpanel-rs/screenshots/33b-investigate-timeline.png) Time line | ![](ctrlpanel-rs/screenshots/33c-investigate-file.png) One file in depth | ![](ctrlpanel-rs/screenshots/33d-investigate-commands.png) Commands |
-| ![](ctrlpanel-rs/screenshots/33e-investigate-indicators.png) Indicators | ![](ctrlpanel-rs/screenshots/33f-investigate-evidence.png) Evidence |  |
+| ![](ctrlpanel-rs/screenshots/13c-network-connections.png) Connections | ![](ctrlpanel-rs/screenshots/13q-network-looking-closer.png) Connections, looking closer | ![](ctrlpanel-rs/screenshots/13r-network-connection-details.png) One connection |
+| ![](ctrlpanel-rs/screenshots/13d-network-routes-dns.png) Routes and DNS | ![](ctrlpanel-rs/screenshots/13e-network-firewall.png) Firewall | ![](ctrlpanel-rs/screenshots/13f-network-rules.png) Firewall rules |
+| ![](ctrlpanel-rs/screenshots/13g-network-traffic.png) Traffic by program | ![](ctrlpanel-rs/screenshots/13h-network-tools.png) Network tools | ![](ctrlpanel-rs/screenshots/13i-network-processes.png) Processes on the network |
+| ![](ctrlpanel-rs/screenshots/13j-network-forwarding.png) Port forwarding | ![](ctrlpanel-rs/screenshots/13k-network-port-forward-form.png) A new port forward | ![](ctrlpanel-rs/screenshots/13l-network-diagnose.png) Diagnose |
+| ![](ctrlpanel-rs/screenshots/13m-network-egress.png) Egress | ![](ctrlpanel-rs/screenshots/13n-network-capture.png) Capture | ![](ctrlpanel-rs/screenshots/13o-network-usage.png) Usage |
+| ![](ctrlpanel-rs/screenshots/13p-network-alerts.png) Alerts | ![](ctrlpanel-rs/screenshots/14-storage.png) Storage, mounts | ![](ctrlpanel-rs/screenshots/14b-storage-block-devices.png) Block devices |
+| ![](ctrlpanel-rs/screenshots/14c-storage-disk-usage.png) Disk usage | ![](ctrlpanel-rs/screenshots/14d-storage-fstab.png) fstab | ![](ctrlpanel-rs/screenshots/14f-storage-disks.png) Disks |
+| ![](ctrlpanel-rs/screenshots/14g-storage-automount.png) Automount | ![](ctrlpanel-rs/screenshots/14h-storage-raid.png) RAID | ![](ctrlpanel-rs/screenshots/14i-storage-btrfs.png) Btrfs |
+| ![](ctrlpanel-rs/screenshots/14j-storage-backups.png) Backups | ![](ctrlpanel-rs/screenshots/14k-storage-network-disks.png) Network disks | ![](ctrlpanel-rs/screenshots/14l-storage-disk-health.png) Disk health |
+| ![](ctrlpanel-rs/screenshots/14m-storage-shares.png) Shares | ![](ctrlpanel-rs/screenshots/15-users.png) Accounts | ![](ctrlpanel-rs/screenshots/15b-users-groups.png) Groups |
+| ![](ctrlpanel-rs/screenshots/15c-users-sudo.png) sudo rules | ![](ctrlpanel-rs/screenshots/15d-users-ssh-keys.png) SSH keys | ![](ctrlpanel-rs/screenshots/15e-users-recent-logins.png) Recent logins |
+| ![](ctrlpanel-rs/screenshots/15f-users-failed-logins.png) Failed logins | ![](ctrlpanel-rs/screenshots/15g-users-login-environment.png) Login environment | ![](ctrlpanel-rs/screenshots/15h-users-directory.png) Directory |
+| ![](ctrlpanel-rs/screenshots/15i-users-ldap-join-form.png) Joining LDAP | ![](ctrlpanel-rs/screenshots/15j-users-key-pairs.png) Key pairs | ![](ctrlpanel-rs/screenshots/15k-users-password-aging.png) Password aging |
+| ![](ctrlpanel-rs/screenshots/16-packages.png) Updates | ![](ctrlpanel-rs/screenshots/16b-packages-installed.png) Installed packages | ![](ctrlpanel-rs/screenshots/16c-packages-search.png) Package search |
+| ![](ctrlpanel-rs/screenshots/16d-packages-sources.png) Package sources | ![](ctrlpanel-rs/screenshots/16e-packages-catalog.png) Repository catalog | ![](ctrlpanel-rs/screenshots/16f-packages-recommended.png) Recommended tools |
+| ![](ctrlpanel-rs/screenshots/16g-packages-flatpak.png) Flatpak | ![](ctrlpanel-rs/screenshots/17-kernel.png) Kernel | ![](ctrlpanel-rs/screenshots/17c-kernel-could-load.png) Could load |
+| ![](ctrlpanel-rs/screenshots/17e-kernel-sysctl.png) sysctl | ![](ctrlpanel-rs/screenshots/17f-kernel-cgroups.png) cgroups | ![](ctrlpanel-rs/screenshots/17g-kernel-boot.png) Kernel, boot |
+| ![](ctrlpanel-rs/screenshots/17h-kernel-hardware.png) Hardware | ![](ctrlpanel-rs/screenshots/18-security.png) Security checks | ![](ctrlpanel-rs/screenshots/18b-security-certificates.png) Certificates |
+| ![](ctrlpanel-rs/screenshots/19-security-check.png) One check | ![](ctrlpanel-rs/screenshots/20-fix-preview.png) Fix, preview | ![](ctrlpanel-rs/screenshots/21-bulk-preview.png) Several fixes, preview |
+| ![](ctrlpanel-rs/screenshots/22-firewall-preview.png) Firewall fix, preview | ![](ctrlpanel-rs/screenshots/23-history.png) Change history | ![](ctrlpanel-rs/screenshots/24-cleanup.png) Clean-up |
+| ![](ctrlpanel-rs/screenshots/25-help.png) The guide to a page (<code>?</code>) | ![](ctrlpanel-rs/screenshots/26-theme-day.png) The Day theme | ![](ctrlpanel-rs/screenshots/27-tuning.png) Tuning |
+| ![](ctrlpanel-rs/screenshots/27b-tuning-suggestions.png) Suggestions | ![](ctrlpanel-rs/screenshots/27c-tuning-profiles.png) Profiles | ![](ctrlpanel-rs/screenshots/27d-tuning-system-settings.png) A system setting |
+| ![](ctrlpanel-rs/screenshots/28-containers.png) Containers | ![](ctrlpanel-rs/screenshots/29-troubleshoot.png) Troubleshoot | ![](ctrlpanel-rs/screenshots/29b-troubleshoot-use.png) Right now |
+| ![](ctrlpanel-rs/screenshots/29c-troubleshoot-history.png) History of a day | ![](ctrlpanel-rs/screenshots/30-app.png) An app: nginx | ![](ctrlpanel-rs/screenshots/30b-app-activity.png) An app's activity |
+| ![](ctrlpanel-rs/screenshots/31-settings.png) Settings | ![](ctrlpanel-rs/screenshots/31b-settings-report.png) Report | ![](ctrlpanel-rs/screenshots/31c-settings-about.png) About |
+| ![](ctrlpanel-rs/screenshots/32-security-controls.png) Controls | ![](ctrlpanel-rs/screenshots/32b-security-controls-auditd.png) auditd, by purpose | ![](ctrlpanel-rs/screenshots/32c-security-selinux.png) SELinux |
+| ![](ctrlpanel-rs/screenshots/32d-security-auditd-samples.png) auditd, sample rules | ![](ctrlpanel-rs/screenshots/33-investigate.png) Investigate, Start here | ![](ctrlpanel-rs/screenshots/33b-investigate-timeline.png) Time line |
+| ![](ctrlpanel-rs/screenshots/33c-investigate-file.png) One file in depth | ![](ctrlpanel-rs/screenshots/33d-investigate-commands.png) Commands | ![](ctrlpanel-rs/screenshots/33e-investigate-indicators.png) Indicators |
+| ![](ctrlpanel-rs/screenshots/33f-investigate-evidence.png) Evidence |  |  |
 
 **Network, hardening and audit** ([`screenshots/hardening/`](ctrlpanel-rs/screenshots/hardening/), Ubuntu 24.04)
 
