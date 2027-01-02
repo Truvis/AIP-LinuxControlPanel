@@ -2055,8 +2055,7 @@ impl Table {
         let track = if let Known::Track(t) = &known { Some(t) } else { None };
         let seen = [(f.key.a, f.key.b), (f.key.b, f.key.a)];
         let (ways, mut guessed, mut wait) = (closer::ways(&f), [false; 2], false);
-        // (what somebody else sent in this machine's name isn't what the kernel translated)
-        let real = [0, 1].map(|n| track.filter(|_| !ways[n].other).and_then(|t| closer::beyond(t, seen[n].0)).unwrap_or(seen[n]));
+        let real = seen.map(|(local, remote)| track.and_then(|t| closer::beyond(t, local)).unwrap_or((local, remote)));
         let beyond = [0, 1].map(|n| real[n] != seen[n]);
         for n in 0..2 {
             let by = match track {
@@ -2571,7 +2570,8 @@ impl Table {
         // a socket that was found since; and a connection that nobody will hear of any more
         // (the clock can have been set back since)
         let lost = self.status.lost_at.is_some_and(|t| (now.wall - t).abs() < 10_000);
-        let deaf: HashSet<u32> = (0..self.rooms.len()).filter(|i| self.rooms[*i].left_out() == 0 && (lost || !self.heard(*i))).map(|i| self.rooms[i].sid).collect();
+        // (what somebody sends in another's name is no connection of TCP's: the answers go to that one)
+        let deaf: HashSet<u32> = (0..self.rooms.len()).filter(|i| self.rooms[*i].left_out() == 0 && (lost || !self.heard(*i)) && !self.rooms[*i].place.is_one_of_several()).map(|i| self.rooms[i].sid).collect();
         let last = |sid| Self::by_sid(&self.rooms, sid).map_or(Duration::ZERO, |r| r.last);
         let loose = self.rooms.iter().flat_map(|r| self.loose(r)).filter_map(|e| Some((e, talks.all.get(&e).filter(|t| !t.doubtful)?)));
         let (udp, tcp): (Vec<_>, Vec<_>) = loose.filter(|(e, t)| e.l4 == UDP || deaf.contains(&e.sid) && t.out.is_some() && t.answered && now.mono.saturating_sub(t.since) > SETTLED && (t.ended || last(e.sid) > t.since + SETTLED / 2)).map(|x| x.0).partition(|e| e.l4 == UDP);
@@ -6913,8 +6913,7 @@ mod tests {
             let out = |id, from: &str, to: &str, other: bool| Flow { ours: (!other).then_some(true), other: [other, false], ..by(flow(id, UDP, from, to, [700, 0], 1000, 1000), [(-2, 2), (0, 0)]) };
             let all = [out(1, "10.0.0.5:123", "203.0.113.66:4444", true), out(2, "172.17.0.3:53", "203.0.113.66:4445", true)];
             hear(&mut t, &[out(3, "10.0.0.5:123", "203.0.113.9:123", false)], Known::Plain, at(1010));
-            // (the kernel can have a translation that looks the same)
-            hear(&mut t, &all, track(UDP, "172.17.0.2:9", "203.0.113.66:4444", "203.0.113.66:4444", "10.0.0.5:123"), at(1010));
+            hear(&mut t, &all, Known::Nothing, at(1010));
             t.name_by(&who, true);
             for s in 1..4 {
                 beat(&mut t, at(1000 + s * 1000));
@@ -6932,6 +6931,17 @@ mod tests {
             let how: HashSet<&str> = rows(&t).iter().filter(|c| c.who.name.is_empty()).map(|c| if c.who.how == How::Gone { "gone" } else { "looked for" }).collect();
             assert!(!two || how == ["gone"].into(), "nothing more will be known: {how:?}");
         }
+        // what the kernel translated on a bridge has the link address of the container, too: that one is known. And TCP that somebody makes up
+        // is no connection
+        let mut t = machine((11, &[]));
+        let (inside, far) = ("172.17.0.2:5000", "203.0.113.9:443");
+        let out = |id, l4, from: &str| Flow { other: [true, false], ended: (l4 == TCP).then_some(crate::sys::flow::Over::Fin), ..by(flow(id, l4, from, far, [10, 20], 1000, 1100), [(-9, 9), (9, 0)]) };
+        hear(&mut t, &[by(flow(3, UDP, inside, far, [10, 20], 1000, 1100), [(5, 0), (-3, 5)]), Flow { ours: None, ..out(1, UDP, "10.0.0.5:61000") }], track(UDP, inside, far, far, "10.0.0.5:61000"), at(1110));
+        hear(&mut t, &[out(2, TCP, "10.0.0.5:61001")], Known::Nothing, at(1110));
+        for s in 2..8 {
+            t.tidy(at(s * 1000));
+        }
+        assert_eq!(told(&t), [row("c11", &format!("{inside} > {far}"), 20, 10)]);
     }
 
     /// What came by a container's own cable stays that one's, also when its address is another one's now. What was only taken for its by the

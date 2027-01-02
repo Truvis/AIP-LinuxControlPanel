@@ -440,6 +440,14 @@ impl Tracker {
         if let (true, Some(Some(s))) = (path.part, known.and_then(|i| self.slots.get(i as usize))) {
             path.here = s.flow.down[usize::from(s.flow.key.a == from)] != path.ifindex;
         }
+        // Who asked this machine has its answer, in whose frame ever. A container that answers for a published port to one beside it does so
+        // over their bridge, and the kernel writes this machine's address into that (br_netfilter, net/bridge/br_netfilter_hooks.c)
+        if let (true, Some(Some(s))) = (path.other && self.is_own(src), known.and_then(|i| self.slots.get(i as usize)))
+            && s.flow.key.a != from
+            && s.path[0].is_some()
+        {
+            (path.other, path.here) = (false, true);
+        }
         if let Some(i) = known {
             if self.forged(i, from, path) {
                 // the same number: whoever was told of it hears the truth now
@@ -2500,6 +2508,12 @@ pub mod tests {
         }
         let f = only(&mut t);
         assert_eq!((f.ours, f.other, f.payload, f.packets), (Some(true), [false; 2], [11, 0], [2, 0]));
+        // who asked this machine has the answer of a container behind a published port, in that one's frame
+        let mut t = machine();
+        Sent::into(UDP, "172.17.0.2:5000", "10.0.0.5:8003").on(7, 0).add(&mut t);
+        Sent::out(UDP, "10.0.0.5:8003", "172.17.0.2:5000").by(theirs).with(b"abc").add(&mut t);
+        let f = t.changed().into_iter().find(|f| f.key.b == "10.0.0.5:8003".parse().unwrap()).unwrap();
+        assert_eq!((f.other, f.payload), ([false; 2], [0, 3]));
         // an interface whose packets have no link address, and one that others have no part of
         for s in [Sent::out(UDP, MINE, WEB), Sent::out(UDP, MINE, WEB).on(4, 4).by(theirs)] {
             let mut t = machine();
