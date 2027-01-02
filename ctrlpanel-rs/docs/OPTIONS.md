@@ -633,6 +633,7 @@ port is therefore `not is:in not dst:10.0.0.0/8 not dport:80,443`.
 | `python3 -c`, `perl -e`, `php -r`, `python3 -m NAME` | the program was given as text (which is never shown), or is a module; no script: it came from standard input |
 | `web (user 1000)` as a container or a unit | an ordinary user made it, and gave it that name |
 | `3f2a91c04b7e (in 91c04b7e3f2a)` as a container | a container in a container |
+| `a container on the card` as a container | (with `packets`) one of several that have a part of this network card sent it in this machine's name, or another container's: [which, nothing tells](#looking-closer) |
 | `over between two looks` | it opened and closed within a second or so, and only the kernel's message tells of it |
 | `reset by its program, bytes not known` | the program closed it with SO_LINGER 0: the kernel clears the counters first |
 | `received 1 B` of an empty one | once the other end is done, its FIN counts as a byte |
@@ -668,16 +669,26 @@ packets were read stays without one. Packets are read where the panel runs: what
 loopback, or to another one without passing this machine's interfaces, is in the list without protocol and name.
 What a site is called is what the client asked for, which it can choose; with an
 Encrypted ClientHello it may be a front. Where the name comes from DNS, any program here can have asked for it, and
-asked a server of its own; what a container was told names that container's connections alone (but see below for one with
-its own part of a network card).
+asked a server of its own; what a container was told names that container's connections alone.
 
 Root in a container can give itself any address, and write any sender into its packets. So which container a
 connection belongs to is told by the interface its packets come and go by (the container's veth pair, or its part of a
 network card), and where there are none of its own (a published port) by this machine's routes, never by what is
 said inside. What it sends over its veth pair in this machine's name, or with an address that nobody in its network has,
-is a line of its own; what it sends in another container's name is nobody's. A container with its own part of a network
-card (macvlan, ipvlan) can still send and ask in this machine's name: such a line names the program here that has that
-port, or none.
+is a line of its own; what it sends in another container's name is nobody's.
+
+A container with its own part of a network card (macvlan) sends by that card itself, and so does one on a bridge that the
+card is plugged into. There the link address tells: this machine has those of the card, its VLANs, its bond and its bridge,
+and of macvlans of its own (keepalived makes one). What goes out with another one wasn't sent here, whatever its packets
+say. Where one container has a part of that card the line is that one's; of several nothing tells which it was, so it says
+`a container on the card` and names no program. Not told apart, so that a line can still name the program here that has
+that port:
+
+- a container with an ipvlan, or a VLAN of the card that was moved into it: both have the card's own link address
+- one that writes whole frames with this machine's link address, or on a bridge gives itself that address. The first takes
+  CAP_NET_RAW, which Docker gives unless told otherwise (`--cap-drop NET_RAW`), the second CAP_NET_ADMIN
+- one whose part of the card never had an address since the reading began: it isn't known to have one
+- what passes an Open vSwitch, which can write other link addresses into it
 
 ### Protocols
 
@@ -695,7 +706,8 @@ and the panel in the page's title and boxes. Two things none of them says, as th
 network namespace that only a single thread is in, or that no process is in and `ip netns` doesn't
 list, isn't found. And UDP is listed only where a program connected its socket. What is sent without that (sendto(2): many DNS and
 QUIC servers, a tunnel through DNS) has no other end the kernel could name. Network › Listening shows
-such a socket with its program, [reading packets](#looking-closer) (or `net capture`) where it sends. Two looks are a second apart, and further
+such a socket with its program (also one that only a thread with files of its own has, or an io_uring since Linux 6.14),
+[reading packets](#looking-closer) (or `net capture`) where it sends. Two looks are a second apart, and further
 (30 seconds at most) where reading takes more than a thirtieth of a processor's time.
 
 | It says | Because, and what helps |

@@ -27,7 +27,8 @@ are gone at once, each a process of its own; and connections whose bytes say wha
     closer-lab.py twice ADDR PORT NAME NAME  two TLS connections from one port, the second right after the first was reset
     closer-lab.py knock FROM TO DEV N OPEN   N closed ports asked for by an address that nobody has, and 40 half
                                              connections to the port OPEN: written straight to the link DEV
-    closer-lab.py forge FROM PORT TO PORT N  N datagrams with a sender of our choice, as root in a container can send them
+    closer-lab.py forge FROM PORT TO PORT N [NAME]  N datagrams with a sender of our choice, as root in a container can
+                                             send them; with NAME DNS questions for it
     closer-lab.py proof                      its own AES, GCM and QUIC keys against the examples of RFC 9001
 
 KEEP: seconds that the connection stays, less at SIGTERM; it prints "ready" once everything has been said. What was
@@ -650,9 +651,13 @@ def http(addr, port, name, keep=0):
     c.done(keep)
 
 
+def question(name):
+    return os.urandom(2) + b"\x01\0\0\x01\0\0\0\0\0\0" + b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0\0\x01\0\x01"
+
+
 def dns(addr, name, how="udp"):
     c = Count(connect(addr, 53, socket.SOCK_STREAM if how == "tcp" else socket.SOCK_DGRAM))
-    q = os.urandom(2) + b"\x01\0\0\x01\0\0\0\0\0\0" + b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0\0\x01\0\x01"
+    q = question(name)
     if how == "tcp":
         c.send(struct.pack("!H", len(q)) + q)
         c.read(struct.unpack("!H", exactly(c.s, 2))[0])
@@ -738,9 +743,10 @@ def knock(come_from, to, dev, n, is_open):
     print(json.dumps({"ports": int(n), "half": 40}), flush=True)
 
 
-def forge(come_from, own_port, to, port, n):
+def forge(come_from, own_port, to, port, n, name=""):
     s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
-    u = struct.pack("!HHHH", int(own_port), int(port), 108, 0) + b"z" * 100
+    what = question(name) if name else b"z" * 100
+    u = struct.pack("!HHHH", int(own_port), int(port), 8 + len(what), 0) + what
     for _ in range(int(n)):
         # (the kernel fills in the length and the checksum: raw(7))
         s.sendto(struct.pack("!BBHHHBBH", 0x45, 0, 0, 0, 0, 64, 17, 0) + socket.inet_aton(come_from) + socket.inet_aton(to) + u, (to, 0))
