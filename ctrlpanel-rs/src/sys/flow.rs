@@ -247,6 +247,8 @@ struct Path {
     part: bool,
     /// It went out with a link address that isn't this machine's ([`Place::cards`]).
     other: bool,
+    /// It did, but it is the answer that a container gives for this machine, behind a published port: it counts as this machine's.
+    lent: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -467,14 +469,14 @@ impl Tracker {
         }
         // Who asked this machine has its answer, in whose frame ever. A container that answers for a published port to one beside it does so
         // over their bridge, and the kernel writes this machine's address into that (br_netfilter, net/bridge/br_netfilter_hooks.c). It does
-        // so on the way out to who asked: what was seen in this name before, by another interface, or goes by a card that containers have a
-        // part of, isn't such an answer
+        // so for all of a connection, on the way out to who asked: where this machine has answered itself, or the answer was seen on its way
+        // before, or goes by a card that containers have a part of, it is somebody else's
         if let (true, Some(Some(s))) = (path.other && self.is_own(src) && !self.place.shared.contains(&path.ifindex), known.and_then(|i| self.slots.get(i as usize)))
             && s.flow.key.a != from
             && s.path[0].is_some()
-            && s.path[1].is_none_or(|w| w.here && w.ifindex == path.ifindex)
+            && s.path[1].is_none_or(|w| w.lent)
         {
-            (path.other, path.here) = (false, true);
+            (path.other, path.here, path.lent) = (false, true, true);
         }
         // in this machine's name, but by somebody else: that stands beside what this machine sends itself, and so does what is answered to
         // it. (Where it was seen on its way before, on the cable it came in by, it belongs there)
@@ -652,7 +654,7 @@ impl Tracker {
             _ if out || lo => own && !other || part,
             _ => inner && there(),
         };
-        Path { ifindex: p.ifindex, out, here, part, other }
+        Path { ifindex: p.ifindex, out, here, part, other, lent: false }
     }
 
     fn is_here(&self, ip: IpAddr) -> bool {
@@ -2583,8 +2585,9 @@ pub mod tests {
         let mut t = machine();
         Sent::into(UDP, "172.17.0.2:5000", "10.0.0.5:8003").on(7, 0).add(&mut t);
         Sent::out(UDP, "10.0.0.5:8003", "172.17.0.2:5000").by(theirs).with(b"abc").add(&mut t);
-        let f = t.changed().into_iter().find(|f| f.key.b == "10.0.0.5:8003".parse().unwrap()).unwrap();
-        assert_eq!((f.other, f.payload), ([false; 2], [0, 3]));
+        Sent::out(UDP, "10.0.0.5:8003", "172.17.0.2:5000").by(theirs).at(20).with(b"more").add(&mut t);
+        let f = only(&mut t);
+        assert_eq!((f.key.b, f.other, f.payload), ("10.0.0.5:8003".parse().unwrap(), [false; 2], [0, 7]));
         // that is one only on the way out to who asked. By a card that containers have a part of it is what one of them sends to an accomplice
         // who asked this machine once; and what came over another cable before is what one on the bridge sends to one beside it
         let sums = |t: &mut Tracker| {
@@ -2611,6 +2614,15 @@ pub mod tests {
             let theirs = if over.is_some() { 5000 } else { 10_000 };
             assert_eq!(sums(&mut t), [(4999, own, true, false, 3), (4999, cable, true, true, theirs)], "{asker}");
         }
+        // the same where one interface is read, the card in that bridge (7): this machine answered by that itself
+        let mut t = machine();
+        t.place(Place { cards: [(7, 9)].into(), macs: [(9, mine)].into(), ..t.at().clone() }.alone());
+        let asker = "203.0.113.66:4999";
+        Sent::into(UDP, asker, "10.0.0.5:123").on(7, 0).add(&mut t);
+        for (mac, n) in [(mine, 3), (theirs, 1000)] {
+            Sent::out(UDP, "10.0.0.5:123", asker).on(7, 4).by(mac).with(&vec![1; n]).add(&mut t);
+        }
+        assert_eq!(sums(&mut t), [(4999, 7, true, false, 3), (4999, 7, true, true, 1000)]);
         // one interface is read, and what this machine sent by its other card (3) came back there: that has its own link address all the same
         let mut t = machine();
         t.place(t.at().clone().alone());
